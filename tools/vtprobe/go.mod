@@ -1,4 +1,4 @@
-module germ/tools/vtprobe
+module github.com/mengzhuo/germ/tools/vtprobe
 
 go 1.27.3
 
