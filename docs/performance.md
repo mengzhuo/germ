@@ -64,6 +64,16 @@ $ ./germ.exe -selfcheck
 `go test github.com/nsgo-dev/nsgo/internal/platform/windows`、`germ -selfcheck` 全部通过。
 **修复后的端到端 CPU 数字未测**（需要一次开窗口的采样）；按帧数推算应降到原来的 1/30 量级。
 
+## 2026-12-07：把一次输出并成一帧
+
+全屏 TUI（btop 这类）会把一整帧拆成多次写入。每来一次写入就画一帧时，屏幕会露出“画到一半”的中间态，
+看上去就是闪烁；程序的 2026（同步输出）能让行内持住整帧，但并不是每个程序、每条链路都带它。
+
+现在 `applyBatches` 记下最后一次内容变更的时间，`ticked()` 在变更后 4 ms 内先不画，等这一批落齐再一起画；
+上限 24 ms（`paintSettled`），持续输出时不会把帧饿死。有 2026 的行内持有逻辑不变。
+
+验证：`TestPaintSettled`（并帧窗口的三条分支）、`TestFrameDue`、`go test -count=1 -p 1 ./...`、`germ -selfcheck`。
+端到端的闪烁是否消失需要开窗口人眼确认，标为**未测**。
 ## 2026-12-07：govt v0.6.0
 
 0.6.0 把 `Cell` 从 56 字节缩到 40 字节，并新增了按行设置回滚上限的 `SetScrollbackMaxRows`：

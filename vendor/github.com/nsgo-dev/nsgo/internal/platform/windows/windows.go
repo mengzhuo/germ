@@ -514,6 +514,10 @@ type window struct {
 	// lastTick is when tick last ran, to pace animations that need fewer
 	// frames than the display.
 	lastTick         time.Time
+	// lastApply is when a batch last changed the tree; lastPaint, when the
+	// window last drew. paintSettled spaces a burst into one frame.
+	lastApply time.Time
+	lastPaint time.Time
 	// redrawAfterApply says a resize skipped its wait, so the apply that
 	// lands the sizes must draw, or the window keeps its old frame until input.
 	redrawAfterApply bool
@@ -1329,13 +1333,18 @@ func (w *window) applyBatches() {
 	w.applying = true
 	defer func() { w.applying = false }()
 	done := w.measuring(true)
+	applied := 0
 	for _, b := range w.batches.Drain() {
 		if w.hud != nil && !b.Sent.IsZero() {
 			w.hud.monitor.RecordLatency(time.Since(b.Sent))
 		}
 		driver.Apply(b, w.apply)
+		applied++
 	}
 	done()
+	if applied > 0 {
+		w.lastApply = time.Now()
+	}
 	if w.redrawAfterApply {
 		w.redrawAfterApply = false
 		w.post(func() {

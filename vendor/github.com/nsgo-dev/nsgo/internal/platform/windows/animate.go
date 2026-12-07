@@ -520,6 +520,24 @@ func (w *window) reportScroll(ev driver.Event) {
 	scrollbar.Report(w.engine, ev, w.frameWanted.Load())
 }
 
+// A program that redraws the whole screen in several writes, a TUI without
+// synchronized output, shows each half-finished state if every write reaches
+// the display: it reads as flicker. A frame waits this long past the last
+// change for the rest of a burst, and never more than paintSettleMax.
+const (
+	paintSettle    = 4 * time.Millisecond
+	paintSettleMax = 24 * time.Millisecond
+)
+
+// paintSettled reports whether the frame may draw: no change is that recent,
+// or the last frame is old enough that waiting more would stall the window.
+func paintSettled(lastApply, lastPaint, now time.Time) bool {
+	if lastApply.IsZero() || now.Sub(lastApply) >= paintSettle {
+		return true
+	}
+	return !lastPaint.IsZero() && now.Sub(lastPaint) >= paintSettleMax
+}
+
 // frameDue reports whether a tick must run the frame. Animations that ask for
 // fewer frames than the display — a 2 Hz cursor blink — wait for their slot;
 // everything else (a frame client, a transition, a moving panel, the HUD) is
@@ -548,6 +566,10 @@ func (w *window) ticked() {
 		if !frameDue(w.lastTick, time.Now(), w.animator.FrameRate()) {
 			return
 		}
+	}
+	if !w.damage.idle() && !paintSettled(w.lastApply, w.lastPaint, time.Now()) {
+		// Mid-burst: let the rest land, the next tick draws it all at once.
+		return
 	}
 	w.lastTick = time.Now()
 	done := w.measuring(true)

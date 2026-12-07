@@ -26,6 +26,7 @@ package windows
 import (
 	"math"
 	"slices"
+	"time"
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -485,6 +486,7 @@ func (w *window) frame() {
 	if err != nil {
 		return
 	}
+	w.lastPaint = time.Now()
 	if w.baseComposed && w.composition == nil {
 		if _, err := w.compose(); err != nil {
 			return
