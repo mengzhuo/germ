@@ -6,18 +6,17 @@ func checkSBCache(t *testing.T, term *Terminal) {
 	t.Helper()
 	s := term.Screen()
 	total := 0
-	for _, row := range s.scrollback {
-		total += len(rowText(row)) + 1
+	for i := 0; i < s.scrollback.Len(); i++ {
+		total += len(rowText(s.scrollback.At(i))) + 1
 	}
 	if s.sbBytes != total {
-		t.Fatalf("sbBytes = %d, want %d (rows=%d)", s.sbBytes, total, len(s.scrollback))
+		t.Fatalf("sbBytes = %d, want %d (rows=%d)", s.sbBytes, total, s.scrollback.Len())
 	}
 }
 
 func TestScrollbackByteCache(t *testing.T) {
 	term := New(Options{Cols: 20, Rows: 5, MaxScrollback: 1000})
-	// The counter is only maintained while a byte budget is in use.
-	term.SetScrollbackMaxBytes(1 << 20)
+	term.SetScrollbackMaxBytes(1 << 30)
 	for i := 0; i < 40; i++ {
 		term.WriteString("hello world\r\n")
 	}

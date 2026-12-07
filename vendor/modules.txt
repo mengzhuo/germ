@@ -91,7 +91,7 @@ github.com/makiuchi-d/gozxing/qrcode
 github.com/makiuchi-d/gozxing/qrcode/decoder
 github.com/makiuchi-d/gozxing/qrcode/detector
 github.com/makiuchi-d/gozxing/qrcode/encoder
-# github.com/mengzhuo/govt v0.5.2
+# github.com/mengzhuo/govt v0.5.3
 ## explicit; go 1.27
 github.com/mengzhuo/govt
 github.com/mengzhuo/govt/color

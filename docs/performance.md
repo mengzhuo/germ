@@ -14,14 +14,14 @@
 | shell 提示符出现 | **76–179 ms**（多次运行） | `germ -selfcheck` 的 `timings` 行 |
 | 一次键入往返（写入 PTY → 回显到屏幕） | **76–102 ms**；cmd.exe 为 **25–26 ms** | 同上 |
 | 自检屏幕尺寸 | 100×30 | 同上 |
-| 终端输出吞吐（4000 行彩色 / 120 列 / 16 MiB 预算） | **35.5 MB/s**（35.46 / 35.48），18 次分配/轮 | `go test ./tools/gbench -bench ColouredOutput -count 3` |
-| 整行擦除吞吐 | **16.2 MB/s，0 分配** | `go test ./tools/gbench -bench Erase` |
-| 80k 行回滚上限下的输出吞吐 | **29.3–30.0 MB/s**（0.5.1 之前 0.08） | `go test ./tools/gbench -bench Scroll` |
+| 终端输出吞吐（4000 行彩色 / 120 列 / 16 MiB 预算） | **37.4–38.3 MB/s**，5–6 次分配/轮 | `go test ./tools/gbench -bench ColouredOutput -count 3` |
+| 整行擦除吞吐 | **37.8–39.5 MB/s，0 分配** | `go test ./tools/gbench -bench Erase` |
+| 80k 行回滚上限下的输出吞吐 | **31.2–32.8 MB/s**（0.5.1 之前 0.08） | `go test ./tools/gbench -bench Scroll` |
 | 依赖数量 | 4 个间接依赖，无 `runtime/cgo` | `go list -deps .` |
 
 ```
 $ ./germ.exe -selfcheck
-  emulator  ok    govt v0.5.2 (pure Go) (loaded in 0s)
+  emulator  ok    govt v0.5.3 (pure Go) (loaded in 0s)
   shells    ok    6 found
   [ok]   Bash             ...\bash.exe
          prompt 76ms, echo round trip 78ms, screen 100x30
@@ -63,6 +63,26 @@ $ ./germ.exe -selfcheck
 **验证**：`TestFrameDue`（headless 单元测试）、`go test ./...`、
 `go test github.com/nsgo-dev/nsgo/internal/platform/windows`、`germ -selfcheck` 全部通过。
 **修复后的端到端 CPU 数字未测**（需要一次开窗口的采样）；按帧数推算应降到原来的 1/30 量级。
+
+## 2026-12-07：govt v0.5.3
+
+0.5.3 是一次实打实的性能版本，也把我们 0.5.2 上那处本地补丁收进了上游：
+
+- **回滚缓冲改成定长行环形缓冲**（新增 `rowring.go`）：压入一行是摊还 O(1)，不再整表搬移，`Row` 存储按配置上限预分配。
+- **ASCII 行记录 `HasWide`**，纯 ASCII 行跳过逐格宽字符扫描。
+- **整行擦除**在受保护单元不可能残留时直接置空白位，省掉第二遍扫描（下面 Erase 的数就是这项）。
+- **字节记账只在设置字节预算时维护**，并用免分配的 UTF-8 长度遍历——正是本仓库此前打在 0.5.2 上的那处补丁。
+
+因此 `vendor/github.com/mengzhuo/govt` 现在是**原样的 v0.5.3**，govt 这层不再有本地补丁；仓库里剩下的唯一 vendor 补丁是 nsgo 的帧时钟定速。
+
+| 基准 | 0.5.2 + 本地补丁 | 0.5.3 原样 |
+| --- | --- | --- |
+| 彩色输出（4000 行 / 120 列 / 16 MiB 预算） | 35.5 MB/s，18 次分配/轮 | **37.4–38.3 MB/s**，5–6 次分配/轮 |
+| 整行擦除 | 16.2 MB/s | **37.8–39.5 MB/s**，0 分配 |
+| 回滚 1,000 / 5,000 / 20,000 行 | 28–35 MB/s | 38.8–39.9 / 33.1–34.2 / 31.6–32.8 MB/s |
+
+复测：`go test ./tools/gbench -bench 'ColouredOutput|Erase|RowCaps' -count 3`；
+`go test github.com/mengzhuo/govt`、`go test -count=1 -p 1 ./...`、`germ -selfcheck`（`govt v0.5.3 (pure Go)`）全部通过。
 
 ## 2026-12-07：govt v0.5.2 与字节记账
 

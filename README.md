@@ -11,7 +11,7 @@
 **A Git Bash replacement for Windows: a native terminal emulator in pure Go, with zero cgo.**
 
 Germ draws its window with [nsgo](https://github.com/nsgo-dev/nsgo), interprets VT sequences with the pure-Go
-core of [govt](https://github.com/mengzhuo/govt) v0.5.2, and runs your bash through Windows' ConPTY. There is no C
+core of [govt](https://github.com/mengzhuo/govt) v0.5.3, and runs your bash through Windows' ConPTY. There is no C
 anywhere in the chain: built with `CGO_ENABLED=0`, it ships as a single exe and needs no Ghostty DLL.
 
 ![The Germ window](docs/screenshot.png)
@@ -38,7 +38,7 @@ It is still **real bash**: it launches the `bash.exe` beside `git.exe`, with `/e
 | Layer | What | Why it needs no cgo |
 | --- | --- | --- |
 | Window and controls | nsgo, Direct2D / DirectWrite on Windows | COM, user32 and gdi32 reached through `syscall.NewLazyDLL` |
-| Terminal emulation | govt v0.5.2 | Pure Go; nothing is loaded and nothing crosses a C ABI |
+| Terminal emulation | govt v0.5.3 | Pure Go; nothing is loaded and nothing crosses a C ABI |
 | Pseudo-console | `kernel32!CreatePseudoConsole` and five more APIs | Hand-written STARTUPINFOEX and attribute lists, pure `syscall` |
 | Tabs, themes, menus, config, MCP | This project; MCP uses the official `modelcontextprotocol/go-sdk` | Pure Go |
 
@@ -50,8 +50,8 @@ $ CGO_ENABLED=0 go build ./...        # passes
 ```
 
 > The govt backend is experimental: no Kitty graphics, and state mirroring is not Ghostty's full one. Ghostty is
-> still the source of the theme set and its file format. The repository carries two local patches to vendored
-> dependencies: govt's scrollback byte accounting runs only when a byte budget is set, and nsgo's frame clock paces
+> still the source of the theme set and its file format. The vendored govt is stock v0.5.3: the scrollback byte
+> accounting this repository used to patch landed upstream there. One local patch remains: nsgo's frame clock paces
 > ticks at the rate the running animation needs, so a 2 Hz cursor blink no longer keeps a 60 Hz repaint alive.
 > Numbers and method: [docs/performance.md](docs/performance.md).
 
@@ -234,7 +234,7 @@ code 0 means the whole chain works.
 
 ## Known issues
 
-- **`>|govt 0.5.2` on a shell's command line**: the terminal's answer to an XTVERSION query is a DCS sequence, and
+- **`>|govt 0.5.3` on a shell's command line**: the terminal's answer to an XTVERSION query is a DCS sequence, and
   line editors such as zsh's ZLE do not parse DCS, so the tail is left as typed text if the asker exits first.
   No program recognises the name, so Germ does not answer by default; `GERM_XTVERSION=on` restores it.
 - **`the app's directory could not be made: ...\Local\default`**: a bare `go build` has no app identity, so the
