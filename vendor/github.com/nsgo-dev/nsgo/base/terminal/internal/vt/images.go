@@ -1,0 +1,46 @@
+package vt
+
+// ImageFormat is retained for source compatibility with NSGo's renderer.
+type ImageFormat int32
+
+const (
+	ImageRGB ImageFormat = iota
+	ImageRGBA
+	ImageGrayAlpha ImageFormat = 3
+	ImageGray      ImageFormat = 4
+)
+
+// SetImageLimit is a no-op because govt v0.3.0 has no Kitty graphics storage.
+func (t *Terminal) SetImageLimit(bytes uint64) {}
+
+type Image struct {
+	ID            uint32
+	Width, Height int
+	Format        ImageFormat
+	Pixels        []byte
+	Generation    uint64
+}
+
+type Placement struct {
+	ImageID, ID      uint32
+	Virtual          bool
+	Col, Row         int
+	Visible          bool
+	XOffset, YOffset int
+	Width, Height    int
+	Cols, Rows       int
+	SrcX, SrcY       int
+	SrcW, SrcH       int
+	Z                int32
+	ParamCols        int
+	ParamRows        int
+	ParamSrcX        int
+	ParamSrcY        int
+	ParamSrcW        int
+	ParamSrcH        int
+}
+
+// Placements reports no Kitty graphics placements.
+func (t *Terminal) Placements(fn func(Placement))    {}
+func (t *Terminal) ImageGeneration(id uint32) uint64 { return 0 }
+func (t *Terminal) Image(id uint32) (Image, bool)    { return Image{}, false }

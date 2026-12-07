@@ -1,0 +1,357 @@
+//go:build js && wasm
+
+package web
+
+import (
+	"math"
+	"strconv"
+	"strings"
+	"syscall/js"
+
+	"github.com/nsgo-dev/nsgo/internal/driver"
+)
+
+// watch is what the page's environment is read from. The page cannot
+// tell whether a screen reader runs, so ScreenReader stays false.
+type watch struct {
+	dark, reduce, contrast, desktop, pointerFine, pointerCoarse js.Value // media query lists
+	resolution                                                  js.Value // matches ratio only
+	ratio                                                       float64
+	// probe is padded by the safe area and as wide as the root font size.
+	probe            js.Value
+	changed          js.Func
+	refreshRate      float64
+	measuringDisplay bool
+	tzTimer          js.Value
+	tzTick           js.Func
+	// settings are what Intl says of settingsFor's hours and weeks.
+	settingsFor string
+	settings    driver.LocaleSettings
+}
+
+// rtlLanguages are the languages written right to left.
+var rtlLanguages = map[string]bool{
+	"ar": true, "arc": true, "ckb": true, "dv": true, "fa": true, "he": true, "iw": true,
+	"ks": true, "ps": true, "sd": true, "ug": true, "ur": true, "yi": true,
+}
+
+// watchStart prepares what the environment is read from. A page the app
+// fills extends under notches and system bars, which only then report
+// their safe area.
+func (s *surface) watchStart(page bool) {
+	g := js.Global()
+	if meta := s.doc.Call("querySelector", `meta[name="viewport"]`); page && meta.Truthy() {
+		content := meta.Call("getAttribute", "content")
+		if content.Type() == js.TypeString && !strings.Contains(content.String(), "viewport-fit") {
+			meta.Call("setAttribute", "content", content.String()+", viewport-fit=cover")
+		}
+	}
+	w := &s.watch
+	w.dark = g.Call("matchMedia", "(prefers-color-scheme: dark)")
+	w.reduce = g.Call("matchMedia", "(prefers-reduced-motion: reduce)")
+	w.contrast = g.Call("matchMedia", "(prefers-contrast: more), (forced-colors: active)")
+	w.desktop = g.Call("matchMedia", "(hover: hover) and (pointer: fine) and (min-width: 600px)")
+	w.pointerFine = g.Call("matchMedia", "(pointer: fine)")
+	w.pointerCoarse = g.Call("matchMedia", "(pointer: coarse)")
+	w.probe = s.doc.Call("createElement", "div")
+	setStyle(w.probe, map[string]string{
+		"position": "fixed", "left": "0", "top": "0", "visibility": "hidden", "pointer-events": "none",
+		"box-sizing": "content-box", "width": "1rem", "height": "0",
+		"padding": "env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) " +
+			"env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px)",
+	})
+	s.host.Call("appendChild", w.probe)
+}
+
+// watchChanges sends the environment again whenever a part of it may
+// have changed.
+func (s *surface) watchChanges() {
+	g, w := js.Global(), &s.watch
+	w.changed = js.FuncOf(func(js.Value, []js.Value) any {
+		s.updateEnv()
+		return nil
+	})
+	for _, q := range []js.Value{w.dark, w.reduce, w.contrast, w.desktop, w.pointerFine, w.pointerCoarse} {
+		q.Call("addEventListener", "change", w.changed)
+	}
+	s.watchRatio(g.Get("devicePixelRatio").Float())
+	g.Call("addEventListener", "languagechange", w.changed)
+	g.Call("addEventListener", "hashchange", w.changed)
+	g.Call("addEventListener", "popstate", w.changed)
+	if keyboard := g.Get("navigator").Get("keyboard"); keyboard.Truthy() && keyboard.Get("addEventListener").Type() == js.TypeFunction {
+		keyboard.Call("addEventListener", "layoutchange", js.FuncOf(func(js.Value, []js.Value) any {
+			s.readKeyboardLayout()
+			return nil
+		}))
+	}
+	g.Call("addEventListener", "blur", w.changed)
+	// Visibility and focus determine the app's lifecycle and can also
+	// start a fresh display sample.
+	displayChanged := js.FuncOf(func(js.Value, []js.Value) any {
+		s.updateEnv()
+		s.measureDisplayRate()
+		return nil
+	})
+	g.Call("addEventListener", "resize", displayChanged)
+	g.Call("addEventListener", "focus", js.FuncOf(func(js.Value, []js.Value) any {
+		s.updateEnv()
+		s.readKeyboardLayout()
+		s.measureDisplayRate()
+		return nil
+	}))
+	s.doc.Call("addEventListener", "visibilitychange", displayChanged)
+	if screen := g.Get("screen"); screen.Truthy() && screen.Get("addEventListener").Type() == js.TypeFunction {
+		screen.Call("addEventListener", "change", displayChanged)
+	}
+	s.measureDisplayRate()
+	g.Call("addEventListener", "pageshow", w.changed)
+	// Browsers fire no time-zone change event; re-check lightly while the page stays visible.
+	if g.Get("setInterval").Type() == js.TypeFunction {
+		w.tzTick = js.FuncOf(func(js.Value, []js.Value) any {
+			if s.doc.Get("visibilityState").String() != "hidden" {
+				refreshTimeZone()
+			}
+			return nil
+		})
+		w.tzTimer = g.Call("setInterval", w.tzTick, timeZoneCheckIntervalMS)
+	}
+	// A page that loses the focus or hides hears no key or mouse button come up, so every held one comes up then.
+	g.Call("addEventListener", "blur", js.FuncOf(func(js.Value, []js.Value) any {
+		s.releaseKeys(driver.Modifiers{}, true)
+		s.releaseMouseButtons()
+		return nil
+	}))
+	s.doc.Call("addEventListener", "visibilitychange", js.FuncOf(func(js.Value, []js.Value) any {
+		if s.doc.Get("visibilityState").String() == "hidden" {
+			s.releaseKeys(driver.Modifiers{}, true)
+			s.releaseMouseButtons()
+		}
+		return nil
+	}))
+	s.doc.Call("addEventListener", "fullscreenchange", w.changed)
+	s.doc.Call("addEventListener", "webkitfullscreenchange", w.changed)
+	// A page that hides is the app quitting, unless the browser keeps it
+	// in its back-forward cache to show again, where it may also discard
+	// it unheard: the OnQuit handlers run then too, kept for the next.
+	g.Call("addEventListener", "pagehide", js.FuncOf(func(_ js.Value, args []js.Value) any {
+		s.releaseKeys(driver.Modifiers{}, true)
+		s.releaseMouseButtons()
+		s.stopHapticPattern()
+		if args[0].Get("persisted").Bool() {
+			s.quit(s.engine.Hide)
+		} else {
+			if w.tzTimer.Truthy() {
+				g.Call("clearInterval", w.tzTimer)
+				w.tzTimer = js.Undefined()
+				w.tzTick.Release()
+			}
+			s.clearDisplayHolds()
+			s.quit(s.engine.Close)
+		}
+		return nil
+	}))
+	if vv := g.Get("visualViewport"); vv.Truthy() {
+		vv.Call("addEventListener", "resize", w.changed)
+		vv.Call("addEventListener", "scroll", w.changed)
+	}
+	// The probe's box follows the safe area and the root font size.
+	ro := g.Get("ResizeObserver").New(w.changed)
+	ro.Call("observe", w.probe, map[string]any{"box": "border-box"})
+}
+
+// A pagehide callback cannot wait for IndexedDB, including a save started
+// by OnQuit. Keep the direct wait for the synchronous storage backend.
+func (s *surface) quit(fn func()) {
+	if s.indexedStorage != nil {
+		go fn()
+	} else {
+		fn()
+	}
+}
+
+// watchRatio follows the pixel ratio from ratio on, as a resolution
+// query matches one ratio only.
+func (s *surface) watchRatio(ratio float64) {
+	g, w := js.Global(), &s.watch
+	if w.resolution.Truthy() {
+		w.resolution.Call("removeEventListener", "change", w.changed)
+	}
+	w.ratio = ratio
+	q := "(resolution: " + strconv.FormatFloat(ratio, 'g', -1, 64) + "dppx)"
+	w.resolution = g.Call("matchMedia", q)
+	w.resolution.Call("addEventListener", "change", w.changed)
+}
+
+func (s *surface) updateEnv() {
+	refreshTimeZone()
+	if ratio := js.Global().Get("devicePixelRatio").Float(); ratio != s.watch.ratio {
+		s.watchRatio(ratio)
+		s.measureDisplayRate()
+	}
+	if env := s.environment(); !env.Equal(s.env) {
+		if env.Lifecycle == driver.LifecycleBackground || !env.HapticPatterns {
+			s.stopHapticPattern()
+		}
+		repaint := env.PixelRatio != s.env.PixelRatio
+		darkChanged := env.Dark != s.env.Dark
+		s.env = env
+		s.engine.SetEnvironment(env)
+		for _, v := range s.views {
+			if repaint && v != nil && v.kind == driver.KindCanvas {
+				if ch := canvases.Load(); ch != nil {
+					ch.paint(s, v)
+				}
+			}
+			if repaint && v != nil && v.gl != nil {
+				if sh := shaders.Load(); sh != nil {
+					sh.shadeLater(s, v)
+				}
+			}
+			if repaint && v != nil && v.gpu != nil {
+				if g := gpus.Load(); g != nil {
+					g.resize(s, v)
+				}
+			}
+		}
+		if repaint || darkChanged {
+			s.refreshGlassAppearance()
+		}
+	}
+}
+
+// motionReduced is the app's reduced motion: the page's, or what a test pins over it.
+func (s *surface) motionReduced() bool { return driver.Pinned(s.env, s.envPin).ReduceMotion }
+
+// environment reads the page's environment.
+func (s *surface) environment() driver.Environment {
+	g, w := js.Global(), &s.watch
+	css := g.Call("getComputedStyle", w.probe)
+	length := func(name string) driver.Points {
+		f := g.Call("parseFloat", css.Get(name)).Float()
+		if math.IsNaN(f) {
+			return 0
+		}
+		return driver.Points(f)
+	}
+	env := driver.Environment{
+		KeyCodeNames: s.keyCodeNames,
+		ScreenColor:  js.Global().Get("EyeDropper").Truthy(),
+		Speech:       speechAvailable(),
+		Speak:        speakAvailable(),
+		Gamepads:     g.Get("navigator").Get("getGamepads").Type() == js.TypeFunction,
+		Audio:        webAudioAvailable(),
+		// AudioBufferSourceNode.start(when) schedules on the output context's clock.
+		AudioSchedule:         webAudioAvailable(),
+		CanLockPointer:        webCanLockPointer(s.doc),
+		CanRenderDrawings:     true,
+		AudioPlaybackControls: webAudioAvailable(),
+		HapticPatterns:        hapticPatternsAvailable(g.Get("navigator")),
+		GPU:                   webGPUAvailable(),
+		// Scheduled notifications are kept in memory while the page runs where Notification is available.
+		ScheduledNotifications: g.Get("Notification").Truthy(),
+		// Browsers on touch screens open the camera for an input's capture.
+		Camera:   w.pointerCoarse.Get("matches").Bool(),
+		ScanCode: scanCodeAvailable(),
+		SafeArea: driver.Edges{
+			Top: length("paddingTop"), Right: length("paddingRight"),
+			Bottom: length("paddingBottom"), Left: length("paddingLeft"),
+		},
+		Dark:             w.dark.Get("matches").Bool(),
+		ReduceMotion:     w.reduce.Get("matches").Bool(),
+		IncreaseContrast: w.contrast.Get("matches").Bool(),
+		FontScale:        float32(length("width") / 16),
+		PixelRatio:       float32(g.Get("devicePixelRatio").Float()),
+		OS:               driver.OSWeb,
+		CanSetPageHead:   s.whole,
+		HasWebView:       true,
+		CustomCursor:     true,
+		AppleKeyboard:    apple,
+		Idiom:            driver.IdiomPhone,
+		FullScreen:       s.browserFullscreen(),
+	}
+	if s.whole {
+		env.OpenedURL = g.Get("location").Get("href").String()
+	}
+	if s.history.owned {
+		env.PageURL = g.Get("location").Get("href").String()
+		if base := s.doc.Call("querySelector", "base[href]"); base.Truthy() {
+			env.PageBaseURL = s.doc.Get("baseURI").String()
+		}
+	}
+	env.Displays, env.DisplayID = s.displaySnapshot()
+	if w.desktop.Get("matches").Bool() {
+		env.Idiom = driver.IdiomDesktop
+	}
+	switch {
+	case w.pointerFine.Get("matches").Bool():
+		env.Pointer = driver.PointerFine
+	case w.pointerCoarse.Get("matches").Bool():
+		env.Pointer = driver.PointerCoarse
+	default:
+		env.Pointer = driver.PointerNone
+	}
+	simulate(&env, s.simulate)
+	switch {
+	case s.doc.Get("visibilityState").String() == "hidden":
+		env.Lifecycle = driver.LifecycleBackground
+	case !s.doc.Call("hasFocus").Bool():
+		env.Lifecycle = driver.LifecycleInactive
+	}
+	if lang := g.Get("navigator").Get("language"); lang.Type() == js.TypeString {
+		env.Locale = lang.String()
+		primary, _, _ := strings.Cut(strings.ToLower(env.Locale), "-")
+		env.RTL = rtlLanguages[primary]
+		env.LocaleSettings = s.localeSettings(env.Locale)
+	}
+	// The keyboard shrinks the visual viewport from the bottom; so does
+	// a pinch zoom, which is told apart by its scale.
+	if vv := g.Get("visualViewport"); vv.Truthy() && math.Abs(vv.Get("scale").Float()-1) < 0.01 {
+		h := g.Get("innerHeight").Float() - vv.Get("height").Float() - vv.Get("offsetTop").Float()
+		env.KeyboardHeight = driver.Points(math.Max(0, math.Round(h)))
+	}
+	return env
+}
+
+// simulate has env report os (Options.OS) as the platform it runs on, its idiom a phone for iOS and Android and a desktop otherwise. The web, or none, leaves env the browser's.
+func simulate(env *driver.Environment, os driver.OS) {
+	if os == "" || os == driver.OSWeb {
+		return
+	}
+	env.OS, env.Simulated, env.Idiom, env.Pointer = os, true, driver.IdiomDesktop, driver.PointerFine
+	if os == driver.OSIOS || os == driver.OSAndroid {
+		env.Idiom = driver.IdiomPhone
+		env.Pointer = driver.PointerCoarse
+		env.CustomCursor = false
+	}
+}
+
+// localeSettings is what the browser's Intl says of locale's hours and
+// weeks, read once per locale: its hour cycle, which some browsers take
+// from the system's 24-hour time, and its first day of the week.
+func (s *surface) localeSettings(locale string) driver.LocaleSettings {
+	if s.watch.settingsFor == locale {
+		return s.watch.settings
+	}
+	var out driver.LocaleSettings
+	intl := js.Global().Get("Intl")
+	if intl.Truthy() {
+		opts := intl.Get("DateTimeFormat").New(locale, map[string]any{"hour": "numeric"}).Call("resolvedOptions")
+		if hc := opts.Get("hourCycle"); hc.Type() == js.TypeString {
+			out.HourCycle = hc.String()
+		}
+		if loc := intl.Get("Locale"); loc.Truthy() {
+			l := loc.New(locale)
+			info := l.Get("weekInfo")
+			if get := l.Get("getWeekInfo"); get.Type() == js.TypeFunction {
+				info = l.Call("getWeekInfo")
+			}
+			if info.Type() == js.TypeObject {
+				if d := info.Get("firstDay"); d.Type() == js.TypeNumber {
+					out.FirstDayOfWeek = d.Int()
+				}
+			}
+		}
+	}
+	s.watch.settingsFor, s.watch.settings = locale, out
+	return out
+}

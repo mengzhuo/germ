@@ -1,0 +1,133 @@
+# 性能与测量
+
+遵守 [go-performance-skills](https://github.com/mengzhuo/go-performance-skills) 的三条铁律：
+先问要不要做、不测量不优化、标准库优先。**下面每个数字都有出处；没测过的项明确标成「未测」。**
+
+## 已测
+
+| 指标 | 值 | 怎么测的 |
+| --- | --- | --- |
+| 打包体积（x64） | 20.9 MB，单个 `Germ.exe`（govt 后端不再附带 `ghostty-vt.dll`） | `go tool nsgo build -target windows_x64` + `ls -l dist/` |
+| 体积构成 | `.rdata` 10.2 MiB、`.text` 9.0 MiB、`.data` 1.2 MiB，其余 0.5 MiB | `debug/pe` 读 dist 产物 |
+| 体积预算 | Go 运行时 1.6 MB；MCP SDK（含 net/http、crypto/tls）6.1 MB；nsgo + 终端 + 业务 13.2 MB | 空 main 与只引 MCP SDK 的 main 各构建一次，差值与上表相减 |
+| 开发构建 `germ.exe` | 24.7 MB（未裁剪调试信息） | `go build -o germ.exe .` |
+| shell 提示符出现 | **76–179 ms**（多次运行） | `germ -selfcheck` 的 `timings` 行 |
+| 一次键入往返（写入 PTY → 回显到屏幕） | **76–102 ms**；cmd.exe 为 **25–26 ms** | 同上 |
+| 自检屏幕尺寸 | 100×30 | 同上 |
+| 终端输出吞吐（4000 行彩色 / 120 列 / 16 MiB 预算） | **35.5 MB/s**（35.46 / 35.48），18 次分配/轮 | `go test ./tools/gbench -bench ColouredOutput -count 3` |
+| 整行擦除吞吐 | **16.2 MB/s，0 分配** | `go test ./tools/gbench -bench Erase` |
+| 80k 行回滚上限下的输出吞吐 | **29.3–30.0 MB/s**（0.5.1 之前 0.08） | `go test ./tools/gbench -bench Scroll` |
+| 依赖数量 | 4 个间接依赖，无 `runtime/cgo` | `go list -deps .` |
+
+```
+$ ./germ.exe -selfcheck
+  emulator  ok    govt v0.5.2 (pure Go) (loaded in 0s)
+  shells    ok    6 found
+  [ok]   Bash             ...\bash.exe
+         prompt 76ms, echo round trip 78ms, screen 100x30
+  [--]   Git Bash         C:\Program Files\Git\bin\bash.exe
+         NtCreateDirectoryObject(...msys-2.0S5...): 0xC0000022 (the sandbox blocks MSYS2's runtime)
+  result    3 of 6 shells ran a program, drew it and answered a keystroke
+```
+
+76 ms 这个数字包含：写管道、ConPTY 转发、bash 执行 `echo`、回显、VT 解析、下一次绘制。
+它不是终端「渲染延迟」的纯净度量（没有单独插桩 Direct2D 帧），只说明交互手感这个量级没有问题。
+
+## 2026-12-07：发布产物的体积
+
+`dist/Germ.exe` 已经是符号剥离后的产物：nsgo 的 build 命令固定带 `-trimpath -buildvcs=false` 与
+`-s -w`（`cmd/nsgo/commands.go`），产物里 `.symtab` 为 0、没有 DWARF。实测再压缩的余地：
+
+| 尝试 | 结果 |
+| --- | --- |
+| `-ldflags "-s -w"`（显式再加一次） | 0 字节，本来就是 |
+| `-ldflags "-s -w -buildid="` | 0 字节 |
+| `-tags nsgo_noshader` | −2 KB（着色器编译器本来就没链进来） |
+
+要再小只能动功能或压缩：MCP 栈约 6.1 MB（去掉外部控制）、UPX 约可再省一半（代价是杀软误报与冷启动解压）。
+
+## 2026-12-07：空闲时的 60 Hz 空转
+
+**症状**：窗口放着不动，单核占用 12–25%（`Get-Process` 的 CPU 时间差，10/15/20 秒窗口多次采样；
+最小化后不变，关掉光标闪烁也不变，子进程 bash 为 0%）。
+
+**诊断**（临时加的 `NSGO_TICK_TRACE` 跟踪，现已删除）：10 秒里 `nsgo-tick 600`——整整 600 帧；
+同时 `live=0 frames=0 panel=false hud=false wanted=false`，唯一在跑的是
+`runs=1 run[id=3 forever=true rate=2]`：光标闪烁是一条 2 Hz 的**无限动画**，它把 60 Hz 的帧时钟
+永远撑开，于是每帧都走一遍动画、布局与重绘。
+
+**修复**（vendored nsgo，`internal/platform/windows/animate.go`）：只有当没有帧客户端、没有视图过渡、
+没有面板动画、没有 HUD 时，才按 `Animator.FrameRate()` 给 tick 定速（`frameDue`）；其余情况仍每帧都跑。
+2 Hz 的光标闪烁因此从 60 帧/秒降到 2 帧/秒，而任何真正需要每帧的东西不受影响。
+
+**验证**：`TestFrameDue`（headless 单元测试）、`go test ./...`、
+`go test github.com/nsgo-dev/nsgo/internal/platform/windows`、`germ -selfcheck` 全部通过。
+**修复后的端到端 CPU 数字未测**（需要一次开窗口的采样）；按帧数推算应降到原来的 1/30 量级。
+
+## 2026-12-07：govt v0.5.2 与字节记账
+
+0.5.2 的 CHANGELOG 把 12-06 我们打的那处补丁收了进去（"scrollback eviction now advances the slice and
+appends"，并引用了同一组 0.08 → ~25 MB/s 的数字），本地那处搬移补丁因此删除。但 0.5.2 为字节预算
+新加的行内记账在**每条滚入行**上调用 `rowText()`（构造字符串）：
+
+| 版本 | 彩色输出吞吐 | 分配 |
+| --- | --- | --- |
+| 0.5.1 + 本地搬移补丁 | 33.8 MB/s | 12 次/轮 |
+| 0.5.2 原样 | **10.4 MB/s** | **45,305 次/轮、8.4 MB** |
+| 0.5.2 + 条件记账（本仓库） | **35.5 MB/s** | 18 次/轮 |
+
+记账只服务于 `SetScrollbackMaxBytes`，而 Germ 用的是行数上限。改法是：只在设置了字节预算时记账，
+开启时用已有的 `rebuildScrollbackBytes()` 补齐；`rowByteLen` 不再构造字符串，改为按单元计字节
+（与 `len(rowText(r))` 等价）。0.5.2 自带的 `scrollback_bytes_cache_test.go` 相应改成在字节预算模式下
+验证——这条用例原本依赖“始终记账”，属于上游假设，不是行为要求。
+
+## 2026-12-06：govt v0.5.1 与回滚缓冲
+
+**基线**（`go test ./tools/gbench -bench RowCaps -count 3`，4000 行彩色输出、120 列、每轮约 260 KB）：
+
+| 回滚上限 | govt v0.5.1 原样 | 本仓库补丁后 |
+| --- | --- | --- |
+| 1,000 行 | 22.5 MB/s | 32.1–33.2 MB/s |
+| 5,000 行 | 8.4 MB/s | 32.0–33.0 MB/s |
+| 20,000 行 | 2.8 MB/s | 30.0–30.7 MB/s |
+| 80,000 行 | **0.08 MB/s** | 27.7–28.1 MB/s |
+
+两个根因都在移植层，不在解析器：
+
+1. `vendor/github.com/mengzhuo/govt/screen.go` 的 `pushScrollback`：回滚满了以后每滚一行做一次
+   `copy(s.scrollback, s.scrollback[1:])`，是 O(行数) 的指针搬移，持续输出于是变成二次方。
+   改成前移切片再 `append`（append 自带余量，摊还 O(1)）。80k 行下 **0.08 → 28 MB/s（约 350×）**。
+2. nsgo 适配层把「字节预算」按 `/80` 换算成行数：默认 16 MiB 变成 209,715 行，120 列时是约 1.3 GB 的单元格。
+   改成 `bytes / (cols × 56)`（单元格 56 字节，与 cellfill 的 stride 同源），16 MiB 在 120 列下是 2,496 行、
+   约 16.8 MB，并且由 `TestGovtScrollbackBudgetFollowsWidth` 固定住。
+
+**上游 0.5.1 的 AVX2 没有成为瓶颈**：`internal/cellfill/fill_amd64.s`、`color/blend_amd64.s`、
+`internal/ascii/ascii_amd64.s` 是手写汇编，经 `internal/cpu.HasAVX2` 分派；但整行擦除基准在 0.5.0 与 0.5.1
+都是 **16.2 MB/s、0 分配**，说明这条路径由解析而非填充决定。所以没有再加自写 SIMD 内核——没有数据的汇编
+只会扩大维护面。
+
+**未做**：`SetScrollbackMaxBytes` 的字节路径每滚一行重扫全部回滚行（`scrollbackBytes()`），比行数上限慢一个量级；
+Germ 不用它，因此未修，留作上游问题。
+
+## 未测（不做没有数据的优化）
+
+- **端到端大流量吞吐**：仿真内核已测（见上表与下一节），`cat` 一个 100 MB 文件时 PTY→屏幕的 MB/s 与掉帧仍未测。
+- **滚动缓冲深度**对内存的影响（当前默认 16 MB）。
+- **超宽字符/emoji** 密集行的布局耗时。
+- **冷启动**与杀毒软件介入后的启动时间。
+- 多标签（>8）同时输出时的调度行为。
+
+要补这些，最省事的入口是在 `internal/selfcheck` 里加一个 `-throughput` 模式：起一个 `cmd.exe /c type bigfile.txt` 的会话，
+从第一块输出到最后一行到达计时，同时记录 `runtime.ReadMemStats` 与 `GODEBUG=gctrace=1`。这比凭感觉「优化一下缓冲」有意义。
+
+## 已经做过的取舍（有依据的）
+
+1. **不自己写 VT 解析器**。govt 已经覆盖 24-bit 色、grapheme、宽字符、备用屏、Kitty 键盘协议、OSC 52 等；
+   自己写意味着几万行代码和无数边缘 bug。依赖评估四问：
+   - 能否不引入？不能，标准库没有 VT 仿真。
+   - 是否活跃？Ghostty 与 nsgo 都在活跃开发（nsgo v0.4.0）。
+   - 代价多大？2.1 MB DLL，无 cgo，无运行时网络。
+   - 风险如何？MIT / Apache-2.0，API 是稳定 C ABI，nsgo 已封装。
+2. **不自己写窗口层**。Direct2D 的最小可用封装就是几千行 COM 样板；nsgo 已经做了，且有 `nsgotest` 帮忙做无窗口测试。
+3. **shell 发现只做文件系统判断**，不 `exec` 探测版本：启动路径上不允许多花 200 ms 去问每个候选「--version」。
+4. **标签页状态用一把互斥锁**，不用无锁结构：临界区是一次 slice 追加，锁竞争不是瓶颈，简化带来了可测性（假会话测试）。

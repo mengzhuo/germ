@@ -1,0 +1,81 @@
+//go:build darwin && !ios
+
+package macos
+
+import (
+	"github.com/ebitengine/purego/objc"
+
+	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/apple"
+)
+
+// A scroll view's edge effect is drawn as AppKit draws its own
+// (NSScrollPocket): a Core Animation backdrop layer over the container,
+// under the scroll bar, blurring what is under it, with the tint and a
+// hard edge's hairline over it (apple.ScrollEdge). A soft edge's blur is
+// Core Animation's variable blur, whose radius follows a mask image's
+// alpha, from the side to nothing at the band's end; a hard edge's is an
+// even Gaussian blur. CABackdropLayer and CAFilter are private, but
+// NSVisualEffectView's blur cannot vary across it. AppKit's own edge
+// effect, from macOS 26.1, reaches only NSScrollViews under a window's
+// title bar accessories, which the app's scroll views are not.
+
+const viewAbove = 1 // NSWindowAbove
+
+// edgeView is one side's effect: a holder the mouse goes through, whose
+// layer holds the backdrop and, over it, the tint and hairline.
+type edgeView struct {
+	holder, backdrop objc.ID
+	// blur is the effect the backdrop's filter draws, soft or hard.
+	blur  driver.EdgeEffect
+	paint apple.ScrollEdge
+}
+
+// placeEdges shows the scroll view's edge effects, at its size.
+func (v *view) placeEdges() {
+	s := v.sc
+	for side := range s.edges {
+		e := &s.config.Edges[side]
+		ev := &s.edges[side]
+		band := e.Band()
+		if band <= 0 {
+			if ev.holder != 0 {
+				ev.release()
+			}
+			continue
+		}
+		if ev.holder == 0 {
+			ev.holder = objc.ID(classOverlay).Send(selNew)
+			ev.holder.Send(selSetWantsLayer, true)
+			v.native.Send(selAddSubviewPositioned, ev.holder, viewAbove, v.content)
+			ev.holder.Send(selRelease)
+			ev.backdrop = objc.ID(apple.Class("CABackdropLayer")).Send(selNew)
+			ev.holder.Send(selLayer).Send(sel("addSublayer:"), ev.backdrop)
+			ev.backdrop.Send(selRelease)
+		}
+		r := driver.BandRect(driver.Side(side), v.frame.Size, band)
+		w, h := float64(r.Size.Width), float64(r.Size.Height)
+		apple.WithoutAnimation(func() {
+			ev.holder.Send(selSetFrame, apple.Rect(float64(r.Origin.X), float64(r.Origin.Y), w, h))
+			ev.backdrop.Send(selSetFrame, apple.Rect(0, 0, w, h))
+			if d := e.Drawn(); d != ev.blur {
+				ev.backdrop.Send(sel("setFilters:"), apple.EdgeBlur(driver.Side(side), d))
+				ev.blur = d
+			}
+			fresh := ev.paint.Tint == 0
+			ev.paint.Paint(e, driver.Side(side), w, h)
+			if fresh {
+				layer := ev.holder.Send(selLayer)
+				layer.Send(sel("addSublayer:"), ev.paint.Tint)
+				layer.Send(sel("addSublayer:"), ev.paint.Line)
+			}
+		})
+	}
+}
+
+// release takes the side's effect away.
+func (ev *edgeView) release() {
+	ev.paint.Release()
+	ev.holder.Send(sel("removeFromSuperview"))
+	*ev = edgeView{}
+}

@@ -1,0 +1,24 @@
+# Build outputs
+/germ.exe
+/germ-test.exe
+/winshot.exe
+/dist/
+/ghostty-vt.dll
+*.exe
+!scripts/*.exe
+
+# Local tool caches kept inside the workspace on sandboxes that deny %GOPATH%
+/.gomodcache/
+/.gocache/
+
+# Scratch space
+/.tmp/
+*.bak
+resize.log
+/.nsgo/
+/_ref/
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+*.log

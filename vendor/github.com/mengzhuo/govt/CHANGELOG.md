@@ -1,0 +1,91 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+## [0.5.2] - 2026-12-07
+
+### Performance
+
+- Scrollback eviction now advances the slice and appends instead of copying
+  every remaining row, removing the O(rows) cost per scrolled line. At an
+  80,000-row cap this restores throughput from 0.08 MB/s to ~25 MB/s.
+- Scrollback byte accounting is cached, so byte-budget trimming no longer
+  rescans the whole history on every pushed line.
+- ASCII row writes and erases use AVX2 cell fill/zero kernels; `printASCII`
+  marks a row dirty once per run instead of once per cell.
+- `Parser.WriteString` avoids the `[]byte` conversion allocation.
+
+### Fixed
+
+- Scrollback byte cache is rebuilt after resize, reflow, trimming and clearing.
+
+## [0.5.1] - 2026-12-06
+
+### Added
+
+- Ghostty parity test suite across parser, modes, SGR, OSC, DCS, device
+  reports, tabstops, screen, terminal, selection and input encoding.
+- `PageList`/`Page`/`Pin` page metadata with serials and generation bounds.
+- `keybind` package with binding parsing, sequences, chains and reverse maps.
+
+### Performance
+
+- AVX2 ASCII cell filling and zero filling for row writes and erases.
+- Fixed-capacity scrollback reuse: the scroll hot path no longer allocates.
+- Zero-copy `Parser.WriteString`.
+
+## [0.4.1] - 2026-12-03
+
+### Fixed
+
+- Legacy printable encoding now applies Shift, so Shift+2 produces `@` on a
+  US layout. Hosts can override the layout with `ShiftedRune` or `Text`.
+
+## [0.4.0] - 2026-12-03
+
+### Added
+
+- Linux PTY backend with raw mode, resize, process group hangup, exit codes
+  and graceful close.
+
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- Kitty keyboard protocol and xterm modifyOtherKeys, with press/repeat/release,
+  alternate keys, text reporting and a full KeyEvent model.
+- Revision/RowID-bound selections with NewAt, ExtendAt, Resolve and Stale.
+- Frame palette, default foreground/background, cursor color and hyperlink URIs.
+- Session transport attach, bounded send queue, automatic query responses,
+  process exit codes, OnExit and Wait.
+- pty.Transport.Wait and a graceful ConPTY close window.
+
+## [0.2.0] - 2026-12-03
+
+### Added
+
+- Integration packages: input, selection, render, search, session, pty, testkit.
+- Core history accessors, Revision, logical RowID, default cursor configuration,
+  and a terminal viewport API.
+- Shared govt/mode state, read-only history/snapshot interfaces, and coalesced
+  asynchronous session redraw dispatch.
+- Windows ConPTY transport and AVX2 cell-style fill.
+
+### Changed
+
+- Renamed the module, root package and demo command from vt to govt.
+- Input encoders depend only on govt/mode; render/search/selection use read-only interfaces.
+
+## [0.1.0] - 2026-12-03
+
+### Added
+
+- Pure-Go DEC ANSI parser with UTF-8, C0/C1, CSI, OSC, DCS, SOS, PM, and APC.
+- Terminal screen model with alternate screen, scrollback, margins, reflow,
+  graphemes, wide cells, SGR styles, and xterm modes.
+- govt/color palette, parsing, RGBA, fill, and alpha blending helpers.
+- amd64 AVX2/SSE2, arm64 NEON, and optional arm64 SVE kernels with runtime
+  dispatch and pure-Go fallbacks.
+- riscv64 word-at-a-time ASCII scan and RGBA fill.
+- govtplay demo command with plain, ANSI, and HTML output.
+- CI, tests, fuzz target, examples, and benchmarks.

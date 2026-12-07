@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows (build, vet, test, package)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        # One package at a time: several of these tests start real sessions,
+        # and package-level parallelism starves them into timeouts.
+        run: go test -count=1 -p 1 ./...
+
+      - name: Vendored terminal tests
+        run: go test -count=1 github.com/nsgo-dev/nsgo/base/terminal
+
+      - name: Hidden-window resize tests
+        run: go test -count=1 -tags nsgotest github.com/nsgo-dev/nsgo/internal/platform/windows -run 'TestGerm'
+
+      - name: No cgo in the dependency graph
+        run: |
+          $deps = go list -deps . | Select-String -Pattern 'runtime/cgo'
+          if ($deps) { Write-Error "runtime/cgo is linked"; exit 1 }
+          Write-Output 'no runtime/cgo'
+
+      - name: Package
+        run: go tool nsgo build -target windows_x64 -installers=false
+
+      - name: Self-check (headless)
+        run: |
+          .\dist\Germ-0.1.0-windows_x64\Germ.exe -lib
+          .\dist\Germ-0.1.0-windows_x64\Germ.exe -selfcheck

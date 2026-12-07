@@ -1,0 +1,13 @@
+name: Germ
+id: dev.germ.terminal
+version: 0.1.0
+
+icon:
+  windows: assets/IconWindows-avatar.png
+
+dev:
+  target: native
+
+build:
+  output: dist
+  targets: [windows]

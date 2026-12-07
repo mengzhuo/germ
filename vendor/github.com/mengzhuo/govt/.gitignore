@@ -1,0 +1,17 @@
+# Build and module caches used by scripts/go.sh
+.gopath/
+.gocache/
+.gomodcache/
+toolchain.zip
+bin/
+coverage.out
+*.test
+.DS_Store
+.idea/
+.vscode/
+# Local scratch
+probe/
+_ref/
+
+*.test.exe
+coverage.out

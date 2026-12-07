@@ -1,0 +1,374 @@
+# cloud.google.com/go/compute/metadata v0.3.0
+## explicit; go 1.19
+cloud.google.com/go/compute/metadata
+# github.com/andybalholm/brotli v1.3.0
+## explicit; go 1.22
+github.com/andybalholm/brotli
+github.com/andybalholm/brotli/matchfinder
+# github.com/clipperhouse/displaywidth v0.11.0
+## explicit; go 1.18
+github.com/clipperhouse/displaywidth
+# github.com/clipperhouse/uax29/v2 v2.7.0
+## explicit; go 1.18
+github.com/clipperhouse/uax29/v2/graphemes
+# github.com/davecgh/go-spew v1.1.1
+## explicit
+github.com/davecgh/go-spew/spew
+# github.com/ebitengine/purego v0.11.3
+## explicit; go 1.25.0
+github.com/ebitengine/purego
+github.com/ebitengine/purego/internal/cgo
+github.com/ebitengine/purego/internal/fakecgo
+github.com/ebitengine/purego/internal/strings
+github.com/ebitengine/purego/objc
+# github.com/evanw/esbuild v0.28.2
+## explicit; go 1.13
+github.com/evanw/esbuild/internal/api_helpers
+github.com/evanw/esbuild/internal/ast
+github.com/evanw/esbuild/internal/bundler
+github.com/evanw/esbuild/internal/cache
+github.com/evanw/esbuild/internal/compat
+github.com/evanw/esbuild/internal/config
+github.com/evanw/esbuild/internal/css_ast
+github.com/evanw/esbuild/internal/css_lexer
+github.com/evanw/esbuild/internal/css_parser
+github.com/evanw/esbuild/internal/css_printer
+github.com/evanw/esbuild/internal/fs
+github.com/evanw/esbuild/internal/graph
+github.com/evanw/esbuild/internal/helpers
+github.com/evanw/esbuild/internal/js_ast
+github.com/evanw/esbuild/internal/js_lexer
+github.com/evanw/esbuild/internal/js_parser
+github.com/evanw/esbuild/internal/js_printer
+github.com/evanw/esbuild/internal/linker
+github.com/evanw/esbuild/internal/logger
+github.com/evanw/esbuild/internal/renamer
+github.com/evanw/esbuild/internal/resolver
+github.com/evanw/esbuild/internal/runtime
+github.com/evanw/esbuild/internal/sourcemap
+github.com/evanw/esbuild/internal/xxhash
+github.com/evanw/esbuild/pkg/api
+# github.com/gdamore/encoding v1.0.1
+## explicit; go 1.9
+github.com/gdamore/encoding
+# github.com/gdamore/tcell/v3 v3.6.0
+## explicit; go 1.26.0
+github.com/gdamore/tcell/v3
+github.com/gdamore/tcell/v3/color
+github.com/gdamore/tcell/v3/internal/widthutil
+github.com/gdamore/tcell/v3/tty
+github.com/gdamore/tcell/v3/vt
+# github.com/go-sourcemap/sourcemap v2.1.4+incompatible
+## explicit
+github.com/go-sourcemap/sourcemap
+github.com/go-sourcemap/sourcemap/internal/base64vlq
+# github.com/google/jsonschema-go v0.4.3
+## explicit; go 1.23.0
+github.com/google/jsonschema-go/jsonschema
+# github.com/google/licenseclassifier/v2 v2.0.0
+## explicit; go 1.16
+github.com/google/licenseclassifier/v2
+github.com/google/licenseclassifier/v2/assets
+# github.com/lucasb-eyer/go-colorful v1.4.1
+## explicit; go 1.12
+github.com/lucasb-eyer/go-colorful
+# github.com/makiuchi-d/gozxing v0.1.1
+## explicit; go 1.17
+github.com/makiuchi-d/gozxing
+github.com/makiuchi-d/gozxing/aztec
+github.com/makiuchi-d/gozxing/aztec/decoder
+github.com/makiuchi-d/gozxing/aztec/detector
+github.com/makiuchi-d/gozxing/common
+github.com/makiuchi-d/gozxing/common/detector
+github.com/makiuchi-d/gozxing/common/reedsolomon
+github.com/makiuchi-d/gozxing/common/util
+github.com/makiuchi-d/gozxing/datamatrix
+github.com/makiuchi-d/gozxing/datamatrix/decoder
+github.com/makiuchi-d/gozxing/datamatrix/detector
+github.com/makiuchi-d/gozxing/datamatrix/encoder
+github.com/makiuchi-d/gozxing/oned
+github.com/makiuchi-d/gozxing/qrcode
+github.com/makiuchi-d/gozxing/qrcode/decoder
+github.com/makiuchi-d/gozxing/qrcode/detector
+github.com/makiuchi-d/gozxing/qrcode/encoder
+# github.com/mengzhuo/govt v0.5.2
+## explicit; go 1.27
+github.com/mengzhuo/govt
+github.com/mengzhuo/govt/color
+github.com/mengzhuo/govt/input
+github.com/mengzhuo/govt/internal/ascii
+github.com/mengzhuo/govt/internal/cellfill
+github.com/mengzhuo/govt/internal/cpu
+github.com/mengzhuo/govt/mode
+github.com/mengzhuo/govt/render
+github.com/mengzhuo/govt/search
+github.com/mengzhuo/govt/selection
+# github.com/modelcontextprotocol/go-sdk v1.8.0
+## explicit; go 1.25.0
+github.com/modelcontextprotocol/go-sdk/auth
+github.com/modelcontextprotocol/go-sdk/internal/authutil
+github.com/modelcontextprotocol/go-sdk/internal/json
+github.com/modelcontextprotocol/go-sdk/internal/jsonrpc2
+github.com/modelcontextprotocol/go-sdk/internal/mcpgodebug
+github.com/modelcontextprotocol/go-sdk/internal/util
+github.com/modelcontextprotocol/go-sdk/internal/xcontext
+github.com/modelcontextprotocol/go-sdk/jsonrpc
+github.com/modelcontextprotocol/go-sdk/mcp
+github.com/modelcontextprotocol/go-sdk/oauthex
+# github.com/nsgo-dev/goja v0.1.0-nsgo.2.0.20261122032045-fee2b34506fc
+## explicit; go 1.26.0
+github.com/nsgo-dev/goja/ast
+github.com/nsgo-dev/goja/file
+github.com/nsgo-dev/goja/parser
+github.com/nsgo-dev/goja/token
+github.com/nsgo-dev/goja/unistring
+# github.com/nsgo-dev/nsgo v0.4.1-0.20261129123930-40d2b3f67a0f
+## explicit; go 1.27.3
+github.com/nsgo-dev/nsgo
+github.com/nsgo-dev/nsgo/base
+github.com/nsgo-dev/nsgo/base/dock
+github.com/nsgo-dev/nsgo/base/internal/diagramlayout
+github.com/nsgo-dev/nsgo/base/internal/emoji
+github.com/nsgo-dev/nsgo/base/internal/mathlayout
+github.com/nsgo-dev/nsgo/base/internal/parts
+github.com/nsgo-dev/nsgo/base/internal/sheet
+github.com/nsgo-dev/nsgo/base/locales
+github.com/nsgo-dev/nsgo/base/terminal
+github.com/nsgo-dev/nsgo/base/terminal/internal/library
+github.com/nsgo-dev/nsgo/base/terminal/internal/pty
+github.com/nsgo-dev/nsgo/base/terminal/internal/vt
+github.com/nsgo-dev/nsgo/base/terminal/locales
+github.com/nsgo-dev/nsgo/base/textview
+github.com/nsgo-dev/nsgo/base/textview/locales
+github.com/nsgo-dev/nsgo/base/toast
+github.com/nsgo-dev/nsgo/cmd/nsgo
+github.com/nsgo-dev/nsgo/cmd/nsgo/apk
+github.com/nsgo-dev/nsgo/cmd/nsgo/authenticode
+github.com/nsgo-dev/nsgo/cmd/nsgo/flatpak
+github.com/nsgo-dev/nsgo/cmd/nsgo/harmony
+github.com/nsgo-dev/nsgo/cmd/nsgo/pri
+github.com/nsgo-dev/nsgo/cmd/nsgo/shareextension
+github.com/nsgo-dev/nsgo/cmd/nsgo/windowsinstaller
+github.com/nsgo-dev/nsgo/core
+github.com/nsgo-dev/nsgo/desktop
+github.com/nsgo-dev/nsgo/desktop/locales
+github.com/nsgo-dev/nsgo/gamepad
+github.com/nsgo-dev/nsgo/i18n
+github.com/nsgo-dev/nsgo/icons/lucide
+github.com/nsgo-dev/nsgo/internal/appstartup
+github.com/nsgo-dev/nsgo/internal/audiosession
+github.com/nsgo-dev/nsgo/internal/automation
+github.com/nsgo-dev/nsgo/internal/backend
+github.com/nsgo-dev/nsgo/internal/cldr
+github.com/nsgo-dev/nsgo/internal/crashreport
+github.com/nsgo-dev/nsgo/internal/dev
+github.com/nsgo-dev/nsgo/internal/dev/locales
+github.com/nsgo-dev/nsgo/internal/devtools
+github.com/nsgo-dev/nsgo/internal/driver
+github.com/nsgo-dev/nsgo/internal/engine
+github.com/nsgo-dev/nsgo/internal/layout
+github.com/nsgo-dev/nsgo/internal/mimeinfo
+github.com/nsgo-dev/nsgo/internal/platform/android
+github.com/nsgo-dev/nsgo/internal/platform/android/runtime
+github.com/nsgo-dev/nsgo/internal/platform/appimage
+github.com/nsgo-dev/nsgo/internal/platform/apple
+github.com/nsgo-dev/nsgo/internal/platform/applelog
+github.com/nsgo-dev/nsgo/internal/platform/authscheme
+github.com/nsgo-dev/nsgo/internal/platform/canvas2d
+github.com/nsgo-dev/nsgo/internal/platform/canvasmesh
+github.com/nsgo-dev/nsgo/internal/platform/canvasshade
+github.com/nsgo-dev/nsgo/internal/platform/codescan
+github.com/nsgo-dev/nsgo/internal/platform/field
+github.com/nsgo-dev/nsgo/internal/platform/finger
+github.com/nsgo-dev/nsgo/internal/platform/fontfile
+github.com/nsgo-dev/nsgo/internal/platform/harmonyos
+github.com/nsgo-dev/nsgo/internal/platform/hover
+github.com/nsgo-dev/nsgo/internal/platform/imagedecode
+github.com/nsgo-dev/nsgo/internal/platform/imageload
+github.com/nsgo-dev/nsgo/internal/platform/ios
+github.com/nsgo-dev/nsgo/internal/platform/knownfolder
+github.com/nsgo-dev/nsgo/internal/platform/linux
+github.com/nsgo-dev/nsgo/internal/platform/loopback
+github.com/nsgo-dev/nsgo/internal/platform/macos
+github.com/nsgo-dev/nsgo/internal/platform/menuspeech
+github.com/nsgo-dev/nsgo/internal/platform/menutext
+github.com/nsgo-dev/nsgo/internal/platform/miniprogram
+github.com/nsgo-dev/nsgo/internal/platform/objcblock
+github.com/nsgo-dev/nsgo/internal/platform/ops
+github.com/nsgo-dev/nsgo/internal/platform/pcmoutput
+github.com/nsgo-dev/nsgo/internal/platform/perfhud
+github.com/nsgo-dev/nsgo/internal/platform/picked
+github.com/nsgo-dev/nsgo/internal/platform/privacy
+github.com/nsgo-dev/nsgo/internal/platform/queue
+github.com/nsgo-dev/nsgo/internal/platform/scrollbar
+github.com/nsgo-dev/nsgo/internal/platform/shareinbox
+github.com/nsgo-dev/nsgo/internal/platform/speechd
+github.com/nsgo-dev/nsgo/internal/platform/textruns
+github.com/nsgo-dev/nsgo/internal/platform/textselect
+github.com/nsgo-dev/nsgo/internal/platform/tui
+github.com/nsgo-dev/nsgo/internal/platform/updates
+github.com/nsgo-dev/nsgo/internal/platform/videoalpha
+github.com/nsgo-dev/nsgo/internal/platform/videoplay
+github.com/nsgo-dev/nsgo/internal/platform/viewtree
+github.com/nsgo-dev/nsgo/internal/platform/watchos
+github.com/nsgo-dev/nsgo/internal/platform/web
+github.com/nsgo-dev/nsgo/internal/platform/webstyle
+github.com/nsgo-dev/nsgo/internal/platform/windows
+github.com/nsgo-dev/nsgo/internal/purego
+github.com/nsgo-dev/nsgo/internal/purego/internal/fakecgo
+github.com/nsgo-dev/nsgo/internal/purego/internal/strings
+github.com/nsgo-dev/nsgo/internal/restart
+github.com/nsgo-dev/nsgo/internal/shader
+github.com/nsgo-dev/nsgo/internal/shader/wgsl
+github.com/nsgo-dev/nsgo/internal/shaderir
+github.com/nsgo-dev/nsgo/internal/shaderir/glsl
+github.com/nsgo-dev/nsgo/internal/shaderir/hlsl
+github.com/nsgo-dev/nsgo/internal/shaderir/msl
+github.com/nsgo-dev/nsgo/internal/shaderir/wgsl
+github.com/nsgo-dev/nsgo/internal/testhost
+github.com/nsgo-dev/nsgo/internal/woff
+github.com/nsgo-dev/nsgo/mobile
+github.com/nsgo-dev/nsgo/mobile/locales
+github.com/nsgo-dev/nsgo/nsgotest
+github.com/nsgo-dev/nsgo/project
+github.com/nsgo-dev/nsgo/targets
+github.com/nsgo-dev/nsgo/tsx/bundler
+github.com/nsgo-dev/nsgo/tsx/pkg
+github.com/nsgo-dev/nsgo/tsx/websrc
+github.com/nsgo-dev/nsgo/ui
+github.com/nsgo-dev/nsgo/updater
+github.com/nsgo-dev/nsgo/updater/locales
+github.com/nsgo-dev/nsgo/widget
+# github.com/segmentio/asm v1.1.3
+## explicit; go 1.17
+github.com/segmentio/asm/ascii
+github.com/segmentio/asm/base64
+github.com/segmentio/asm/cpu
+github.com/segmentio/asm/cpu/arm
+github.com/segmentio/asm/cpu/arm64
+github.com/segmentio/asm/cpu/cpuid
+github.com/segmentio/asm/cpu/x86
+github.com/segmentio/asm/internal/unsafebytes
+github.com/segmentio/asm/keyset
+# github.com/segmentio/encoding v0.5.4
+## explicit; go 1.23
+github.com/segmentio/encoding/ascii
+github.com/segmentio/encoding/iso8601
+github.com/segmentio/encoding/json
+# github.com/sergi/go-diff v1.1.0
+## explicit; go 1.12
+github.com/sergi/go-diff/diffmatchpatch
+# github.com/yosida95/uritemplate/v3 v3.0.2
+## explicit; go 1.14
+github.com/yosida95/uritemplate/v3
+# github.com/yuin/goldmark v1.8.7
+## explicit; go 1.22
+github.com/yuin/goldmark
+github.com/yuin/goldmark/ast
+github.com/yuin/goldmark/parser
+github.com/yuin/goldmark/renderer
+github.com/yuin/goldmark/renderer/html
+github.com/yuin/goldmark/text
+github.com/yuin/goldmark/util
+# go.yaml.in/yaml/v3 v3.0.6
+## explicit; go 1.16
+go.yaml.in/yaml/v3
+# golang.org/x/crypto v0.59.0
+## explicit; go 1.26.0
+golang.org/x/crypto/md4
+# golang.org/x/image v0.48.0
+## explicit; go 1.26.0
+golang.org/x/image/bmp
+golang.org/x/image/draw
+golang.org/x/image/font
+golang.org/x/image/font/gofont/gomono
+golang.org/x/image/font/opentype
+golang.org/x/image/font/sfnt
+golang.org/x/image/internal/safemath
+golang.org/x/image/math/f64
+golang.org/x/image/math/fixed
+golang.org/x/image/riff
+golang.org/x/image/vector
+golang.org/x/image/vp8
+golang.org/x/image/vp8l
+golang.org/x/image/webp
+# golang.org/x/mod v0.43.0
+## explicit; go 1.26.0
+golang.org/x/mod/internal/lazyregexp
+golang.org/x/mod/modfile
+golang.org/x/mod/module
+golang.org/x/mod/semver
+golang.org/x/mod/sumdb/dirhash
+golang.org/x/mod/zip
+# golang.org/x/net v0.62.0
+## explicit; go 1.26.0
+golang.org/x/net/html
+golang.org/x/net/html/atom
+golang.org/x/net/http/httpguts
+golang.org/x/net/idna
+golang.org/x/net/websocket
+# golang.org/x/oauth2 v0.35.0
+## explicit; go 1.24.0
+golang.org/x/oauth2
+golang.org/x/oauth2/authhandler
+golang.org/x/oauth2/google
+golang.org/x/oauth2/google/externalaccount
+golang.org/x/oauth2/google/internal/externalaccountauthorizeduser
+golang.org/x/oauth2/google/internal/impersonate
+golang.org/x/oauth2/google/internal/stsexchange
+golang.org/x/oauth2/internal
+golang.org/x/oauth2/jws
+golang.org/x/oauth2/jwt
+# golang.org/x/sync v0.25.0
+## explicit; go 1.26.0
+golang.org/x/sync/errgroup
+# golang.org/x/sys v0.50.0
+## explicit; go 1.26.0
+golang.org/x/sys/cpu
+golang.org/x/sys/plan9
+golang.org/x/sys/unix
+golang.org/x/sys/windows
+# golang.org/x/term v0.48.0
+## explicit; go 1.26.0
+golang.org/x/term
+# golang.org/x/text v0.44.0
+## explicit; go 1.26.0
+golang.org/x/text/encoding
+golang.org/x/text/encoding/charmap
+golang.org/x/text/encoding/ianaindex
+golang.org/x/text/encoding/internal
+golang.org/x/text/encoding/internal/identifier
+golang.org/x/text/encoding/japanese
+golang.org/x/text/encoding/korean
+golang.org/x/text/encoding/simplifiedchinese
+golang.org/x/text/encoding/traditionalchinese
+golang.org/x/text/encoding/unicode
+golang.org/x/text/feature/plural
+golang.org/x/text/internal
+golang.org/x/text/internal/catmsg
+golang.org/x/text/internal/language
+golang.org/x/text/internal/language/compact
+golang.org/x/text/internal/number
+golang.org/x/text/internal/stringset
+golang.org/x/text/internal/tag
+golang.org/x/text/internal/utf8internal
+golang.org/x/text/language
+golang.org/x/text/message/catalog
+golang.org/x/text/runes
+golang.org/x/text/secure/bidirule
+golang.org/x/text/transform
+golang.org/x/text/unicode/bidi
+golang.org/x/text/unicode/norm
+golang.org/x/text/unicode/rangetable
+# golang.org/x/time v0.15.0
+## explicit; go 1.25.0
+golang.org/x/time/rate
+# golang.org/x/xerrors v0.0.0-20200804184101-5ec99f83aff1
+## explicit; go 1.11
+golang.org/x/xerrors
+golang.org/x/xerrors/internal
+# rsc.io/qr v0.2.0
+## explicit
+rsc.io/qr
+rsc.io/qr/coding
+rsc.io/qr/gf256

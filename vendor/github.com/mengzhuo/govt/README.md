@@ -1,0 +1,221 @@
+# govt — pure-Go VT terminal core
+
+[![CI](https://github.com/mengzhuo/govt/actions/workflows/ci.yml/badge.svg)](https://github.com/mengzhuo/govt/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/mengzhuo/govt.svg)](https://pkg.go.dev/github.com/mengzhuo/govt)
+[![codecov](https://codecov.io/gh/mengzhuo/govt/graph/badge.svg)](https://app.codecov.io/gh/mengzhuo/govt)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**English** | [Chinese](README.zh-CN.md)
+
+govt is an embeddable VT terminal emulator core for terminal libraries and
+renderers. It parses PTY output, maintains screen, scrollback, cursor, style,
+and mode state, and exposes the result as a Cell grid.
+
+It is an independent implementation of the DEC/xterm behavior model. It does
+not contain or link Ghostty (Zig) code.
+
+## Features
+
+- Pure Go: standard library only, no cgo, no third-party dependencies.
+- Layered design: Parser, Terminal, and Screen can be embedded together or
+  used separately.
+- Screen model: primary/alternate screens, scrollback, DECSTBM margins,
+  reflow on resize, wide cells, grapheme clusters, insert/delete/erase,
+  tabs, autowrap, and origin mode.
+- Protocol coverage: CSI, OSC, DCS, SOS, PM, APC, C0/C1, UTF-8, SGR,
+  mouse modes, bracketed paste, hyperlinks, clipboard, and terminal queries.
+- Keyboard protocols: legacy xterm, xterm modifyOtherKeys, and the Kitty
+  keyboard protocol with press/repeat/release events, alternate keys and text.
+- Stable selections bound to Revision and logical RowID.
+- Render frames include palette, default colors, cursor color and hyperlink URIs.
+- Session transport queue, coalesced redraws, process exit codes and OnExit.
+- Reusable color package: palettes, parsing, RGBA fill, and alpha blending.
+- SIMD acceleration on amd64 and arm64, with pure-Go fallbacks. SVE is
+  opt-in through Go's SIMD experiment; amd64 also has AVX2 cell-style fills.
+- Linux PTY support in pty/unix and Windows ConPTY in pty/windows.
+- Other Unix platforms remain a backend boundary.
+- Assembly stays in subpackages (internal/ascii, color, internal/cpu); the root
+  package is pure Go.
+
+## Install
+
+~~~sh
+go get github.com/mengzhuo/govt@latest
+~~~
+
+Go 1.27 or newer is required.
+
+## Quick start
+
+~~~go
+package main
+
+import (
+	"fmt"
+
+	"github.com/mengzhuo/govt"
+)
+
+func main() {
+	term := govt.New(govt.Options{Cols: 80, Rows: 24, MaxScrollback: 2000})
+	_, _ = term.WriteString("hello \x1b[1;31mworld\x1b[0m\r\n")
+	fmt.Println(term.Screen().Line(0))
+}
+~~~
+
+See the [API documentation](https://pkg.go.dev/github.com/mengzhuo/govt) and
+[examples](example_test.go) for more.
+
+## Packages
+
+| Package | Purpose |
+| --- | --- |
+| github.com/mengzhuo/govt | Parser, terminal state, screen model, styles and modes |
+| github.com/mengzhuo/govt/mode | Read-only mode state shared by the core and input encoders |
+| github.com/mengzhuo/govt/input | xterm, modifyOtherKeys and Kitty keyboard encoding plus mouse/paste/focus |
+| github.com/mengzhuo/govt/selection | Revision/RowID-bound cell, word and line selection |
+| github.com/mengzhuo/govt/render | Themed immutable frames, dirty tracking and hyperlink tables |
+| github.com/mengzhuo/govt/search | Text search over frames and terminal history |
+| github.com/mengzhuo/govt/session | Locking, coalesced redraw, send queue, OnExit and process exit |
+| github.com/mengzhuo/govt/pty | Transport interface with resize and process wait |
+| github.com/mengzhuo/govt/pty/unix | Linux PTY implementation |
+| github.com/mengzhuo/govt/pty/windows | Windows ConPTY implementation |
+| github.com/mengzhuo/govt/testkit | Reusable byte fixtures and test assertions |
+| github.com/mengzhuo/govt/color | Palette, color parsing, RGBA and blending helpers |
+| github.com/mengzhuo/govt/cmd/govtplay | Demo: render captured terminal output as text, ANSI or HTML |
+
+## Core APIs
+
+Integrations can read history, detect stale snapshots and manage the viewport
+without touching private fields:
+
+~~~go
+term.HistoryLen()
+term.HistoryCell(row, col)
+term.HistoryRow(row)
+term.Revision()
+term.RowID(row)
+term.SetDefaultCursor(govt.CursorBar, false)
+
+term.ScrollBy(3)
+term.ScrollToRow(0)
+term.ScrollToBottom()
+term.AtBottom()
+~~~
+
+`RowID` identifies a logical line and survives scrolling and reflow;
+wrapped rows share the same ID.
+
+### Input, selection, frames and session
+
+~~~go
+// Keyboard protocols.
+term.KittyKeyboard()
+term.ModifyOtherKeys()
+key := input.KeyEvent{Rune: '2', ShiftedRune: '@', Mods: input.ModShift, Action: input.KeyPress}
+
+// Stable selection.
+sel := selection.NewAt(term, selection.Point{Row: 4, Col: 2})
+sel.ExtendAt(term, selection.Point{Row: 6, Col: 8})
+sel.Stale(term) // true after new output; Text still resolves by RowID
+sel.Text(term)
+
+// Frame metadata.
+f := render.Capture(term)
+f.Palette[f.Rows[0].Cells[0].Style.FG.PaletteIndex()]
+f.DefaultFG
+f.DefaultBG
+f.CursorColor
+f.Hyperlinks[f.Rows[0].Cells[0].Link]
+
+// Session lifecycle.
+s := session.New(term)
+s.Attach(transport)
+s.SendString("echo hello\r")
+s.OnExit(func(e session.Exit) { /* e.Code */ })
+s.Resize(120, 40)
+exit := s.Wait()
+s.Close()
+~~~
+
+Printable key events can provide `ShiftedRune` or `Text`; when only the
+physical key is available, a US-layout shift fallback is used.
+
+`session` does not import a PTY backend; `pty.Transport` now includes
+`Wait() (int, error)`, and `pty/windows.Close` gives ConPTY a short graceful
+shutdown window before terminating the child.
+
+`pty` defines the transport boundary. `pty/unix` implements Linux PTYs and
+`pty/windows` implements ConPTY; other Unix targets return `pty.ErrUnsupported`
+until a host implements them.
+
+## Package boundaries
+
+The root package owns parser and terminal state only. `mode` is a small
+shared state package. `input` depends only on `mode`; `selection`, `render`,
+`search` and `session` depend on govt; `search` also builds on `render`.
+`pty` has no dependency on the govt core, and `session` has no pty dependency. Host applications
+assemble these packages themselves.
+
+## Platform support
+
+| Architecture | Implementation |
+| --- | --- |
+| amd64 | AVX2, then SSE2, then pure Go |
+| arm64 | NEON by default; SVE with GOEXPERIMENT=simd, then NEON |
+| riscv64 | 8-byte SWAR ASCII scan and word-at-a-time fill |
+| other | pure Go |
+
+Build tags:
+
+~~~sh
+go test ./...                          # default
+go test -tags purego ./...             # force pure-Go kernels
+GOEXPERIMENT=simd go test ./...        # arm64 SVE
+~~~
+
+## Performance
+
+Representative amd64 results on a Xeon Gold 6240:
+
+| Path | Throughput |
+| --- | --- |
+| ASCII scan | about 36 GB/s (AVX2) |
+| Parser ASCII | about 31 GB/s (AVX2) |
+| color.Fill | about 63 GB/s (AVX2) |
+| Cell style fill | about 35.7 GB/s (AVX2), scalar about 17.9 GB/s |
+| Terminal text (120x40) | about 82 MB/s |
+| color.BlendOver | about 17.5 GB/s (AVX2) |
+
+Run the benchmarks locally:
+
+~~~sh
+go test -bench . ./...
+go test -tags purego -bench . ./...
+~~~
+
+## Testing
+
+The project uses table tests, SIMD-versus-scalar comparisons, examples, a fuzz
+target, and a linux/windows/macos CI matrix:
+
+~~~sh
+go test ./...
+go test -tags purego ./...
+go vet ./...
+go test -run '^$' -fuzz=FuzzTerminal -fuzztime=30s
+~~~
+
+Current coverage is about 90% of statements. Windows CI also runs ConPTY
+round-trip and resize tests when ConPTY is available. See
+[.github/workflows/ci.yml](.github/workflows/ci.yml).
+
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md)
+for development and benchmark guidance, [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+for community expectations, and [SECURITY.md](SECURITY.md) for private reports.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
