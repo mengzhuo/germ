@@ -388,3 +388,25 @@ func TestTerminalMouseAndPaletteNormalize(t *testing.T) {
 		t.Fatal("normalization aliased the caller's palette")
 	}
 }
+
+// TestScrollbackLegacyBytesBecomeLines keeps a settings file written before the
+// setting counted lines: 16 MiB becomes about 2,500 lines, not 16 million.
+func TestScrollbackLegacyBytesBecomeLines(t *testing.T) {
+	cfg := Default()
+	cfg.Scrollback = 16 << 20
+	cfg.Normalize()
+	if cfg.Scrollback != ScrollbackLinesDefault {
+		t.Fatalf("the old 16 MiB default became %d lines, want %d", cfg.Scrollback, ScrollbackLinesDefault)
+	}
+	cfg.Scrollback = 8 << 20
+	cfg.Normalize()
+	if cfg.Scrollback != 1248 {
+		t.Fatalf("an 8 MiB budget became %d lines, want 1248", cfg.Scrollback)
+	}
+	cfg.Scrollback = 50000
+	cfg.Normalize()
+	if cfg.Scrollback != 50000 {
+		t.Fatalf("a line count changed to %d", cfg.Scrollback)
+	}
+}
+

@@ -49,6 +49,9 @@ type Options struct {
 	// Scrollback is about how many bytes of output to keep above the
 	// screen: 10 MB when zero, none when negative.
 	Scrollback int
+	// ScrollbackRows keeps that many lines above the screen at any width;
+	// when set it wins over Scrollback.
+	ScrollbackRows int
 	// ImageLimit bounds Kitty graphics storage in bytes: 64 MiB when zero, disabled when negative.
 	ImageLimit int64
 	// Cursor is the cursor programs reset to: a block when zero.
@@ -184,6 +187,8 @@ func New(opts Options) (*Terminal, error) {
 	// Grapheme clusters take the cells of their width, as in Ghostty.
 	t.term.SetModeDefault(vt.ModeGraphemes, true)
 	switch {
+	case opts.ScrollbackRows > 0:
+		t.term.SetScrollbackRows(opts.ScrollbackRows)
 	case opts.Scrollback < 0:
 		t.term.SetScrollback(0)
 	case opts.Scrollback > 0:

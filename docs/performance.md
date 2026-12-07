@@ -14,14 +14,14 @@
 | shell 提示符出现 | **76–179 ms**（多次运行） | `germ -selfcheck` 的 `timings` 行 |
 | 一次键入往返（写入 PTY → 回显到屏幕） | **76–102 ms**；cmd.exe 为 **25–26 ms** | 同上 |
 | 自检屏幕尺寸 | 100×30 | 同上 |
-| 终端输出吞吐（4000 行彩色 / 120 列 / 16 MiB 预算） | **37.4–38.3 MB/s**，5–6 次分配/轮 | `go test ./tools/gbench -bench ColouredOutput -count 3` |
-| 整行擦除吞吐 | **37.8–39.5 MB/s，0 分配** | `go test ./tools/gbench -bench Erase` |
-| 80k 行回滚上限下的输出吞吐 | **31.2–32.8 MB/s**（0.5.1 之前 0.08） | `go test ./tools/gbench -bench Scroll` |
+| 终端输出吞吐（4000 行彩色 / 120 列 / 10000 行预算） | **42.8–43.5 MB/s**，5 次分配/轮 | `go test ./tools/gbench -bench ColouredOutput -count 3` |
+| 整行擦除吞吐 | **40.2–40.4 MB/s，0 分配** | `go test ./tools/gbench -bench Erase` |
+| 80k 行回滚上限下的输出吞吐 | **36.6–37.2 MB/s**（0.5.1 之前 0.08） | `go test ./tools/gbench -bench Scroll` |
 | 依赖数量 | 4 个间接依赖，无 `runtime/cgo` | `go list -deps .` |
 
 ```
 $ ./germ.exe -selfcheck
-  emulator  ok    govt v0.5.3 (pure Go) (loaded in 0s)
+  emulator  ok    govt v0.6.0 (pure Go) (loaded in 0s)
   shells    ok    6 found
   [ok]   Bash             ...\bash.exe
          prompt 76ms, echo round trip 78ms, screen 100x30
@@ -63,6 +63,25 @@ $ ./germ.exe -selfcheck
 **验证**：`TestFrameDue`（headless 单元测试）、`go test ./...`、
 `go test github.com/nsgo-dev/nsgo/internal/platform/windows`、`germ -selfcheck` 全部通过。
 **修复后的端到端 CPU 数字未测**（需要一次开窗口的采样）；按帧数推算应降到原来的 1/30 量级。
+
+## 2026-12-07：govt v0.6.0
+
+0.6.0 把 `Cell` 从 56 字节缩到 40 字节，并新增了按行设置回滚上限的 `SetScrollbackMaxRows`：
+
+- 行填充、滚动、擦除的带宽因此少约 29%，SIMD 内核改成 40 字节步长。
+- `Combining` 从 `[]rune` 改为不可变的 `*Grapheme`，配套 `CombiningLen` / `CombiningAt` / `CombiningRunes`；
+  nsgo 适配层里四处按 rune 遍历的地方改成了不分配的索引循环。
+- `SetScrollbackMaxRows` 让 Germ 可以把回滚缓冲按**行**设置：配置项 `scrollback` 从字节改成行，
+  默认 10000 行，任何列宽下都是这个行数；旧配置里的字节值在加载时按 120 列换算（16 MiB → 2496 行）。
+
+| 基准 | 0.5.3 | 0.6.0 |
+| --- | --- | --- |
+| 彩色输出（4000 行 / 120 列） | 37.4–38.3 MB/s，5–6 次分配/轮 | **42.8–43.5 MB/s**，5 次分配/轮 |
+| 整行擦除 | 37.8–39.5 MB/s | **40.2–40.4 MB/s**，0 分配 |
+| 回滚滚动 | 31.2–32.8 MB/s | **36.6–37.2 MB/s** |
+
+复测：`go test ./tools/gbench -bench 'ColouredOutput|Erase|Scroll' -count 2`；`go test -count=1 -p 1 ./...`、
+`go test github.com/mengzhuo/govt`、`germ -selfcheck`（`govt v0.6.0 (pure Go)`）全部通过。
 
 ## 2026-12-07：govt v0.5.3
 
@@ -132,7 +151,7 @@ Germ 不用它，因此未修，留作上游问题。
 ## 未测（不做没有数据的优化）
 
 - **端到端大流量吞吐**：仿真内核已测（见上表与下一节），`cat` 一个 100 MB 文件时 PTY→屏幕的 MB/s 与掉帧仍未测。
-- **滚动缓冲深度**对内存的影响（当前默认 16 MB）。
+- **滚动缓冲深度**对内存的影响（当前默认 10000 行）。
 - **超宽字符/emoji** 密集行的布局耗时。
 - **冷启动**与杀毒软件介入后的启动时间。
 - 多标签（>8）同时输出时的调度行为。

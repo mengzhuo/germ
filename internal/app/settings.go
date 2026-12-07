@@ -390,9 +390,9 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 						{
 							ID: "scrollback", Title: m.Scrollback, Description: m.ScrollbackNote + " " + m.NewSessionsNote,
 							Keywords: []string{"scrollback", "回滚"},
-							Control: number("scrollback", m.Scrollback, 1, 1024, 1,
-								func() float64 { return float64(a.configLive().Scrollback >> 20) },
-								func(c *config.Config, v float64) { c.Scrollback = int(v) << 20 }),
+							Control: number("scrollback", m.Scrollback, 1, 200, 1,
+								func() float64 { return float64(a.configLive().Scrollback) / 1000 },
+								func(c *config.Config, v float64) { c.Scrollback = int(v) * 1000 }),
 						},
 						{
 							ID: "contrast", Title: m.MinContrast, Description: m.MinContrastNote,

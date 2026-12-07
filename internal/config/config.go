@@ -27,6 +27,17 @@ const (
 
 	RadialPaddingMin     = 0.0
 	RadialPaddingDefault = 8.0
+
+	// ScrollbackLinesDefault is how many lines above the screen a session
+	// keeps by default.
+	ScrollbackLinesDefault = 10000
+	// ScrollbackLinesMax caps the setting.
+	ScrollbackLinesMax = 200000
+	// scrollbackLegacyBytes is above any line count a settings file holds, so
+	// a larger value is a byte budget from before the setting counted lines.
+	scrollbackLegacyBytes = 1 << 20
+	// scrollbackLegacyDefault is that old byte default.
+	scrollbackLegacyDefault = 16 << 20
 	RadialPaddingMax     = 64.0
 )
 
@@ -116,7 +127,7 @@ type Config struct {
 	Padding Padding `json:"padding"`
 	// HideScrollbar hides the scroll bar; the scrollback still scrolls.
 	HideScrollbar bool `json:"hideScrollbar,omitempty"`
-	// Scrollback is how many bytes of output to keep above the screen.
+	// Scrollback is how many lines of output to keep above the screen.
 	Scrollback int `json:"scrollback,omitempty"`
 	// MinimumContrast raises text contrast against its background, as a
 	// WCAG ratio from 1 to 21; zero keeps the program's colors.
@@ -197,7 +208,7 @@ func Default() Config {
 		RadialSize:      RadialSizeDefault,
 		RadialPadding:   RadialPaddingDefault,
 		Padding:         Padding{X: 6, Y: 4},
-		Scrollback:      16 << 20,
+		Scrollback:      ScrollbackLinesDefault,
 		MinimumContrast: 4.5,
 		Font:            Font{Size: 13},
 		Window:          Window{Width: 1180, Height: 760},
@@ -282,9 +293,21 @@ func (c *Config) Normalize() {
 	if c.Padding.X == 0 && c.Padding.Y == 0 {
 		c.Padding = def.Padding
 	}
-	if c.Scrollback == 0 {
+	switch {
+	case c.Scrollback == scrollbackLegacyDefault:
+		// The byte default becomes the line default: an old file that only
+		// kept the default follows the new one.
+		c.Scrollback = def.Scrollback
+	case c.Scrollback > scrollbackLegacyBytes:
+		// Before lines, the setting was a byte budget. Convert one at 120
+		// columns, so a custom file keeps about the history it asked for
+		// instead of a million rows.
+		c.Scrollback = c.Scrollback / (120 * 56)
+	}
+	if c.Scrollback <= 0 {
 		c.Scrollback = def.Scrollback
 	}
+	c.Scrollback = min(max(c.Scrollback, 100), ScrollbackLinesMax)
 	if c.MinimumContrast < 0 || c.MinimumContrast > 21 {
 		c.MinimumContrast = def.MinimumContrast
 	}

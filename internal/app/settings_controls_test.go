@@ -141,8 +141,8 @@ func TestEverySettingsControl(t *testing.T) {
 	app.Clear("id:set-scrollback")
 	app.Type("id:set-scrollback", "32")
 	app.Submit("id:set-scrollback")
-	if got := a.config().Scrollback; got != 32<<20 {
-		t.Errorf("scrollback = %d, want %d", got, 32<<20)
+	if got := a.config().Scrollback; got != 32000 {
+		t.Errorf("scrollback = %d, want %d", got, 32000)
 	}
 	app.Clear("id:set-contrast")
 	app.Type("id:set-contrast", "7")
@@ -215,7 +215,7 @@ func TestEverySettingsControl(t *testing.T) {
 		{"menu style", loaded.MenuStyle, "radial"},
 		{"radial size", loaded.RadialSize, 437.0},
 		{"hide scrollbar", loaded.HideScrollbar, true},
-		{"scrollback", loaded.Scrollback, 32 << 20},
+		{"scrollback", loaded.Scrollback, 32000},
 		{"contrast", loaded.MinimumContrast, 7.0},
 		{"padding x", loaded.Padding.X, 12.0},
 		{"padding y", loaded.Padding.Y, 8.0},

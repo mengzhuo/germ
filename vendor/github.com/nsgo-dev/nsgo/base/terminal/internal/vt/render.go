@@ -261,7 +261,7 @@ func (r *RenderState) RowCells() []Cell {
 		r.styleIDs = make(map[govt.Style]uint16)
 	}
 	for i, c := range r.raw {
-		out := Cell{Codepoint: c.Rune, Grapheme: len(c.Combining) > 0, Hyperlink: c.Link != 0}
+		out := Cell{Codepoint: c.Rune, Grapheme: c.CombiningLen() > 0, Hyperlink: c.Link != 0}
 		if c.Wide {
 			out.Wide = WideChar
 		} else if c.Cont {
@@ -386,5 +386,8 @@ func (r *RenderState) CellGraphemes(x int, buf []rune) []rune {
 	if c.Rune != 0 {
 		buf = append(buf, c.Rune)
 	}
-	return append(buf, c.Combining...)
+	for i := 0; i < c.CombiningLen(); i++ {
+		buf = append(buf, c.CombiningAt(i))
+	}
+	return buf
 }

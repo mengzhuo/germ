@@ -27,6 +27,7 @@ func (r Row) Text() string {
 		break
 	}
 	var b strings.Builder
+	b.Grow(last + 1)
 	for i := 0; i <= last; i++ {
 		c := r.Cells[i]
 		if c.Cont {
@@ -37,7 +38,7 @@ func (r Row) Text() string {
 			continue
 		}
 		b.WriteRune(c.Rune)
-		for _, r := range c.Combining {
+		for _, r := range c.CombiningRunes() {
 			b.WriteRune(r)
 		}
 	}
@@ -182,11 +183,12 @@ func sameRow(a, b Row) bool {
 		if x.Rune != y.Rune || x.Style != y.Style || x.Link != y.Link || x.Wide != y.Wide || x.Cont != y.Cont {
 			return false
 		}
-		if len(x.Combining) != len(y.Combining) {
+		xn, yn := x.CombiningLen(), y.CombiningLen()
+		if xn != yn {
 			return false
 		}
-		for j := range x.Combining {
-			if x.Combining[j] != y.Combining[j] {
+		for j := 0; j < xn; j++ {
+			if x.CombiningAt(j) != y.CombiningAt(j) {
 				return false
 			}
 		}

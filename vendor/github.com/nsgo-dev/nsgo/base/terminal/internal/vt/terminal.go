@@ -19,6 +19,9 @@ type Terminal struct {
 	cellW       int
 	cellH       int
 	scrollback  int
+	// scrollbackRows, when positive, is the row cap and wins over the byte
+	// budget; SetScrollback resets it to zero.
+	scrollbackRows int
 	modeVersion uint64
 	modes       map[Mode]bool
 	defaultMode map[Mode]bool
@@ -91,10 +94,13 @@ func scrollbackRows(bytes, cols int) int {
 }
 
 func (t *Terminal) newCore(cols, rows, scrollback int) *govt.Terminal {
-	if scrollback > 0 {
+	switch {
+	case t.scrollbackRows > 0:
+		// A row cap needs no width: it is the same at every size.
+		scrollback = t.scrollbackRows
+	case scrollback > 0:
 		scrollback = scrollbackRows(scrollback, cols)
-	}
-	if scrollback == 0 {
+	case scrollback == 0:
 		scrollback = -1 // govt uses zero for its default, negative for none.
 	}
 	return govt.New(govt.Options{
@@ -300,12 +306,32 @@ func (t *Terminal) SetColors(fg, bg RGB, cursor *RGB, palette *[256]RGB) {
 	}
 }
 
+// SetScrollbackRows sets the scrollback row cap, which the core applies
+// directly: a hundred-line budget stays a hundred lines at any width. Zero
+// disables scrollback at this boundary.
+func (t *Terminal) SetScrollbackRows(n int) {
+	if t == nil || t.core == nil {
+		return
+	}
+	t.scrollbackRows = max(0, n)
+	t.scrollback = 0
+	if t.core.Revision() != 1 {
+		// The public terminal sets this before any output; never discard a
+		// running program's history.
+		t.core.SetScrollbackMaxRows(t.scrollbackRows)
+		return
+	}
+	cols, rows := t.core.Size()
+	t.core = t.newCore(cols, rows, 0)
+}
+
 // SetScrollback sets the scrollback byte budget, which newCore converts to a
 // row cap for the screen's width. Zero disables scrollback at this boundary.
 func (t *Terminal) SetScrollback(n int) {
 	if t == nil || t.core == nil {
 		return
 	}
+	t.scrollbackRows = 0
 	t.scrollback = max(0, n)
 	if t.core.Revision() != 1 {
 		// The public terminal sets this before any output. govt v0.3.0 has
@@ -532,8 +558,8 @@ func rowRunes(row govt.RowView) (text []rune, cols []int) {
 			continue
 		}
 		text, cols = append(text, c.Rune), append(cols, x)
-		for _, r := range c.Combining {
-			text, cols = append(text, r), append(cols, x)
+		for i := 0; i < c.CombiningLen(); i++ {
+			text, cols = append(text, c.CombiningAt(i)), append(cols, x)
 		}
 	}
 	return text, cols
@@ -687,8 +713,8 @@ func rectangleText(core *govt.Terminal, s Selection) string {
 				b.WriteByte(' ')
 			} else {
 				b.WriteRune(c.Rune)
-				for _, r := range c.Combining {
-					b.WriteRune(r)
+				for i := 0; i < c.CombiningLen(); i++ {
+					b.WriteRune(c.CombiningAt(i))
 				}
 			}
 		}

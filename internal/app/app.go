@@ -366,7 +366,7 @@ func (a *App) open() error {
 		Command:     append([]string{a.opts.Shell.Path}, a.opts.Shell.Args...),
 		Dir:         a.opts.Dir,
 		Env:         a.env(),
-		Scrollback:  cfg.Scrollback,
+		ScrollbackRows: cfg.Scrollback,
 		Cursor:      cursor(cfg.Cursor),
 		CursorBlink: cfg.CursorBlink,
 		OnTitle:     func(title string) { a.setTitle(tb, title) },
