@@ -456,6 +456,48 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 			}},
 		},
 		{
+			ID: "mcp", Title: m.CatMCP, Description: m.McpNote + " " + m.RestartNote,
+			Groups: []ui.SettingsGroup{
+				{
+					ID: "mcp",
+					Items: []ui.SettingsItem{
+						{
+							ID: "mcp-enabled", Title: m.McpEnabled, Description: m.RestartNote,
+							Keywords: []string{"mcp", "external", "control", "外部", "控制"},
+							Control: toggle("mcp-enabled", m.McpEnabled,
+								func() bool { return a.configLive().MCPEnabled },
+								func(c *config.Config, v bool) { c.MCPEnabled = v }),
+						},
+						{
+							ID: "mcp-address", Title: m.McpAddress, Description: m.McpAddressNote + " " + m.RestartNote,
+							Keywords: []string{"mcp", "address", "port", "地址", "端口"},
+							Control: text("mcp-address", m.McpAddress, config.MCPAddressDefault,
+								func() string { return a.configLive().MCPAddress },
+								func(c *config.Config, v string) { c.MCPAddress = v }),
+						},
+						{
+							ID: "mcp-token", Title: m.McpToken, Description: m.McpTokenNote + " " + m.RestartNote,
+							Keywords: []string{"mcp", "token", "令牌"},
+							Control: text("mcp-token", m.McpToken, "",
+								func() string { return a.configLive().MCPToken },
+								func(c *config.Config, v string) { c.MCPToken = v }),
+						},
+						{
+							ID: "mcp-regenerate", Title: m.McpRegenerate, Description: m.RestartNote,
+							Keywords: []string{"mcp", "token", "regenerate", "令牌", "重新生成"},
+							Control: ui.Button{Text: m.McpRegenerate, TestID: "mcp-regenerate", OnPress: func() {
+								token, err := config.NewMCPToken()
+								if err != nil {
+									return
+								}
+								a.updateConfig(func(c *config.Config) { c.MCPToken = token })
+							}},
+						},
+					},
+				},
+			},
+		},
+		{
 			ID: "about", Title: m.CatAbout, Description: m.AboutNote,
 			Groups: []ui.SettingsGroup{
 				{

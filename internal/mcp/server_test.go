@@ -74,7 +74,7 @@ func newWindow(t *testing.T) (*app.App, *fakeSession, Endpoint) {
 	t.Cleanup(a.Close)
 	a.Open()
 
-	srv := New(a, "test")
+	srv := New(a, Options{Version: "test"})
 	endpoint := filepath.Join(dir, "mcp.json")
 	if err := srv.Start(endpoint); err != nil {
 		t.Fatalf("starting the server: %v", err)

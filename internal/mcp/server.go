@@ -58,15 +58,24 @@ type Server struct {
 	ln      net.Listener
 	token   string
 	address string
+	addr    string
 
 	mu    sync.Mutex
 	conns map[net.Conn]bool
 }
 
+// Options configure a Server: the app's version, the address it listens on
+// and the token a client presents.
+type Options struct {
+	Version string
+	Address string
+	Token   string
+}
+
 // New makes a Server exposing everything the window does.
-func New(a *app.App, version string) *Server {
-	s := &Server{app: a}
-	s.srv = sdk.NewServer(&sdk.Implementation{Name: "germ", Version: version}, nil)
+func New(a *app.App, opts Options) *Server {
+	s := &Server{app: a, token: opts.Token, addr: opts.Address}
+	s.srv = sdk.NewServer(&sdk.Implementation{Name: "germ", Version: opts.Version}, nil)
 	s.tools()
 	return s
 }
@@ -78,13 +87,19 @@ func (s *Server) Address() string { return s.address }
 // endpoint file at path. The window keeps running if this fails; the error
 // says why external control is unavailable.
 func (s *Server) Start(path string) error {
-	token := make([]byte, 16)
-	if _, err := rand.Read(token); err != nil {
-		return fmt.Errorf("mcp: token: %w", err)
+	if s.token == "" {
+		token := make([]byte, 16)
+		if _, err := rand.Read(token); err != nil {
+			return fmt.Errorf("mcp: token: %w", err)
+		}
+		s.token = hex.EncodeToString(token)
 	}
-	s.token = hex.EncodeToString(token)
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	addr := s.addr
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("mcp: listen: %w", err)
 	}

@@ -223,11 +223,19 @@ func main() {
 	if err := a.ThemeError(); err != nil {
 		fmt.Fprintf(os.Stderr, "germ: %v (using the terminal's own colors, see -themes)\n", err)
 	}
-	// External control is loopback-only with a per-run token; GERM_MCP=off
-	// turns it off. A failure here never keeps the window from opening.
-	if os.Getenv("GERM_MCP") != "off" && path != "" {
+	// External control follows the settings; GERM_MCP=off still turns it off.
+	// A failure here never keeps the window from opening.
+	if cfg.MCPEnabled && os.Getenv("GERM_MCP") != "off" && path != "" {
 		endpoint := mcpEndpoint(path)
-		srv := mcp.New(a, version)
+		if cfg.MCPToken == "" {
+			if token, err := config.NewMCPToken(); err == nil {
+				cfg.MCPToken = token
+				if err := config.Save(path, cfg); err != nil {
+					fmt.Fprintf(os.Stderr, "germ: mcp: token not saved: %v\n", err)
+				}
+			}
+		}
+		srv := mcp.New(a, mcp.Options{Version: version, Address: cfg.MCPAddress, Token: cfg.MCPToken})
 		if err := srv.Start(endpoint); err != nil {
 			fmt.Fprintf(os.Stderr, "germ: %v (external control is unavailable; the window runs normally)\n", err)
 		} else {

@@ -187,6 +187,20 @@ func TestEverySettingsControl(t *testing.T) {
 		t.Errorf("shell dir = %q", got)
 	}
 
+	// MCP: external control, its address, the token and its regenerate button.
+	page(app, "mcp")
+	app.Press("id:set-mcp-enabled")
+	app.WaitUntil(5*time.Second, func() bool { return !a.config().MCPEnabled })
+	app.Clear("id:set-mcp-address")
+	app.Type("id:set-mcp-address", "127.0.0.1:24531")
+	app.Submit("id:set-mcp-address")
+	if got := a.config().MCPAddress; got != "127.0.0.1:24531" {
+		t.Errorf("mcp address = %q, want 127.0.0.1:24531", got)
+	}
+	before := a.config().MCPToken
+	app.Press("id:mcp-regenerate")
+	app.WaitUntil(5*time.Second, func() bool { return len(a.config().MCPToken) == 32 && a.config().MCPToken != before })
+
 	// General again, last: the language, which rebuilds the panel's own
 	// words. The panel must stay open and usable afterwards.
 	page(app, "general")
@@ -223,6 +237,8 @@ func TestEverySettingsControl(t *testing.T) {
 		{"hide scrollbar", loaded.HideScrollbar, true},
 		{"scrollback", loaded.Scrollback, 32000},
 		{"frame rate", loaded.FrameRate, 120},
+		{"mcp enabled", loaded.MCPEnabled, false},
+		{"mcp address", loaded.MCPAddress, "127.0.0.1:24531"},
 		{"contrast", loaded.MinimumContrast, 7.0},
 		{"padding x", loaded.Padding.X, 12.0},
 		{"padding y", loaded.Padding.Y, 8.0},

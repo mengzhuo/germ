@@ -169,8 +169,10 @@ normally, then add a stdio server in the client (use the real path to `germ.exe`
 
 `germ -mcp` opens no window: it bridges the client's stdio to the running Germ. The endpoint file is
 `%APPDATA%/germ/mcp.json`, or the `mcp.json` beside a `-config` / `GERM_CONFIG` file (the bridge needs the same
-flag or variable). It is removed when the window exits. The server listens on `127.0.0.1` with a per-run token;
-`GERM_MCP=off` disables it entirely.
+flag or variable). It is removed when the window exits. Settings → MCP holds the controls: an on/off switch, the
+listen address (`host:port`, port 0 picks a free one; it stays loopback only), the token, and a button that
+regenerates it. An empty token makes one on the first start and saves it to the settings file. Changes take effect
+on the next start; `GERM_MCP=off` disables external control for one run.
 
 | Tool | What it does |
 | --- | --- |
@@ -189,7 +191,7 @@ The default file is `%APPDATA%/germ/config.json` (override with `GERM_CONFIG`; `
 defaults, `-dump-config` prints what is in effect). The fields are `lang`, `appearance`, `theme.{name,light,dark,
 palette}`, `font.{family,size,italic}`, `cursor`, `cursorBlink`, `rightClick`, `copyOnSelect`, `clipboardWrite`,
 `middleClick`, `menuStyle`, `menuItems`, `radialSize`, `radialPadding`, `padding.{x,y}`, `hideScrollbar`,
-`minimumContrast`, `scrollback`, `frameRate` and `window.{width,height}`; the table with values and ranges is in the
+`minimumContrast`, `scrollback`, `frameRate`, `mcpEnabled`, `mcpAddress`, `mcpToken` and `window.{width,height}`; the table with values and ranges is in the
 [Chinese edition](README.zh-CN.md#配置). A broken file does not stop the window: unknown enums fall back to their
 defaults, numbers clamp into range, and invalid JSON only reports.
 

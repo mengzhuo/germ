@@ -3,6 +3,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 // Version is the format of the file, so a later Germ can migrate an older
@@ -27,6 +30,9 @@ const (
 
 	RadialPaddingMin     = 0.0
 	RadialPaddingDefault = 8.0
+
+	// MCPAddressDefault listens on loopback and lets the system pick the port.
+	MCPAddressDefault = "127.0.0.1:0"
 
 	// FrameRateDefault is the frames a second the window draws by default.
 	FrameRateDefault = 60
@@ -137,6 +143,13 @@ type Config struct {
 	Scrollback int `json:"scrollback,omitempty"`
 	// FrameRate caps the frames drawn a second; the display caps it too.
 	FrameRate int `json:"frameRate,omitempty"`
+	// MCPEnabled serves external control to MCP clients.
+	MCPEnabled bool `json:"mcpEnabled"`
+	// MCPAddress is the address external control listens on; a port of 0
+	// takes a free one.
+	MCPAddress string `json:"mcpAddress,omitempty"`
+	// MCPToken is the token a client presents; empty makes one at start.
+	MCPToken string `json:"mcpToken,omitempty"`
 	// MinimumContrast raises text contrast against its background, as a
 	// WCAG ratio from 1 to 21; zero keeps the program's colors.
 	MinimumContrast float64 `json:"minimumContrast,omitempty"`
@@ -218,6 +231,8 @@ func Default() Config {
 		Padding:         Padding{X: 6, Y: 4},
 		Scrollback:      ScrollbackLinesDefault,
 		FrameRate:       FrameRateDefault,
+		MCPEnabled:      true,
+		MCPAddress:      MCPAddressDefault,
 		MinimumContrast: 4.5,
 		Font:            Font{Size: 13},
 		Window:          Window{Width: 1180, Height: 760},
@@ -321,6 +336,8 @@ func (c *Config) Normalize() {
 		c.FrameRate = def.FrameRate
 	}
 	c.FrameRate = min(max(c.FrameRate, FrameRateMin), FrameRateMax)
+	c.MCPAddress = strings.TrimSpace(c.MCPAddress)
+	c.MCPToken = strings.TrimSpace(c.MCPToken)
 	if c.MinimumContrast < 0 || c.MinimumContrast > 21 {
 		c.MinimumContrast = def.MinimumContrast
 	}
@@ -359,6 +376,15 @@ func oneOf(v string, allowed []string, fallback string) string {
 }
 
 // Save writes the settings to path, creating its directory.
+// NewMCPToken makes a token for external control: 16 random bytes, hex.
+func NewMCPToken() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
 func Save(path string, cfg Config) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("config: %w", err)

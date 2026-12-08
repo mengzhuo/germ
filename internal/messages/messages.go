@@ -30,12 +30,20 @@ type SettingsText struct {
 	ResultsTitle      string
 	Empty             string
 
-	CatGeneral    string
-	CatAppearance string
-	CatFont       string
-	CatTerminal   string
-	CatShell      string
-	CatAbout      string
+	CatGeneral     string
+	CatAppearance  string
+	CatFont        string
+	CatTerminal    string
+	CatShell       string
+	CatMCP         string
+	McpEnabled     string
+	McpAddress     string
+	McpAddressNote string
+	McpToken       string
+	McpTokenNote   string
+	McpRegenerate  string
+	McpNote        string
+	CatAbout       string
 
 	Language              string
 	Appearance            string
@@ -140,6 +148,14 @@ var english = Messages{
 		CatFont:               "Font",
 		CatTerminal:           "Terminal",
 		CatShell:              "Shell",
+		CatMCP:                "MCP",
+		McpEnabled:            "External control",
+		McpAddress:            "Listen address",
+		McpAddressNote:        "host:port; port 0 picks a free one.",
+		McpToken:              "Token",
+		McpTokenNote:          "Clients must present it; the endpoint file carries it.",
+		McpRegenerate:         "Regenerate token",
+		McpNote:               "Let MCP clients list sessions, type, read the screen and change settings.",
 		CatAbout:              "About",
 		Language:              "Language",
 		Appearance:            "Appearance",
@@ -193,9 +209,9 @@ var english = Messages{
 		MoveUp:                "Move up",
 		MoveDown:              "Move down",
 		FrameRate:             "Frame rate",
-	FrameRateNote:         "Frames drawn a second: 30, 60 or 120. The display caps it.",
-	RestartNote:           "Takes effect on the next start.",
-	Scrollback:            "Scrollback",
+		FrameRateNote:         "Frames drawn a second: 30, 60 or 120. The display caps it.",
+		RestartNote:           "Takes effect on the next start.",
+		Scrollback:            "Scrollback",
 		ScrollbackNote:        "Output kept above the screen, in thousands of lines.",
 		HideScrollbar:         "Hide scroll bar",
 		MinContrast:           "Minimum contrast",
@@ -209,7 +225,7 @@ var english = Messages{
 		ShellDir:              "Start directory",
 		ShellDirNote:          "The directory a new session starts in; empty uses your home directory.",
 		AboutVersion:          "Version",
-	AboutHomepage:         "Homepage",
+		AboutHomepage:         "Homepage",
 		AboutGo:               "Go runtime",
 		AboutLicenses:         "Open-source licenses",
 		AboutNote:             "Germ is built with these projects; the full license texts ship as THIRD_PARTY_NOTICES.txt beside germ.exe.",
@@ -242,6 +258,14 @@ var chinese = Messages{
 		CatFont:               "字体",
 		CatTerminal:           "终端",
 		CatShell:              "Shell",
+		CatMCP:                "MCP",
+		McpEnabled:            "外部控制",
+		McpAddress:            "监听地址",
+		McpAddressNote:        "host:port，端口 0 表示自动挑一个。",
+		McpToken:              "令牌",
+		McpTokenNote:          "客户端必须带上；端点文件里也写着它。",
+		McpRegenerate:         "重新生成令牌",
+		McpNote:               "允许 MCP 客户端列出会话、打字、读屏和改设置。",
 		CatAbout:              "关于",
 		Language:              "语言",
 		Appearance:            "外观",
@@ -295,9 +319,9 @@ var chinese = Messages{
 		MoveUp:                "上移",
 		MoveDown:              "下移",
 		FrameRate:             "渲染帧率",
-	FrameRateNote:         "每秒绘制的帧数：30 / 60 / 120，超过显示器刷新率不会有额外效果。",
-	RestartNote:           "下次启动生效。",
-	Scrollback:            "回滚缓冲",
+		FrameRateNote:         "每秒绘制的帧数：30 / 60 / 120，超过显示器刷新率不会有额外效果。",
+		RestartNote:           "下次启动生效。",
+		Scrollback:            "回滚缓冲",
 		ScrollbackNote:        "屏幕上方保留的输出行数，单位千行。",
 		HideScrollbar:         "隐藏滚动条",
 		MinContrast:           "最低对比度",
@@ -311,7 +335,7 @@ var chinese = Messages{
 		ShellDir:              "起始目录",
 		ShellDirNote:          "新会话的起始目录；留空使用用户主目录。",
 		AboutVersion:          "版本",
-	AboutHomepage:         "官网",
+		AboutHomepage:         "官网",
 		AboutGo:               "Go 运行时",
 		AboutLicenses:         "开源软件协议",
 		AboutNote:             "Germ 由这些开源项目构建；完整协议文本随 germ.exe 一同发布，见 THIRD_PARTY_NOTICES.txt。",
