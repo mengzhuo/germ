@@ -21,7 +21,7 @@
 
 ```
 $ ./germ.exe -selfcheck
-  emulator  ok    govt v0.6.1 (pure Go) (loaded in 0s)
+  emulator  ok    govt v0.6.2 (pure Go) (loaded in 0s)
   shells    ok    6 found
   [ok]   Bash             ...\bash.exe
          prompt 76ms, echo round trip 78ms, screen 100x30
@@ -83,6 +83,19 @@ $ ./germ.exe -selfcheck
 
 验证：`TestPaintSettled`（并帧窗口的三条分支）、`TestFrameDue`、`go test -count=1 -p 1 ./...`、`germ -selfcheck`。
 端到端的闪烁是否消失需要开窗口人眼确认，标为**未测**。
+## 2026-12-08：govt v0.6.2
+
+0.6.2 收掉了上一轮提的几条：`ClearHistory` 保留环形缓冲并把行单元格放进复用池、`SetScrollbackMaxBytes` 用免分配的 `rowByteLen`、
+`Truncate`/`KeepLast` 回收被删行的单元格；新增 `Callbacks.SynchronizedOutput`、`Options.SuppressXTVERSION` 和 `ScrollbackBytes`/`ReleaseScrollback`。
+
+本机复测（120 列、10000 行上限，堆采样）：
+
+- 满容量后继续写 2 万行，堆稳定在 49.2 MB；
+- `ClearHistory()` API 之后堆 **49.4 MB 不回落**，再填 12,000 行仍 49.4 MB（不再整块重建）；
+- 但程序发的 `ESC[3J` 仍走 `Screen.eraseDisplay(3)`（`screen.go:1080` 直接 `scrollback.Clear()`），堆会掉到 1.2 MB 再涨回 49.2 MB——与 `ClearHistory()` 的行为不一致，是上游还可以修的一处。
+
+吞吐（amd64）与 0.6.1 持平：彩色输出 40.6–42.2 MB/s、整行擦除 40.3–41.7 MB/s、回滚滚动 34.6–36.6 MB/s。
+
 ## 2026-12-08：govt v0.6.1
 
 0.6.1 的性能项主要不在 amd64：arm64 的单元格填充 / ASCII 填充 / 清零换成 NEON，riscv64 用 32 字节块扫描、

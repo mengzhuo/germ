@@ -10,7 +10,7 @@ import (
 // to go.mod, which vendoring leaves out of the binary's build info.
 const (
 	nsgoVersion = "v0.4.1-0.20261129123930-40d2b3f67a0f"
-	govtVersion = "v0.6.1"
+	govtVersion = "v0.6.2"
 	mcpVersion  = "v1.8.0"
 )
 

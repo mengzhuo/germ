@@ -55,6 +55,24 @@ second parsing path.
 
 TestTerminalWriteStringNoAlloc pins WriteString at 0 allocs/call.
 
+## Scrollback lifecycle (2026-12-08)
+
+- `ClearHistory` retains the row-ring buffer and recycles row cells into the
+  screen spare pool. A 100-row clear/refill loop is pinned at 0 allocs/op by
+  `TestClearHistoryRefillAllocs`; the ring capacity is asserted unchanged by
+  `TestClearHistoryKeepsRingCapacity`.
+- `ReleaseScrollback` is the explicit release path; setting MaxRows or
+  MaxBytes to zero also releases the ring and spare cells.
+- `SetScrollbackMaxBytes` uses allocation-free `rowByteLen`; `rowRing`
+  `Truncate`/`KeepLast` now call a drop hook so evicted cells return to the
+  spare pool.
+- `Callbacks.SynchronizedOutput` removes per-write mode polling, and
+  `Terminal.ScrollbackBytes` exposes the current logical byte count.
+- `ScrollClear` uses `Row.Blank` instead of scanning cells or allocating a
+  string per row; `RowPrompt` no longer clones the whole row.
+- Reflow preserves the ring's configured limit; a blank active screen no
+  longer clears scrollback on resize.
+
 ## arm64 / riscv64
 
 - arm64: NEON kernels for 40-byte cell fill, ASCII fill and zero fill. ASCII
