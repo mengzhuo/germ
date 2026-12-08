@@ -333,6 +333,20 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 							func(c *config.Config, v float64) { c.Font.Size = v }),
 					},
 					{
+						ID: "letter-spacing", Title: m.LetterSpacing,
+						Keywords: []string{"spacing", "letter", "字距", "字间距"},
+						Control: number("letter-spacing", m.LetterSpacing, 0, 20, 0.5,
+							func() float64 { return a.configLive().Font.LetterSpacing },
+							func(c *config.Config, v float64) { c.Font.LetterSpacing = v }),
+					},
+					{
+						ID: "line-spacing", Title: m.LineSpacing,
+						Keywords: []string{"spacing", "line", "行距", "行间距"},
+						Control: number("line-spacing", m.LineSpacing, 0, 20, 0.5,
+							func() float64 { return a.configLive().Font.LineSpacing },
+							func(c *config.Config, v float64) { c.Font.LineSpacing = v }),
+					},
+					{
 						ID: "italic", Title: m.FontItalic,
 						Keywords: []string{"font", "italic", "斜体"},
 						Control: toggle("font-italic", m.FontItalic,

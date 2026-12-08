@@ -196,6 +196,10 @@ type Font struct {
 	Size float64 `json:"size,omitempty"`
 	// Italic asks for the italic variant.
 	Italic bool `json:"italic,omitempty"`
+	// LetterSpacing adds points between glyphs, widening every cell.
+	LetterSpacing float64 `json:"letterSpacing,omitempty"`
+	// LineSpacing adds points to each line's height.
+	LineSpacing float64 `json:"lineSpacing,omitempty"`
 }
 
 // Padding is the room around the terminal's grid, in points.
@@ -345,6 +349,8 @@ func (c *Config) Normalize() {
 	c.CursorImage = strings.TrimSpace(c.CursorImage)
 	c.MCPAddress = strings.TrimSpace(c.MCPAddress)
 	c.MCPToken = strings.TrimSpace(c.MCPToken)
+	c.Font.LetterSpacing = min(max(c.Font.LetterSpacing, 0), 20)
+	c.Font.LineSpacing = min(max(c.Font.LineSpacing, 0), 20)
 	if c.Glow < 0 {
 		c.Glow = 0
 	}

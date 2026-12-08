@@ -25,3 +25,5 @@ Thumbs.db
 
 # Release staging
 /.release/
+dist/
+dist-*/

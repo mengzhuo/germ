@@ -135,7 +135,7 @@ germ -config path.json   用别的配置文件
 `size` 是点，`italic` 取斜体变体：
 
 ```json
-{ "font": { "family": "Cascadia Mono", "size": 14, "italic": false } }
+{ "font": { "family": "Cascadia Mono", "size": 14, "italic": false, "letterSpacing": 0, "lineSpacing": 0 } }
 ```
 
 **光标**`block` / `bar` / `underline`，`cursorBlink` 让它闪；程序仍可以用 DECSCUSR 覆盖。`cursorImage` 可以指定一张 PNG/JPEG 图片，聚焦时替代任何形状的光标，按单元格等比缩放显示；设置里用系统文件选择器挑图。
@@ -277,7 +277,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
       "#3b78ff", "#b4009e", "#61d6d6", "#ffffff"
     ]
   },
-  "font": { "family": "Cascadia Mono", "size": 13, "italic": false },
+  "font": { "family": "Cascadia Mono", "size": 13, "italic": false, "letterSpacing": 0, "lineSpacing": 0 },
   "cursor": "block",
   "cursorBlink": true,
   "cursorImage": "",
@@ -309,6 +309,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
 | `theme.light` / `theme.dark` | Ghostty 主题名 | 分开指定，优先于 `name` |
 | `theme.palette` | 完整的 16 个 `#RRGGBB` | 空则跟随主题；非法或不完整时整组清空，只覆盖 ANSI 16 色 |
 | `font.family` / `size` / `italic` | 字体名 / 点 / 布尔 | 空则用系统等宽字体 |
+| `font.letterSpacing` / `lineSpacing` | 0–20 点 | 字间距 / 行间距，加在格子宽度和高度上 |
 | `cursor` | `block` `bar` `underline` | 程序可用 DECSCUSR 覆盖 |
 | `cursorBlink` | 布尔 | 光标是否闪烁 |
 | `cursorImage` | 路径 | PNG/JPEG 图片当方块光标，按单元格等比缩放；空 = 用形状光标 |

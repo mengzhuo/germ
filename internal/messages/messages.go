@@ -67,6 +67,8 @@ type SettingsText struct {
 	FontCurrentGroup      string
 	FontSize              string
 	FontItalic            string
+	LetterSpacing         string
+	LineSpacing           string
 	CursorStyle           string
 	CursorBlock           string
 	CursorBar             string
@@ -186,6 +188,8 @@ var english = Messages{
 		FontCurrentGroup:      "Current font",
 		FontSize:              "Font size",
 		FontItalic:            "Italic",
+		LetterSpacing:         "Letter spacing",
+		LineSpacing:           "Line spacing",
 		CursorStyle:           "Cursor",
 		CursorBlock:           "Block",
 		CursorBar:             "Bar",
@@ -303,6 +307,8 @@ var chinese = Messages{
 		FontCurrentGroup:      "当前字体",
 		FontSize:              "字号",
 		FontItalic:            "斜体",
+		LetterSpacing:         "字间距",
+		LineSpacing:           "行间距",
 		CursorStyle:           "光标",
 		CursorBlock:           "方块",
 		CursorBar:             "竖线",

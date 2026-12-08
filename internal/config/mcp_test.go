@@ -35,6 +35,13 @@ func TestMCPSettings(t *testing.T) {
 		t.Fatal("a file without mcpEnabled turned external control off")
 	}
 
+	loaded.Font.LetterSpacing = 25
+	loaded.Font.LineSpacing = -1
+	loaded.Normalize()
+	if loaded.Font.LetterSpacing != 20 || loaded.Font.LineSpacing != 0 {
+		t.Errorf("spacing = %v/%v, want 20/0", loaded.Font.LetterSpacing, loaded.Font.LineSpacing)
+	}
+
 	loaded.Glow = 150
 	loaded.Normalize()
 	if loaded.Glow != 100 {

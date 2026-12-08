@@ -42,6 +42,9 @@ type View struct {
 	// points when its family and size are unset. Bold and italic text
 	// take its variants.
 	Font core.Font
+	// LetterSpacing widens every grid cell by these points between glyphs;
+	// LineSpacing adds them to its height.
+	LetterSpacing, LineSpacing core.Points
 	// Theme colors the terminal in light appearances, and DarkTheme in
 	// dark ones; LightTheme and DarkTheme when nil.
 	Theme, DarkTheme *Theme
@@ -321,8 +324,8 @@ func (v *view) theme(dark bool) *Theme {
 func (v *view) layout(d *core.Drawing, size core.Size) {
 	f := v.font(false, false)
 	m := d.TextMetrics("M", f)
-	v.cellW = max(d.MeasureText(strings.Repeat("M", 16), f)/16, 1)
-	v.cellH = max(float32(math.Ceil(float64(max(m.LineHeight, m.Ascent+m.Descent)))), 1)
+	v.cellW = max(d.MeasureText(strings.Repeat("M", 16), f)/16+float32(v.p.LetterSpacing), 1)
+	v.cellH = max(float32(math.Ceil(float64(max(m.LineHeight, m.Ascent+m.Descent))))+float32(v.p.LineSpacing), 1)
 	v.padX, v.padY = 6, 4
 	if p := v.p.Padding; p != (Padding{}) {
 		v.padX, v.padY = max(float32(p.X), 0), max(float32(p.Y), 0)
@@ -776,42 +779,47 @@ func (f *frame) paint(size core.Size) {
 		}
 	}
 	f.paintGraphics(2, 0)
-	if cur.Visible && cur.InView {
+	if cur.InView && (cur.Visible || (f.focused && f.composing != "")) {
 		x, y := ox+float32(cur.X)*cw, oy+float32(cur.Y)*ch
-		d.Save()
-		if f.focused && cur.Blinking && f.composing == "" {
-			d.SetAlpha(1).Bind(core.ArgA, v.cursorAlpha)
-		}
-		d.SetFillColor(cursorColor)
-		switch {
-		case !f.focused || cur.Style == vt.CursorBlockHollow:
-			d.SetStrokeColor(cursorColor).SetLineWidth(1).StrokeRect(x+0.5, y+0.5, cw-1, ch-1)
-		case v.p.CursorImage != nil:
-			// The picture is the cursor while it is focused, whatever shape
-			// the program asked for; the cell's text stays over it.
-			v.drawCursorImage(d, *v.p.CursorImage, x, y, cw, ch)
-			if len(cursorRun.text) > 0 && cursorRun.text[0] != ' ' {
-				if len(cursorRun.text) != 1 || !drawGraphics(d, cursorRun.text[0], x, y, cw, ch, v.ratio, cursorText) {
-					d.SetFillColor(cursorText).FillText(string(cursorRun.text), x, y+base, v.font(cursorRun.bold, cursorRun.italic))
+		if cur.Visible {
+			d.Save()
+			if f.focused && cur.Blinking && f.composing == "" {
+				d.SetAlpha(1).Bind(core.ArgA, v.cursorAlpha)
+			}
+			d.SetFillColor(cursorColor)
+			switch {
+			case !f.focused || cur.Style == vt.CursorBlockHollow:
+				d.SetStrokeColor(cursorColor).SetLineWidth(1).StrokeRect(x+0.5, y+0.5, cw-1, ch-1)
+			case v.p.CursorImage != nil:
+				// The picture is the cursor while it is focused, whatever shape
+				// the program asked for; the cell's text stays over it.
+				v.drawCursorImage(d, *v.p.CursorImage, x, y, cw, ch)
+				if len(cursorRun.text) > 0 && cursorRun.text[0] != ' ' {
+					if len(cursorRun.text) != 1 || !drawGraphics(d, cursorRun.text[0], x, y, cw, ch, v.ratio, cursorText) {
+						d.SetFillColor(cursorText).FillText(string(cursorRun.text), x, y+base, v.font(cursorRun.bold, cursorRun.italic))
+					}
+				}
+			case cur.Style == vt.CursorBar:
+				d.FillRect(x, y, max(1, cw/8), ch)
+			case cur.Style == vt.CursorUnderline:
+				d.FillRect(x, y+ch-2, cw, 2)
+			default:
+				d.FillRect(x, y, cw, ch)
+				if len(cursorRun.text) > 0 && cursorRun.text[0] != ' ' {
+					if len(cursorRun.text) != 1 || !drawGraphics(d, cursorRun.text[0], x, y, cw, ch, v.ratio, cursorText) {
+						d.SetFillColor(cursorText).FillText(string(cursorRun.text), x, y+base, v.font(cursorRun.bold, cursorRun.italic))
+					}
 				}
 			}
-		case cur.Style == vt.CursorBar:
-			d.FillRect(x, y, max(1, cw/8), ch)
-		case cur.Style == vt.CursorUnderline:
-			d.FillRect(x, y+ch-2, cw, 2)
-		default:
-			d.FillRect(x, y, cw, ch)
-			if len(cursorRun.text) > 0 && cursorRun.text[0] != ' ' {
-				if len(cursorRun.text) != 1 || !drawGraphics(d, cursorRun.text[0], x, y, cw, ch, v.ratio, cursorText) {
-					d.SetFillColor(cursorText).FillText(string(cursorRun.text), x, y+base, v.font(cursorRun.bold, cursorRun.italic))
-				}
-			}
+			d.Restore()
+			v.cx.Post(func() { v.caret.Set(core.Point{X: core.Points(x), Y: core.Points(y)}) })
 		}
-		d.Restore()
-		v.cx.Post(func() { v.caret.Set(core.Point{X: core.Points(x), Y: core.Points(y)}) })
 		// What an input method composes shows at the cursor, over the
-		// cells it will take: the sink shows nothing.
-		if text := f.composing; text != "" {
+		// cells it will take: the sink shows nothing. It shows even while
+		// the program hides the cursor, as full-screen TUIs do. A
+		// composition of nothing but spaces draws nothing: some input
+		// methods leave one behind after a candidate's space commits it.
+		if text := f.composing; strings.TrimSpace(text) != "" {
 			font := v.font(false, false)
 			w := d.MeasureText(text, font)
 			d.SetFillColor(bg).FillRect(x, y, w, ch)
@@ -858,9 +866,11 @@ func (v *view) sinkView() core.Node {
 		OnCompositionChange: func(c core.Composition) {
 			if c.Composing {
 				v.composing.Set(c.Text)
+				v.rev.Update(func(n int) int { return n + 1 })
 				return
 			}
 			v.composing.Set("")
+			v.rev.Update(func(n int) int { return n + 1 })
 			v.flushSink()
 		},
 		OnFocus: func() {
@@ -961,6 +971,19 @@ func (v *view) key(name string) {
 		text = string(r)
 		if mods&vt.ModShift != 0 {
 			text = strings.ToUpper(text)
+		}
+	}
+	// A key that types nothing moves or edits the program's line, which the
+	// sink's copy no longer describes: the next input method commit types
+	// its text afresh instead of rewriting what it sent.
+	if text == "" {
+		v.sent = ""
+		// An arrow or another editing key ends what an input method was
+		// composing: leaving composing set kept the sink's next text from
+		// flushing, so typing looked dead until a space ended it.
+		v.composing.Set("")
+		if v.sink.GetUntracked() != "" {
+			v.sink.Set("")
 		}
 	}
 	v.send(vt.KeyEvent{Action: vt.KeyPress, Key: k, Mods: mods, Text: text, Unshifted: r})

@@ -314,6 +314,8 @@ func (a *App) terminalView(tb *tab, term *terminal.Terminal) core.Node {
 		// the view and revoke its asynchronous paste on every menu toggle.
 		AutoFocus:       true,
 		Font:            font(cfg.Font),
+		LetterSpacing:   core.Points(cfg.Font.LetterSpacing),
+		LineSpacing:     core.Points(cfg.Font.LineSpacing),
 		Theme:           a.lightTheme,
 		DarkTheme:       a.darkTheme,
 		Padding:         padding(cfg.Padding),

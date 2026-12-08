@@ -100,6 +100,18 @@ func TestEverySettingsControl(t *testing.T) {
 	app.Clear("id:set-font-size")
 	app.Type("id:set-font-size", "20")
 	app.Submit("id:set-font-size")
+	app.Clear("id:set-letter-spacing")
+	app.Type("id:set-letter-spacing", "2")
+	app.Submit("id:set-letter-spacing")
+	if got := a.config().Font.LetterSpacing; got != 2 {
+		t.Errorf("letter spacing = %v, want 2", got)
+	}
+	app.Clear("id:set-line-spacing")
+	app.Type("id:set-line-spacing", "3")
+	app.Submit("id:set-line-spacing")
+	if got := a.config().Font.LineSpacing; got != 3 {
+		t.Errorf("line spacing = %v, want 3", got)
+	}
 	if got := a.config().Font.Size; got != 20 {
 		t.Errorf("font size = %v, want 20", got)
 	}
@@ -263,6 +275,8 @@ func TestEverySettingsControl(t *testing.T) {
 		{"frame rate", loaded.FrameRate, 120},
 		{"cursor image", loaded.CursorImage, ""},
 		{"glow", loaded.Glow, 0},
+		{"letter spacing", loaded.Font.LetterSpacing, 2.0},
+		{"line spacing", loaded.Font.LineSpacing, 3.0},
 		{"mcp enabled", loaded.MCPEnabled, false},
 		{"mcp address", loaded.MCPAddress, "127.0.0.1:24531"},
 		{"contrast", loaded.MinimumContrast, 7.0},
