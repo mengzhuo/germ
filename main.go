@@ -37,7 +37,7 @@ import (
 )
 
 // version is Germ's release version.
-const version = "0.2.0"
+const version = "0.3.0"
 
 // homepage is the project's site, shown on the About page.
 const homepage = "https://github.com/mengzhuo/germ"

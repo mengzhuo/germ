@@ -21,7 +21,7 @@
 
 ```
 $ ./germ.exe -selfcheck
-  emulator  ok    govt v0.6.2 (pure Go) (loaded in 0s)
+  emulator  ok    govt v0.6.3 (pure Go) (loaded in 0s)
   shells    ok    6 found
   [ok]   Bash             ...\bash.exe
          prompt 76ms, echo round trip 78ms, screen 100x30
@@ -83,6 +83,14 @@ $ ./germ.exe -selfcheck
 
 验证：`TestPaintSettled`（并帧窗口的三条分支）、`TestFrameDue`、`go test -count=1 -p 1 ./...`、`germ -selfcheck`。
 端到端的闪烁是否消失需要开窗口人眼确认，标为**未测**。
+## 2026-12-08：govt v0.6.3
+
+0.6.3 补上了 0.6.2 剩下的那处不一致：`ESC[3J` 现在也保留回滚环和复用池，不再整块释放再重建。
+复测（120 列、10000 行上限）：满容量 49,175 KiB → `ESC[3J` 后 **49,456 KiB（不回落）** → 再填 12,000 行 49,466 KiB；
+`ClearHistory()` API 同样保持在 49,481 KiB。另新增 `HistoryRowLen`/`HistoryRowWrapped` 的免拷贝行元数据，reflow 复用活动行切片。
+
+吞吐（amd64）与 0.6.2 持平：彩色输出 42.6–42.8 MB/s、整行擦除 38.7–39.1 MB/s、回滚滚动 35.7–36.6 MB/s。
+
 ## 2026-12-08：govt v0.6.2
 
 0.6.2 收掉了上一轮提的几条：`ClearHistory` 保留环形缓冲并把行单元格放进复用池、`SetScrollbackMaxBytes` 用免分配的 `rowByteLen`、

@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here.
 
+## [0.6.3] - 2026-12-08
+
+### Performance
+
+- `ESC[3J` now preserves the scrollback ring and recycled cells instead of
+  releasing and rebuilding it.
+- `HistoryRowLen` and `HistoryRowWrapped` expose row metadata without copying
+  a whole `HistoryRow`; selection uses them for wrap/length loops.
+- Reflow reuses the active-row slice and preallocates its row output.
+
 ## [0.6.2] - 2026-12-08
 
 ### Added
@@ -22,7 +32,8 @@ All notable changes to this project are documented here.
 - `ScrollClear` uses the maintained `Row.Blank` flag (O(1) per row), and
   `RowPrompt` reads the row directly instead of cloning a full `HistoryRow`.
 - Reflow keeps the scrollback ring's configured limit instead of shrinking it
-  to the current row count.
+  to the current row count; `rowRing.Reset` clears only live rows, not the
+  configured capacity.
 
 ### Fixed
 

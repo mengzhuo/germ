@@ -12,7 +12,7 @@
 
 **Windows 上的 Git Bash 替代品：一个纯 Go、零 cgo 的原生终端模拟器。**
 
-Germ 用 [nsgo](https://github.com/nsgo-dev/nsgo) 画窗口、用 [govt](https://github.com/mengzhuo/govt) v0.6.2 的纯 Go 核心解释 VT 序列、用 Windows 的 ConPTY 跑你的 bash。
+Germ 用 [nsgo](https://github.com/nsgo-dev/nsgo) 画窗口、用 [govt](https://github.com/mengzhuo/govt) v0.6.3 的纯 Go 核心解释 VT 序列、用 Windows 的 ConPTY 跑你的 bash。
 整条链路上没有一行 C：`go build` 时 `CGO_ENABLED=0`，产物是单个 exe，不需要 Ghostty DLL。
 
 ![Germ 主窗口](docs/screenshot.png)
@@ -38,7 +38,7 @@ Git Bash 的实际形态是 **MinTTY + MSYS2 bash**，它的痛点是结构性�
 | 层 | 用什么 | 为什么不需要 cgo |
 | --- | --- | --- |
 | 窗口与控件 | nsgo v0.4.0，Windows 后端是 Direct2D / DirectWrite | 全部经 `syscall.NewLazyDLL` 调 COM 与 user32/gdi32 |
-| 终端仿真 | govt v0.6.2 | 纯 Go 实现，不加载 DLL，链接期不碰 C |
+| 终端仿真 | govt v0.6.3 | 纯 Go 实现，不加载 DLL，链接期不碰 C |
 | 伪终端 | `kernel32!CreatePseudoConsole` 等 6 个 API | 手写 STARTUPINFOEX 与进程属性列表，纯 `syscall` |
 | 标签页 / 主题 / 菜单 / 配置 / MCP | 本项目；MCP 使用官方 `modelcontextprotocol/go-sdk` | 全部是纯 Go，链接期不碰 C |
 
@@ -50,7 +50,7 @@ $ CGO_ENABLED=0 go build ./...        # 通过
 ```
 
 > govt 后端目前为实验性：不支持 Kitty 图形协议，终端状态镜像也不等同于完整的 Ghostty VT 状态镜像。Ghostty 仍用于主题集与主题文件格式。
-> vendor 里的 govt 是原样的 v0.6.2：本仓库此前为回滚字节记账打的补丁已经进了上游。现在只剩一处本地补丁——nsgo 的帧时钟按动画帧率定速，2 Hz 的光标闪烁不再撑起 60 Hz 空转。数据见 [docs/performance.md](docs/performance.md)。
+> vendor 里的 govt 是原样的 v0.6.3：本仓库此前为回滚字节记账打的补丁已经进了上游。现在只剩一处本地补丁——nsgo 的帧时钟按动画帧率定速，2 Hz 的光标闪烁不再撑起 60 Hz 空转。数据见 [docs/performance.md](docs/performance.md)。
 
 ## 安装
 
@@ -417,7 +417,7 @@ tools/winshot                截图工具（纯 syscall + GDI），按需手动�
 
 | 组件 | 版本 | 许可 | 官网 |
 | --- | --- | --- | --- |
-| [govt](https://github.com/mengzhuo/govt) | v0.6.2 | MIT | https://github.com/mengzhuo/govt |
+| [govt](https://github.com/mengzhuo/govt) | v0.6.3 | MIT | https://github.com/mengzhuo/govt |
 | [nsgo](https://github.com/nsgo-dev/nsgo) | v0.4.1-0.20261129123930-40d2b3f67a0f | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.8.0 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
 | [Ghostty](https://ghostty.org)（主题集与格式） | 内置 | MIT | https://ghostty.org |
