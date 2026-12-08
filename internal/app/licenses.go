@@ -3,6 +3,7 @@ package app
 import (
 	"embed"
 
+	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/ui"
 )
 
@@ -57,8 +58,9 @@ func (a *App) licenseTextItems() []ui.SettingsItem {
 						a.licenseOpen.Set(index)
 					}
 				},
-				TestID:  "license-text-" + t.ID,
-				Content: ui.TextView{Markdown: "```\n" + text + "\n```"},
+				TestID: "license-text-" + t.ID,
+				Content: core.Input{DefaultValue: text, Readonly: true, Multiline: true, HideCaret: true,
+					Style: ui.TypeCode.Merge(core.Style{Padding: core.All(8), Height: core.Pt(260)})},
 			},
 		})
 	}

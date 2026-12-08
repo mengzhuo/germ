@@ -137,12 +137,12 @@ func TestAboutLicenseTextsFold(t *testing.T) {
 			t.Errorf("%s is %T, want a Collapsible", want.id, item.Content)
 			continue
 		}
-		text, ok := box.Content.(ui.TextView)
-		if !ok {
-			t.Errorf("%s holds %T, want a TextView", want.id, box.Content)
+		field, ok := box.Content.(core.Input)
+		if !ok || !field.Multiline || !field.Readonly {
+			t.Errorf("%s holds %T, want a read-only multiline field", want.id, box.Content)
 			continue
 		}
-		if !strings.Contains(text.Markdown, want.text) {
+		if !strings.Contains(field.DefaultValue, want.text) {
 			t.Errorf("%s does not show its licence text", want.id)
 		}
 	}
