@@ -388,6 +388,13 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 								func(c *config.Config, v bool) { c.HideScrollbar = v }),
 						},
 						{
+							ID: "frame-rate", Title: m.FrameRate, Description: m.FrameRateNote + " " + m.RestartNote,
+							Keywords: []string{"frame", "rate", "hz", "渲染", "帧率"},
+							Control: number("frame-rate", m.FrameRate, 30, 120, 30,
+								func() float64 { return float64(a.configLive().FrameRate) },
+								func(c *config.Config, v float64) { c.FrameRate = int(v) }),
+						},
+						{
 							ID: "scrollback", Title: m.Scrollback, Description: m.ScrollbackNote + " " + m.NewSessionsNote,
 							Keywords: []string{"scrollback", "回滚"},
 							Control: number("scrollback", m.Scrollback, 1, 200, 1,
@@ -463,6 +470,11 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 							ID: "go-runtime", Title: m.AboutGo,
 							Keywords: []string{"go", "runtime", "version", "运行时"},
 							Control: core.Text{Content: runtime.Version() + " · " + runtime.GOOS + "/" + runtime.GOARCH, TestID: "about-go"},
+						},
+						{
+							ID: "homepage", Title: m.AboutHomepage,
+							Keywords: []string{"homepage", "website", "官网", "主页"},
+							Control: core.Text{Content: a.opts.Homepage, TestID: "about-homepage"},
 						},
 					},
 				},

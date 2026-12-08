@@ -64,6 +64,15 @@ $ ./germ.exe -selfcheck
 `go test github.com/nsgo-dev/nsgo/internal/platform/windows`、`germ -selfcheck` 全部通过。
 **修复后的端到端 CPU 数字未测**（需要一次开窗口的采样）；按帧数推算应降到原来的 1/30 量级。
 
+## 2026-12-08：渲染帧率可调
+
+`frameRate`（30–240 Hz，默认 60）经 `nsgo.FrameRate` 传到 Windows 后端的帧时钟：帧时钟仍由 DwmFlush 跟随合成器，
+但会跳过与上一帧间隔不足 `1/rate` 的那些合成，60 Hz 屏上设 30 就是隔帧画；高于显示器刷新率不产生额外帧。
+数值在窗口创建时生效，改完要下次启动。
+
+验证：`TestFrameRateNormalize`、`TestEverySettingsControl`（写入 120 并回读）、`go test -count=1 -p 1 ./...`。
+端到端的 CPU/功耗下降**未测**（需要开窗口采样）。
+
 ## 2026-12-07：把一次输出并成一帧
 
 全屏 TUI（btop 这类）会把一整帧拆成多次写入。每来一次写入就画一帧时，屏幕会露出“画到一半”的中间态，

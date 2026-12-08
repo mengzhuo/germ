@@ -70,6 +70,9 @@ type Options struct {
 	MainHidden bool
 	// Frame is where the window opens (nsgo.WindowFrame).
 	Frame driver.WindowFrame
+	// FrameRate caps the frames drawn a second (nsgo.FrameRate); zero follows
+	// the display.
+	FrameRate int
 	// ID names the app's directories and storage (engine.AppDirs).
 	ID string
 	// InstanceKey scopes the single-instance lock; empty keeps one lock per ID.
@@ -375,6 +378,8 @@ type window struct {
 	batch        uint64  // batches applied
 	hwnd         uintptr
 	title        string
+	// frameRate caps the frames drawn a second; zero follows the display.
+	frameRate int
 	dataDir      string
 	saves        driver.SavePreflights
 	devFrame     devWindowFrame
@@ -967,7 +972,7 @@ func (w *window) composeFor(m driver.WindowMaterial) {
 
 // newWindow returns the state of a window showing an app.
 func newWindow(opts Options) *window {
-	w := &window{title: opts.Title, scale: 1, closed: make(chan struct{}), webs: map[*webView]bool{}, touchWebs: map[uint32]*webView{}, trays: map[uint32]*trayIcon{},
+	w := &window{title: opts.Title, frameRate: opts.FrameRate, scale: 1, closed: make(chan struct{}), webs: map[*webView]bool{}, touchWebs: map[uint32]*webView{}, trays: map[uint32]*trayIcon{},
 		epoch: time.Now(), components: opts.Components, hosts: map[*component]bool{}, missing: map[string]bool{},
 		drops: map[*view]bool{}}
 	w.animator = driver.NewAnimator(func(ev driver.Event) { w.engine.Dispatch(ev) })

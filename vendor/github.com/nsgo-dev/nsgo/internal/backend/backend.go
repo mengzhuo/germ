@@ -32,6 +32,8 @@ type Options struct {
 	Width, Height core.Points
 	// Frame is where the main window opens, when it moves.
 	Frame core.WindowFrame
+	// FrameRate caps the frames drawn a second (nsgo.FrameRate).
+	FrameRate int
 	// Constraints limit the main window.
 	Constraints core.WindowConstraints
 	// Appearance is the appearance the app starts in.

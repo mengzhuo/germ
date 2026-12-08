@@ -89,6 +89,9 @@ type SettingsText struct {
 	MoveUp                string
 	MoveDown              string
 	Scrollback            string
+	FrameRate             string
+	FrameRateNote         string
+	RestartNote           string
 	ScrollbackNote        string
 	HideScrollbar         string
 	MinContrast           string
@@ -103,6 +106,7 @@ type SettingsText struct {
 	ShellDirNote          string
 
 	AboutVersion  string
+	AboutHomepage string
 	AboutGo       string
 	AboutLicenses string
 	AboutNote     string
@@ -188,7 +192,10 @@ var english = Messages{
 		MenuRestoreDefaults:   "Restore default actions",
 		MoveUp:                "Move up",
 		MoveDown:              "Move down",
-		Scrollback:            "Scrollback",
+		FrameRate:             "Frame rate",
+	FrameRateNote:         "Frames drawn a second: 30, 60 or 120. The display caps it.",
+	RestartNote:           "Takes effect on the next start.",
+	Scrollback:            "Scrollback",
 		ScrollbackNote:        "Output kept above the screen, in thousands of lines.",
 		HideScrollbar:         "Hide scroll bar",
 		MinContrast:           "Minimum contrast",
@@ -202,6 +209,7 @@ var english = Messages{
 		ShellDir:              "Start directory",
 		ShellDirNote:          "The directory a new session starts in; empty uses your home directory.",
 		AboutVersion:          "Version",
+	AboutHomepage:         "Homepage",
 		AboutGo:               "Go runtime",
 		AboutLicenses:         "Open-source licenses",
 		AboutNote:             "Germ is built with these projects; the full license texts ship as THIRD_PARTY_NOTICES.txt beside germ.exe.",
@@ -286,7 +294,10 @@ var chinese = Messages{
 		MenuRestoreDefaults:   "恢复默认操作",
 		MoveUp:                "上移",
 		MoveDown:              "下移",
-		Scrollback:            "回滚缓冲",
+		FrameRate:             "渲染帧率",
+	FrameRateNote:         "每秒绘制的帧数：30 / 60 / 120，超过显示器刷新率不会有额外效果。",
+	RestartNote:           "下次启动生效。",
+	Scrollback:            "回滚缓冲",
 		ScrollbackNote:        "屏幕上方保留的输出行数，单位千行。",
 		HideScrollbar:         "隐藏滚动条",
 		MinContrast:           "最低对比度",
@@ -300,6 +311,7 @@ var chinese = Messages{
 		ShellDir:              "起始目录",
 		ShellDirNote:          "新会话的起始目录；留空使用用户主目录。",
 		AboutVersion:          "版本",
+	AboutHomepage:         "官网",
 		AboutGo:               "Go 运行时",
 		AboutLicenses:         "开源软件协议",
 		AboutNote:             "Germ 由这些开源项目构建；完整协议文本随 germ.exe 一同发布，见 THIRD_PARTY_NOTICES.txt。",

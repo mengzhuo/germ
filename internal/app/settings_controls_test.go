@@ -144,6 +144,12 @@ func TestEverySettingsControl(t *testing.T) {
 	if got := a.config().Scrollback; got != 32000 {
 		t.Errorf("scrollback = %d, want %d", got, 32000)
 	}
+	app.Clear("id:set-frame-rate")
+	app.Type("id:set-frame-rate", "120")
+	app.Submit("id:set-frame-rate")
+	if got := a.config().FrameRate; got != 120 {
+		t.Errorf("frame rate = %d, want 120", got)
+	}
 	app.Clear("id:set-contrast")
 	app.Type("id:set-contrast", "7")
 	app.Submit("id:set-contrast")
@@ -216,6 +222,7 @@ func TestEverySettingsControl(t *testing.T) {
 		{"radial size", loaded.RadialSize, 437.0},
 		{"hide scrollbar", loaded.HideScrollbar, true},
 		{"scrollback", loaded.Scrollback, 32000},
+		{"frame rate", loaded.FrameRate, 120},
 		{"contrast", loaded.MinimumContrast, 7.0},
 		{"padding x", loaded.Padding.X, 12.0},
 		{"padding y", loaded.Padding.Y, 8.0},

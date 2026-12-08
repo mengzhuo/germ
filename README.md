@@ -8,6 +8,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-windows-lightgrey)
 
+[Homepage](https://github.com/mengzhuo/germ) · [Releases](https://github.com/mengzhuo/germ/releases) · [Issues](https://github.com/mengzhuo/germ/issues)
+
 **A Git Bash replacement for Windows: a native terminal emulator in pure Go, with zero cgo.**
 
 Germ draws its window with [nsgo](https://github.com/nsgo-dev/nsgo), interprets VT sequences with the pure-Go
@@ -186,7 +188,7 @@ The default file is `%APPDATA%/germ/config.json` (override with `GERM_CONFIG`; `
 defaults, `-dump-config` prints what is in effect). The fields are `lang`, `appearance`, `theme.{name,light,dark,
 palette}`, `font.{family,size,italic}`, `cursor`, `cursorBlink`, `rightClick`, `copyOnSelect`, `clipboardWrite`,
 `middleClick`, `menuStyle`, `menuItems`, `radialSize`, `radialPadding`, `padding.{x,y}`, `hideScrollbar`,
-`minimumContrast`, `scrollback` and `window.{width,height}`; the table with values and ranges is in the
+`minimumContrast`, `scrollback`, `frameRate` and `window.{width,height}`; the table with values and ranges is in the
 [Chinese edition](README.zh-CN.md#配置). A broken file does not stop the window: unknown enums fall back to their
 defaults, numbers clamp into range, and invalid JSON only reports.
 

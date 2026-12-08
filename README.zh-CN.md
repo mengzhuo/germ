@@ -8,6 +8,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-windows-lightgrey)
 
+[Homepage](https://github.com/mengzhuo/germ) · [Releases](https://github.com/mengzhuo/germ/releases) · [Issues](https://github.com/mengzhuo/germ/issues)
+
 **Windows 上的 Git Bash 替代品：一个纯 Go、零 cgo 的原生终端模拟器。**
 
 Germ 用 [nsgo](https://github.com/nsgo-dev/nsgo) 画窗口、用 [govt](https://github.com/mengzhuo/govt) v0.6.0 的纯 Go 核心解释 VT 序列、用 Windows 的 ConPTY 跑你的 bash。
@@ -289,6 +291,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
   "hideScrollbar": false,
   "minimumContrast": 4.5,
   "scrollback": 10000,
+  "frameRate": 60,
   "window": { "width": 1180, "height": 760 }
 }
 ```
@@ -315,6 +318,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
 | `hideScrollbar` | 布尔 | 隐藏滚动条，保留滚动 |
 | `minimumContrast` | 0–21 | WCAG 对比度下限，0 保持原色 |
 | `scrollback` | 行 | 默认 10000 行；任何宽度下都是这个行数。旧版按字节写的文件会在加载时按 120 列换算 |
+| `frameRate` | 30–240 Hz | 每秒最多画多少帧，默认 60；显示器刷新率仍是上限，改完下次启动生效 |
 | `window.width` / `height` | 点 | 初始窗口内容尺寸 |
 
 手改坏了也不会打不开：未知的枚举值回到默认（`lang: "fr"` → `en`），越界数字被夹回合法范围，坏 JSON 只报错不覆盖默认值。

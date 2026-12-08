@@ -94,6 +94,13 @@ func Appearance(appearance core.Appearance) Option {
 	return func(o *options) { o.platform.Appearance = appearance }
 }
 
+// FrameRate caps how many frames a second the window draws: 30, 60 or 120,
+// say. Zero follows the display, and a rate above its refresh changes
+// nothing. A frame is a whole window draw, so a lower rate costs less power.
+func FrameRate(hz int) Option {
+	return func(o *options) { o.platform.FrameRate = hz }
+}
+
 // WindowSize sizes the main window's content, in points: 480 by 640 by
 // default. desktop.OpenWindow's windows take it where they set no size.
 func WindowSize(width, height core.Points) Option {

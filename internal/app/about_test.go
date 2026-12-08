@@ -23,7 +23,7 @@ func textOf(n core.Node) string {
 // it promises: the build's version, the Go runtime, and the third-party
 // licenses Germ ships under.
 func TestAboutListsVersionRuntimeAndLicenses(t *testing.T) {
-	a := New(Options{Config: config.Default(), Version: "9.9.9"})
+	a := New(Options{Config: config.Default(), Version: "9.9.9", Homepage: "https://example.test/germ"})
 	var about ui.SettingsCategory
 	found := false
 	for _, c := range a.settingsCategories(a.messages().Settings) {
@@ -43,6 +43,9 @@ func TestAboutListsVersionRuntimeAndLicenses(t *testing.T) {
 	}
 	if got := textOf(items["version"].Control); got != "9.9.9" {
 		t.Errorf("version row shows %q, want 9.9.9", got)
+	}
+	if got := textOf(items["homepage"].Control); got != "https://example.test/germ" {
+		t.Errorf("homepage row shows %q", got)
 	}
 	if got := textOf(items["go-runtime"].Control); !strings.Contains(got, runtime.Version()) {
 		t.Errorf("Go row shows %q, want the runtime version %q", got, runtime.Version())

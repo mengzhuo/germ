@@ -421,6 +421,8 @@ func (w *window) stepPanelFrame(now time.Time) {
 // granularity (15.6 ms by default) makes uneven too.
 type frameClock struct {
 	hwnd uintptr
+	// rate caps the ticks a second; zero follows the compositor.
+	rate int
 	wake chan struct{}
 	done chan struct{}
 	// running is set while ticks are wanted; posted while one waits for
@@ -431,8 +433,8 @@ type frameClock struct {
 	composed atomic.Int64
 }
 
-func newFrameClock(hwnd uintptr) *frameClock {
-	c := &frameClock{hwnd: hwnd, wake: make(chan struct{}, 1), done: make(chan struct{}), epoch: time.Now()}
+func newFrameClock(hwnd uintptr, rate int) *frameClock {
+	c := &frameClock{hwnd: hwnd, rate: rate, wake: make(chan struct{}, 1), done: make(chan struct{}), epoch: time.Now()}
 	go c.run()
 	return c
 }
@@ -471,6 +473,11 @@ func (c *frameClock) run() {
 				time.Sleep(minTick - since)
 			}
 		}
+		if c.rate > 0 && !last.IsZero() && time.Since(last) < time.Second/time.Duration(c.rate) {
+			// The compositor runs faster than the rate asked for: let this
+			// composition pass, and draw on a later one.
+			continue
+		}
 		last = time.Now()
 		select {
 		case <-c.done:
@@ -505,7 +512,7 @@ func (w *window) startClock() {
 		return
 	}
 	if w.clock == nil {
-		w.clock = newFrameClock(w.hwnd)
+		w.clock = newFrameClock(w.hwnd, w.frameRate)
 	}
 	w.clock.start()
 	w.ticking = true

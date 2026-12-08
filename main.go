@@ -37,7 +37,10 @@ import (
 )
 
 // version is Germ's release version.
-const version = "0.1.0"
+const version = "0.2.0"
+
+// homepage is the project's site, shown on the About page.
+const homepage = "https://github.com/mengzhuo/germ"
 
 func main() {
 	var (
@@ -58,7 +61,7 @@ func main() {
 	flag.Parse()
 
 	if *versionFlag {
-		fmt.Println("germ", version)
+		fmt.Println("germ", version, homepage)
 		return
 	}
 
@@ -216,7 +219,7 @@ func main() {
 		return
 	}
 
-	a := app.New(app.Options{Version: version, Config: cfg, ConfigPath: path, Shell: chosen, Dir: dir, Env: cfg.Env})
+	a := app.New(app.Options{Version: version, Homepage: homepage, Config: cfg, ConfigPath: path, Shell: chosen, Dir: dir, Env: cfg.Env})
 	if err := a.ThemeError(); err != nil {
 		fmt.Fprintf(os.Stderr, "germ: %v (using the terminal's own colors, see -themes)\n", err)
 	}
@@ -244,7 +247,9 @@ func main() {
 			}
 		}
 	}
-	nsgo.Run(a.Root, nsgo.WindowSize(core.Points(cfg.Window.Width), core.Points(cfg.Window.Height)))
+	nsgo.Run(a.Root,
+		nsgo.WindowSize(core.Points(cfg.Window.Width), core.Points(cfg.Window.Height)),
+		nsgo.FrameRate(cfg.FrameRate))
 }
 
 // mcpEndpoint is the file the running window writes its MCP address and

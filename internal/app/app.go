@@ -26,6 +26,8 @@ import (
 type Options struct {
 	// Version is the release name the About page shows; empty says dev.
 	Version string
+	// Homepage is the project's site the About page shows; empty hides it.
+	Homepage string
 	// Config is the user's settings.
 	Config config.Config
 	// ConfigPath is where the settings panel's changes are saved; empty

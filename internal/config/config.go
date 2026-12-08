@@ -28,6 +28,12 @@ const (
 	RadialPaddingMin     = 0.0
 	RadialPaddingDefault = 8.0
 
+	// FrameRateDefault is the frames a second the window draws by default.
+	FrameRateDefault = 60
+	// FrameRateMin and FrameRateMax bound the setting.
+	FrameRateMin = 15
+	FrameRateMax = 240
+
 	// ScrollbackLinesDefault is how many lines above the screen a session
 	// keeps by default.
 	ScrollbackLinesDefault = 10000
@@ -129,6 +135,8 @@ type Config struct {
 	HideScrollbar bool `json:"hideScrollbar,omitempty"`
 	// Scrollback is how many lines of output to keep above the screen.
 	Scrollback int `json:"scrollback,omitempty"`
+	// FrameRate caps the frames drawn a second; the display caps it too.
+	FrameRate int `json:"frameRate,omitempty"`
 	// MinimumContrast raises text contrast against its background, as a
 	// WCAG ratio from 1 to 21; zero keeps the program's colors.
 	MinimumContrast float64 `json:"minimumContrast,omitempty"`
@@ -209,6 +217,7 @@ func Default() Config {
 		RadialPadding:   RadialPaddingDefault,
 		Padding:         Padding{X: 6, Y: 4},
 		Scrollback:      ScrollbackLinesDefault,
+		FrameRate:       FrameRateDefault,
 		MinimumContrast: 4.5,
 		Font:            Font{Size: 13},
 		Window:          Window{Width: 1180, Height: 760},
@@ -308,6 +317,10 @@ func (c *Config) Normalize() {
 		c.Scrollback = def.Scrollback
 	}
 	c.Scrollback = min(max(c.Scrollback, 100), ScrollbackLinesMax)
+	if c.FrameRate <= 0 {
+		c.FrameRate = def.FrameRate
+	}
+	c.FrameRate = min(max(c.FrameRate, FrameRateMin), FrameRateMax)
 	if c.MinimumContrast < 0 || c.MinimumContrast > 21 {
 		c.MinimumContrast = def.MinimumContrast
 	}
