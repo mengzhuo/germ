@@ -138,7 +138,7 @@ germ -config path.json   用别的配置文件
 { "font": { "family": "Cascadia Mono", "size": 14, "italic": false } }
 ```
 
-**光标**`block` / `bar` / `underline`，`cursorBlink` 让它闪；程序仍可以用 DECSCUSR 覆盖。
+**光标**`block` / `bar` / `underline`，`cursorBlink` 让它闪；程序仍可以用 DECSCUSR 覆盖。`cursorImage` 可以指定一张 PNG/JPEG 图片，聚焦时替代任何形状的光标，按单元格等比缩放显示；设置里用系统文件选择器挑图。
 **内边距** `padding.x` / `padding.y`（点），**对比度** `minimumContrast`（1–21，0 保持原色），`hideScrollbar` 收起滚动条但保留滚动。
 
 **语言** `lang` 取 `en` 或 `zh`；首次运行（还没有配置文件时）跟随 Windows 的界面语言，
@@ -280,6 +280,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
   "font": { "family": "Cascadia Mono", "size": 13, "italic": false },
   "cursor": "block",
   "cursorBlink": true,
+  "cursorImage": "",
   "rightClick": "menu",
   "copyOnSelect": true,
   "middleClick": "paste",
@@ -309,6 +310,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
 | `font.family` / `size` / `italic` | 字体名 / 点 / 布尔 | 空则用系统等宽字体 |
 | `cursor` | `block` `bar` `underline` | 程序可用 DECSCUSR 覆盖 |
 | `cursorBlink` | 布尔 | 光标是否闪烁 |
+| `cursorImage` | 路径 | PNG/JPEG 图片当方块光标，按单元格等比缩放；空 = 用形状光标 |
 | `rightClick` | `menu` `paste` `copy` `copy-or-paste` `ignore` | 见上一节 |
 | `copyOnSelect` | 布尔 | 默认 `true`；旧配置省略也为 `true`，显式 `false` 会保留 |
 | `clipboardWrite` | 布尔 | 默认 `true`：允许程序用 OSC 52 写系统剪贴板（tmux/vim/ssh 里的复制）；关掉则只有终端自己的选区会进剪贴板 |

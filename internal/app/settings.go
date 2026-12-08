@@ -343,6 +343,13 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 								func() bool { return a.configLive().CursorBlink },
 								func(c *config.Config, v bool) { c.CursorBlink = v }),
 						},
+						{
+							ID: "cursor-image", Title: m.CursorImage, Description: m.CursorImageNote,
+							Keywords: []string{"cursor", "image", "picture", "光标", "图片"},
+							Stacked:  true,
+							Control: core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8},
+								Children: a.cursorImageControls(m, a.configLive().CursorImage)},
+						},
 					},
 				},
 				{

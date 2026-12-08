@@ -72,6 +72,10 @@ type View struct {
 	// captured. The app decides whether the click is its, so nil leaves it to
 	// the program.
 	ContextMenu func(core.ContextMenuEvent)
+	// CursorImage, when set, draws in place of the focused cursor whatever
+	// shape the program asked for, scaled to fit its cell; the hollow
+	// unfocused cursor keeps its outline.
+	CursorImage *core.ImageSource
 	// MenuClass and MenuStyle style the default context menu's surface; MenuItemClass and MenuItemStyle style its four items; MenuItemLeading supplies an optional leading node per action. A part's StyleFunc merges over its Style and follows the signals it reads.
 	MenuClass         string
 	MenuStyle         core.Style
@@ -322,6 +326,19 @@ func (v *view) layout(d *core.Drawing, size core.Size) {
 	}
 	v.cols = max(int((float32(size.Width)-2*v.padX)/v.cellW), 1)
 	v.rows = max(int((float32(size.Height)-2*v.padY)/v.cellH), 1)
+}
+
+// drawCursorImage draws src centred in the cursor's cell, as large as fits
+// without stretching it; an empty source keeps the block.
+func (v *view) drawCursorImage(d *core.Drawing, src core.ImageSource, x, y, cw, ch float32) {
+	w, h := float32(src.Size.Width), float32(src.Size.Height)
+	if w <= 0 || h <= 0 {
+		d.FillRect(x, y, cw, ch)
+		return
+	}
+	scale := min(cw/w, ch/h)
+	dw, dh := w*scale, h*scale
+	d.DrawImageFrom(src, 0, 0, w, h, x+(cw-dw)/2, y+(ch-dh)/2, dw, dh)
 }
 
 // draw draws the terminal's screen as the render state has it.
@@ -757,6 +774,15 @@ func (f *frame) paint(size core.Size) {
 		switch {
 		case !f.focused || cur.Style == vt.CursorBlockHollow:
 			d.SetStrokeColor(cursorColor).SetLineWidth(1).StrokeRect(x+0.5, y+0.5, cw-1, ch-1)
+		case v.p.CursorImage != nil:
+			// The picture is the cursor while it is focused, whatever shape
+			// the program asked for; the cell's text stays over it.
+			v.drawCursorImage(d, *v.p.CursorImage, x, y, cw, ch)
+			if len(cursorRun.text) > 0 && cursorRun.text[0] != ' ' {
+				if len(cursorRun.text) != 1 || !drawGraphics(d, cursorRun.text[0], x, y, cw, ch, v.ratio, cursorText) {
+					d.SetFillColor(cursorText).FillText(string(cursorRun.text), x, y+base, v.font(cursorRun.bold, cursorRun.italic))
+				}
+			}
 		case cur.Style == vt.CursorBar:
 			d.FillRect(x, y, max(1, cw/8), ch)
 		case cur.Style == vt.CursorUnderline:

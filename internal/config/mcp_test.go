@@ -35,6 +35,12 @@ func TestMCPSettings(t *testing.T) {
 		t.Fatal("a file without mcpEnabled turned external control off")
 	}
 
+	loaded.CursorImage = "  C:/cursor.png  "
+	loaded.Normalize()
+	if loaded.CursorImage != "C:/cursor.png" {
+		t.Errorf("cursor image = %q, want it trimmed", loaded.CursorImage)
+	}
+
 	loaded.MCPEnabled = false
 	loaded.MCPAddress = "127.0.0.1:24531"
 	if err := Save(path, loaded); err != nil {

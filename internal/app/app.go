@@ -95,6 +95,8 @@ type App struct {
 	settingsQuery    *core.Signal[string]
 	// licenseOpen is the About page's open licence box, -1 for none.
 	licenseOpen *core.Signal[int]
+	// cursorImg is the last decoded image cursor.
+	cursorImg cursorImageCache
 
 	fontSource func() []fontFamily
 	fontsOnce  sync.Once
@@ -321,6 +323,7 @@ func (a *App) terminalView(tb *tab, term *terminal.Terminal) core.Node {
 		// OSC 52 lets tmux, vim and remote programs copy through Germ.
 		AllowClipboardWrite: cfg.ClipboardWrite,
 		MiddleClickAction:   middleClick(cfg.MiddleClick),
+		CursorImage:         a.cursorImage(cfg.CursorImage),
 		// Germ is a desktop window: the touch key bar belongs to phones.
 		NoKeyBar: true,
 		Style:    core.Style{Width: core.Pct(100), FlexGrow: 1, FlexShrink: 1},

@@ -72,6 +72,10 @@ type SettingsText struct {
 	CursorBar             string
 	CursorUnderline       string
 	CursorBlink           string
+	CursorImage           string
+	CursorImageNote       string
+	Choose                string
+	Clear                 string
 	RightClick            string
 	RightClickMenu        string
 	RightClickPaste       string
@@ -185,6 +189,10 @@ var english = Messages{
 		CursorBar:             "Bar",
 		CursorUnderline:       "Underline",
 		CursorBlink:           "Cursor blink",
+		CursorImage:           "Cursor image",
+		CursorImageNote:       "A PNG or JPEG drawn in place of the cursor while focused; pick one here.",
+		Choose:                "Choose…",
+		Clear:                 "Clear",
 		RightClick:            "Right click",
 		RightClickMenu:        "Menu",
 		RightClickPaste:       "Paste",
@@ -296,6 +304,10 @@ var chinese = Messages{
 		CursorBar:             "竖线",
 		CursorUnderline:       "下划线",
 		CursorBlink:           "光标闪烁",
+		CursorImage:           "光标图片",
+		CursorImageNote:       "聚焦时用 PNG/JPEG 图片代替光标；在这里选择图片。",
+		Choose:                "选择…",
+		Clear:                 "清除",
 		RightClick:            "右键",
 		RightClickMenu:        "菜单",
 		RightClickPaste:       "粘贴",

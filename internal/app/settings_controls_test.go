@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/base/terminal"
+	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 	"github.com/nsgo-dev/nsgo/ui"
 
@@ -119,6 +120,14 @@ func TestEverySettingsControl(t *testing.T) {
 		t.Errorf("right click = %q, want paste", got)
 	}
 	choose(t, app, "set-right-click", 0) // menu
+	// The cursor picture comes from the system's file picker.
+	app.PickFiles = func(nsgotest.FilePick) []core.File {
+		return []core.File{{Name: "cursor.png", Path: `C:\cursor.png`}}
+	}
+	app.Press("id:cursor-image-pick")
+	app.WaitUntil(5*time.Second, func() bool { return a.config().CursorImage == `C:\cursor.png` })
+	app.Press("id:cursor-image-clear")
+	app.WaitUntil(5*time.Second, func() bool { return a.config().CursorImage == "" })
 	app.Press("id:set-copy-on-select")
 	app.WaitUntil(5*time.Second, func() bool { return !a.config().CopyOnSelect })
 	disabled, err := config.LoadFile(path)
@@ -237,6 +246,7 @@ func TestEverySettingsControl(t *testing.T) {
 		{"hide scrollbar", loaded.HideScrollbar, true},
 		{"scrollback", loaded.Scrollback, 32000},
 		{"frame rate", loaded.FrameRate, 120},
+		{"cursor image", loaded.CursorImage, ""},
 		{"mcp enabled", loaded.MCPEnabled, false},
 		{"mcp address", loaded.MCPAddress, "127.0.0.1:24531"},
 		{"contrast", loaded.MinimumContrast, 7.0},

@@ -116,6 +116,9 @@ type Config struct {
 	Cursor string `json:"cursor,omitempty"`
 	// CursorBlink makes the cursor blink until a program says otherwise.
 	CursorBlink bool `json:"cursorBlink,omitempty"`
+	// CursorImage is a PNG or JPEG drawn as the block cursor, scaled to its
+	// cell; empty keeps the shape.
+	CursorImage string `json:"cursorImage,omitempty"`
 	// RightClick is what a secondary click does: "menu", "paste", "copy",
 	// "copy-or-paste" (copy when text is selected) or "ignore".
 	RightClick string `json:"rightClick,omitempty"`
@@ -336,6 +339,7 @@ func (c *Config) Normalize() {
 		c.FrameRate = def.FrameRate
 	}
 	c.FrameRate = min(max(c.FrameRate, FrameRateMin), FrameRateMax)
+	c.CursorImage = strings.TrimSpace(c.CursorImage)
 	c.MCPAddress = strings.TrimSpace(c.MCPAddress)
 	c.MCPToken = strings.TrimSpace(c.MCPToken)
 	if c.MinimumContrast < 0 || c.MinimumContrast > 21 {
