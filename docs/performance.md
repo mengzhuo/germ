@@ -21,7 +21,7 @@
 
 ```
 $ ./germ.exe -selfcheck
-  emulator  ok    govt v0.6.0 (pure Go) (loaded in 0s)
+  emulator  ok    govt v0.6.1 (pure Go) (loaded in 0s)
   shells    ok    6 found
   [ok]   Bash             ...\bash.exe
          prompt 76ms, echo round trip 78ms, screen 100x30
@@ -83,6 +83,19 @@ $ ./germ.exe -selfcheck
 
 验证：`TestPaintSettled`（并帧窗口的三条分支）、`TestFrameDue`、`go test -count=1 -p 1 ./...`、`germ -selfcheck`。
 端到端的闪烁是否消失需要开窗口人眼确认，标为**未测**。
+## 2026-12-08：govt v0.6.1
+
+0.6.1 的性能项主要不在 amd64：arm64 的单元格填充 / ASCII 填充 / 清零换成 NEON，riscv64 用 32 字节块扫描、
+RGBA 填充一次写 8 像素；整屏擦除（CSI 2J）按行直接置空白位，不再逐格重扫。本机（amd64）复测与 0.6.0 持平：
+
+| 基准 | 0.6.0 | 0.6.1 |
+| --- | --- | --- |
+| 彩色输出（4000 行 / 120 列） | 42.8–43.5 MB/s | 40.6–42.2 MB/s |
+| 整行擦除 | 40.2–40.4 MB/s | 40.3–41.7 MB/s |
+| 回滚滚动 | 36.6–37.2 MB/s | 34.6–36.6 MB/s |
+
+差异在噪声范围内；`Cell` 的破坏性变更与 nsgo 适配层已在 0.6.0 完成。复测：`go test ./tools/gbench -bench 'ColouredOutput|Erase|Scroll' -count 2`。
+
 ## 2026-12-07：govt v0.6.0
 
 0.6.0 把 `Cell` 从 56 字节缩到 40 字节，并新增了按行设置回滚上限的 `SetScrollbackMaxRows`：

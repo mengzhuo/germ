@@ -55,6 +55,22 @@ second parsing path.
 
 TestTerminalWriteStringNoAlloc pins WriteString at 0 allocs/call.
 
+## arm64 / riscv64
+
+- arm64: NEON kernels for 40-byte cell fill, ASCII fill and zero fill. ASCII
+  scan and RGBA fill already had NEON paths.
+- riscv64: no vector ISA is assumed; cell fill/ASCII fill/zero use five 64-bit
+  stores per cell. ASCII scan checks 32 bytes per iteration and RGBA fill writes
+  eight pixels per iteration.
+- Full-screen erase (CSI 0J/1J/2J) sets Blank directly when no protected cells
+  can remain, avoiding a rowBlank scan.
+- riscv64 passed the full amd64-equivalent test suite on a SpacemiT X100
+  (8 cores, Go 1.27). Measured: ScanASCII 4.9 GB/s, ParserASCII 4.9 GB/s,
+  TerminalASCII 129 MB/s, cell style fill 17.3 GB/s vs 11.6 scalar,
+  color.Fill 10.8 GB/s vs 2.4 scalar.
+- arm64 still has no hardware/qemu here, so only cross-compilation and test
+  compilation are verified; no arm64 performance number is claimed.
+
 ## Risks / follow-ups
 
 - unsafe.StringData views are only valid for the synchronous call. Both call
