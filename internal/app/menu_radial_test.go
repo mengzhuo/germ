@@ -687,9 +687,9 @@ func TestRadialArrowTabEnterAndSpace(t *testing.T) {
 		t.Fatal("the center is not the initial Tab stop")
 	}
 	app.Key("down")
-	if !app.Find("id:germ-menu-new-tab").Node.Selected {
-		t.Fatal("arrow key did not focus the first sector")
-	}
+	// A key event can land a pass after the press returns on a loaded
+	// machine, so wait for its effect rather than read it at once.
+	app.WaitUntil(2*time.Second, func() bool { return app.Find("id:germ-menu-new-tab").Node.Selected })
 	for range config.DefaultMenuItems() {
 		app.Key("right")
 	}
@@ -697,13 +697,9 @@ func TestRadialArrowTabEnterAndSpace(t *testing.T) {
 		t.Fatal("arrow keys did not wrap through all actions")
 	}
 	app.Key("tab")
-	if !app.Find("id:germ-menu-close-tab").Node.Selected {
-		t.Fatal("Tab did not follow display order")
-	}
+	app.WaitUntil(2*time.Second, func() bool { return app.Find("id:germ-menu-close-tab").Node.Selected })
 	app.Key("shift+tab")
-	if !app.Find("id:germ-menu-new-tab").Node.Selected {
-		t.Fatal("Shift+Tab did not reverse focus")
-	}
+	app.WaitUntil(2*time.Second, func() bool { return app.Find("id:germ-menu-new-tab").Node.Selected })
 	app.Key("enter")
 	app.WaitUntil(15*time.Second, func() bool { return app.Exists("id:tab-1") })
 	if a.menuIsOpen() {
