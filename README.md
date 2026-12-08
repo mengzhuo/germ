@@ -123,7 +123,8 @@ cleared as a whole (it never overrides the foreground, background, cursor or sel
 
 **Fonts** come from a searchable list with a preview per face; an empty family means the system monospace font.
 The cursor is a block, bar or underline, blinking or not, and `cursorImage` can draw a PNG or JPEG in its place while
-focused, scaled to the cell and chosen in Settings with the system's file picker. `padding.x` / `padding.y`, `minimumContrast` (WCAG, 0 keeps the program's colours) and `hideScrollbar` round out
+focused, scaled to the cell and chosen in Settings with the system's file picker. `padding.x` / `padding.y`, `minimumContrast` (WCAG, 0 keeps the program's colours), `glow` (0–100, a blurred copy of the text
+behind it in its own colour) and `hideScrollbar` round out
 the look. **Language** is `en` or `zh`; a first run follows the Windows UI language.
 
 **Mouse and clipboard**: `copyOnSelect` (default true) copies a released non-empty drag, and a click that selects
@@ -192,7 +193,7 @@ The default file is `%APPDATA%/germ/config.json` (override with `GERM_CONFIG`; `
 defaults, `-dump-config` prints what is in effect). The fields are `lang`, `appearance`, `theme.{name,light,dark,
 palette}`, `font.{family,size,italic}`, `cursor`, `cursorBlink`, `cursorImage`, `rightClick`, `copyOnSelect`, `clipboardWrite`,
 `middleClick`, `menuStyle`, `menuItems`, `radialSize`, `radialPadding`, `padding.{x,y}`, `hideScrollbar`,
-`minimumContrast`, `scrollback`, `frameRate`, `mcpEnabled`, `mcpAddress`, `mcpToken` and `window.{width,height}`; the table with values and ranges is in the
+`minimumContrast`, `glow`, `scrollback`, `frameRate`, `mcpEnabled`, `mcpAddress`, `mcpToken` and `window.{width,height}`; the table with values and ranges is in the
 [Chinese edition](README.zh-CN.md#配置). A broken file does not stop the window: unknown enums fall back to their
 defaults, numbers clamp into range, and invalid JSON only reports.
 

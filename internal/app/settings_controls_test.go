@@ -128,6 +128,21 @@ func TestEverySettingsControl(t *testing.T) {
 	app.WaitUntil(5*time.Second, func() bool { return a.config().CursorImage == `C:\cursor.png` })
 	app.Press("id:cursor-image-clear")
 	app.WaitUntil(5*time.Second, func() bool { return a.config().CursorImage == "" })
+	// The glow slider goes through the same update path.
+	var glow ui.Slider
+	for _, category := range a.settingsCategories(a.messages().Settings) {
+		for _, group := range category.Groups {
+			for _, item := range group.Items {
+				if item.ID == "glow" {
+					glow = item.Control.(ui.Slider)
+				}
+			}
+		}
+	}
+	glow.OnChange(60)
+	app.WaitUntil(5*time.Second, func() bool { return a.config().Glow == 60 })
+	glow.OnChange(0)
+	app.WaitUntil(5*time.Second, func() bool { return a.config().Glow == 0 })
 	app.Press("id:set-copy-on-select")
 	app.WaitUntil(5*time.Second, func() bool { return !a.config().CopyOnSelect })
 	disabled, err := config.LoadFile(path)
@@ -247,6 +262,7 @@ func TestEverySettingsControl(t *testing.T) {
 		{"scrollback", loaded.Scrollback, 32000},
 		{"frame rate", loaded.FrameRate, 120},
 		{"cursor image", loaded.CursorImage, ""},
+		{"glow", loaded.Glow, 0},
 		{"mcp enabled", loaded.MCPEnabled, false},
 		{"mcp address", loaded.MCPAddress, "127.0.0.1:24531"},
 		{"contrast", loaded.MinimumContrast, 7.0},

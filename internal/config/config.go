@@ -156,6 +156,9 @@ type Config struct {
 	// MinimumContrast raises text contrast against its background, as a
 	// WCAG ratio from 1 to 21; zero keeps the program's colors.
 	MinimumContrast float64 `json:"minimumContrast,omitempty"`
+	// Glow lights the text: a blurred copy of each run behind it, in the
+	// run's own colour, from 0 (none) to 100 (strongest).
+	Glow int `json:"glow,omitempty"`
 	// Window is the size of the main window's content, in points.
 	Window Window `json:"window"`
 }
@@ -342,6 +345,12 @@ func (c *Config) Normalize() {
 	c.CursorImage = strings.TrimSpace(c.CursorImage)
 	c.MCPAddress = strings.TrimSpace(c.MCPAddress)
 	c.MCPToken = strings.TrimSpace(c.MCPToken)
+	if c.Glow < 0 {
+		c.Glow = 0
+	}
+	if c.Glow > 100 {
+		c.Glow = 100
+	}
 	if c.MinimumContrast < 0 || c.MinimumContrast > 21 {
 		c.MinimumContrast = def.MinimumContrast
 	}

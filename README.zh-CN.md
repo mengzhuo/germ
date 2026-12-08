@@ -139,7 +139,7 @@ germ -config path.json   用别的配置文件
 ```
 
 **光标**`block` / `bar` / `underline`，`cursorBlink` 让它闪；程序仍可以用 DECSCUSR 覆盖。`cursorImage` 可以指定一张 PNG/JPEG 图片，聚焦时替代任何形状的光标，按单元格等比缩放显示；设置里用系统文件选择器挑图。
-**内边距** `padding.x` / `padding.y`（点），**对比度** `minimumContrast`（1–21，0 保持原色），`hideScrollbar` 收起滚动条但保留滚动。
+**内边距** `padding.x` / `padding.y`（点），**对比度** `minimumContrast`（1–21，0 保持原色），`glow`（0–100）在文字后面画一层同色的模糊光晕，`hideScrollbar` 收起滚动条但保留滚动。
 
 **语言** `lang` 取 `en` 或 `zh`；首次运行（还没有配置文件时）跟随 Windows 的界面语言，
 所以中文系统装好就是中文菜单。
@@ -291,6 +291,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
   "padding": { "x": 6, "y": 4 },
   "hideScrollbar": false,
   "minimumContrast": 4.5,
+  "glow": 0,
   "scrollback": 10000,
   "frameRate": 60,
   "mcpEnabled": true,
@@ -322,6 +323,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
 | `padding.x` / `y` | 点 | 网格外留白 |
 | `hideScrollbar` | 布尔 | 隐藏滚动条，保留滚动 |
 | `minimumContrast` | 0–21 | WCAG 对比度下限，0 保持原色 |
+| `glow` | 0–100 | 文字辉光强度，0 关闭 |
 | `scrollback` | 行 | 默认 10000 行；任何宽度下都是这个行数。旧版按字节写的文件会在加载时按 120 列换算 |
 | `frameRate` | 30–240 Hz | 每秒最多画多少帧，默认 60；显示器刷新率仍是上限，改完下次启动生效 |
 | `mcpEnabled` | 布尔 | 外部控制开关，默认 `true`；改完下次启动生效 |

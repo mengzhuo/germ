@@ -35,6 +35,17 @@ func TestMCPSettings(t *testing.T) {
 		t.Fatal("a file without mcpEnabled turned external control off")
 	}
 
+	loaded.Glow = 150
+	loaded.Normalize()
+	if loaded.Glow != 100 {
+		t.Errorf("glow = %d, want it clamped to 100", loaded.Glow)
+	}
+	loaded.Glow = -5
+	loaded.Normalize()
+	if loaded.Glow != 0 {
+		t.Errorf("glow = %d, want it clamped to 0", loaded.Glow)
+	}
+
 	loaded.CursorImage = "  C:/cursor.png  "
 	loaded.Normalize()
 	if loaded.CursorImage != "C:/cursor.png" {

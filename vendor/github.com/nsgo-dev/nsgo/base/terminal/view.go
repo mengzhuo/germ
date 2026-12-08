@@ -72,6 +72,9 @@ type View struct {
 	// captured. The app decides whether the click is its, so nil leaves it to
 	// the program.
 	ContextMenu func(core.ContextMenuEvent)
+	// Glow lights the text: from 0, which draws none, to 1, which draws the
+	// strongest blurred copy of each run behind it in the run's own colour.
+	Glow float32
 	// CursorImage, when set, draws in place of the focused cursor whatever
 	// shape the program asked for, scaled to fit its cell; the hollow
 	// unfocused cursor keeps its outline.
@@ -327,6 +330,9 @@ func (v *view) layout(d *core.Drawing, size core.Size) {
 	v.cols = max(int((float32(size.Width)-2*v.padX)/v.cellW), 1)
 	v.rows = max(int((float32(size.Height)-2*v.padY)/v.cellH), 1)
 }
+
+// clamp01 keeps f in [0, 1].
+func clamp01(f float32) float32 { return min(max(f, 0), 1) }
 
 // drawCursorImage draws src centred in the cursor's cell, as large as fits
 // without stretching it; an empty source keeps the block.
@@ -746,7 +752,13 @@ func (f *frame) paint(size core.Size) {
 			if len(r.text) == 1 && drawGraphics(d, r.text[0], x, ry, cw, ch, v.ratio, r.fg) {
 				continue
 			}
+			if v.p.Glow > 0 {
+				d.SetShadow(r.fg.Faded(0.15+0.55*clamp01(v.p.Glow)), 0, 0, 1.5+4*clamp01(v.p.Glow))
+			}
 			d.SetFillColor(r.fg).FillText(string(r.text), x, ry+base, v.font(r.bold, r.italic))
+			if v.p.Glow > 0 {
+				d.SetShadow(core.RGBA(0, 0), 0, 0, 0)
+			}
 		}
 		for _, dc := range decos {
 			x0, x1 := ox+float32(dc.x0)*cw, ox+float32(dc.x1)*cw

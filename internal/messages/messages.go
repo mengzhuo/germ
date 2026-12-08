@@ -108,6 +108,8 @@ type SettingsText struct {
 	HideScrollbar         string
 	MinContrast           string
 	MinContrastNote       string
+	Glow                  string
+	GlowNote              string
 	PaddingX              string
 	PaddingY              string
 	ShellPath             string
@@ -225,6 +227,8 @@ var english = Messages{
 		HideScrollbar:         "Hide scroll bar",
 		MinContrast:           "Minimum contrast",
 		MinContrastNote:       "WCAG ratio from 1 to 21; 0 keeps the program's colors.",
+		Glow:                  "Text glow",
+		GlowNote:              "Draws a blurred copy of the text behind it, in its own colour; 0 turns it off.",
 		PaddingX:              "Horizontal padding",
 		PaddingY:              "Vertical padding",
 		ShellPath:             "Shell",
@@ -340,6 +344,8 @@ var chinese = Messages{
 		HideScrollbar:         "隐藏滚动条",
 		MinContrast:           "最低对比度",
 		MinContrastNote:       "WCAG 对比度，1 到 21；0 保持程序自身的颜色。",
+		Glow:                  "文字辉光",
+		GlowNote:              "在文字后面画一层同色的模糊光晕；0 关闭。",
 		PaddingX:              "水平边距",
 		PaddingY:              "垂直边距",
 		ShellPath:             "Shell",

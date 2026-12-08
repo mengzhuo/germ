@@ -197,6 +197,18 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 		}
 	}
 	// text edits a string setting with an Input.
+	slider := func(id, label string, get func() float64, set func(*config.Config, float64)) ui.Slider {
+		return ui.Slider{
+			Value: get,
+			OnChange: func(v float64) {
+				a.updateConfig(func(c *config.Config) { set(c, v) })
+			},
+			Min: 0, Max: 100, Step: 5,
+			Label:  label,
+			TestID: "set-" + id,
+			Style:  core.Style{Width: core.Pt(260)},
+		}
+	}
 	text := func(id, label, placeholder string, get func() string, set func(*config.Config, string)) ui.Input {
 		return ui.Input{
 			Value: get,
@@ -288,6 +300,14 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 						Control: theme("theme-dark", m.ThemeDark,
 							func() string { return a.configLive().Theme.Dark },
 							func(c *config.Config, v string) { c.Theme.Dark = v }),
+					},
+					{
+						ID: "glow", Title: m.Glow, Description: m.GlowNote,
+						Keywords: []string{"glow", "blur", "辉光", "发光"},
+						Stacked:  true,
+						Control: slider("glow", m.Glow,
+							func() float64 { return float64(a.configLive().Glow) },
+							func(c *config.Config, v float64) { c.Glow = int(v) }),
 					},
 					a.paletteSettingsItem(m),
 				},
