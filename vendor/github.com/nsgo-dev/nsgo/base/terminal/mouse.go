@@ -94,8 +94,13 @@ func (v *view) hitView() core.Node {
 				props.OnWheel = v.wheel
 			}
 			if mode == wheelMouse {
-				// A program's right click must not also open an app menu.
-				props.OnContextMenu = func(core.ContextMenuEvent) {}
+				// A program's right click must not also open an app menu, but
+				// the app may still ask for it, as Shift does with Germ's.
+				props.OnContextMenu = func(e core.ContextMenuEvent) {
+					if v.p.ContextMenu != nil {
+						v.p.ContextMenu(e)
+					}
+				}
 			}
 			element.Set(props)
 		})
@@ -168,10 +173,12 @@ func (v *view) mouseDown(e core.MouseButtonEvent) {
 	if t == nil {
 		return
 	}
-	if e.Button == core.MouseButtonMiddle && (e.Modifiers.Shift || !enabled) {
-		if v.p.MiddleClickAction == MiddleClickPaste {
-			v.paste()
-		}
+	// A middle click pastes unless the setting ignores it: on a desktop the
+	// button is a paste button, and a program that captures the wheel is not
+	// asking for it. Ignore leaves it to the program, as mouse reporting did
+	// before.
+	if e.Button == core.MouseButtonMiddle && v.p.MiddleClickAction == MiddleClickPaste {
+		v.paste()
 		return
 	}
 	if !enabled || e.Modifiers.Shift {
@@ -180,9 +187,6 @@ func (v *view) mouseDown(e core.MouseButtonEvent) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.term == nil || !t.term.MouseTracking() {
-		if e.Button == core.MouseButtonMiddle && v.p.MiddleClickAction == MiddleClickPaste {
-			v.paste()
-		}
 		return
 	}
 	col, row, _, _ := v.cellAt(e.Position)

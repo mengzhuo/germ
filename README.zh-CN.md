@@ -148,8 +148,8 @@ germ -config path.json   用别的配置文件
 标签、关闭、新建和设置按钮不会触发窗口拖动，标签条空白处可以拖动窗口，系统窗口控制区始终保留。
 
 **鼠标与剪贴板**：`copyOnSelect` 默认 `true`，拖出非空选区并松开鼠标后自动复制；设为 `false` 时仍可用快捷键或菜单手动复制。
-单击没有形成选区时不会清空已有剪贴板。`middleClick` 默认 `paste`，可改为 `ignore`。
-终端程序启用 mouse reporting 时，程序鼠标协议优先；Shift+中键绕过程序上报，按 `middleClick` 执行本地行为。
+单击没有形成选区时不会清空已有剪贴板。`middleClick` 默认 `paste`：桌面上的中键就是粘贴键，程序捕获鼠标也要不到它；
+设为 `ignore` 才把中键交给程序（此时程序会按 mouse reporting 收到它）。
 
 **右键**默认是 Germ 自己的菜单；程序启用 mouse reporting（tmux、vim、opencode 这类 TUI）时，右键先归程序：圆盘样式按住 **Shift+右键**才打开 Germ 的菜单，列表样式此时不打开（需要菜单可切到圆盘样式）。`rightClick` 改成 `paste` / `copy` / `copy-or-paste` / `ignore` 则换成一个动作。
 `menuStyle` 可选 `list`（默认）或 `radial`。空间足够时，圆形菜单以此次右键点为圆心，十项默认等角排列，

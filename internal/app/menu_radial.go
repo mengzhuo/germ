@@ -284,18 +284,25 @@ func (a *App) radialOverlay(cx *core.Scope, tb *tab, origin core.Point) core.Nod
 	}
 }
 
+// openMenuAt asks for the radial menu on a secondary click, unless a program
+// that captured the mouse owns it.
+func (a *App) openMenuAt(tb *tab, event core.ContextMenuEvent) {
+	a.setMenuModifiers(event.Modifiers)
+	if !a.menuAllowed(tb, event.Modifiers) {
+		return
+	}
+	a.setMenuOrigin(event.PagePosition)
+	a.setMenuOpen(true)
+}
+
 func (a *App) radialMenu(tb *tab, view terminal.View) core.Node {
 	fill := core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0)}
+	// A program that captured the mouse gets the right click, but Shift asks
+	// for the app's menu: the view reports it here, where menuAllowed decides.
+	view.ContextMenu = func(event core.ContextMenuEvent) { a.openMenuAt(tb, event) }
 	trigger := core.View{
 		Style: fill, Children: []core.Node{view},
-		OnContextMenu: func(event core.ContextMenuEvent) {
-			a.setMenuModifiers(event.Modifiers)
-			if !a.menuAllowed(tb, event.Modifiers) {
-				return
-			}
-			a.setMenuOrigin(event.PagePosition)
-			a.setMenuOpen(true)
-		},
+		OnContextMenu: func(event core.ContextMenuEvent) { a.openMenuAt(tb, event) },
 	}
 	return core.View{Style: fill, Children: []core.Node{
 		trigger,

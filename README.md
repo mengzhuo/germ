@@ -126,8 +126,9 @@ cleared as a whole (it never overrides the foreground, background, cursor or sel
 the look. **Language** is `en` or `zh`; a first run follows the Windows UI language.
 
 **Mouse and clipboard**: `copyOnSelect` (default true) copies a released non-empty drag, and a click that selects
-nothing keeps the clipboard. `middleClick` is `paste` or `ignore`; when a program captures the mouse, Shift+middle
-bypasses it for the local action. `clipboardWrite` (default true) lets programs set the clipboard through OSC 52,
+nothing keeps the clipboard. `middleClick` is `paste` (the default: on a desktop the middle button pastes even where a
+program captures the mouse) or `ignore` (the click goes to the program). `clipboardWrite` (default true) lets programs
+set the clipboard through OSC 52,
 so a copy in tmux, vim or SSH reaches the system clipboard.
 
 **Right click** is Germ's menu by default. When a program captures the mouse (tmux, vim, opencode), the right

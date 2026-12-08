@@ -107,12 +107,15 @@ func (a *App) menu(tb *tab, view terminal.View) core.Node {
 // listMenu is the original styled list, fed by the configured action order.
 func (a *App) listMenu(tb *tab, view terminal.View) core.Node {
 	fill := core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0)}
+	// A program that captured the mouse gets the right click, but Shift asks
+	// for the menu: the view reports it here, where menuAllowed decides.
+	view.ContextMenu = func(event core.ContextMenuEvent) { a.openMenuAt(tb, event) }
 	return ui.ContextMenu{
 		Open: a.menuIsOpen,
 		OnOpenChange: func(open bool, _ base.Reason) {
 			// The list's trigger sees no modifiers: a program that captures the
-			// mouse keeps the secondary click. Shift is honoured by the radial
-			// menu, whose trigger reads the click itself.
+			// mouse keeps the secondary click unless Shift asks for the menu,
+			// which the view reports through ContextMenu.
 			if open && a.mouseCaptured(tb) {
 				return
 			}

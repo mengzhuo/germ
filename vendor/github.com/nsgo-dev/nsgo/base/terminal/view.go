@@ -68,6 +68,10 @@ type View struct {
 	CopyOnSelect bool
 	// MiddleClickAction handles a middle click that no program captures. Shift bypasses capture for the local action.
 	MiddleClickAction MiddleClickAction
+	// ContextMenu asks the app for its menu on a secondary click a program
+	// captured. The app decides whether the click is its, so nil leaves it to
+	// the program.
+	ContextMenu func(core.ContextMenuEvent)
 	// MenuClass and MenuStyle style the default context menu's surface; MenuItemClass and MenuItemStyle style its four items; MenuItemLeading supplies an optional leading node per action. A part's StyleFunc merges over its Style and follows the signals it reads.
 	MenuClass         string
 	MenuStyle         core.Style

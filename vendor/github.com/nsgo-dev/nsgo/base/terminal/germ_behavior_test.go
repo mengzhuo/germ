@@ -164,8 +164,20 @@ func TestGermMiddleClickPaste(t *testing.T) {
 	}
 }
 
-func TestGermMiddleClickReportingAndShift(t *testing.T) {
+func TestGermMiddleClickPastesWhileCaptured(t *testing.T) {
+	// A desktop's middle button is a paste button: a program that captures
+	// the mouse does not take it, unlike the other buttons.
 	app, term, conn, ref := behaviorMouseApp(t, func(v *View) { v.MiddleClickAction = MiddleClickPaste })
+	behaviorMouseMode(app, term, "\x1b[?1000h\x1b[?1006h", true)
+	point := behaviorMouseAt(app, ref, 25, 2)
+	app.Clipboard = "middle-paste"
+	app.MouseDownAt("id:terminal-screen", point, core.MouseButtonMiddle)
+	app.MouseUpAt("id:terminal-screen", point, core.MouseButtonMiddle)
+	behaviorMouseInput(t, app, term, conn, "middle-paste")
+}
+
+func TestGermMiddleClickIgnoreLetsTheProgramReport(t *testing.T) {
+	app, term, conn, ref := behaviorMouseApp(t, func(v *View) { v.MiddleClickAction = MiddleClickIgnore })
 	behaviorMouseMode(app, term, "\x1b[?1000h\x1b[?1006h", true)
 	point := behaviorMouseAt(app, ref, 25, 2)
 	app.Clipboard = "must-not-paste"
@@ -173,12 +185,6 @@ func TestGermMiddleClickReportingAndShift(t *testing.T) {
 	behaviorMouseInput(t, app, term, conn, "\x1b[<1;26;3M")
 	app.MouseUpAt("id:terminal-screen", point, core.MouseButtonMiddle)
 	behaviorMouseInput(t, app, term, conn, "\x1b[<1;26;3m")
-
-	app.Clipboard = "shift-paste"
-	mods := core.Modifiers{Shift: true}
-	app.MouseDownAtWith("id:terminal-screen", point, core.MouseButtonMiddle, mods)
-	app.MouseUpAtWith("id:terminal-screen", point, core.MouseButtonMiddle, mods)
-	behaviorMouseInput(t, app, term, conn, "shift-paste")
 }
 
 func TestGermContextMenuEscapeRestoresTerminalFocus(t *testing.T) {

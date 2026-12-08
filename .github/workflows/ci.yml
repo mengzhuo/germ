@@ -51,5 +51,7 @@ jobs:
 
       - name: Self-check (headless)
         run: |
-          .\dist\Germ-0.1.0-windows_x64\Germ.exe -lib
-          .\dist\Germ-0.1.0-windows_x64\Germ.exe -selfcheck
+          $exe = Get-ChildItem dist -Recurse -Filter Germ.exe | Select-Object -First 1
+          if (-not $exe) { Write-Error "no Germ.exe under dist"; exit 1 }
+          & $exe.FullName -lib
+          & $exe.FullName -selfcheck
