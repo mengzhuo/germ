@@ -524,6 +524,10 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 					ID: "licenses", Title: m.AboutLicenses,
 					Items: aboutComponentItems(),
 				},
+				{
+					ID: "license-texts", Title: m.AboutLicenseTexts,
+					Items: a.licenseTextItems(),
+				},
 			},
 		},
 	}

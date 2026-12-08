@@ -113,11 +113,12 @@ type SettingsText struct {
 	ShellDir              string
 	ShellDirNote          string
 
-	AboutVersion  string
-	AboutHomepage string
-	AboutGo       string
-	AboutLicenses string
-	AboutNote     string
+	AboutVersion      string
+	AboutHomepage     string
+	AboutLicenseTexts string
+	AboutGo           string
+	AboutLicenses     string
+	AboutNote         string
 
 	// NewSessionsNote marks a setting a running session cannot take.
 	NewSessionsNote string
@@ -226,6 +227,7 @@ var english = Messages{
 		ShellDirNote:          "The directory a new session starts in; empty uses your home directory.",
 		AboutVersion:          "Version",
 		AboutHomepage:         "Homepage",
+		AboutLicenseTexts:     "License texts",
 		AboutGo:               "Go runtime",
 		AboutLicenses:         "Open-source licenses",
 		AboutNote:             "Germ is built with these projects; the full license texts ship as THIRD_PARTY_NOTICES.txt beside germ.exe.",
@@ -336,6 +338,7 @@ var chinese = Messages{
 		ShellDirNote:          "新会话的起始目录；留空使用用户主目录。",
 		AboutVersion:          "版本",
 		AboutHomepage:         "官网",
+		AboutLicenseTexts:     "许可全文",
 		AboutGo:               "Go 运行时",
 		AboutLicenses:         "开源软件协议",
 		AboutNote:             "Germ 由这些开源项目构建；完整协议文本随 germ.exe 一同发布，见 THIRD_PARTY_NOTICES.txt。",

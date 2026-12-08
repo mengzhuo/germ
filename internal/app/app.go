@@ -83,7 +83,7 @@ type App struct {
 	// menuMods is the modifiers of the click that asked for the menu: a
 	// program that captures the mouse keeps the click unless Shift asks.
 	menuMods core.Modifiers
-	cx         *core.Scope
+	cx       *core.Scope
 	// cfgRev tells the panel's controls their value changed; langRev
 	// rebuilds its words. Neither rebuilds the dialog itself: a session's
 	// title change must not remount an open popup.
@@ -93,6 +93,8 @@ type App struct {
 	settingsOpen     *core.Signal[bool]
 	settingsCategory *core.Signal[string]
 	settingsQuery    *core.Signal[string]
+	// licenseOpen is the About page's open licence box, -1 for none.
+	licenseOpen *core.Signal[int]
 
 	fontSource func() []fontFamily
 	fontsOnce  sync.Once
@@ -138,6 +140,7 @@ func (a *App) Root(cx *core.Scope) core.Node {
 	a.settingsOpen = core.NewSignal(cx, false)
 	a.settingsCategory = core.NewSignal(cx, "")
 	a.settingsQuery = core.NewSignal(cx, "")
+	a.licenseOpen = core.NewSignal(cx, -1)
 	if ap, ok := appearance(a.config().Appearance); ok {
 		cx.SetAppearance(ap)
 	}
@@ -307,14 +310,14 @@ func (a *App) terminalView(tb *tab, term *terminal.Terminal) core.Node {
 		Ref:      tb.ref,
 		// Focus only as the view mounts. Reading menuOpen here would rebuild
 		// the view and revoke its asynchronous paste on every menu toggle.
-		AutoFocus:         true,
-		Font:              font(cfg.Font),
-		Theme:             a.lightTheme,
-		DarkTheme:         a.darkTheme,
-		Padding:           padding(cfg.Padding),
-		MinimumContrast:   cfg.MinimumContrast,
-		HideIndicator:     cfg.HideScrollbar,
-		CopyOnSelect:      cfg.CopyOnSelect,
+		AutoFocus:       true,
+		Font:            font(cfg.Font),
+		Theme:           a.lightTheme,
+		DarkTheme:       a.darkTheme,
+		Padding:         padding(cfg.Padding),
+		MinimumContrast: cfg.MinimumContrast,
+		HideIndicator:   cfg.HideScrollbar,
+		CopyOnSelect:    cfg.CopyOnSelect,
 		// OSC 52 lets tmux, vim and remote programs copy through Germ.
 		AllowClipboardWrite: cfg.ClipboardWrite,
 		MiddleClickAction:   middleClick(cfg.MiddleClick),
@@ -365,14 +368,14 @@ func (a *App) open() error {
 	cfg := a.config()
 	tb := &tab{ref: &terminal.Ref{}}
 	term, err := create(terminal.Options{
-		Command:     append([]string{a.opts.Shell.Path}, a.opts.Shell.Args...),
-		Dir:         a.opts.Dir,
-		Env:         a.env(),
+		Command:        append([]string{a.opts.Shell.Path}, a.opts.Shell.Args...),
+		Dir:            a.opts.Dir,
+		Env:            a.env(),
 		ScrollbackRows: cfg.Scrollback,
-		Cursor:      cursor(cfg.Cursor),
-		CursorBlink: cfg.CursorBlink,
-		OnTitle:     func(title string) { a.setTitle(tb, title) },
-		OnExit:      func(int) { a.setExited(tb) },
+		Cursor:         cursor(cfg.Cursor),
+		CursorBlink:    cfg.CursorBlink,
+		OnTitle:        func(title string) { a.setTitle(tb, title) },
+		OnExit:         func(int) { a.setExited(tb) },
 	})
 	if err != nil {
 		return err

@@ -103,3 +103,47 @@ func TestAboutComponentVersionsMatchGoMod(t *testing.T) {
 		}
 	}
 }
+
+// TestAboutLicenseTextsFold checks the About page folds out each licence's
+// own text, rather than only naming the licence.
+func TestAboutLicenseTextsFold(t *testing.T) {
+	a := New(Options{Config: config.Default()})
+	var about ui.SettingsCategory
+	for _, c := range a.settingsCategories(a.messages().Settings) {
+		if c.ID == "about" {
+			about = c
+		}
+	}
+	items := map[string]ui.SettingsItem{}
+	for _, g := range about.Groups {
+		for _, it := range g.Items {
+			items[it.ID] = it
+		}
+	}
+	for _, want := range []struct{ id, text string }{
+		{"text-apache", "Apache License, Version 2.0"},
+		{"text-mit", "MIT License"},
+		{"text-mcp", "licensing transition"},
+		{"text-ghostty", "MIT License"},
+		{"text-lucide", "ISC License"},
+	} {
+		item, ok := items[want.id]
+		if !ok {
+			t.Errorf("no %s row", want.id)
+			continue
+		}
+		box, ok := item.Content.(ui.Collapsible)
+		if !ok {
+			t.Errorf("%s is %T, want a Collapsible", want.id, item.Content)
+			continue
+		}
+		text, ok := box.Content.(ui.TextView)
+		if !ok {
+			t.Errorf("%s holds %T, want a TextView", want.id, box.Content)
+			continue
+		}
+		if !strings.Contains(text.Markdown, want.text) {
+			t.Errorf("%s does not show its licence text", want.id)
+		}
+	}
+}

@@ -257,6 +257,38 @@ func TestEverySettingsControl(t *testing.T) {
 	if loaded.Theme.Dark == "" || loaded.Theme.Light != "" {
 		t.Errorf("the file holds themes %+v", loaded.Theme)
 	}
+
+	// About: the licence texts fold one at a time. The panel's trigger calls
+	// these same callbacks.
+	var boxes []ui.Collapsible
+	for _, category := range a.settingsCategories(a.messages().Settings) {
+		if category.ID != "about" {
+			continue
+		}
+		for _, group := range category.Groups {
+			if group.ID != "license-texts" {
+				continue
+			}
+			for _, item := range group.Items {
+				boxes = append(boxes, item.Content.(ui.Collapsible))
+			}
+		}
+	}
+	if len(boxes) < 2 {
+		t.Fatalf("about has %d licence text boxes, want at least 2", len(boxes))
+	}
+	boxes[0].OnOpenChange(true)
+	if !boxes[0].Open() {
+		t.Fatal("the first licence box did not open")
+	}
+	boxes[1].OnOpenChange(true)
+	if boxes[0].Open() || !boxes[1].Open() {
+		t.Fatal("opening the second licence box did not close the first")
+	}
+	boxes[1].OnOpenChange(false)
+	if boxes[0].Open() || boxes[1].Open() {
+		t.Fatal("closing the licence box left one open")
+	}
 }
 
 // TestShellArgsBindingSplitsFields drives the arguments field's own
