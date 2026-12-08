@@ -1,6 +1,8 @@
 package app
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -13,8 +15,11 @@ import (
 
 // textOf returns a read-only row's text, or "" for another control.
 func textOf(n core.Node) string {
-	if t, ok := n.(core.Text); ok {
+	switch t := n.(type) {
+	case core.Text:
 		return t.Content
+	case ui.Link:
+		return t.Text
 	}
 	return ""
 }
@@ -50,20 +55,23 @@ func TestAboutListsVersionRuntimeAndLicenses(t *testing.T) {
 	if got := textOf(items["go-runtime"].Control); !strings.Contains(got, runtime.Version()) {
 		t.Errorf("Go row shows %q, want the runtime version %q", got, runtime.Version())
 	}
-	for id, want := range map[string]string{
-		"license-nsgo":    "Apache-2.0",
-		"license-govt":    "MIT",
-		"license-mcp":     "MIT / Apache-2.0",
-		"license-ghostty": "MIT",
-		"license-lucide":  "ISC",
-	} {
+	for _, c := range aboutComponents {
+		id := "license-" + c.ID
 		got, ok := items[id]
 		if !ok {
 			t.Errorf("no %s row", id)
 			continue
 		}
+		want := c.License
+		if c.Version != "" {
+			want = c.Version + " · " + c.License
+		}
 		if got.Description != want {
-			t.Errorf("%s license = %q, want %q", id, got.Description, want)
+			t.Errorf("%s = %q, want %q", id, got.Description, want)
+		}
+		link, ok := got.Control.(ui.Link)
+		if !ok || link.Href != c.Site || !strings.HasPrefix(c.Site, "https://") {
+			t.Errorf("%s site = %#v, want a link to %s", id, got.Control, c.Site)
 		}
 	}
 }
@@ -74,5 +82,24 @@ func TestAboutVersionFallsBackToDev(t *testing.T) {
 	a := New(Options{Config: config.Default()})
 	if got := a.version(); got != "dev" {
 		t.Errorf("version = %q, want dev", got)
+	}
+}
+
+// TestAboutComponentVersionsMatchGoMod keeps the About table's versions equal
+// to what go.mod requires: vendoring leaves them out of the binary's build
+// information, so the table names them itself.
+func TestAboutComponentVersionsMatchGoMod(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod := string(data)
+	for _, c := range aboutComponents {
+		if c.Module == "" {
+			continue
+		}
+		if !strings.Contains(mod, c.Module+" "+c.Version) {
+			t.Errorf("go.mod does not require %s %s", c.Module, c.Version)
+		}
 	}
 }

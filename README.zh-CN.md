@@ -415,7 +415,14 @@ tools/winshot                截图工具（纯 syscall + GDI），按需手动�
 
 ## 致谢与许可
 
-- 终端仿真：[govt](https://github.com/mengzhuo/govt)（MIT）
-- 主题集与主题文件格式：[Ghostty](https://ghostty.org)（MIT）
-- UI 引擎：[nsgo](https://github.com/nsgo-dev/nsgo)（Apache-2.0）
-- 性能方法论来自 [mengzhuo/go-performance-skills](https://github.com/mengzhuo/go-performance-skills)：先测量、后改动，见 `docs/performance.md`
+| 组件 | 版本 | 许可 | 官网 |
+| --- | --- | --- | --- |
+| [govt](https://github.com/mengzhuo/govt) | v0.6.0 | MIT | https://github.com/mengzhuo/govt |
+| [nsgo](https://github.com/nsgo-dev/nsgo) | v0.4.1-0.20261129123930-40d2b3f67a0f | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
+| [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.8.0 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
+| [Ghostty](https://ghostty.org)（主题集与格式） | 内置 | MIT | https://ghostty.org |
+| [Lucide](https://lucide.dev)（图标） | 内置 | ISC | https://lucide.dev |
+
+性能方法论来自 [mengzhuo/go-performance-skills](https://github.com/mengzhuo/go-performance-skills)：先测量、后改动，见 `docs/performance.md`。
+
+Germ 本身是 MIT 许可；见 [LICENSE](LICENSE)。

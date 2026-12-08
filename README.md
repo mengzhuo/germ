@@ -254,9 +254,14 @@ code 0 means the whole chain works.
 
 ## Credits and licence
 
-- Terminal emulation: [govt](https://github.com/mengzhuo/govt) (MIT)
-- Theme set and format: [Ghostty](https://ghostty.org) (MIT)
-- UI engine: [nsgo](https://github.com/nsgo-dev/nsgo) (Apache-2.0)
-- Performance method: [mengzhuo/go-performance-skills](https://github.com/mengzhuo/go-performance-skills)
+| Component | Version | Licence | Site |
+| --- | --- | --- | --- |
+| [govt](https://github.com/mengzhuo/govt) | v0.6.0 | MIT | https://github.com/mengzhuo/govt |
+| [nsgo](https://github.com/nsgo-dev/nsgo) | v0.4.1-0.20261129123930-40d2b3f67a0f | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
+| [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.8.0 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
+| [Ghostty](https://ghostty.org) (theme set and format) | bundled | MIT | https://ghostty.org |
+| [Lucide](https://lucide.dev) (icons) | bundled | ISC | https://lucide.dev |
+
+The performance method comes from [mengzhuo/go-performance-skills](https://github.com/mengzhuo/go-performance-skills).
 
 Germ itself is MIT licensed; see [LICENSE](LICENSE).

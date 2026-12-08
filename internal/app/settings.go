@@ -506,29 +506,23 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 						{
 							ID: "version", Title: m.AboutVersion,
 							Keywords: []string{"version", "about", "版本", "关于"},
-							Control: core.Text{Content: a.version(), TestID: "about-version"},
+							Control:  core.Text{Content: a.version(), TestID: "about-version"},
 						},
 						{
 							ID: "go-runtime", Title: m.AboutGo,
 							Keywords: []string{"go", "runtime", "version", "运行时"},
-							Control: core.Text{Content: runtime.Version() + " · " + runtime.GOOS + "/" + runtime.GOARCH, TestID: "about-go"},
+							Control:  core.Text{Content: runtime.Version() + " · " + runtime.GOOS + "/" + runtime.GOARCH, TestID: "about-go"},
 						},
 						{
 							ID: "homepage", Title: m.AboutHomepage,
 							Keywords: []string{"homepage", "website", "官网", "主页"},
-							Control: core.Text{Content: a.opts.Homepage, TestID: "about-homepage"},
+							Control:  ui.Link{Text: a.opts.Homepage, Href: a.opts.Homepage, TestID: "about-homepage"},
 						},
 					},
 				},
 				{
 					ID: "licenses", Title: m.AboutLicenses,
-					Items: []ui.SettingsItem{
-						{ID: "license-nsgo", Title: "nsgo", Description: "Apache-2.0", Keywords: []string{"license", "协议", "许可证"}},
-						{ID: "license-govt", Title: "govt", Description: "MIT", Keywords: []string{"license", "协议", "许可证"}},
-						{ID: "license-mcp", Title: "modelcontextprotocol/go-sdk", Description: "MIT / Apache-2.0", Keywords: []string{"license", "协议", "许可证"}},
-						{ID: "license-ghostty", Title: "Ghostty themes", Description: "MIT", Keywords: []string{"license", "协议", "许可证"}},
-						{ID: "license-lucide", Title: "Lucide icons", Description: "ISC", Keywords: []string{"license", "协议", "许可证"}},
-					},
+					Items: aboutComponentItems(),
 				},
 			},
 		},
