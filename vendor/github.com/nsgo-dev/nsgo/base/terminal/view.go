@@ -976,16 +976,6 @@ func (v *view) key(name string) {
 	// A key that types nothing moves or edits the program's line, which the
 	// sink's copy no longer describes: the next input method commit types
 	// its text afresh instead of rewriting what it sent.
-	if text == "" {
-		v.sent = ""
-		// An arrow or another editing key ends what an input method was
-		// composing: leaving composing set kept the sink's next text from
-		// flushing, so typing looked dead until a space ended it.
-		v.composing.Set("")
-		if v.sink.GetUntracked() != "" {
-			v.sink.Set("")
-		}
-	}
 	v.send(vt.KeyEvent{Action: vt.KeyPress, Key: k, Mods: mods, Text: text, Unshifted: r})
 }
 
