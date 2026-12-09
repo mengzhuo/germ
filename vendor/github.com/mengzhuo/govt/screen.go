@@ -11,12 +11,14 @@ import (
 // Row is one line of the screen grid.
 type Row struct {
 	Cells []Cell
-	// Wrapped is true when this row continues on the next row because the
-	// text was wrapped by the terminal.
-	Wrapped bool
 	// ID identifies the logical line this row belongs to. It survives
 	// scrolling and reflow; wrapped physical rows share the same ID.
 	ID uint64
+	// Gen changes whenever the row content changes.
+	Gen uint64
+	// Wrapped is true when this row continues on the next row because the
+	// text was wrapped by the terminal.
+	Wrapped bool
 	// Styled reports that at least one cell was written with a non-default
 	// pen style.
 	Styled bool
@@ -48,9 +50,9 @@ const (
 )
 
 type printOptions struct {
+	link     uint32
 	autowrap bool
 	insert   bool
-	link     uint32
 	grapheme bool
 }
 
@@ -59,47 +61,40 @@ type printOptions struct {
 //
 // Screen is not safe for concurrent use.
 type Screen struct {
-	cols, rows int
-	pageSerial uint64
-
-	lines      []Row
-	scrollback rowRing
-	sbBytes    int
-
-	maxScrollback         int
-	maxScrollbackBytes    int
-	maxScrollbackBytesSet bool
+	gen                   uint64
+	styleAllocFail        func() bool
 	spare                 [][]Cell
-	// reflow enables text re-wrapping when the column count changes.
-	reflow bool
-
-	cursor Cursor
-	pen    Style
-	saved  savedCursor
-
-	top, bottom int
-	left, right int
-
-	charsets   [4]Charset
-	gl         int
-	scrollRect bool // DECLRMM: scrolling is limited to the left/right margins
-	ss         int  // pending single shift: 0, 2 or 3
-
+	lines                 []Row
+	scrollback            rowRing
+	saved                 savedCursor
+	cursor                Cursor
+	sbBytes               int
+	cols, rows            int
+	maxScrollback         int
+	ss                    int // pending single shift: 0, 2 or 3
+	pageSerial            uint64
+	gl                    int
+	maxScrollbackBytes    int
+	top, bottom           int
+	left, right           int
+	pen                   Style
+	lastRune              rune
+	charsets              [4]Charset
+	maxScrollbackBytesSet bool
 	// protectedMode is ProtectedOff, ProtectedISO or ProtectedDEC.
 	protectedMode ProtectedMode
 	// promptClick is true when semantic prompt click-to-move is enabled.
 	promptClick bool
 	// semanticClick is the OSC 133 click mode.
-	semanticClick SemanticClickMode
-
-	lastRune   rune
-	extendNext bool // the cluster ends with ZWJ; join the next rune
-	lastRI     bool // the previous base rune was a regional indicator
-
+	semanticClick      SemanticClickMode
+	scrollRect         bool // DECLRMM: scrolling is limited to the left/right margins
+	extendNext         bool // the cluster ends with ZWJ; join the next rune
+	lastRI             bool // the previous base rune was a regional indicator
 	defaultCursorStyle CursorStyle
 	defaultCursorBlink bool
 	cursorDefault      bool
-	styleAllocFail     func() bool
+	// reflow enables text re-wrapping when the column count changes.
+	reflow bool
 }
 
 func newScreen(cols, rows, maxScrollback int) *Screen {
@@ -110,6 +105,7 @@ func newScreen(cols, rows, maxScrollback int) *Screen {
 		rows = 1
 	}
 	s := &Screen{
+		gen:                newRowGen() << 32,
 		cols:               cols,
 		rows:               rows,
 		maxScrollback:      maxScrollback,
@@ -263,7 +259,12 @@ func (s *Screen) blankRow(style Style) Row {
 		cells = make([]Cell, s.cols)
 	}
 	fillCellStyle(cells, style)
-	return Row{Cells: cells, ID: newRowID(), Blank: true}
+	return Row{Cells: cells, ID: newRowID(), Gen: s.nextGen(), Blank: true}
+}
+
+func (s *Screen) nextGen() uint64 {
+	s.gen++
+	return s.gen
 }
 
 // clearRow reuses r's storage for a blank row.
@@ -277,6 +278,7 @@ func (s *Screen) clearRow(r Row, style Style) Row {
 	r.Styled = false
 	r.Blank = true
 	r.ID = newRowID()
+	r.Gen = s.nextGen()
 	return r
 }
 
@@ -1759,6 +1761,7 @@ func (s *Screen) resize(cols, rows int) {
 func (s *Screen) markDirty(y int) {
 	if y >= 0 && y < len(s.lines) {
 		s.lines[y].Dirty = true
+		s.lines[y].Gen = s.nextGen()
 	}
 }
 
@@ -1789,8 +1792,12 @@ func (s *Screen) syncBlank(y int) {
 }
 
 func rowBlank(r Row) bool {
-	for _, c := range r.Cells {
-		if c.Rune != 0 || c.Wide || c.Cont || c.Style != (Style{}) || c.Protected || c.Link != 0 || c.Semantic != SemanticNone {
+	// Combining pointers are deliberately ignored, matching the field checks
+	// this replaced. The other fields occupy words 1-4; word 4's high half is
+	// Cell padding.
+	for i := range r.Cells {
+		w := (*[5]uint64)(unsafe.Pointer(&r.Cells[i]))
+		if w[1]|w[2]|w[3]|(w[4]&0xffffffff) != 0 {
 			return false
 		}
 	}
@@ -1845,11 +1852,11 @@ func resizeRow(r Row, cols int) Row {
 	if n == cols && n > 0 && cells[n-1].Wide {
 		cells[n-1] = Cell{Style: cells[n-1].Style}
 	}
-	return Row{Cells: cells, Wrapped: r.Wrapped, ID: r.ID, Blank: rowBlank(Row{Cells: cells}), HasWide: r.HasWide}
+	return Row{Cells: cells, Wrapped: r.Wrapped, ID: r.ID, Gen: newRowGen(), Blank: rowBlank(Row{Cells: cells}), HasWide: r.HasWide}
 }
 
 func blankRowOf(cols int, style Style) Row {
 	cells := make([]Cell, cols)
 	fillCellStyle(cells, style)
-	return Row{Cells: cells, ID: newRowID(), Blank: true}
+	return Row{Cells: cells, ID: newRowID(), Gen: newRowGen(), Blank: true}
 }

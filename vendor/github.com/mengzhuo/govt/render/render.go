@@ -10,9 +10,10 @@ import (
 
 // Row is one immutable row in a frame.
 type Row struct {
-	ID      uint64
-	Wrapped bool
 	Cells   []govt.Cell
+	ID      uint64
+	Gen     uint64
+	Wrapped bool
 }
 
 // Text returns the row text with trailing blanks removed.
@@ -55,21 +56,19 @@ func (r Row) Cell(x int) govt.Cell {
 
 // Frame is a stable snapshot of the visible terminal viewport.
 type Frame struct {
-	Revision uint64
-	Cols     int
-	Height   int
-	Viewport govt.Viewport
-	Cursor   govt.Cursor
-	Title    string
-
-	Palette     govt.Palette
-	DefaultFG   govt.Color
-	DefaultBG   govt.Color
-	CursorColor govt.Color
 	Hyperlinks  map[uint32]string
-
-	Rows  []Row
-	Dirty []bool
+	Title       string
+	Dirty       []bool
+	Rows        []Row
+	Cursor      govt.Cursor
+	Viewport    govt.Viewport
+	Cols        int
+	Height      int
+	Revision    uint64
+	Palette     *govt.Palette
+	CursorColor govt.Color
+	DefaultBG   govt.Color
+	DefaultFG   govt.Color
 }
 
 // Capture returns a new frame. Every row is marked dirty because Capture has
@@ -93,7 +92,7 @@ func Capture(t govt.SnapshotSource) Frame {
 		Cursor:   t.Cursor(),
 		Title:    t.Title(),
 
-		Palette:     t.PaletteSnapshot(),
+		Palette:     paletteRef(t),
 		DefaultFG:   t.DefaultForeground(),
 		DefaultBG:   t.DefaultBackground(),
 		CursorColor: t.CursorColor(),
@@ -104,7 +103,7 @@ func Capture(t govt.SnapshotSource) Frame {
 	}
 	for y := 0; y < rows; y++ {
 		rv := t.HistoryRow(top + y)
-		f.Rows[y] = Row{ID: rv.ID, Wrapped: rv.Wrapped, Cells: rv.Cells}
+		f.Rows[y] = Row{ID: rv.ID, Gen: rv.Gen, Wrapped: rv.Wrapped, Cells: rv.Cells}
 		f.Dirty[y] = true
 	}
 	return f
@@ -126,6 +125,11 @@ func Diff(prev *Frame, next Frame) Frame {
 		for i := range next.Dirty {
 			next.Dirty[i] = true
 		}
+		return next
+	}
+	if prev.Revision != 0 && prev.Revision == next.Revision &&
+		prev.Cols == next.Cols && prev.Height == next.Height && len(prev.Rows) == len(next.Rows) {
+		next.Dirty = make([]bool, len(next.Rows))
 		return next
 	}
 	next.Dirty = make([]bool, len(next.Rows))
@@ -156,12 +160,26 @@ func (tr *Tracker) Capture(t govt.SnapshotSource) Frame {
 	return f
 }
 
+type paletteSource interface {
+	PaletteRef() *govt.Palette
+}
+
+func paletteRef(t govt.SnapshotSource) *govt.Palette {
+	if p, ok := t.(paletteSource); ok {
+		return p.PaletteRef()
+	}
+	p := t.PaletteSnapshot()
+	return &p
+}
+
 func sameTheme(a, b Frame) bool {
 	if a.DefaultFG != b.DefaultFG || a.DefaultBG != b.DefaultBG || a.CursorColor != b.CursorColor {
 		return false
 	}
 	if a.Palette != b.Palette {
-		return false
+		if a.Palette == nil || b.Palette == nil || *a.Palette != *b.Palette {
+			return false
+		}
 	}
 	if len(a.Hyperlinks) != len(b.Hyperlinks) {
 		return false
@@ -177,6 +195,9 @@ func sameTheme(a, b Frame) bool {
 func sameRow(a, b Row) bool {
 	if a.ID != b.ID || a.Wrapped != b.Wrapped || len(a.Cells) != len(b.Cells) {
 		return false
+	}
+	if a.Gen != 0 && a.Gen == b.Gen {
+		return true
 	}
 	for i := range a.Cells {
 		x, y := a.Cells[i], b.Cells[i]

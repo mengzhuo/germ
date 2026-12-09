@@ -70,16 +70,22 @@ func TestDiffAndRowBranches(t *testing.T) {
 	}
 	f2 = cloneFrame(f)
 	f2.Rows[0].Cells[0].Style.Attrs |= govt.AttrBold
+	f2.Rows[0].Gen++
+	f2.Revision++
 	if got := Diff(&prev, f2); !got.Dirty[0] {
 		t.Fatalf("style diff = %v", got.Dirty)
 	}
 	f2 = cloneFrame(f)
 	f2.Rows[0].Cells[0].Combining = govt.NewGrapheme(0x301)
+	f2.Rows[0].Gen++
+	f2.Revision++
 	if got := Diff(&prev, f2); !got.Dirty[0] {
 		t.Fatalf("combining diff = %v", got.Dirty)
 	}
 	f2 = cloneFrame(f)
 	f2.Rows[0].Cells[0].Link = 2
+	f2.Rows[0].Gen++
+	f2.Revision++
 	if got := Diff(&prev, f2); !got.Dirty[0] {
 		t.Fatalf("link diff = %v", got.Dirty)
 	}
@@ -89,6 +95,10 @@ func TestDiffAndRowBranches(t *testing.T) {
 }
 
 func cloneFrame(f Frame) Frame {
+	if f.Palette != nil {
+		p := *f.Palette
+		f.Palette = &p
+	}
 	f.Rows = append([]Row(nil), f.Rows...)
 	for i := range f.Rows {
 		f.Rows[i].Cells = append([]govt.Cell(nil), f.Rows[i].Cells...)
@@ -129,6 +139,8 @@ func TestFrameThemeAndHyperlinks(t *testing.T) {
 		t.Fatalf("links = %v id %d", f.Hyperlinks, link)
 	}
 	f.Hyperlinks[link] = "changed"
+	p := *f.Palette
+	f.Palette = &p
 	f.Palette[1] = govt.RGBColor(0, 0, 0)
 	if got := Capture(term).Hyperlinks[link]; got != "https://example.com" {
 		t.Fatal("frame links are not isolated")
@@ -153,11 +165,13 @@ func TestThemeAndHyperlinkDiff(t *testing.T) {
 	prev := Capture(term)
 	f := cloneFrame(prev)
 	f.Palette[0] = govt.RGBColor(9, 9, 9)
+	f.Revision++
 	if got := Diff(&prev, f); !got.Dirty[0] {
 		t.Fatal("palette change not dirty")
 	}
 	f = cloneFrame(prev)
 	f.Hyperlinks = map[uint32]string{1: "https://b.example"}
+	f.Revision++
 	if got := Diff(&prev, f); !got.Dirty[0] {
 		t.Fatal("hyperlink change not dirty")
 	}

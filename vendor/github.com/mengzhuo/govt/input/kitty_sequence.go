@@ -17,13 +17,13 @@ const (
 )
 
 type KittySequence struct {
+	Text        string
 	Key         int
+	ShiftedRune rune
+	BaseRune    rune
 	Final       byte
 	Mods        Modifiers
 	Event       KittyEvent
-	Text        string
-	ShiftedRune rune
-	BaseRune    rune
 }
 
 // Encode returns the bytes for the sequence.
@@ -90,7 +90,7 @@ func (s KittySequence) encodeFull() []byte {
 		params += fmt.Sprintf(";%d", mods)
 		emit = true
 	}
-	var cps []string
+	cps := make([]string, 0, len(s.Text))
 	for _, r := range s.Text {
 		if r < 0x20 || r == 0x7f {
 			continue

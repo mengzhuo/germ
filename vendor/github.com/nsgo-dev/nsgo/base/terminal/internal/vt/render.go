@@ -106,8 +106,8 @@ type Colors struct {
 	Palette                [256]RGB
 }
 
-func resolvedRGB(c govt.Color, palette govt.Palette) RGB {
-	if c.IsPalette() {
+func resolvedRGB(c govt.Color, palette *govt.Palette) RGB {
+	if c.IsPalette() && palette != nil {
 		c = palette[c.PaletteIndex()]
 	}
 	r, g, b := c.RGB()

@@ -22,15 +22,15 @@ const (
 
 // Key identifies the trigger key.
 type Key struct {
-	Unicode  rune
 	Physical string
+	Unicode  rune
 	CatchAll bool
 }
 
 // Trigger is one parsed key trigger.
 type Trigger struct {
-	Mods Mods
 	Key  Key
+	Mods Mods
 }
 
 // Equal reports whether two triggers are identical.
@@ -65,17 +65,33 @@ var ErrInvalidAction = errors.New("invalid action")
 
 // Binding is one parsed keybinding.
 type Binding struct {
-	Trigger Trigger
-	Action  Action
-	Flags   Flags
 	Chain   []Action
+	Action  Action
+	Trigger Trigger
+	Flags   Flags
 }
 
-var legacyKeyNames = map[string]string{
-	"quote": "key_quote", "zero": "key_0", "one": "key_1",
+func legacyKeyName(name string) (string, bool) {
+	switch name {
+	case "quote":
+		return "key_quote", true
+	case "zero":
+		return "key_0", true
+	case "one":
+		return "key_1", true
+	}
+	return "", false
 }
 
-var legacyUnicode = map[string]rune{"zero": '0', "one": '1'}
+func legacyUnicodeRune(name string) (rune, bool) {
+	switch name {
+	case "zero":
+		return '0', true
+	case "one":
+		return '1', true
+	}
+	return 0, false
+}
 
 // ParseSingle parses one "trigger=action" binding.
 func ParseSingle(s string) (Binding, error) {
@@ -183,18 +199,18 @@ prefixesDone:
 			keySeen = true
 			if strings.HasPrefix(part, "physical:") {
 				name := strings.TrimPrefix(part, "physical:")
-				legacy, ok := legacyKeyNames[name]
+				legacy, ok := legacyKeyName(name)
 				if !ok {
 					return b, ErrInvalidFormat
 				}
 				b.Trigger.Key.Physical = legacy
 				continue
 			}
-			if r, ok := legacyUnicode[part]; ok {
+			if r, ok := legacyUnicodeRune(part); ok {
 				b.Trigger.Key.Unicode = r
 				continue
 			}
-			if legacy, ok := legacyKeyNames[part]; ok {
+			if legacy, ok := legacyKeyName(part); ok {
 				b.Trigger.Key.Physical = legacy
 				continue
 			}
@@ -219,20 +235,26 @@ prefixesDone:
 }
 
 func (m Mods) String() string {
-	var parts []string
+	var b strings.Builder
+	add := func(s string) {
+		if b.Len() > 0 {
+			b.WriteByte('+')
+		}
+		b.WriteString(s)
+	}
 	if m&ModShift != 0 {
-		parts = append(parts, "shift")
+		add("shift")
 	}
 	if m&ModCtrl != 0 {
-		parts = append(parts, "ctrl")
+		add("ctrl")
 	}
 	if m&ModAlt != 0 {
-		parts = append(parts, "alt")
+		add("alt")
 	}
 	if m&ModSuper != 0 {
-		parts = append(parts, "super")
+		add("super")
 	}
-	return strings.Join(parts, "+")
+	return b.String()
 }
 
 func parseAction(b *Binding, s string) error {

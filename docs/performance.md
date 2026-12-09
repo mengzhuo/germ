@@ -21,7 +21,7 @@
 
 ```
 $ ./germ.exe -selfcheck
-  emulator  ok    govt v0.6.3 (pure Go) (loaded in 0s)
+  emulator  ok    govt v0.7.0 (pure Go) (loaded in 0s)
   shells    ok    6 found
   [ok]   Bash             ...\bash.exe
          prompt 76ms, echo round trip 78ms, screen 100x30
@@ -88,6 +88,24 @@ $ ./germ.exe -selfcheck
 `glow` 用画布的 `SetShadow`（真高斯模糊）给每段文字画一层同色光晕。开销是**每段一次离屏模糊**，
 不是每个字一次；40 行 × 几段 ≈ 每帧几十次。**未测**：真机 60 Hz 下的帧时间与 GPU 占用，需要在窗口里用
 `glow` 0 / 50 / 100 各跑一段输出再测；目前只验证了绘制路径与配置映射。
+
+## 2026-12-09：govt v0.7.0
+
+0.7.0 把输入编码、DCS 能力表、字符集转换、键名和模式表里的固定 map 换成了 switch 辅助函数（按键事件不再分配 map），
+DEC 私有模式和 ANSI 模式改用定长 bool 数组；SGR/DA1 响应改用 `strings.Builder`；默认 256 色调色板变成共享不可变单例，
+`render.Frame.Palette` 变成指针，调色板修改走写时复制；`Row` 加了代数戳（`Row.Gen`），`render.Diff` 对未变化的行快速跳过；
+`rowRing` 的环绕用条件加减代替取模，`rowBlank` 按 64 位字检查。破坏性变更：结构体字段重排、`Cell` 字段顺序变化，
+nsgo 适配层只需要把 `resolvedRGB` 的调色板参数改成指针。
+
+本机复测（amd64，相对 0.6.3）：
+
+| 基准 | 0.6.3 | 0.7.0 |
+| --- | --- | --- |
+| 彩色输出（4000 行 / 120 列） | 42.6–42.8 MB/s | **46.1–46.8 MB/s** |
+| 整行擦除 | 38.7–39.1 MB/s | 39.6 MB/s |
+| 回滚滚动 | 35.7–36.6 MB/s | **37.1–39.8 MB/s** |
+
+回滚与 TUI 的堆行为不变：120 列 10000 行上限仍约 49 MB，满容量后 2 万行不再增长；2000 帧 TUI 重绘 +0.17 MB。
 
 ## 2026-12-08：govt v0.6.3
 

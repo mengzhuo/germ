@@ -78,8 +78,8 @@ func (s *Set) Clone() *Set {
 // Event is a key event to match against bindings.
 type Event struct {
 	Physical string
-	Unicode  rune
 	UTF8     string
+	Unicode  rune
 	Mods     Mods
 }
 
@@ -213,7 +213,7 @@ func (s *Set) ParseAndPut(str string) error {
 		return err
 	}
 	cur := s
-	var leaderPath []Trigger
+	leaderPath := make([]Trigger, 0, 8)
 	for {
 		e, err := p.Next()
 		if err != nil {

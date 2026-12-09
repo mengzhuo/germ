@@ -2,6 +2,61 @@
 
 All notable changes to this project are documented here.
 
+## [0.7.0] - 2026-12-09
+
+### Tooling
+
+- CI now runs `gocyclo -over 25` on production files via `scripts/cyclo.sh`.
+  Existing high-complexity functions are baselined in
+  `scripts/cyclo-allow.txt`; remove entries when refactoring.
+- Split `KeyEncoder.Encode` into composing, KeyNone, modifier, alt and
+  ctrl helpers; `encodeSpecialKey` remains baselined for the next pass.
+- Split SGR attribute/color handling so `Terminal.sgr` and `sgrAttr` stay at or
+  below the complexity gate.
+
+### Changed (breaking)
+
+- Removed local `maxInt`/`minInt` helpers in favor of Go's built-in
+  `max`/`min`.
+- Struct fields were reordered for alignment and lower GC pointer prefixes.
+  Positional composite literals of public structs must move to keyed fields.
+- `render.Frame.Palette` is now `*govt.Palette`; `Row`/`RowView`/`render.Row`
+  carry `Gen`; existing unkeyed Frame literals must be updated.
+  `Cell` is now `Combining, Style, Rune, Link, Semantic, Protected, Wide, Cont`;
+  SIMD cellfill writes the rune at offset 24.
+
+### Performance
+
+- Replaced fixed lookup maps in input encoding, DCS capabilities, charset
+  translation, keybinding legacy names and mode tags with switch helpers;
+  input no longer allocates inline maps per key event.
+- DEC private modes use a fixed `[decModeCount]bool` indexed by a generated
+  switch instead of `map[int]bool`, removing the per-terminal map allocation.
+- ANSI modes (KAM/IRM/SRM/LNM) use switch-backed bool fields instead of a
+  `map[int]bool`; unsupported modes are rejected by the same switch.
+- SGR/DECRQSS and DA1 responses build directly with `strings.Builder`
+  instead of `[]string` + `strings.Join`; `Mods.String` does the same.
+- Preallocate known-cap slice builders in reflow, selection, keybind and input
+  paths; rune encoding uses `utf8.AppendRune` instead of a string copy.
+- `Session` uses RWMutex for terminal snapshots and subscriber reads;
+  write paths keep exclusive locks. PTY and small state mutexes stay Mutex
+  because their critical sections are pointer swaps.
+- The default 256-color palette is now a shared immutable singleton;
+  palette mutation is copy-on-write and `PaletteRef`/`render.Frame.Palette`
+  share the snapshot without a 1 KiB copy.
+- `render.Diff` fast-paths unchanged frame revisions, and
+  `SetPaletteColor` now touches the terminal revision.
+- Added `Row.Gen` generation stamps. `render.Row` carries them and
+  `sameRow` fast-paths equal generations; row mutations via `markDirty` and
+  reflow/blank constructors refresh the stamp.
+- `rowRing` index wrap uses conditional add/sub instead of `%`, and
+  `rowBlank` checks 64-bit words (masking Cell padding) instead of seven field
+  comparisons per cell.
+- `rowRing.SetRows` clears only the old live rows instead of the full configured
+  capacity, and reflow reuses the active-row slice.
+- `SetScrollbackMaxRows` skips the byte-cache rebuild when no byte budget is
+  active.
+
 ## [0.6.3] - 2026-12-08
 
 ### Performance
