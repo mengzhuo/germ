@@ -73,6 +73,11 @@ type markedRunResult struct {
 // fresh logcat dump. The stream can miss a completed run's exit mark while the
 // device still retains it in logcat.
 func readAndroidMarkedRun(ctx context.Context, lines io.Reader, token string, out io.Writer, d device, ended func() error, onStart func(), stop func()) (int, error) {
+	// The stream can end before it delivers the result line of a run that
+	// skipped: the device's log keeps that line, and what the stream wrote
+	// says where the log resumes.
+	var streamed bytes.Buffer
+	out = io.MultiWriter(out, &streamed)
 	result := make(chan markedRunResult, 1)
 	go func() {
 		code, err := readMarkedRun(lines, token, out, ended, onStart)
@@ -83,6 +88,9 @@ func readAndroidMarkedRun(ctx context.Context, lines io.Reader, token string, ou
 	for {
 		select {
 		case r := <-result:
+			if !hasTestResult(streamed.String()) {
+				supplementAndroidLog(token, streamed.String(), androidLogDump(ctx, d), out)
+			}
 			return r.code, r.err
 		case <-ctx.Done():
 			return -1, ctx.Err()
@@ -93,10 +101,67 @@ func readAndroidMarkedRun(ctx context.Context, lines io.Reader, token string, ou
 			if code, err, ok := readAndroidDumpMark(dump, token); ok {
 				stop()
 				<-result
+				supplementAndroidLog(token, streamed.String(), dump, out)
 				return code, err
 			}
 		}
 	}
+}
+
+// androidLogDump reads the device's log, which keeps a run's lines after the
+// stream ended without them.
+func androidLogDump(ctx context.Context, d device) string {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	dump, _ := d.output(ctx, "logcat", "-d", "-v", "raw", "-s", "nsgo:I")
+	return dump
+}
+
+// supplementAndroidLog writes to out the run's lines the stream did not
+// deliver: the device's log hands a test's result line over after the exit
+// mark that ended the stream.
+func supplementAndroidLog(token, streamed, dump string, out io.Writer) {
+	if hasTestResult(streamed) {
+		return
+	}
+	io.WriteString(out, androidLogRest(token, streamed, dump))
+}
+
+// androidLogRest returns the lines of dump after those already streamed, in
+// the form readMarkedRun writes: from the run's start mark, and without marks.
+func androidLogRest(token, streamed, dump string) string {
+	if !strings.Contains(dump, "nsgo-test-start "+token) && !strings.Contains(dump, "nsgo-test-exit "+token) {
+		return ""
+	}
+	if i := strings.Index(dump, "nsgo-test-start "+token+"\n"); i >= 0 {
+		dump = dump[i+len("nsgo-test-start "+token+"\n"):]
+	}
+	var lines strings.Builder
+	for line := range strings.SplitSeq(strings.TrimSuffix(dump, "\n"), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.HasPrefix(line, "nsgo-test-start ") ||
+			strings.HasPrefix(line, "nsgo-test-exit ") ||
+			strings.HasPrefix(line, "nsgo-test-error ") {
+			continue
+		}
+		lines.WriteString(line)
+		lines.WriteByte('\n')
+	}
+	_, after, ok := strings.Cut(lines.String(), streamed)
+	if !ok {
+		return ""
+	}
+	return after
+}
+
+// hasTestResult reports whether out holds a result line that parseTestOutput reads.
+func hasTestResult(out string) bool {
+	for line := range strings.SplitSeq(out, "\n") {
+		if testLine.MatchString(strings.TrimLeft(line, " \t")) {
+			return true
+		}
+	}
+	return false
 }
 
 func deviceLaunchError(ctx context.Context, what string, err error) error {
@@ -244,6 +309,8 @@ func iosDeviceTestRunner(ctx context.Context, p *project, sys *appleOS, dir stri
 			defer cancel(nil)
 			launchTimer := time.AfterFunc(simulatorLaunchTimeout, func() { cancel(errDeviceLaunchTimeout) })
 			defer launchTimer.Stop()
+			// devicectl's console drops or stalls on a screenshot's few hundred kilobytes of chunks, so the test host saves each to a file in its container, which fetch copies back.
+			env = append(slices.Clip(env), screenshotFileDirEnv+"="+iosScreenshotDir)
 			cmd, logs, err := iosDeviceTestProcess(runCtx, device.UDID, p.ID, token, args, env)
 			if err != nil {
 				return -1, err
@@ -295,7 +362,42 @@ func iosDeviceTestRunner(ctx context.Context, p *project, sys *appleOS, dir stri
 		},
 		close:          func() {},
 		timesFromStart: true,
+		fetch:          func(file string) ([]byte, error) { return copyFromIOSContainer(ctx, device.UDID, p.ID, file) },
 	}, nil
+}
+
+// iosScreenshotDir is where, in its container, a test host on an iPhone saves its screenshots: tmp, which iOS clears on its own.
+const iosScreenshotDir = "tmp/nsgo-screenshots"
+
+// copyFromIOSContainer reads file, a path relative to the app id's data container on the device, with devicectl.
+func copyFromIOSContainer(ctx context.Context, device, id, file string) ([]byte, error) {
+	if !filepath.IsLocal(file) {
+		return nil, fmt.Errorf("%q is not a path inside the app's container", file)
+	}
+	dir, err := os.MkdirTemp("", "nsgo-screenshot-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	dst := filepath.Join(dir, "shot.png")
+	// The device's connection can time out a transfer now and then, as it can any devicectl request; copying again is harmless.
+	for attempt := range 3 {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Second):
+			}
+		}
+		cmd := exec.CommandContext(ctx, "xcrun", "devicectl", "device", "copy", "from", "--device", device,
+			"--domain-type", "appDataContainer", "--domain-identifier", id, "--source", file, "--destination", dst)
+		out, runErr := cmd.CombinedOutput()
+		if runErr == nil {
+			return os.ReadFile(dst)
+		}
+		err = fmt.Errorf("%w: %s", runErr, strings.TrimSpace(string(out)))
+	}
+	return nil, err
 }
 
 // iosDeviceTestProcess connects both bridged app streams to the marked-run reader: Go writes panic diagnostics to stderr, including failures before the first test begins. Discarding stderr leaves only devicectl's exit status.

@@ -5,7 +5,7 @@ package ios
 import (
 	"fmt"
 	"slices"
-	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ebitengine/purego/objc"
@@ -54,8 +54,8 @@ func (s *surface) availableKeyCommands() []driver.KeyBinding {
 }
 
 func commandParts(key string) (name string, flags uint) {
-	parts := strings.Split(key, "+")
-	for _, mod := range parts[:len(parts)-1] {
+	modifiers, name := driver.SplitKeyStroke(key)
+	for _, mod := range modifiers {
 		switch mod {
 		case "shift":
 			flags |= 1 << 17
@@ -67,7 +67,7 @@ func commandParts(key string) (name string, flags uint) {
 			flags |= 1 << 20
 		}
 	}
-	return parts[len(parts)-1], flags
+	return name, flags
 }
 
 var keyInputNames = map[string]string{
@@ -150,9 +150,18 @@ func (s *surface) keyCommandID(command objc.ID) uint32 {
 func invokeKeyCommand(self objc.ID, _ objc.SEL, command objc.ID) {
 	s := pressSurface(self)
 	if id := s.keyCommandID(command); id != 0 {
+		s.keyMatcher.Reset()
 		s.engine.InputModality(driver.ModalityKeyboard)
 		s.engine.Dispatch(driver.Event{Kind: driver.EventKey, Count: id})
 	}
+}
+
+func (s *surface) dispatchKeyChord(names []string) bool {
+	id, consumed := s.keyMatcher.Match(names, s.focusKeyUse(), false, time.Now())
+	if id != 0 {
+		s.engine.Dispatch(driver.Event{Kind: driver.EventKey, Count: id})
+	}
+	return consumed
 }
 
 // refreshKeyCommands runs after a keymap or focus update on the main

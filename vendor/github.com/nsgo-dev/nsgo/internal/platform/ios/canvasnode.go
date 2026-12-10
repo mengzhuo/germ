@@ -36,10 +36,25 @@ func registerCanvasNodes() {
 	})
 }
 
+// canvasNodesEqual reports whether v already holds accessibility elements for
+// the exact sequence in nodes.
+func (v *view) canvasNodesEqual(nodes []driver.CanvasNode) bool {
+	if len(v.axNodes) != len(nodes) {
+		return false
+	}
+	for i, el := range v.axNodes {
+		an, ok := axNodes[el]
+		if !ok || an.node != nodes[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // setCanvasNodes makes v's drawing's nodes its accessibility elements and
 // announces live-region changes.
 func (v *view) setCanvasNodes(nodes []driver.CanvasNode) {
-	if len(nodes) == 0 && len(v.axNodes) == 0 {
+	if v.canvasNodesEqual(nodes) {
 		return
 	}
 	var prev []driver.CanvasNode
@@ -71,7 +86,7 @@ func (v *view) setCanvasNodes(nodes []driver.CanvasNode) {
 			t = traits["Button"]
 		case driver.RoleLink:
 			t = traits["Link"]
-		case driver.RoleHeader, driver.RoleColumnHeader:
+		case driver.RoleHeader, driver.RoleColumnHeader, driver.RoleRowHeader:
 			t = traits["Header"]
 		case driver.RoleImage:
 			t = traits["Image"]

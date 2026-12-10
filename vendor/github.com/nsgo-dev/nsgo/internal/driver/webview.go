@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -224,6 +225,107 @@ type WebConfig struct {
 	// Media is what the pages may capture through getUserMedia; the
 	// platform refuses the rest as the page asks.
 	Media WebMedia
+	// Subresources, when set, are the only subresources the pages may load; the platform refuses the rest as they start. Platforms read it when the native view is first made.
+	Subresources *WebSubresources
+}
+
+// WebSubresources says what a web view's pages may load besides the top-level page: scripts, stylesheets, images, fonts, media, fetch and XMLHttpRequest, WebSockets and frames.
+type WebSubresources struct {
+	// Hosts are the hosts of the http, https, ws and wss URLs allowed: "*", "*.example.com", which leaves out example.com itself, or a host.
+	Hosts []string
+	// Schemes are the other schemes allowed, such as "data" and "blob", in any case. Windows and Android load data: and blob: URLs whether or not Schemes names them, as WebView2 and Android WebView raise no request for them to refuse.
+	Schemes []string
+}
+
+// Allows reports whether a page may load rawURL as a subresource; a nil p allows everything.
+func (p *WebSubresources) Allows(rawURL string) bool {
+	if p == nil {
+		return true
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if webHostSchemes[scheme] {
+		return AllowsHost(p.Hosts, u.Hostname())
+	}
+	return slices.ContainsFunc(p.Schemes, func(s string) bool { return strings.EqualFold(s, scheme) })
+}
+
+// Equal reports whether p and q allow the same.
+func (p *WebSubresources) Equal(q *WebSubresources) bool {
+	if p == nil || q == nil {
+		return p == q
+	}
+	return slices.Equal(p.Hosts, q.Hosts) && slices.Equal(p.Schemes, q.Schemes)
+}
+
+// webHostSchemes are the schemes WebSubresources.Hosts govern.
+var webHostSchemes = map[string]bool{"http": true, "https": true, "ws": true, "wss": true}
+
+// ContentRules is p as a WebKit content rule list (WKContentRuleList, WebKitUserContentFilter): block every load, then let the top frame's document, the allowed hosts and the allowed schemes through. WebKit's url-filter has no alternation, so each scheme and host takes a rule of its own.
+func (p *WebSubresources) ContentRules() string {
+	type trigger struct {
+		URLFilter    string   `json:"url-filter"`
+		ResourceType []string `json:"resource-type,omitempty"`
+		LoadContext  []string `json:"load-context,omitempty"`
+	}
+	type action struct {
+		Type string `json:"type"`
+	}
+	type rule struct {
+		Trigger trigger `json:"trigger"`
+		Action  action  `json:"action"`
+	}
+	allow := func(filter string) rule { return rule{trigger{URLFilter: filter}, action{"ignore-previous-rules"}} }
+	rules := []rule{
+		{trigger{URLFilter: ".*"}, action{"block"}},
+		{trigger{URLFilter: ".*", ResourceType: []string{"document"}, LoadContext: []string{"top-frame"}}, action{"ignore-previous-rules"}},
+	}
+	for _, host := range p.Hosts {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+		var re string
+		switch suffix, sub := strings.CutPrefix(host, "*."); {
+		case host == "*":
+			re = ""
+		case sub:
+			re = `([^/@]*@)?[^/:@]*\.` + regexp.QuoteMeta(suffix) + "[:/]"
+		default:
+			re = `([^/@]*@)?` + regexp.QuoteMeta(host) + "[:/]"
+		}
+		for _, scheme := range []string{"https?", "wss?"} {
+			rules = append(rules, allow("^"+scheme+"://"+re))
+		}
+	}
+	for _, scheme := range p.Schemes {
+		rules = append(rules, allow("^"+regexp.QuoteMeta(strings.ToLower(scheme))+":"))
+	}
+	data, _ := json.Marshal(rules)
+	return string(data)
+}
+
+// ContentSecurityPolicy is p as a Content-Security-Policy for a document the platform writes itself: every fetch directive allows only p's sources, while the page's inline scripts and styles, which are no subresources, keep running.
+func (p *WebSubresources) ContentSecurityPolicy() string {
+	var sources []string
+	for _, host := range p.Hosts {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+		if host == "*" {
+			sources = append(sources, "http:", "https:", "ws:", "wss:")
+			continue
+		}
+		for _, scheme := range []string{"http", "https", "ws", "wss"} {
+			sources = append(sources, scheme+"://"+host)
+		}
+	}
+	for _, scheme := range p.Schemes {
+		sources = append(sources, strings.ToLower(scheme)+":")
+	}
+	list := strings.Join(sources, " ")
+	if list == "" {
+		list = "'none'"
+	}
+	return "default-src " + list + "; script-src " + strings.TrimPrefix(list+" ", "'none' ") + "'unsafe-inline' 'unsafe-eval'; style-src " + strings.TrimPrefix(list+" ", "'none' ") + "'unsafe-inline'"
 }
 
 // WebUserAgent appends suffix to base with one separating space.
@@ -375,19 +477,35 @@ const (
 	WebSendInput
 	// WebLoad loads the WebSource in Data, even when it equals the current source. The current WebConfig's request headers still apply.
 	WebLoad
+	// WebSnapshotPage renders the page to a PNG, as Data, a *WebSnapshot, asks, and answers Count with EventFiles (CaptureResult), or with NoWebSnapshot where the platform cannot.
+	WebSnapshotPage
 )
+
+// WebSnapshot is what a WebSnapshot command renders: the page's whole document when FullPage is set, else its viewport, either at the surface's pixel scale.
+type WebSnapshot struct {
+	FullPage bool
+}
+
+// NoWebSnapshot is how a platform that cannot render a web view's page reports it.
+const NoWebSnapshot = "this platform cannot render a web view's page"
 
 // WebInput is input a web view's page takes as the user's hands give it:
 // its events are trusted (isTrusted), which no script it runs can make.
 type WebInput struct {
 	Kind WebInputKind
-	// Point is a click's, in CSS pixels from the viewport's top left, as
-	// getBoundingClientRect reports.
+	// Point is where pointer input is, in CSS pixels from the viewport's top left, as getBoundingClientRect reports.
 	Point Point
+	// Button is what a click, a down or an up presses, none being the primary (left) button, and what a move holds down: none hovers, another drags.
+	Button MouseButton
+	// Clicks is a click's count: 0 or 1 is a single click, 2 a double click, each press before it sent as the user's would be.
+	Clicks int
+	// Delta is how far a wheel scrolls, in CSS pixels, as WheelEvent.deltaX and deltaY report: positive is right and down.
+	Delta Point
+	// Modifiers are the modifier keys held for a key or pointer input.
+	Modifiers Modifiers
 	// Text is what WebInputText types.
 	Text string
-	// Key is what WebInputKey presses, as KeyboardEvent.key names it:
-	// Enter, Tab, Escape or Backspace.
+	// Key is what WebInputKey presses, as KeyboardEvent.key names it: a character, or Enter, Tab, Escape, Backspace, Delete, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home, End, PageUp, PageDown or F1 to F12.
 	Key string
 }
 
@@ -395,13 +513,84 @@ type WebInput struct {
 type WebInputKind uint8
 
 const (
-	// WebInputClick is a primary click at Point.
+	// WebInputClick presses and releases Button at Point, Clicks times.
 	WebInputClick WebInputKind = iota
 	// WebInputText types Text into what has the page's focus.
 	WebInputText
 	// WebInputKey presses and releases Key.
 	WebInputKey
+	// WebInputMove moves the pointer to Point, holding Button.
+	WebInputMove
+	// WebInputDown presses Button at Point, starting a drag.
+	WebInputDown
+	// WebInputUp releases Button at Point, ending a drag.
+	WebInputUp
+	// WebInputWheel turns the wheel by Delta at Point.
+	WebInputWheel
 )
+
+// WebInputFeatures are the trusted input a platform's web views take beyond what Environment.CanSendInput reports: a primary click, text and a key without modifiers.
+type WebInputFeatures uint8
+
+const (
+	// WebInputFeatureButtons is the secondary and middle buttons.
+	WebInputFeatureButtons WebInputFeatures = 1 << iota
+	// WebInputFeatureMultiClick is a click's count above one.
+	WebInputFeatureMultiClick
+	// WebInputFeatureKeyModifiers is modifier keys held for a key.
+	WebInputFeatureKeyModifiers
+	// WebInputFeaturePointerModifiers is modifier keys held for pointer input.
+	WebInputFeaturePointerModifiers
+	// WebInputFeatureHover is a move with no button held.
+	WebInputFeatureHover
+	// WebInputFeatureDrag is a down, an up and a move holding a button.
+	WebInputFeatureDrag
+	// WebInputFeatureWheel is the wheel.
+	WebInputFeatureWheel
+
+	// WebInputFeaturesAll is every feature.
+	WebInputFeaturesAll = WebInputFeatureButtons | WebInputFeatureMultiClick | WebInputFeatureKeyModifiers | WebInputFeaturePointerModifiers | WebInputFeatureHover | WebInputFeatureDrag | WebInputFeatureWheel
+)
+
+// Gives reports whether a platform with f delivers in. The back and forward buttons are never delivered.
+func (f WebInputFeatures) Gives(in WebInput) bool {
+	var need WebInputFeatures
+	switch in.Kind {
+	case WebInputText:
+		return true
+	case WebInputKey:
+		if in.Modifiers != (Modifiers{}) {
+			need = WebInputFeatureKeyModifiers
+		}
+		return f&need == need
+	case WebInputClick:
+		if in.Clicks > 1 {
+			need = WebInputFeatureMultiClick
+		}
+	case WebInputDown, WebInputUp:
+		need = WebInputFeatureDrag
+	case WebInputMove:
+		need = WebInputFeatureHover
+		if in.Button != MouseButtonNone {
+			need = WebInputFeatureDrag
+		}
+	case WebInputWheel:
+		need = WebInputFeatureWheel
+	default:
+		return false
+	}
+	switch in.Button {
+	case MouseButtonNone, MouseButtonLeft:
+	case MouseButtonRight, MouseButtonMiddle:
+		need |= WebInputFeatureButtons
+	default:
+		return false
+	}
+	if in.Modifiers != (Modifiers{}) {
+		need |= WebInputFeaturePointerModifiers
+	}
+	return f&need == need
+}
 
 // WebBridge is the script a platform runs at the start of every page
 // before the app's, given post, the JavaScript expression of a function

@@ -62,9 +62,7 @@ func (s *surface) setEffect(v *view, sh *driver.Shader) {
 	}
 	if !s.effectStyled {
 		s.effectStyled = true
-		el := s.doc.Call("createElement", "style")
-		el.Set("textContent", effectCSS)
-		s.doc.Get("head").Call("appendChild", el)
+		pageStyle(s.doc, "nsgo-effects", effectCSS)
 	}
 	fx := v.fx
 	if fx == nil {
@@ -323,7 +321,7 @@ func (p *painter) text(n js.Value, alpha float64) {
 			line.Get("top").Float()-p.y0+line.Get("height").Float()/2)
 	}
 	var last js.Value
-	for i := 0; i < units; i++ {
+	for i := range units {
 		rng.Call("setStart", n, i)
 		rng.Call("setEnd", n, i+1)
 		r := rng.Call("getBoundingClientRect")
@@ -435,14 +433,25 @@ func (s *surface) drawEffect(v *view) {
 	fx.stale = false
 	w, h := float64(host.size.Width)+2*ov, float64(host.size.Height)+2*ov
 	setStyle(fx.canvas, map[string]string{"left": webstyle.Px(driver.Points(-ov)), "top": webstyle.Px(driver.Points(-ov)), "width": webstyle.Px(driver.Points(w)), "height": webstyle.Px(driver.Points(h))})
-	if !s.drawGL(fx.gl, fx.canvas, v.id, w, h, func(i int) (js.Value, float64, float64) {
-		pic := &fx.pics[i]
-		if pic.canvas.IsUndefined() || pic.w == 0 {
-			return js.Undefined(), 0, 0
+	drew := s.drawGL(fx.gl, fx.canvas, v.id, w, h, func(i int) (js.Value, float64, float64) {
+		if slot := sh.PictureSlot(i); slot >= 0 {
+			if i < len(fx.gl.pixels) && fx.gl.pixels[i].from != nil {
+				fx.gl.gl.Call("deleteTexture", fx.gl.pixels[i].tex)
+				fx.gl.pixels[i] = pixelTexture{}
+			}
+			pic := &fx.pics[slot]
+			if pic.canvas.IsUndefined() || pic.w == 0 {
+				return js.Undefined(), 0, 0
+			}
+			pic.upload(fx.gl)
+			return pic.tex, pic.w, pic.h
 		}
-		pic.upload(fx.gl)
-		return pic.tex, pic.w, pic.h
-	}) {
+		return s.shaderImageTexture(v, fx.gl, i)
+	})
+	fx.gl.dropUnusedPixels()
+	fx.gl.textures.endPass()
+	s.canvasImages.endPass()
+	if !drew {
 		s.showEffect(fx, false)
 		return
 	}

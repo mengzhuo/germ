@@ -227,8 +227,19 @@ func cssGradients(s string) ([]Gradient, bool) {
 	return out, true
 }
 
-var colorSpaces = map[string]ColorSpace{"srgb": ColorSpaceSRGB, "srgb-linear": ColorSpaceLinearSRGB,
-	"oklab": ColorSpaceOklab, "oklch": ColorSpaceOklch}
+func colorSpaceOf(name string) (ColorSpace, bool) {
+	switch name {
+	case "srgb":
+		return ColorSpaceSRGB, true
+	case "srgb-linear":
+		return ColorSpaceLinearSRGB, true
+	case "oklab":
+		return ColorSpaceOklab, true
+	case "oklch":
+		return ColorSpaceOklch, true
+	}
+	return 0, false
+}
 
 // cssGradient reads linear-gradient(), radial-gradient(),
 // conic-gradient() and their repeating- forms.
@@ -258,7 +269,7 @@ func cssGradient(s string) (Gradient, bool) {
 		var geometry []string
 		for i := 0; i < len(first); i++ {
 			if first[i] == "in" && i+1 < len(first) {
-				space, ok := colorSpaces[first[i+1]]
+				space, ok := colorSpaceOf(first[i+1])
 				if !ok {
 					return g, false
 				}
@@ -393,7 +404,7 @@ func configureGradient(g *Gradient, w []string) bool {
 		return ok
 	case GradientRadial:
 		any := false
-		for i := 0; i < len(w); i++ {
+		for i := range w {
 			switch w[i] {
 			case "circle":
 				g.Circle = true

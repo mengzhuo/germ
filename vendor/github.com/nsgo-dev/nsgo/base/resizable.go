@@ -54,7 +54,8 @@ const (
 // A handle sits on each boundary between two visible panels: a band with
 // the resize cursor and the adjustable role, whose drag resizes the
 // panel before it, taking from the panels after it, nearest first, as
-// far as their minimums let it. Screen readers move it 10 points a step.
+// far as their minimums let it, and Escape during the drag puts the
+// panels back. Screen readers move it 10 points a step.
 // The band is a group (Style.Group "resize-handle"), so the app's
 // HandleStyle and HandleThumbStyle follow its hover and press with a
 // GroupStyle.
@@ -241,15 +242,15 @@ func (g ResizablePanelGroup) Render(cx *core.Scope) core.Node {
 			var s core.Style
 			if w, ok := wanted(i); ok {
 				w = min(max(w, lo), hi)
-				s.FlexBasis, s.FlexGrow, s.FlexShrink = core.Pt(w), 0, float32(w)
+				s.FlexBasis, s.FlexGrow, s.FlexShrink = core.Pt(w), 0, core.Shrink(float32(w))
 				if all {
 					s.FlexGrow = float32(w)
 				}
 				if g.Panels[i].Fixed {
-					s.FlexShrink = 0
+					s.FlexShrink = core.NoShrink
 				}
 			} else {
-				s.FlexBasis, s.FlexGrow, s.FlexShrink = core.Pt(0), 1, 1
+				s.FlexBasis, s.FlexGrow, s.FlexShrink = core.Pt(0), 1, core.Shrink(1)
 			}
 			if horizontal {
 				s.MinWidth, s.MaxWidth = core.Pt(lo), maxLength(hi)
@@ -267,6 +268,7 @@ func (g ResizablePanelGroup) Render(cx *core.Scope) core.Node {
 	// A drag or a step resizes on a state made from the visible panels'
 	// sizes as it starts, then reports. Event handlers read untracked.
 	var drag, moved *resizeState
+	dragging := core.NewSignal(cx, false)
 	start := func() *resizeState {
 		st := &resizeState{container: length.GetUntracked()}
 		for _, i := range shown.GetUntracked() {
@@ -326,11 +328,13 @@ func (g ResizablePanelGroup) Render(cx *core.Scope) core.Node {
 			switch e.Phase {
 			case core.GestureBegan:
 				drag, moved = start(), nil
+				dragging.Set(true)
 			case core.GestureEnded, core.GestureCancelled:
 				if drag != nil && moved != nil {
 					report(drag, moved)
 				}
 				drag, moved = nil, nil
+				dragging.Set(false)
 				return
 			}
 			if drag == nil || at() < 0 {
@@ -391,7 +395,15 @@ func (g ResizablePanelGroup) Render(cx *core.Scope) core.Node {
 			state: state, content: content})
 	}
 
-	children := make([]core.Node, 0, 2*n)
+	// Escape during a drag puts the panels back as they were when it began.
+	cancel := func() {
+		if drag != nil && moved != nil {
+			apply(moved, drag)
+		}
+		drag, moved = nil, nil
+		dragging.Set(false)
+	}
+	children := make([]core.Node, 0, 2*n+1)
 	for i := range g.Panels {
 		p := g.Panels[i]
 		if i > 0 {
@@ -413,6 +425,7 @@ func (g ResizablePanelGroup) Render(cx *core.Scope) core.Node {
 			},
 			Children: p.Children})
 	}
+	children = append(children, bindWhile(dragging.Get, core.KeyAlways, false, controlKey{"escape", false, cancel}))
 	style := func() core.Style {
 		out := core.Style{Direction: core.Row}
 		if !horizontal {

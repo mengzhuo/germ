@@ -4,7 +4,6 @@ package apple
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -89,7 +88,7 @@ func downloadPolicy(pin string) string {
 	if pin == "" {
 		return "system"
 	}
-	return fmt.Sprintf("pin-%x", sha256.Sum256([]byte(pin)))
+	return fmt.Sprintf("pin-%x", driver.Sum256([]byte(pin)))
 }
 
 func downloadPolicyValid(policy string) bool {
@@ -298,7 +297,7 @@ func (h *downloadHost) command(command driver.DownloadCommand) {
 			h.report(task)
 			return
 		}
-		task = &downloadTask{DownloadProgress: driver.DownloadProgress{ID: command.ID, Path: command.Path, State: "queued", Total: -1}, Request: command, Home: h.home}
+		task = &downloadTask{ID: command.ID, Path: command.Path, State: "queued", Total: -1, Request: command, Home: h.home}
 		h.tasks[command.ID] = task
 		if err := h.save(task); err != nil {
 			task.State, task.Error = "failed", "cannot save the download request"
@@ -672,19 +671,29 @@ type downloadSecurityAPI struct {
 	evaluate          func(uintptr, uintptr) bool
 }
 
-var downloadSecurity = sync.OnceValue(func() downloadSecurityAPI {
-	lib := load("/System/Library/Frameworks/Security.framework/Security")
-	api := downloadSecurityAPI{certificate: symbol(lib, "SecTrustGetCertificateAtIndex"), data: symbol(lib, "SecCertificateCopyData")}
-	purego.RegisterLibFunc(&api.createCertificate, lib, "SecCertificateCreateWithData")
-	purego.RegisterLibFunc(&api.createPolicy, lib, "SecPolicyCreateSSL")
-	purego.RegisterLibFunc(&api.createTrust, lib, "SecTrustCreateWithCertificates")
-	purego.RegisterLibFunc(&api.setAnchors, lib, "SecTrustSetAnchorCertificates")
-	purego.RegisterLibFunc(&api.setAnchorsOnly, lib, "SecTrustSetAnchorCertificatesOnly")
-	purego.RegisterLibFunc(&api.setNetwork, lib, "SecTrustSetNetworkFetchAllowed")
-	purego.RegisterLibFunc(&api.setDate, lib, "SecTrustSetVerifyDate")
-	purego.RegisterLibFunc(&api.evaluate, lib, "SecTrustEvaluateWithError")
-	return api
-})
+var (
+	downloadSecurityOnce sync.Once
+	downloadSecurityVal  downloadSecurityAPI
+)
+
+func downloadSecurity() downloadSecurityAPI {
+	downloadSecurityOnce.Do(func() {
+		downloadSecurityVal = func() downloadSecurityAPI {
+			lib := load("/System/Library/Frameworks/Security.framework/Security")
+			api := downloadSecurityAPI{certificate: symbol(lib, "SecTrustGetCertificateAtIndex"), data: symbol(lib, "SecCertificateCopyData")}
+			purego.RegisterLibFunc(&api.createCertificate, lib, "SecCertificateCreateWithData")
+			purego.RegisterLibFunc(&api.createPolicy, lib, "SecPolicyCreateSSL")
+			purego.RegisterLibFunc(&api.createTrust, lib, "SecTrustCreateWithCertificates")
+			purego.RegisterLibFunc(&api.setAnchors, lib, "SecTrustSetAnchorCertificates")
+			purego.RegisterLibFunc(&api.setAnchorsOnly, lib, "SecTrustSetAnchorCertificatesOnly")
+			purego.RegisterLibFunc(&api.setNetwork, lib, "SecTrustSetNetworkFetchAllowed")
+			purego.RegisterLibFunc(&api.setDate, lib, "SecTrustSetVerifyDate")
+			purego.RegisterLibFunc(&api.evaluate, lib, "SecTrustEvaluateWithError")
+			return api
+		}()
+	})
+	return downloadSecurityVal
+}
 
 func downloadChallenge(self objc.ID, _ objc.SEL, _, native, challenge, completion objc.ID) {
 	h := downloadDelegates[self]

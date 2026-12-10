@@ -35,7 +35,8 @@ type stateExtra struct {
 	// asked are a leaf's answers to the inputs layout asked it since its
 	// cache was last cleared, each once: what every layout above it was
 	// computed from (MeasuresAsBefore).
-	asked []answer
+	asked    []answer
+	askedBuf [2]answer
 }
 
 // State is what layout keeps for a node: its results, its cache and the
@@ -113,10 +114,17 @@ func (s *State) gridInfo() *gridInfo {
 // what is rounded through another containing block.
 func (s *State) Rounds() uint64 { return s.rounds }
 
+// leafOutput is the subset of layoutOutput that computeLeafLayout produces.
+type leafOutput struct {
+	size                      Size[float32]
+	scrollableOverflow        Rect[float32]
+	marginsCanCollapseThrough bool
+}
+
 // answer is what a leaf gave back for an input.
 type answer struct {
 	in  layoutInput
-	out layoutOutput
+	out leafOutput
 }
 
 // maxAsked is how many answers a leaf keeps: layout asks a few, its sizes
@@ -152,7 +160,17 @@ func (s *State) ask(in *layoutInput, out *layoutOutput) {
 		s.askedOver = true
 		return
 	}
-	ex.asked = append(ex.asked, answer{*in, *out})
+	if ex.asked == nil {
+		ex.asked = ex.askedBuf[:0]
+	}
+	ex.asked = append(ex.asked, answer{
+		in: *in,
+		out: leafOutput{
+			size:                      out.size,
+			scrollableOverflow:        out.scrollableOverflow,
+			marginsCanCollapseThrough: out.marginsCanCollapseThrough,
+		},
+	})
 }
 
 // Hoisted returns the out-of-flow (absolutely or fixed positioned) boxes for
@@ -184,6 +202,11 @@ type Layout struct {
 	Border        Rect[float32]
 	Padding       Rect[float32]
 	Margin        Rect[float32]
+}
+
+// ScrollableBounds is the child's box and visible overflow reachable from a scroll container.
+func (l *Layout) ScrollableBounds(style *Style) Rect[float32] {
+	return scrollableOverflowContribution(l.Location, l.Size, l.ScrollableOverflow, style.Overflow, style.Contain, true)
 }
 
 // ContentBoxSize is the size inside the padding and border.

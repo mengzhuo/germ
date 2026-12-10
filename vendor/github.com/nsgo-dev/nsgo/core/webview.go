@@ -57,6 +57,8 @@ type WebView struct {
 	// CAMERA in android.permissions. It applies to the pages' next
 	// requests, and on the web to the next page loaded.
 	Media WebMedia
+	// Subresources, when set, are the only subresources the pages may load, refused by the platform as they start: scripts, stylesheets, images, fonts, media, fetch and XMLHttpRequest, WebSockets and frames, whatever page the view shows. The top-level page is not one; Access holds where it goes. An empty WebSubresources lets a page load nothing; nil keeps the platform's own behavior. It is read when the native view is first made, as Incognito is. Platforms differ in what they hold to it: Windows and Android always load data: and blob: URLs, which WebView2 and Android WebView raise no request for, and Android WebSockets (docs/architecture/native-views.md#subresources).
+	Subresources *WebSubresources
 	// Class is Tailwind CSS classes, as View's.
 	Class     string
 	Style     Style
@@ -148,6 +150,16 @@ type webNode struct {
 	// driver.WebEvaluateAnswer when err is nil, so encoding/json links
 	// only into apps that call Ref.Evaluate.
 	evals map[string]func(raw string, err error)
+	// held is the button Ref.SendInput's last WebDown pressed and no WebUp has released.
+	held MouseButton
+}
+
+// cloneSubresources copies p, so the app changing its slices later changes nothing the platform holds.
+func cloneSubresources(p *WebSubresources) *WebSubresources {
+	if p == nil {
+		return nil
+	}
+	return &WebSubresources{Hosts: slices.Clone(p.Hosts), Schemes: slices.Clone(p.Schemes)}
 }
 
 func cloneWebHeaders(headers map[string]string) map[string]string {
@@ -176,7 +188,7 @@ func (t *Tree) mountWebView(cx *Scope, parent *node, w WebView) {
 			SchemeHandlers: webSchemesOf(cx),
 			NoScroll:       w.NoScroll, NoJavaScript: w.NoJavaScript, PinchZoom: w.PinchZoom, BackForwardGestures: w.BackForwardGestures,
 			Mobile: w.Mobile,
-			Media:  w.Media, Muted: w.Muted},
+			Media:  w.Media, Muted: w.Muted, Subresources: cloneSubresources(w.Subresources)},
 		loadStart: w.OnLoadStart, load: w.OnLoad, navigation: w.OnNavigationStateChange,
 		loadError: w.OnError, openWindow: w.OnOpenWindow, message: w.OnMessage, messageFrom: w.OnMessageFrom, download: w.OnDownload,
 		origins: messageOrigins(w.MessageOrigins),
@@ -431,7 +443,7 @@ func (r *Ref) Load(src WebSource) {
 	}
 	src = driver.ResolveWebSource(src)
 	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemWebCommand, ID: r.n.id,
-		WebCommand: driver.WebLoad, Data: &src})
+		WebCommand: driver.WebLoad, Payload: &src})
 	r.t.changed = true
 }
 
@@ -454,10 +466,7 @@ func (r *Ref) PostMessage(data string) { r.webCommand(driver.WebPostMessage, dat
 // InjectJavaScript runs script in the web view's page.
 func (r *Ref) InjectJavaScript(script string) { r.webCommand(driver.WebInjectJavaScript, script) }
 
-// SendInput gives the web view's page input as the user's own, whose
-// events are trusted and carry user activation, which no script the page
-// runs can make: a click, typed text or a key. It takes the keyboard focus
-// first. It does nothing where Env.CanSendInput is false.
+// SendInput gives the web view's page input as the user's own, whose events are trusted and carry user activation, which no script the page runs can make: a click, typed text, a key, a move of the pointer, a press or release of a button, or the wheel. It takes the keyboard focus first. A move between WebDown and WebUp with no Button of its own holds the button pressed, dragging, and a WebUp with none releases it. It does nothing where Env.CanSendInput is false, and logs and drops input Env.CanSendWebInput refuses.
 func (r *Ref) SendInput(in WebInput) {
 	if r.n == nil || r.n.deleted || r.n.web == nil {
 		return
@@ -466,15 +475,29 @@ func (r *Ref) SendInput(in WebInput) {
 		log.Printf("nsgo: a web view's trusted input needs the %q capability's input", AccessWebView)
 		return
 	}
-	if !Untracked(r.n.owner, r.n.owner.Env().CanSendInput) {
+	env := r.n.owner.Env()
+	if !Untracked(r.n.owner, env.CanSendInput) {
 		return
 	}
-	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemWebCommand, ID: r.n.id, WebCommand: driver.WebSendInput, Data: &in})
+	web := r.n.web
+	if (in.Kind == WebInputMove || in.Kind == WebInputUp) && in.Button == MouseButtonNone {
+		in.Button = web.held
+	}
+	if !Untracked(r.n.owner, func() bool { return env.CanSendWebInput(in) }) {
+		log.Printf("nsgo: this platform's web views take no such trusted input: %+v", in)
+		return
+	}
+	switch in.Kind {
+	case WebInputDown:
+		web.held = max(in.Button, MouseButtonLeft)
+	case WebInputUp:
+		web.held = MouseButtonNone
+	}
+	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemWebCommand, ID: r.n.id, WebCommand: driver.WebSendInput, Payload: &in})
 	r.t.changed = true
 }
 
-// WebClick is a primary click at x, y in CSS pixels from the page's
-// viewport, as getBoundingClientRect reports them.
+// WebClick is a primary click at x, y in CSS pixels from the page's viewport, as getBoundingClientRect reports them. Set its Button for another button's, its Clicks to 2 for a double click and its Modifiers for the keys held.
 func WebClick(x, y Points) WebInput {
 	return WebInput{Kind: driver.WebInputClick, Point: Point{X: x, Y: y}}
 }
@@ -482,9 +505,28 @@ func WebClick(x, y Points) WebInput {
 // WebText types text into what has the page's focus.
 func WebText(text string) WebInput { return WebInput{Kind: driver.WebInputText, Text: text} }
 
-// WebKey presses key, as KeyboardEvent.key names it: Enter, Tab, Escape
-// or Backspace.
+// WebKey presses key, as KeyboardEvent.key names it: a character, or Enter, Tab, Escape, Backspace, Delete, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home, End, PageUp, PageDown or F1 to F12. Set its Modifiers for the keys held, such as Platform and "a" to select all.
 func WebKey(key string) WebInput { return WebInput{Kind: driver.WebInputKey, Key: key} }
+
+// WebMove moves the pointer to x, y in the page's CSS pixels, hovering, or dragging between WebDown and WebUp.
+func WebMove(x, y Points) WebInput {
+	return WebInput{Kind: driver.WebInputMove, Point: Point{X: x, Y: y}}
+}
+
+// WebDown presses the primary button at x, y in the page's CSS pixels, starting a drag that WebUp ends; set its Button for another.
+func WebDown(x, y Points) WebInput {
+	return WebInput{Kind: driver.WebInputDown, Point: Point{X: x, Y: y}}
+}
+
+// WebUp releases the button WebDown pressed, or the primary one, at x, y in the page's CSS pixels; set its Button for another.
+func WebUp(x, y Points) WebInput {
+	return WebInput{Kind: driver.WebInputUp, Point: Point{X: x, Y: y}}
+}
+
+// WebWheel turns the wheel at x, y by dx, dy CSS pixels, as WheelEvent.deltaX and deltaY report them: positive scrolls right and down.
+func WebWheel(x, y, dx, dy Points) WebInput {
+	return WebInput{Kind: driver.WebInputWheel, Point: Point{X: x, Y: y}, Delta: Point{X: dx, Y: dy}}
+}
 
 // errWebPageLeft ends an Evaluate whose page left before it answered.
 var errWebPageLeft = errors.New("nsgo: the web view's page left before the script answered")
@@ -522,11 +564,43 @@ func (r *Ref) Evaluate(script string, done func(json string, err error)) {
 		if err == nil {
 			raw, err = driver.WebEvaluateAnswer(raw)
 		}
-		if !n.owner.disposed {
+		if !n.owner.Disposed() {
 			t.within(n.owner, func() { done(raw, err) })
 		}
 	}
 	r.webCommand(driver.WebInjectJavaScript, driver.WebEvaluateScript(script, marker))
+}
+
+// Snapshot renders the web view's page to a PNG at the surface's pixel scale, the whole document with opts.FullPage, else its viewport, and calls done on the engine's goroutine. The web view renders the page itself rather than the window's pixels, so it works while the view is covered or outside the window; a hidden or zero-sized view's support differs by target (docs/architecture/images.md). Targets that cannot render a page, the web, mini programs, HarmonyOS, watchOS and terminals among them, answer with CodeUnavailable. A web view held to Access or confined, as Scope.Capture's are, is refused.
+func (r *Ref) Snapshot(opts WebSnapshot, done func(png []byte, err error)) {
+	if done == nil {
+		return
+	}
+	if r.n == nil || r.n.deleted || r.n.web == nil {
+		done(nil, errors.New("nsgo: Snapshot on no web view"))
+		return
+	}
+	owner := r.n.owner
+	if accessOf(owner) != nil || confinement(owner) != nil {
+		owner.Post(func() { done(nil, AccessDenied("capture", "")) })
+		return
+	}
+	item := driver.MountItem{Kind: driver.ItemWebCommand, ID: r.n.id, WebCommand: driver.WebSnapshotPage, Payload: &opts}
+	r.t.requestFor(owner, item, func(ev driver.Event) {
+		switch ev.Text {
+		case driver.NoWebSnapshot:
+			done(nil, Unavailable(ev.Text))
+		case "":
+			data, _ := ev.Data.([]byte)
+			if len(data) == 0 {
+				done(nil, errors.New("nsgo: the web view rendered no pixels"))
+				return
+			}
+			done(data, nil)
+		default:
+			done(nil, errors.New(ev.Text))
+		}
+	})
 }
 
 // answerEval hands a page's answer to the Evaluate it is for, and

@@ -36,9 +36,17 @@ var (
 	caCurrentMediaTime func() float64
 	// msgSendFloat64 is objc_msgSend for a message that takes nothing and returns a double, registered once for per-frame reads.
 	msgSendFloat64 func(objc.ID, objc.SEL) float64
-	// msgSendSetRect is objc_msgSend for a message that takes a CGRect and returns nothing, registered once for hot-path frame updates.
-	msgSendSetRect     func(objc.ID, objc.SEL, CGRect)
-	selTargetTimestamp = sel("targetTimestamp")
+	// msgSendSetFloat64, msgSendSetFloat32, msgSendSetSize and msgSendSetRect are objc_msgSend registrations for hot-path layer and frame setters.
+	msgSendSetFloat64             func(objc.ID, objc.SEL, float64)
+	msgSendSetFloat32             func(objc.ID, objc.SEL, float32)
+	msgSendSetSize                func(objc.ID, objc.SEL, CGSize)
+	msgSendSetRect                func(objc.ID, objc.SEL, CGRect)
+	msgSendSetPoint               func(objc.ID, objc.SEL, CGPoint)
+	msgSendPointID                func(objc.ID, objc.SEL, CGPoint) objc.ID
+	selTargetTimestamp            = sel("targetTimestamp")
+	selSetPreferredFrameRateRange = sel("setPreferredFrameRateRange:")
+	selMaximumFramesPerSecond     = sel("maximumFramesPerSecond")
+	selWindow                     = sel("window")
 )
 
 // StyleLayer draws vs with a view's CALayer. An NSView whose layer it
@@ -79,21 +87,16 @@ func styleLayerBound(layer objc.ID, was, vs *driver.ViewStyle, view objc.ID, bou
 			}
 		}()
 	}
-	color := func(sel objc.SEL, c driver.Color) {
-		if c == 0 {
-			layer.Send(sel, uintptr(0))
-			return
-		}
-		ref := CGColor(c)
-		layer.Send(sel, ref)
-		Release(ref)
+	setLayerColor(layer, selSetBackgroundColor, vs.Background)
+	MsgSetFloat64(layer, selSetCornerRadius, float64(vs.CornerRadius))
+	MsgSetFloat64(layer, selSetBorderWidth, float64(vs.BorderWidth))
+	setLayerColor(layer, selSetBorderColor, vs.BorderColor)
+	MsgSetFloat32(layer, selSetOpacity, vs.Opacity)
+	var clip uintptr
+	if vs.Clip {
+		clip = 1
 	}
-	color(selSetBackgroundColor, vs.Background)
-	layer.Send(selSetCornerRadius, float64(vs.CornerRadius))
-	layer.Send(selSetBorderWidth, float64(vs.BorderWidth))
-	color(selSetBorderColor, vs.BorderColor)
-	layer.Send(selSetOpacity, vs.Opacity)
-	layer.Send(selSetMasksToBounds, vs.Clip)
+	Msg(layer, selSetMasksToBounds, clip)
 	sh := layerShadow(vs)
 	switch {
 	case view != 0:
@@ -101,16 +104,25 @@ func styleLayerBound(layer objc.ID, was, vs *driver.ViewStyle, view objc.ID, bou
 			setViewShadow(view, sh)
 		}
 	case sh.Color == 0:
-		layer.Send(selSetShadowOpacity, float32(0))
+		MsgSetFloat32(layer, selSetShadowOpacity, 0)
 	default:
-		color(selSetShadowColor, sh.Color)
-		layer.Send(selSetShadowOffset, CGSize{Width: float64(sh.Offset.X), Height: float64(sh.Offset.Y)})
-		layer.Send(selSetShadowRadius, float64(sh.Blur)/2)
-		layer.Send(selSetShadowOpacity, float32(1))
+		setLayerColor(layer, selSetShadowColor, sh.Color)
+		MsgSetSize(layer, selSetShadowOffset, CGSize{Width: float64(sh.Offset.X), Height: float64(sh.Offset.Y)})
+		MsgSetFloat64(layer, selSetShadowRadius, float64(sh.Blur)/2)
+		MsgSetFloat32(layer, selSetShadowOpacity, 1)
 	}
 	setBorders(layer, vs, &tr, bound)
 	applyDecor(layer, vs, bound)
 	SetTransformGeometry(layer, vs.Transform, geom)
+	rate := 0
+	if len(keys) > 0 {
+		// A view's own layer has the view as its delegate.
+		if view != 0 {
+			rate = ScreenRate(view)
+		} else {
+			rate = ScreenRate(layer.Send(sel("delegate")))
+		}
+	}
 	for i, k := range keys {
 		to := layer.Send(selValueForKey, NSString(k))
 		if from[i] == to || (from[i] != 0 && objc.Send[bool](from[i], sel("isEqual:"), to)) {
@@ -131,6 +143,7 @@ func styleLayerBound(layer objc.ID, was, vs *driver.ViewStyle, view objc.ID, bou
 		}
 		anim.Send(sel("setDuration:"), tr.Duration.Seconds())
 		anim.Send(sel("setTimingFunction:"), timing(tr.Easing))
+		SetAnimationFrameRate(anim, rate)
 		if tr.Delay > 0 {
 			anim.Send(sel("setBeginTime:"), caCurrentMediaTime()+tr.Delay.Seconds())
 			anim.Send(sel("setFillMode:"), NSString("backwards"))
@@ -514,11 +527,11 @@ func PointerMatrix(layer objc.ID) driver.Matrix3D {
 // once: objc.Send registers a function, checking a struct's fields, on
 // every call.
 var (
-	selAnchorPoint, selSetTransform objc.SEL
-	layerBounds                     func(objc.ID, objc.SEL) CGRect
-	layerAnchor                     func(objc.ID, objc.SEL) CGPoint
-	msgSendSetFloat32               func(objc.ID, objc.SEL, float32)
-	classGetMethodImplementation    func(objc.Class, objc.SEL) uintptr
+	selAnchorPoint, selSetTransform, selSetSublayerTransform objc.SEL
+	layerBounds                                              func(objc.ID, objc.SEL) CGRect
+	layerAnchor                                              func(objc.ID, objc.SEL) CGPoint
+	msgSendSetSublayerTransform                              func(objc.ID, objc.SEL, transform3D)
+	classGetMethodImplementation                             func(objc.Class, objc.SEL) uintptr
 	// setTransforms are the setTransform: implementations SetTransform
 	// calls, by the layer's class.
 	setTransforms = map[objc.Class]setTransformImp{}
@@ -546,7 +559,7 @@ func bindTransforms() {
 		return
 	}
 	lib := load("/usr/lib/libobjc.A.dylib")
-	selAnchorPoint, selSetTransform = sel("anchorPoint"), sel("setTransform:")
+	selAnchorPoint, selSetTransform, selSetSublayerTransform = sel("anchorPoint"), sel("setTransform:"), sel("setSublayerTransform:")
 	// A CGRect comes back through memory on x86-64 (objc_msgSend_stret)
 	// and in registers on arm64.
 	rect := "objc_msgSend"
@@ -555,14 +568,13 @@ func bindTransforms() {
 	}
 	purego.RegisterLibFunc(&layerBounds, lib, rect)
 	purego.RegisterLibFunc(&layerAnchor, lib, "objc_msgSend")
-	purego.RegisterLibFunc(&msgSendSetFloat32, lib, "objc_msgSend")
+	purego.RegisterLibFunc(&msgSendSetSublayerTransform, lib, "objc_msgSend")
 	purego.RegisterLibFunc(&classGetMethodImplementation, lib, "class_getMethodImplementation")
 }
 
 // setLayerOpacity sets layer's opacity through a typed registration so animated
 // fades do not box float32 into ID.Send's variadic interface slice.
 func setLayerOpacity(layer objc.ID, opacity float32) {
-	bindTransforms()
 	msgSendSetFloat32(layer, selSetOpacity, opacity)
 }
 
@@ -712,7 +724,8 @@ func ForgetTransform(layer objc.ID) {
 // SetSublayerTranslation moves layer's sublayers by (dx, dy) points, as a
 // scroll view shows an offset its bounds do not have yet.
 func SetSublayerTranslation(layer objc.ID, dx, dy float64) {
-	layer.Send(sel("setSublayerTransform:"), transform3D{M11: 1, M22: 1, M33: 1, M44: 1, M41: dx, M42: dy})
+	bindTransforms()
+	msgSendSetSublayerTransform(layer, selSetSublayerTransform, transform3D{M11: 1, M22: 1, M33: 1, M44: 1, M41: dx, M42: dy})
 }
 
 // RotateLayer turns layer by radians around its anchor point.
@@ -744,9 +757,63 @@ func MsgFloat64(id objc.ID, sel objc.SEL) float64 {
 	return msgSendFloat64(id, sel)
 }
 
+// MsgSetFloat64 sends a message that takes a float64 and returns nothing through an objc_msgSend registered once.
+func MsgSetFloat64(id objc.ID, sel objc.SEL, v float64) {
+	msgSendSetFloat64(id, sel, v)
+}
+
+// MsgSetFloat32 sends a message that takes a float32 and returns nothing through an objc_msgSend registered once.
+func MsgSetFloat32(id objc.ID, sel objc.SEL, v float32) {
+	msgSendSetFloat32(id, sel, v)
+}
+
+// MsgSetSize sends a message that takes a CGSize and returns nothing through an objc_msgSend registered once.
+func MsgSetSize(id objc.ID, sel objc.SEL, v CGSize) {
+	msgSendSetSize(id, sel, v)
+}
+
 // MsgRect sends a message that takes a CGRect and returns nothing through an objc_msgSend registered once, rather than one objc.Send registers on every call.
 func MsgRect(id objc.ID, sel objc.SEL, r CGRect) {
 	msgSendSetRect(id, sel, r)
+}
+
+// MsgSetPoint sends a message that takes a CGPoint and returns nothing through an objc_msgSend registered once.
+func MsgSetPoint(id objc.ID, sel objc.SEL, p CGPoint) {
+	msgSendSetPoint(id, sel, p)
+}
+
+// MsgPointID sends a message that takes a CGPoint and returns an objc.ID through an objc_msgSend registered once.
+func MsgPointID(id objc.ID, sel objc.SEL, p CGPoint) objc.ID {
+	return msgSendPointID(id, sel, p)
+}
+
+// FrameRateRange is the range that keeps motion smooth on a screen whose highest rate is maximum, in Hz: at least 80 Hz, as ProMotion needs, up to the screen's highest.
+func FrameRateRange(maximum float32) CAFrameRateRange {
+	return CAFrameRateRange{Minimum: min(maximum, 80), Maximum: maximum, Preferred: maximum}
+}
+
+// ScreenRate is the highest refresh rate, in Hz, of the screen view's window is on (an NSView's or a UIView's), or 0 when it has none yet.
+func ScreenRate(view objc.ID) int {
+	if view == 0 || !objc.Send[bool](view, sel("respondsToSelector:"), selWindow) {
+		return 0
+	}
+	window := view.Send(selWindow)
+	if window == 0 {
+		return 0
+	}
+	screen := window.Send(sel("screen"))
+	if screen == 0 || !objc.Send[bool](screen, sel("respondsToSelector:"), selMaximumFramesPerSecond) {
+		return 0
+	}
+	return max(objc.Send[int](screen, selMaximumFramesPerSecond), 0)
+}
+
+// SetAnimationFrameRate asks Core Animation to run anim at up to rate, a screen's highest refresh rate in Hz (FrameRateRange), as ProMotion displays otherwise may run it at 60 Hz or lower. A rate of 0, an unknown screen, leaves the system's choice.
+func SetAnimationFrameRate(anim objc.ID, rate int) {
+	if anim == 0 || rate <= 0 || !objc.Send[bool](anim, sel("respondsToSelector:"), selSetPreferredFrameRateRange) {
+		return
+	}
+	anim.Send(selSetPreferredFrameRateRange, FrameRateRange(float32(rate)))
 }
 
 // LinkFrameTime returns when the frame of a display link (a CADisplayLink, or the one an NSView makes) will show, its targetTimestamp, on time.Now's base: a frame's time for engine.Engine.FrameAt, from within the link's callback.

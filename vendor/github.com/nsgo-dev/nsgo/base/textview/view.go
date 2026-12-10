@@ -28,7 +28,9 @@ type TextView struct {
 	// Markdown nor HTML is given.
 	Document     Document
 	DocumentFunc func() Document
-	// Extensions go after those Provide gives the views below it.
+	// Plugins extend the view before those Provide gives the views below
+	// it, and Extensions after both.
+	Plugins    []Plugin
 	Extensions []Extension
 	// Options say what the Markdown reads, Streaming among them.
 	Options Options
@@ -80,13 +82,9 @@ type TextView struct {
 	RenderCustom func(cx *core.Scope, node Custom) core.Node
 	// CustomSpan shows a custom node in text as a span.
 	CustomSpan func(node Custom) core.Span
-	// RenderMath shows a formula, which TextView places as an attachment that a copy takes as its TeX between dollars: in its text, or, when its Display is set ($$…$$ on lines of its own), centered in a block of its own, PartMathBlock around a sideways PartMathBlockScroll. Without it a formula shows its TeX in PartMath or PartMathBlock. formula.RenderMath (base/formula) typesets them, which links Untie and its font into the app.
-	RenderMath func(cx *core.Scope, math Math) core.Node
 	// RenderCodeBlock shows a code block in place of the default: the code
 	// in a horizontal scroll view.
 	RenderCodeBlock func(cx *core.Scope, code CodeBlock) core.Node
-	// RenderDiagram shows a mermaid code block's diagram, which TextView places as an attachment that a copy takes as the block's source between ```mermaid fences, centered in PartDiagramBlock around a sideways PartDiagramBlockScroll. A block still streaming behind the caret shows as code until it is complete. Without it, and for other code blocks, RenderCodeBlock or the default shows them. diagram.RenderDiagram (base/diagram) draws them, which links limu into the app.
-	RenderDiagram func(cx *core.Scope, code CodeBlock) core.Node
 	// CodeBlockActions are buttons over each code block's top right
 	// corner, in PartCodeBlockHeader, each a PartCodeBlockAction showing
 	// RenderCodeBlockAction (its label, else its ID, as text without it).
@@ -98,8 +96,8 @@ type TextView struct {
 	// RenderTableActions shows content above each table, in
 	// PartTableActions.
 	RenderTableActions func(cx *core.Scope, table Table) core.Node
-	// NoTableScroll lets a table shrink past its columns' floors rather than scroll; NoTableScrollbar, NoCodeBlockScrollbar, NoMathBlockScrollbar and NoDiagramBlockScrollbar hide the scroll bars of tables, code blocks, display formulas and diagrams.
-	NoTableScroll, NoTableScrollbar, NoCodeBlockScrollbar, NoMathBlockScrollbar, NoDiagramBlockScrollbar bool
+	// NoTableScroll lets a table shrink past its columns' floors rather than scroll; NoTableScrollbar, NoCodeBlockScrollbar and NoDrawingScrollbar hide the scroll bars of tables, code blocks and what plugins draw in blocks.
+	NoTableScroll, NoTableScrollbar, NoCodeBlockScrollbar, NoDrawingScrollbar bool
 	// RenderImage shows an image in place of the default: alone in a
 	// paragraph, a block; in a line of text, an attachment.
 	RenderImage func(cx *core.Scope, image Image) core.Node
@@ -131,12 +129,32 @@ type rowKey struct {
 	kind  string
 }
 
-// Plugin is an extension a view gives every TextView below it, with
-// what shows its custom nodes: Render comes before a view's
-// RenderCustom, which shows the nodes Render leaves (returning nil).
+// Plugin extends text views: syntax they read and what shows it. A
+// package that draws what a document holds, such as
+// github.com/nsgo-dev/nsgo-formula or github.com/nsgo-dev/nsgo-diagram,
+// gives one for TextView.Plugins or Provide. A view asks its own plugins
+// first, then those Provide gives, outermost first.
 type Plugin struct {
+	// Extension is syntax the plugin reads into Custom nodes named its
+	// Name, which Render shows before the view's RenderCustom; a node
+	// Render returns nil for goes on to the next.
 	Extension Extension
 	Render    func(cx *core.Scope, node Custom) core.Node
+	// RenderCode draws each code block whose language is CodeLanguage, in
+	// any case ("mermaid"), in place of its code. TextView places the
+	// drawing as an attachment that a copy takes as the block's source
+	// between fences, centered in PartDrawing around a sideways
+	// PartDrawingScroll, whose width BlockWidth gives. A block still
+	// streaming behind the caret shows as code until it is complete.
+	CodeLanguage string
+	RenderCode   func(cx *core.Scope, code CodeBlock) core.Node
+	// RenderMath typesets formulas, which TextView places as attachments
+	// that a copy takes as their TeX between dollars: in their text, or,
+	// when Display is set ($$…$$ on lines of their own), centered in
+	// PartDrawing around a sideways PartDrawingScroll, whose width
+	// BlockWidth gives. Without a plugin's, a formula shows its TeX in
+	// PartMath or PartMathBlock.
+	RenderMath func(cx *core.Scope, math Math) core.Node
 }
 
 var pluginsKey = core.NewKey[[]Plugin]("textview plugins", nil)
@@ -149,12 +167,14 @@ func Provide(cx *core.Scope, plugins ...Plugin) {
 
 // Render implements core.Node.
 func (tv TextView) Render(cx *core.Scope) core.Node {
-	plugins := pluginsKey.Use(cx)
-	if len(plugins) > 0 {
-		var ext []Extension
-		for _, p := range plugins {
+	plugins := append(slices.Clip(tv.Plugins), pluginsKey.Use(cx)...)
+	var ext []Extension
+	for _, p := range plugins {
+		if p.Extension != (Extension{}) {
 			ext = append(ext, p.Extension)
 		}
+	}
+	if len(ext) > 0 {
 		tv.Extensions = append(ext, tv.Extensions...)
 	}
 	r := &renderer{tv: tv, plugins: plugins, cx: cx}
@@ -371,7 +391,7 @@ func (r *renderer) frame(b Block) Block {
 		b.Items = items
 		return b
 	case CodeBlock:
-		if r.tv.RenderCodeBlock == nil && (r.tv.RenderDiagram == nil || !IsDiagram(b)) {
+		if r.tv.RenderCodeBlock == nil && r.drawCode(b) == nil {
 			b.Code = ""
 		}
 		return b
@@ -490,8 +510,10 @@ func (r *renderer) blockAt(cx *core.Scope, b Block, live func() Block, first boo
 		}
 		return r.list(cx, b, items, depth, caret, at)
 	case CodeBlock:
-		if r.tv.RenderDiagram != nil && !caret && IsDiagram(b) {
-			return after(r.diagramBlock(b))
+		if draw := r.drawCode(b); draw != nil && !caret {
+			return after(r.drawing(core.SelectionBlock{Kind: core.SelectionBlockCode, Language: b.Language, Meta: b.Meta,
+				Inlines: []core.SelectionInline{{Kind: core.SelectionInlineText, Text: b.Code, UTF16Len: 1}}},
+				"```"+b.Language+"\n"+b.Code+"\n```", func(cx *core.Scope) core.Node { return draw(cx, b) }))
 		}
 		if r.tv.RenderCodeBlock != nil {
 			return after(r.tv.RenderCodeBlock(cx, b))
@@ -509,9 +531,11 @@ func (r *renderer) blockAt(cx *core.Scope, b Block, live func() Block, first boo
 	case Details:
 		return after(r.details(cx, b, depth, at))
 	case Math:
-		if r.tv.RenderMath != nil {
+		if render := r.math(); render != nil {
 			b.Display = true
-			return after(r.mathBlock(b))
+			return after(r.drawing(core.SelectionBlock{Kind: core.SelectionBlockMath, TeX: b.TeX,
+				Inlines: []core.SelectionInline{{Kind: core.SelectionInlineMath, Text: b.TeX, UTF16Len: 1}}},
+				"$$\n"+b.TeX+"\n$$", func(cx *core.Scope) core.Node { return render(cx, b) }))
 		}
 		mathInlines := []core.SelectionInline{{Kind: core.SelectionInlineMath, Text: b.TeX}}
 		if caret {
@@ -544,6 +568,26 @@ func (r *renderer) blockAt(cx *core.Scope, b Block, live func() Block, first boo
 		}
 		return r.searched(cx, at, core.Text{Content: b.Text, Class: r.class(PartCustom), StyleFunc: func() core.Style { return r.style(PartCustom) },
 			SelectionBlock: &core.SelectionBlock{Kind: core.SelectionBlockParagraph, Inlines: customInlines}})
+	}
+	return nil
+}
+
+// drawCode is the plugins' first RenderCode for b's language, nil when none draws it.
+func (r *renderer) drawCode(b CodeBlock) func(*core.Scope, CodeBlock) core.Node {
+	for _, p := range r.plugins {
+		if p.RenderCode != nil && p.CodeLanguage != "" && strings.EqualFold(p.CodeLanguage, b.Language) {
+			return p.RenderCode
+		}
+	}
+	return nil
+}
+
+// math is the plugins' first RenderMath, nil when none typesets formulas.
+func (r *renderer) math() func(*core.Scope, Math) core.Node {
+	for _, p := range r.plugins {
+		if p.RenderMath != nil {
+			return p.RenderMath
+		}
 	}
 	return nil
 }
@@ -588,7 +632,7 @@ func (r *renderer) details(cx *core.Scope, d Details, depth int, at TextRef) cor
 						}
 						return "▸"
 					}, Class: r.class(PartSummaryMarker), StyleFunc: func() core.Style { return r.style(PartSummaryMarker) }, SelectionBlock: selectionIgnore}),
-					r.inlineText(cx, at.child(-1), d.Summary, nil, false, core.SelectionBlock{Kind: core.SelectionBlockSummary}, core.Text{Style: core.Style{FlexGrow: 1, FlexShrink: 1}}),
+					r.inlineText(cx, at.child(-1), d.Summary, nil, false, core.SelectionBlock{Kind: core.SelectionBlockSummary}, core.Text{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}}),
 				}},
 			core.Show{When: open.Get, Then: func(cx *core.Scope) core.Node {
 				return core.Group(r.blocks(cx, d.Children, depth, at))
@@ -867,7 +911,7 @@ func (r *renderer) footnotes(cx *core.Scope, notes []Footnote) core.Node {
 			SelectionBlock: &core.SelectionBlock{Kind: core.SelectionBlockFootnote, Label: f.Label, Index: f.Index},
 			Children: []core.Node{
 				r.selectable(core.Text{Content: strconv.Itoa(f.Index) + ".", Class: r.class(PartFootnoteLabel), StyleFunc: func() core.Style { return r.style(PartFootnoteLabel) }, SelectionBlock: selectionIgnore}),
-				core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1}, Children: r.blocks(cx, f.Children, 0, in)},
+				core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}, Children: r.blocks(cx, f.Children, 0, in)},
 			}}
 	}
 	return core.View{Class: r.class(PartFootnotes), StyleFunc: func() core.Style { return r.style(PartFootnotes) }, Children: rows}
@@ -961,7 +1005,7 @@ func (r *renderer) spans(out []core.Span, content []Inline, c inlineContext, kee
 			kbd := c.in(r, PartKeyboard)
 			out = append(out, core.Span{Content: in.Text, Class: kbd.class, StyleFunc: kbd.style, OnPress: link})
 		case Math:
-			if render := r.tv.RenderMath; render != nil {
+			if render := r.math(); render != nil {
 				out = append(out, core.Span{Content: "$" + in.TeX + "$", Attachment: keep.node(c.trail, in, func() core.Node {
 					return core.Func(func(cx *core.Scope) core.Node { return render(cx, in) })
 				})})
@@ -1085,7 +1129,7 @@ func (r *renderer) inlineImage(im Image, style func() core.Style, link func(core
 			press = r.imagePress(im)
 		}
 		if r.tv.RenderImage != nil {
-			return r.renderedImage(cx, im, press)
+			return r.renderedImage(cx, im, press, true)
 		}
 		natural := core.NewSignal(cx, core.Size{})
 		return core.Image{
@@ -1124,7 +1168,7 @@ func (r *renderer) image(cx *core.Scope, im Image, url string) core.Node {
 		press = r.press(url)
 	}
 	if r.tv.RenderImage != nil {
-		return r.renderedImage(cx, im, press)
+		return r.renderedImage(cx, im, press, false)
 	}
 	natural := core.NewSignal(cx, core.Size{})
 	return core.Image{
@@ -1174,7 +1218,14 @@ func (r *renderer) selectable(t core.Text) core.Text {
 }
 
 // renderedImage is the app's rendering of an image, which still presses
-// as the image and is named by its text, as NSH wraps it.
-func (r *renderer) renderedImage(cx *core.Scope, im Image, press func(core.PressEvent)) core.Node {
-	return core.View{Label: im.Alt, Role: core.RoleImage, OnPress: press, Children: []core.Node{r.tv.RenderImage(cx, im)}}
+// as the image and is named by its text, as NSH wraps it. In a line its
+// child starts rather than stretches: an attachment is measured in a
+// content-sized space much larger than the line, which is not the image's
+// size. As a block it stretches across the text.
+func (r *renderer) renderedImage(cx *core.Scope, im Image, press func(core.PressEvent), inline bool) core.Node {
+	var style core.Style
+	if inline {
+		style.AlignItems = core.AlignStart
+	}
+	return core.View{Label: im.Alt, Role: core.RoleImage, OnPress: press, Style: style, Children: []core.Node{r.tv.RenderImage(cx, im)}}
 }

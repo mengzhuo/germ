@@ -69,12 +69,14 @@ const (
 type TitleBarStyle uint8
 
 const (
-	// TitleBarDefault is the system's title bar, above the app.
+	// TitleBarDefault is the system's title bar, above the app, blending with it: in the color the top of the app's content shows (WindowSetBackground), with the title, window controls, dragging and menus as the system's. A window whose content shows no opaque color at its top keeps the system's colors.
 	TitleBarDefault TitleBarStyle = iota
 	// TitleBarHidden lets the app fill the window up to its top edge and
 	// draw its own title bar. The system's window controls stay, in the
 	// area Env.TitleBar reports.
 	TitleBarHidden
+	// TitleBarSystem is the system's opaque title bar, above the app, in the system's colors whatever the app's content shows.
+	TitleBarSystem
 )
 
 // WindowDrag marks a view as a handle that moves the desktop window, or
@@ -188,6 +190,15 @@ const (
 	WindowSetFullScreen
 	// WindowSetBorderColor sets the native window border (BorderColor).
 	WindowSetBorderColor
+	// WindowSetMaximized maximizes (zooms) the window when On, or restores it, doing nothing when it already is so; a window not shown yet takes it as it first shows, without showing first at another size (SurfaceConfig.Maximized).
+	WindowSetMaximized
+	// WindowSetExcludedFromCapture keeps a window or a panel out of screenshots, screen recordings and screen sharing when On, or lets them capture it again (SurfaceConfig.ExcludeFromCapture).
+	WindowSetExcludedFromCapture
+	// WindowSetBackground gives a window's default title bar Color, the opaque color along the top of its content, or the system's colors when Color is 0 (TitleBarDefault). The core sends it as the color changes.
+	WindowSetBackground
+	// WindowRetireMain closes the platform's main window while keeping the first
+	// surface available for app commands, such as a subsequent ItemQuit.
+	WindowRetireMain
 )
 
 // SurfaceKind is what an opened surface shows in.
@@ -217,8 +228,10 @@ type SurfaceConfig struct {
 	// ID numbers the surface's tree, which the platform attaches.
 	ID   uint32
 	Kind SurfaceKind
-	// Parent is the ID of the window this is a child of, or zero.
-	Parent uint32
+	// Parent is the ID of the window this is a child of. Zero means no
+	// parent unless ParentMain names the platform's own main window.
+	Parent     uint32
+	ParentMain bool
 	// Title is a window's; empty is the app's name.
 	Title string
 	// Width and Height are the content's size in points; zero is the
@@ -250,6 +263,13 @@ type SurfaceConfig struct {
 	NoShadow bool
 	// SkipTaskbar keeps a window off the Windows taskbar and Alt+Tab, the X11 task list, and macOS's Window menu and Cmd+` (WindowSetSkipTaskbar).
 	SkipTaskbar bool
+	// ExcludeFromCapture keeps a window or a panel out of screenshots, screen recordings and screen sharing from its first frame, where the platform can (WindowSetExcludedFromCapture, Environment.CanExcludeFromCapture).
+	ExcludeFromCapture bool
+	// Maximized opens a window maximized, zoomed on macOS, before it first shows, so it never shows at its size first (WindowSetMaximized); the platform reports it in Environment.Maximized from the start. Constraints with NoMaximize leave it at its size.
+	Maximized bool
+	// TitleBar and TitleBarHeight open a window with its title bar so, applied before it first shows, as WindowSetTitleBar's TitleBar and Height set it later, so a hidden title bar never shows the system's first; the platform reports the area its controls keep in Environment.TitleBar from its first report.
+	TitleBar       TitleBarStyle
+	TitleBarHeight Points
 	// Tray is the tray icon a SurfaceTrayIcon draws.
 	Tray uint32
 	// Scene is the platform's number for the scene a SurfaceScene shows in, EventOpenScene's Count.
@@ -303,8 +323,10 @@ type WindowCommand struct {
 	PointerEvents WindowPointerEvents
 	// DisplayID is the desktop display WindowSetFullScreen enters on. Empty uses the window's current display.
 	DisplayID string
-	// On is what WindowSetTransparent, WindowSetShadow, WindowSetSkipTaskbar and WindowSetFullScreen set.
+	// On is what WindowSetTransparent, WindowSetShadow, WindowSetSkipTaskbar, WindowSetFullScreen, WindowSetMaximized and WindowSetExcludedFromCapture set.
 	On bool
+	// Color is what WindowSetBackground sets.
+	Color Color
 }
 
 // WindowControlsStyle chooses the appearance of caption buttons a desktop backend draws in a hidden title bar.
@@ -313,19 +335,19 @@ type WindowControlsStyle uint8
 const (
 	// WindowControlsDefault keeps NSGo's compact caption buttons.
 	WindowControlsDefault WindowControlsStyle = iota
-	// WindowControlsSystem uses the host desktop's full-width caption buttons.
+	// WindowControlsSystem uses Windows 11's full-height caption buttons.
 	WindowControlsSystem
 )
 
 // WindowControls is how a hidden title bar shows the system's window
 // controls: macOS's traffic lights and the caption buttons NSGo draws on
-// Windows. Linux draws none.
+// Windows and Linux.
 type WindowControls struct {
 	// Hidden takes the controls away for the app to draw its own, which
 	// call MinimizeWindow, ToggleMaximize and CloseWindow; Env.TitleBar
 	// then reports no width at its ends.
 	Hidden bool
-	// Style chooses Windows' caption-button geometry and colors. It is ignored on macOS and Linux.
+	// Style chooses the geometry and colors of the caption buttons NSGo draws on Windows and Linux. It is ignored on macOS.
 	Style WindowControlsStyle
 	// TrafficLights puts the top left corner of macOS's close button
 	// this far from the window's top left corner, in points, the other
@@ -351,6 +373,42 @@ type WindowFrame struct {
 	// Animated eases frames of visible panels on macOS and Windows, unless
 	// reduced motion is on. Other macOS windows use AppKit's resize animation.
 	Animated bool
+}
+
+// NativeHandleKind names the platform handle a NativeHandle holds.
+type NativeHandleKind uint8
+
+const (
+	// NativeHandleNone is no handle: a surface in no window of its own, a window the platform has not created yet, or a platform without one, as Wayland, phones, the web and nsgotest's headless model.
+	NativeHandleNone NativeHandleKind = iota
+	// NativeHandleAppKit is a macOS window: Handle is its windowNumber, the CGWindowID that ScreenCaptureKit and CGWindowListCopyWindowInfo name it by, and Object its NSWindow.
+	NativeHandleAppKit
+	// NativeHandleWin32 is a Windows top-level window: Handle is its HWND.
+	NativeHandleWin32
+	// NativeHandleX11 is an X11 window: Handle is its XID.
+	NativeHandleX11
+)
+
+// String returns the kind's name: "none", "appkit", "win32" or "x11".
+func (k NativeHandleKind) String() string {
+	switch k {
+	case NativeHandleAppKit:
+		return "appkit"
+	case NativeHandleWin32:
+		return "win32"
+	case NativeHandleX11:
+		return "x11"
+	}
+	return "none"
+}
+
+// NativeHandle is a desktop window's identity on its platform, which the platform reports with the window's environment (Environment.NativeWindow) once it has created the window, so the engine reads it without calling main-thread-only APIs.
+type NativeHandle struct {
+	Kind NativeHandleKind
+	// Handle is the window's ID as Kind says: a CGWindowID, an HWND or an XID.
+	Handle uintptr
+	// Object is the NSWindow on macOS, for AppKit calls made on the main thread while the window is open; zero elsewhere.
+	Object uintptr
 }
 
 // The part of a window's top edge a screen must show for the user to
@@ -475,7 +533,7 @@ const (
 // pointerEvents are the events of a view that hears the pointer.
 const pointerEvents = 1<<EventPress | 1<<EventPressDown | 1<<EventPressUp | 1<<EventLongPress | 1<<EventMouseEnter |
 	1<<EventMouseLeave | 1<<EventMouseMove | 1<<EventContextMenu | 1<<EventPan | 1<<EventPinch | 1<<EventRotation |
-	1<<EventWheel | 1<<EventTouch | 1<<EventFileDragEnter | 1<<EventFileDragLeave | 1<<EventFileDrop
+	1<<EventWheel | 1<<EventTouch | 1<<EventFileDragEnter | 1<<EventFileDragLeave | 1<<EventFileDrop | 1<<EventDragFilesEnd
 
 // Painted reports whether a view takes the pointer in a window that takes it only where it draws something (WindowPointerPainted): a view that hears the pointer or drags the window, of a kind that draws its whole frame, such as a text, an image or an input, or a container whose style fills or edges it. Shadows and outlines, drawn around the frame, do not count. macOS and Windows ask it of the innermost view the pointer reaches, by its pointer events, and of the views that view is in; Linux, which gives its surface an input region rather than following the pointer, of every view, by its bounds within what clips it.
 func Painted(kind ViewKind, style *ViewStyle, events EventMask, drag WindowDrag) bool {
@@ -887,13 +945,23 @@ func (c *MemoryClipboard) Take(it *MountItem) (ev Event, answer, taken bool) {
 		c.Items = []ClipboardItem{{Representations: []ClipboardRepresentation{{Type: "public.utf8-plain-text", Data: []byte(it.Value)}}}}
 		c.ChangeCount++
 	case ItemSetClipboardImage:
-		data, _ := it.Data.([]byte)
+		data, _ := it.Data().([]byte)
 		c.Text, c.Image, c.Files = "", data, nil
 		c.Items = nil
 		c.ChangeCount++
 	case ItemSetClipboardItems:
-		items, _ := it.Data.([]ClipboardItem)
+		items, _ := it.Data().([]ClipboardItem)
 		c.setItems(items)
+		if it.Count != 0 {
+			return Event{Kind: EventClipboard, Count: it.Count, Data: ClipboardResult{}}, true, true
+		}
+	case ItemSetClipboardFiles:
+		paths, _ := it.Data().([]string)
+		c.Text, c.Image, c.Items, c.Files = "", nil, nil, nil
+		for _, path := range paths {
+			c.Files = append(c.Files, FilePathURL(path))
+		}
+		c.ChangeCount++
 		if it.Count != 0 {
 			return Event{Kind: EventClipboard, Count: it.Count, Data: ClipboardResult{}}, true, true
 		}

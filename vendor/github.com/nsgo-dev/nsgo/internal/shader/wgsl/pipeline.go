@@ -4,9 +4,13 @@ import (
 	"fmt"
 	"go/constant"
 	"strconv"
+	"sync"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 )
+
+// Bound the raw input before parsing, with room for composed shader libraries.
+const maxPipelineSourceBytes = 256 << 10
 
 // PipelineProgram is a compiled 3D GPU WGSL module containing @vertex, @fragment, and/or @compute entry points and explicit @group/@binding resource declarations.
 type PipelineProgram struct {
@@ -14,8 +18,9 @@ type PipelineProgram struct {
 	VertexEntries   []string
 	FragmentEntries []string
 	ComputeEntries  []string
-	WorkgroupSize   [3]uint32
-	Source          string
+	// SelectEntries lowers an alternative combination of entries. Empty names
+	// leave stages out; this is nil when every stage has at most one entry.
+	SelectEntries func(vertex, fragment, compute string) (*shaderir.Program, error)
 }
 
 // CompilePipeline compiles a WGSL 3D pipeline module with @vertex and/or
@@ -23,8 +28,8 @@ type PipelineProgram struct {
 // user structs, and @group(G) @binding(B) uniform/storage/texture/sampler
 // resources into a shaderir.Program.
 func CompilePipeline(src string) (*PipelineProgram, error) {
-	if len(src) > MaxSourceBytes {
-		return nil, &Error{Message: fmt.Sprintf("the source takes %d bytes, more than %d", len(src), MaxSourceBytes)}
+	if len(src) > maxPipelineSourceBytes {
+		return nil, &Error{Message: fmt.Sprintf("the source takes %d bytes, more than %d", len(src), maxPipelineSourceBytes)}
 	}
 	var out *PipelineProgram
 	err := catch(func() {
@@ -35,14 +40,75 @@ func CompilePipeline(src string) (*PipelineProgram, error) {
 		out = compilePipelineModule(m, src)
 	})
 	if err != nil {
-		e := err.(*Error)
-		if e.offset < len(src) {
-			e.Line, e.Column = position(src, e.offset)
-		}
-		return nil, e
+		return nil, pipelineError(src, err)
 	}
-	out.IR.SourceID = shaderir.CalcSourceID([]byte(src))
 	return out, nil
+}
+
+func pipelineError(src string, err error) error {
+	e := err.(*Error)
+	if e.offset < len(src) {
+		e.Line, e.Column = position(src, e.offset)
+	}
+	return e
+}
+
+type pipelineEntryNames struct {
+	vertex, fragment, compute string
+}
+
+type pipelineEntries struct {
+	base      shaderir.Program
+	global    *scope
+	src       string
+	vertices  []*fnDecl
+	fragments []*fnDecl
+	computes  []*fnDecl
+	mu        sync.Mutex
+	programs  map[pipelineEntryNames]*shaderir.Program
+}
+
+func (e *pipelineEntries) selectEntries(vertex, fragment, compute string) (*shaderir.Program, error) {
+	names := pipelineEntryNames{vertex, fragment, compute}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if p := e.programs[names]; p != nil {
+		return p, nil
+	}
+
+	// The new program shares immutable helpers and resource bindings. Lower
+	// the fragment against the selected vertex's varying layout.
+	p := e.base
+	c := checker{user: len(e.src), pipeline: true, prog: &p, global: e.global, scope: e.global}
+	err := catch(func() {
+		if vertex != "" {
+			c.compileVertexEntry(findPipelineEntry(e.vertices, "vertex", vertex))
+		}
+		if fragment != "" {
+			c.compileFragmentEntry(findPipelineEntry(e.fragments, "fragment", fragment))
+		}
+		if compute != "" {
+			c.compileComputeEntry(findPipelineEntry(e.computes, "compute", compute))
+		}
+	})
+	if err != nil {
+		return nil, pipelineError(e.src, err)
+	}
+	if e.programs == nil {
+		e.programs = make(map[pipelineEntryNames]*shaderir.Program)
+	}
+	e.programs[names] = &p
+	return &p, nil
+}
+
+func findPipelineEntry(entries []*fnDecl, stage, name string) *fnDecl {
+	for _, f := range entries {
+		if f.name == name {
+			return f
+		}
+	}
+	fail(0, "pipeline module has no @%s entry point named %s", stage, name)
+	return nil
 }
 
 func compilePipelineModule(m *module, src string) *PipelineProgram {
@@ -220,7 +286,19 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 	c.recursion()
 
 	// 5. Compile @vertex, @fragment, and @compute entry points.
-	res := &PipelineProgram{IR: p, Source: src}
+	res := &PipelineProgram{IR: p}
+	p.SourceID = shaderir.CalcSourceID([]byte(src))
+	if len(vertFns) > 1 || len(fragFns) > 1 || len(compFns) > 1 {
+		entries := &pipelineEntries{
+			base:      *p,
+			global:    c.global,
+			src:       src,
+			vertices:  vertFns,
+			fragments: fragFns,
+			computes:  compFns,
+		}
+		res.SelectEntries = entries.selectEntries
+	}
 	for _, vf := range vertFns {
 		res.VertexEntries = append(res.VertexEntries, vf.name)
 	}
@@ -238,7 +316,6 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 	}
 	if len(compFns) > 0 {
 		c.compileComputeEntry(compFns[0])
-		res.WorkgroupSize = p.ComputeFunc.WorkgroupSize
 	}
 	return res
 }
@@ -477,12 +554,9 @@ func (c *checker) compileFragmentEntry(f *fnDecl) {
 		plans = append(plans, plan)
 	}
 
-	if f.ret == nil {
-		fail(f.pos, "@fragment %s must return a color", f.name)
-	}
-	retT := c.resolveType(f.ret)
 	nv := len(p.Varyings)
 	var outFields []stageFieldBinding
+	retT := tNone
 	isFragColorType := func(t ty) bool {
 		if t.k == kF32 || t.k == kI32 || t.k == kU32 {
 			return true
@@ -490,78 +564,80 @@ func (c *checker) compileFragmentEntry(f *fnDecl) {
 		return t.k == kVec && (t.elem == kF32 || t.elem == kI32 || t.elem == kU32)
 	}
 
-	if retT.k == kStruct && retT.st != nil {
-		seenLoc := map[uint32]bool{}
-		for i, fld := range retT.st.fields {
-			fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i)
-			if fb.builtin != shaderir.BuiltinNone {
-				fail(fld.pos, "@fragment %s output builtin @builtin(%s) is not supported yet", f.name, fb.builtin)
-			}
-			if !isFragColorType(fld.t) {
-				fail(fld.pos, "@fragment %s output %s must be a scalar or vector color type, not %s", f.name, fld.name, fld.t)
-			}
-			if seenLoc[fb.loc] {
-				fail(fld.pos, "@fragment %s output declares duplicate @location(%d)", f.name, fb.loc)
-			}
-			seenLoc[fb.loc] = true
-			fb.irIdx = nv + 1 + len(p.FragmentOutputs)
-			p.FragmentOutputs = append(p.FragmentOutputs, fld.t.ir())
-			p.FragmentOutputMeta = append(p.FragmentOutputMeta, shaderir.StageIO{
-				Name:     fld.name,
-				Location: fb.loc,
-			})
-			outFields = append(outFields, fb)
-		}
-		if len(outFields) == 0 {
-			fail(f.ret.pos, "@fragment %s output struct must have at least one @location(N) color member", f.name)
-		}
+	if f.ret == nil {
+		p.FragmentVoid = true
 	} else {
-		if !isFragColorType(retT) {
-			fail(f.ret.pos, "@fragment %s must return a color scalar or vector, not %s", f.name, retT)
-		}
-		loc, hasLoc := attrUint(f.retAttrs, "location")
-		if hasLoc && (loc != 0 || !retT.equal(vec(kF32, 4))) {
-			fb := stageFieldBinding{
-				fieldIdx: -1,
-				loc:      loc,
-				hasLoc:   true,
-				name:     "color",
-				t:        retT,
-				irIdx:    nv + 1,
+		retT = c.resolveType(f.ret)
+		if retT.k == kStruct && retT.st != nil {
+			seenLoc := map[uint32]bool{}
+			for i, fld := range retT.st.fields {
+				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i)
+				if fb.builtin != shaderir.BuiltinNone {
+					fail(fld.pos, "@fragment %s output builtin @builtin(%s) is not supported yet", f.name, fb.builtin)
+				}
+				if !isFragColorType(fld.t) {
+					fail(fld.pos, "@fragment %s output %s must be a scalar or vector color type, not %s", f.name, fld.name, fld.t)
+				}
+				if seenLoc[fb.loc] {
+					fail(fld.pos, "@fragment %s output declares duplicate @location(%d)", f.name, fb.loc)
+				}
+				seenLoc[fb.loc] = true
+				fb.irIdx = nv + 1 + len(p.FragmentOutputs)
+				p.FragmentOutputs = append(p.FragmentOutputs, fld.t.ir())
+				p.FragmentOutputMeta = append(p.FragmentOutputMeta, shaderir.StageIO{
+					Name:     fld.name,
+					Location: fb.loc,
+				})
+				outFields = append(outFields, fb)
 			}
-			p.FragmentOutputs = append(p.FragmentOutputs, retT.ir())
-			p.FragmentOutputMeta = append(p.FragmentOutputMeta, shaderir.StageIO{
-				Name:     "color",
-				Location: loc,
-			})
-			outFields = append(outFields, fb)
-		} else if !retT.equal(vec(kF32, 4)) {
-			fb := stageFieldBinding{
-				fieldIdx: -1,
-				loc:      0,
-				hasLoc:   true,
-				name:     "color",
-				t:        retT,
-				irIdx:    nv + 1,
+			if len(outFields) == 0 {
+				fail(f.ret.pos, "@fragment %s output struct must have at least one @location(N) color member", f.name)
 			}
-			p.FragmentOutputs = append(p.FragmentOutputs, retT.ir())
-			p.FragmentOutputMeta = append(p.FragmentOutputMeta, shaderir.StageIO{
-				Name:     "color",
-				Location: 0,
-			})
-			outFields = append(outFields, fb)
+		} else {
+			if !isFragColorType(retT) {
+				fail(f.ret.pos, "@fragment %s must return a color scalar or vector, not %s", f.name, retT)
+			}
+			loc, hasLoc := attrUint(f.retAttrs, "location")
+			if hasLoc && (loc != 0 || !retT.equal(vec(kF32, 4))) {
+				fb := stageFieldBinding{
+					fieldIdx: -1,
+					loc:      loc,
+					hasLoc:   true,
+					name:     "color",
+					t:        retT,
+					irIdx:    nv + 1,
+				}
+				p.FragmentOutputs = append(p.FragmentOutputs, retT.ir())
+				p.FragmentOutputMeta = append(p.FragmentOutputMeta, shaderir.StageIO{
+					Name:     "color",
+					Location: loc,
+				})
+				outFields = append(outFields, fb)
+			} else if !retT.equal(vec(kF32, 4)) {
+				fb := stageFieldBinding{
+					fieldIdx: -1,
+					loc:      0,
+					hasLoc:   true,
+					name:     "color",
+					t:        retT,
+					irIdx:    nv + 1,
+				}
+				p.FragmentOutputs = append(p.FragmentOutputs, retT.ir())
+				p.FragmentOutputMeta = append(p.FragmentOutputMeta, shaderir.StageIO{
+					Name:     "color",
+					Location: 0,
+				})
+				outFields = append(outFields, fb)
+			}
 		}
 	}
 
 	pseudoCount := nv + 1 + len(p.FragmentOutputs)
 	top := &shaderir.Block{LocalVarIndexOffset: pseudoCount}
 	info := &fnInfo{decl: f, index: -1, ret: retT}
-	c.cur = &fnState{
-		info:   info,
-		params: pseudoCount,
-		top:    top,
-		stage:  "fragment",
-		onReturn: func(v value, out *[]shaderir.Stmt) {
+	var onReturn func(v value, out *[]shaderir.Stmt)
+	if !p.FragmentVoid {
+		onReturn = func(v value, out *[]shaderir.Stmt) {
 			if len(outFields) == 0 {
 				*out = append(*out, shaderir.Stmt{Type: shaderir.Return, Exprs: []shaderir.Expr{c.ir(v)}})
 				return
@@ -581,7 +657,14 @@ func (c *checker) compileFragmentEntry(f *fnDecl) {
 				*out = append(*out, assign(local(of.irIdx, of.t), fieldExpr))
 			}
 			*out = append(*out, shaderir.Stmt{Type: shaderir.Return})
-		},
+		}
+	}
+	c.cur = &fnState{
+		info:     info,
+		params:   pseudoCount,
+		top:      top,
+		stage:    "fragment",
+		onReturn: onReturn,
 	}
 
 	c.push()
@@ -618,7 +701,7 @@ func (c *checker) compileFragmentEntry(f *fnDecl) {
 	}
 
 	c.stmts(f.body.stmts, &top.Stmts)
-	if !returns(f.body.stmts) {
+	if !p.FragmentVoid && !returns(f.body.stmts) {
 		fail(f.pos, "%s does not return a value on every path", f.name)
 	}
 	c.pop()

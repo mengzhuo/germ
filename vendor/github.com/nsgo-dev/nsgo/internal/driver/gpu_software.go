@@ -6,6 +6,7 @@ import (
 	"go/constant"
 	"image"
 	"math"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -115,7 +116,77 @@ type softAttrBinding struct {
 type softPipeline struct {
 	desc     GPUPipelineDesc
 	combined *shaderir.Program
+	prog     *softProgram
 	attrs    []softAttrBinding
+}
+
+// softProgram holds what the interpreter would otherwise work out on every evaluation, built once per pipeline: float constants already converted from go/constant, a big.Rat conversion with allocations that otherwise ran for every literal of every fragment, and functions by index.
+type softProgram struct {
+	floats map[constant.Value]float32
+	funcs  []*shaderir.Func
+	// writes reports whether the program may write storage buffers or storage textures, whose order across invocations is observable, so its fragments run one at a time.
+	writes bool
+	// hasStorageBindings reports whether the program declares any read or read-write storage buffer binding.
+	hasStorageBindings bool
+}
+
+func newSoftProgram(p *shaderir.Program) *softProgram {
+	sp := &softProgram{floats: map[constant.Value]float32{}}
+	if p == nil {
+		return sp
+	}
+	maxIdx := -1
+	for i := range p.Funcs {
+		maxIdx = max(maxIdx, p.Funcs[i].Index)
+	}
+	sp.funcs = make([]*shaderir.Func, maxIdx+1)
+	for i := range p.Funcs {
+		// The first function with an index wins, as the linear search this replaces did.
+		if idx := p.Funcs[i].Index; idx >= 0 && sp.funcs[idx] == nil {
+			sp.funcs[idx] = &p.Funcs[i]
+		}
+	}
+	for _, b := range p.Bindings {
+		if b.Kind == shaderir.BindingStorageBufferRead || b.Kind == shaderir.BindingStorageBufferReadWrite {
+			sp.hasStorageBindings = true
+		}
+		if b.Kind == shaderir.BindingStorageBufferReadWrite || (b.Kind == shaderir.BindingStorageTexture && b.StorageAccess != shaderir.StorageAccessRead) {
+			sp.writes = true
+		}
+	}
+	var visit func(e shaderir.Expr)
+	visit = func(e shaderir.Expr) {
+		if e.Type == shaderir.NumberExpr && e.Const != nil && e.Const.Kind() == constant.Float {
+			if _, ok := sp.floats[e.Const]; !ok {
+				f, _ := constant.Float64Val(e.Const)
+				sp.floats[e.Const] = float32(f)
+			}
+		}
+		for _, sub := range e.Exprs {
+			visit(sub)
+		}
+	}
+	var visitBlock func(b *shaderir.Block)
+	visitBlock = func(b *shaderir.Block) {
+		if b == nil {
+			return
+		}
+		for _, s := range b.Stmts {
+			for _, e := range s.Exprs {
+				visit(e)
+			}
+			for _, sub := range s.Blocks {
+				visitBlock(sub)
+			}
+		}
+	}
+	visitBlock(p.VertexFunc.Block)
+	visitBlock(p.FragmentFunc.Block)
+	visitBlock(p.ComputeFunc.Block)
+	for i := range p.Funcs {
+		visitBlock(p.Funcs[i].Block)
+	}
+	return sp
 }
 
 type softWorkItem struct {
@@ -125,10 +196,12 @@ type softWorkItem struct {
 
 type softComputePipeline struct {
 	desc GPUComputePipelineDesc
+	prog *softProgram
 }
 
-// GPUSoftwareDevice is a deterministic pure-Go software 3D GPU rasterizer
-// and shaderir interpreter used by headless nsgotest and unit tests.
+// GPUSoftwareDevice is a pure-Go software 3D GPU rasterizer and shaderir interpreter used by headless nsgotest and unit tests.
+//
+// Its output is bit-exact for the same inputs on the same GOARCH (and GOAMD64 level) built by the same Go toolchain, but not across architectures. The Go compiler may fuse x*y+z into one fused multiply-add on arm64, on amd64 with GOAMD64=v3 or later, and on other targets with FMA instructions, and only the edge functions round each product with an explicit float32 conversion to forbid it. Vertex transforms, attribute interpolation, depth, blending and shader arithmetic can therefore round differently, which usually changes a few pixels near triangle edges by one level in an 8-bit channel; a depth test that flips can change a pixel by more. Golden images compared across architectures need a small per-channel tolerance or a golden per architecture.
 type GPUSoftwareDevice struct {
 	mu            sync.Mutex
 	width, height int
@@ -147,8 +220,10 @@ type GPUSoftwareDevice struct {
 	pipelines        map[GPUID]*softPipeline
 	computePipelines map[GPUID]*softComputePipeline
 
-	frames      []GPUFrame
+	// frameCount counts the frames submitted so far. The device keeps no submitted GPUFrame, whose ops hold every uploaded byte, so a long offscreen render does not grow memory with its frame count.
+	frameCount  uint64
 	lastTimings []GPUPassTiming
+	// debugEvents holds the most recent debug events, at most maxSoftDebugEvents of them once recordDebugEvent trims it.
 	debugEvents []GPUDebugEvent
 	debugDepth  int
 	labels      map[GPUID]string
@@ -162,6 +237,9 @@ type GPUSoftwareDevice struct {
 	beforePass  func(GPUFrame)
 	afterFrame  func(GPUFrame)
 	onReadbacks func([]GPUSoftReadback, error)
+
+	// rasterWorkers is how many goroutines shade a draw's fragments, each owning interleaved bands of rows; zero means GOMAXPROCS. Tests set it to compare a parallel render with a serial one.
+	rasterWorkers int
 }
 
 // NewGPUSoftwareDevice creates a software GPU device for a surface of width x height pixels.
@@ -323,11 +401,11 @@ func (d *GPUSoftwareDevice) Size() (int, int) {
 	return d.width, d.height
 }
 
-// Frames returns all GPUFrames submitted to this device, oldest first.
-func (d *GPUSoftwareDevice) Frames() []GPUFrame {
+// FrameCount returns how many GPUFrames have been submitted to this device.
+func (d *GPUSoftwareDevice) FrameCount() uint64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return slices.Clone(d.frames)
+	return d.frameCount
 }
 
 // LastPassTimings returns a copy of the pass timings measured during the most recent Submit call.
@@ -337,11 +415,22 @@ func (d *GPUSoftwareDevice) LastPassTimings() []GPUPassTiming {
 	return slices.Clone(d.lastTimings)
 }
 
-// DebugEvents returns a copy of all debug labels, groups, and markers observed by this software device.
+// maxSoftDebugEvents is how many of the most recent debug events the software device keeps, so a long render with debug labels does not grow memory with its frame count.
+const maxSoftDebugEvents = 4096
+
+// DebugEvents returns a copy of the most recent debug labels, groups, and markers observed by this software device, oldest first: all of them until there are more than maxSoftDebugEvents, then the last maxSoftDebugEvents.
 func (d *GPUSoftwareDevice) DebugEvents() []GPUDebugEvent {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return slices.Clone(d.debugEvents)
+	return slices.Clone(d.debugEvents[max(0, len(d.debugEvents)-maxSoftDebugEvents):])
+}
+
+// recordDebugEvent appends ev, dropping the oldest events once twice maxSoftDebugEvents are held, so appends stay amortized O(1) and retention stays bounded.
+func (d *GPUSoftwareDevice) recordDebugEvent(ev GPUDebugEvent) {
+	if len(d.debugEvents) >= 2*maxSoftDebugEvents {
+		d.debugEvents = slices.Clone(d.debugEvents[len(d.debugEvents)-maxSoftDebugEvents+1:])
+	}
+	d.debugEvents = append(d.debugEvents, ev)
 }
 
 // ResourceLabel returns the debug label recorded for resource id, if any.
@@ -354,7 +443,7 @@ func (d *GPUSoftwareDevice) recordResourceLabel(kind string, id GPUID, label str
 		return
 	}
 	d.labels[id] = label
-	d.debugEvents = append(d.debugEvents, GPUDebugEvent{Kind: kind, Label: label, Depth: d.debugDepth})
+	d.recordDebugEvent(GPUDebugEvent{Kind: kind, Label: label, Depth: d.debugDepth})
 }
 
 func (d *GPUSoftwareDevice) applyEncoderDebugOps(ops []GPUDebugOp, cursor *int, passIndex int) {
@@ -363,15 +452,15 @@ func (d *GPUSoftwareDevice) applyEncoderDebugOps(ops []GPUDebugOp, cursor *int, 
 		*cursor++
 		switch op.Kind {
 		case GPUDebugPushGroup:
-			d.debugEvents = append(d.debugEvents, GPUDebugEvent{Kind: "push_group", Label: op.Label, Depth: d.debugDepth})
+			d.recordDebugEvent(GPUDebugEvent{Kind: "push_group", Label: op.Label, Depth: d.debugDepth})
 			d.debugDepth++
 		case GPUDebugPopGroup:
 			if d.debugDepth > 0 {
 				d.debugDepth--
 			}
-			d.debugEvents = append(d.debugEvents, GPUDebugEvent{Kind: "pop_group", Depth: d.debugDepth})
+			d.recordDebugEvent(GPUDebugEvent{Kind: "pop_group", Depth: d.debugDepth})
 		case GPUDebugInsertMarker:
-			d.debugEvents = append(d.debugEvents, GPUDebugEvent{Kind: "marker", Label: op.Label, Depth: d.debugDepth})
+			d.recordDebugEvent(GPUDebugEvent{Kind: "marker", Label: op.Label, Depth: d.debugDepth})
 		}
 	}
 }
@@ -419,7 +508,7 @@ func (d *GPUSoftwareDevice) Submit(frame GPUFrame) ([]GPUSoftReadback, error) {
 
 func (d *GPUSoftwareDevice) execFrame(frame GPUFrame) ([]GPUSoftReadback, error) {
 	d.mu.Lock()
-	d.frames = append(d.frames, frame)
+	d.frameCount++
 	d.lastTimings = nil
 	var readbacks []GPUSoftReadback
 	var err error
@@ -434,14 +523,6 @@ func (d *GPUSoftwareDevice) execFrame(frame GPUFrame) ([]GPUSoftReadback, error)
 			readbacks = append(readbacks, *rb)
 		}
 	}
-	if err == nil {
-		for _, cp := range frame.Copies {
-			if err = d.execCopy(cp); err != nil {
-				d.lastErr = err
-				break
-			}
-		}
-	}
 	beforeHook := d.beforePass
 	afterHook := d.afterFrame
 	d.mu.Unlock()
@@ -451,11 +532,22 @@ func (d *GPUSoftwareDevice) execFrame(frame GPUFrame) ([]GPUSoftReadback, error)
 	}
 	d.mu.Lock()
 	debugCursor := 0
+	copyCursor := 0
 	if err == nil {
 		for passIdx, pass := range frame.Passes {
 			d.applyEncoderDebugOps(frame.DebugOps, &debugCursor, passIdx)
+			for copyCursor < len(frame.Copies) && frame.Copies[copyCursor].PassIndex <= passIdx {
+				if err = d.execCopy(frame.Copies[copyCursor]); err != nil {
+					d.lastErr = err
+					break
+				}
+				copyCursor++
+			}
+			if err != nil {
+				break
+			}
 			if pass.Label != "" {
-				d.debugEvents = append(d.debugEvents, GPUDebugEvent{Kind: "pass", Label: pass.Label, Depth: d.debugDepth})
+				d.recordDebugEvent(GPUDebugEvent{Kind: "pass", Label: pass.Label, Depth: d.debugDepth})
 			}
 			measure := pass.TimingLabel != "" || pass.TimestampQueryID != 0
 			var start time.Time
@@ -473,6 +565,14 @@ func (d *GPUSoftwareDevice) execFrame(frame GPUFrame) ([]GPUSoftReadback, error)
 					QueryID:   pass.TimestampQueryID,
 					Duration:  max(time.Since(start), 0),
 				})
+			}
+		}
+		if err == nil {
+			for ; copyCursor < len(frame.Copies); copyCursor++ {
+				if err = d.execCopy(frame.Copies[copyCursor]); err != nil {
+					d.lastErr = err
+					break
+				}
 			}
 		}
 		if err == nil {
@@ -645,7 +745,7 @@ func (d *GPUSoftwareDevice) execOp(op GPUResourceOp) (*GPUSoftReadback, error) {
 				if rowStart >= len(src) {
 					break
 				}
-				for x := 0; x < copyW; x++ {
+				for x := range copyW {
 					si := rowStart + x*bpp
 					if si+bpp > len(src) {
 						break
@@ -728,6 +828,14 @@ func (d *GPUSoftwareDevice) execOp(op GPUResourceOp) (*GPUSoftReadback, error) {
 			}
 		}
 		comb := mergeShaderPrograms(op.Pipeline.Vertex.IR, op.Pipeline.Fragment.IR)
+		if op.Pipeline.Fragment.IR != nil && comb != nil && comb.FragmentVoid {
+			if len(op.Pipeline.Targets) > 0 {
+				return nil, fmt.Errorf("gpu: void @fragment entry point %q returns no color and cannot be used with color targets", comb.FragmentEntry)
+			}
+			if op.Pipeline.DepthStencil == nil {
+				return nil, fmt.Errorf("gpu: void @fragment entry point %q requires a DepthStencil attachment", comb.FragmentEntry)
+			}
+		}
 		var attrMaps []softAttrBinding
 		if comb != nil {
 			for slotIdx, layout := range op.Pipeline.VertexBuffers {
@@ -762,13 +870,13 @@ func (d *GPUSoftwareDevice) execOp(op GPUResourceOp) (*GPUSoftReadback, error) {
 				}
 			}
 		}
-		d.pipelines[op.ID] = &softPipeline{desc: *op.Pipeline, combined: comb, attrs: attrMaps}
+		d.pipelines[op.ID] = &softPipeline{desc: *op.Pipeline, combined: comb, prog: newSoftProgram(comb), attrs: attrMaps}
 		d.recordResourceLabel("pipeline", op.ID, op.Pipeline.Label)
 		if op.Pipeline.Vertex.Label != "" {
-			d.debugEvents = append(d.debugEvents, GPUDebugEvent{Kind: "shader", Label: op.Pipeline.Vertex.Label, Depth: d.debugDepth})
+			d.recordDebugEvent(GPUDebugEvent{Kind: "shader", Label: op.Pipeline.Vertex.Label, Depth: d.debugDepth})
 		}
 		if op.Pipeline.Fragment.Label != "" && op.Pipeline.Fragment.Label != op.Pipeline.Vertex.Label {
-			d.debugEvents = append(d.debugEvents, GPUDebugEvent{Kind: "shader", Label: op.Pipeline.Fragment.Label, Depth: d.debugDepth})
+			d.recordDebugEvent(GPUDebugEvent{Kind: "shader", Label: op.Pipeline.Fragment.Label, Depth: d.debugDepth})
 		}
 	case GPUOpDestroyPipeline:
 		delete(d.pipelines, op.ID)
@@ -779,7 +887,7 @@ func (d *GPUSoftwareDevice) execOp(op GPUResourceOp) (*GPUSoftReadback, error) {
 		if b := unsupportedSoftBuiltin(op.ComputePipeline.Compute.IR); b != "" {
 			return nil, fmt.Errorf("gpu: the software device does not implement the %q builtin", b)
 		}
-		d.computePipelines[op.ID] = &softComputePipeline{desc: *op.ComputePipeline}
+		d.computePipelines[op.ID] = &softComputePipeline{desc: *op.ComputePipeline, prog: newSoftProgram(op.ComputePipeline.Compute.IR)}
 	case GPUOpDestroyComputePipeline:
 		delete(d.computePipelines, op.ID)
 	case GPUOpReadBuffer:
@@ -906,7 +1014,7 @@ func decodeCompressedIntoTexture(tex *softTexture, originX, originY, regionW, re
 // storeTexel writes linear color c to every sample of pixel pixIdx.
 func (t *softTexture) storeTexel(pixIdx int, c [4]float32) {
 	n := max(t.samples, 1)
-	for k := 0; k < n; k++ {
+	for k := range n {
 		copy(t.color[(pixIdx*n+k)*4:], c[:])
 	}
 }
@@ -1046,9 +1154,9 @@ func copySoftTextureRegion3D(s, t *softTexture, cp GPUCopyOp) error {
 	ch := min(int(cp.Height), sh-min(int(cp.SrcTex.OriginY), sh), dh-min(int(cp.DstTex.OriginY), dh))
 	cd := min(int(max(cp.Layers, 1)), sd-min(int(cp.SrcTex.OriginZ), sd), dd-min(int(cp.DstTex.OriginZ), dd))
 	sn := max(s.samples, 1)
-	for z := 0; z < cd; z++ {
-		for y := 0; y < ch; y++ {
-			for x := 0; x < cw; x++ {
+	for z := range cd {
+		for y := range ch {
+			for x := range cw {
 				sp := ((int(cp.SrcTex.OriginZ)+z)*sh+int(cp.SrcTex.OriginY)+y)*sw + int(cp.SrcTex.OriginX) + x
 				dp := ((int(cp.DstTex.OriginZ)+z)*dh+int(cp.DstTex.OriginY)+y)*dw + int(cp.DstTex.OriginX) + x
 				si := sp * sn * 4
@@ -1094,7 +1202,7 @@ func copySoftTextureRegion(s, t *softTexture, cp GPUCopyOp) error {
 			for x := 0; x < int(cp.Width); x++ {
 				v := s.depth[((int(cp.SrcTex.OriginY)+y)*sw+int(cp.SrcTex.OriginX)+x)*sn]
 				dp := (int(cp.DstTex.OriginY)+y)*dw + int(cp.DstTex.OriginX) + x
-				for k := 0; k < tn; k++ {
+				for k := range tn {
 					t.depth[dp*tn+k] = v
 				}
 			}
@@ -1128,8 +1236,10 @@ func mergeShaderPrograms(vs, fs *shaderir.Program) *shaderir.Program {
 	// Separate VS and FS modules: keep VS's attributes/bindings/VertexFunc and FS's FragmentFunc.
 	out := *vs
 	out.FragmentFunc = fs.FragmentFunc
+	out.FragmentEntry = fs.FragmentEntry
 	out.FragmentOutputs = fs.FragmentOutputs
 	out.FragmentOutputMeta = fs.FragmentOutputMeta
+	out.FragmentVoid = fs.FragmentVoid
 	if len(fs.Varyings) > len(out.Varyings) {
 		out.Varyings = fs.Varyings
 		out.VaryingMeta = fs.VaryingMeta
@@ -1411,6 +1521,18 @@ func (d *GPUSoftwareDevice) execPass(pass GPUPass) error {
 			scX: int(scX), scY: int(scY), scW: int(scW), scH: int(scH),
 			blendConst: blendConst,
 			stencilRef: stencilRef,
+			sp:         pipe.prog,
+		}
+		flush := d.startRasterWorkers(ctx, nb, nv, fLocalN)
+		if flush != nil {
+			// Also on an error return, so the triangles before it are drawn as a serial raster would have drawn them.
+			defer flush()
+		}
+		raster := func(v0, v1, v2 shadedVertex) {
+			ctx.rasterTriangle(v0, v1, v2)
+			if ctx.batch != nil && len(ctx.batch.tris) >= rasterBatchTris {
+				flush()
+			}
 		}
 		fetchIndex := func(i uint32) (uint32, error) {
 			if !indexed {
@@ -1459,7 +1581,7 @@ func (d *GPUSoftwareDevice) execPass(pass GPUPass) error {
 			return scratchAttrs
 		}
 
-		for inst := uint32(0); inst < instances; inst++ {
+		for inst := range instances {
 			instID := firstInst + inst
 			switch pipe.desc.Primitive.Topology {
 			case GPUTopologyTriangleStrip:
@@ -1485,7 +1607,7 @@ func (d *GPUSoftwareDevice) execPass(pass GPUPass) error {
 					ctx.runVertexInto(&v0Out, fetchAttrs(i0, inst), i0, instID)
 					ctx.runVertexInto(&v1Out, fetchAttrs(i1, inst), i1, instID)
 					ctx.runVertexInto(&v2Out, fetchAttrs(i2, inst), i2, instID)
-					ctx.rasterTriangle(v0Out, v1Out, v2Out)
+					raster(v0Out, v1Out, v2Out)
 				}
 			default: // TriangleList
 				for t := uint32(0); t+2 < count; t += 3 {
@@ -1504,7 +1626,7 @@ func (d *GPUSoftwareDevice) execPass(pass GPUPass) error {
 					ctx.runVertexInto(&v0Out, fetchAttrs(i0, inst), i0, instID)
 					ctx.runVertexInto(&v1Out, fetchAttrs(i1, inst), i1, instID)
 					ctx.runVertexInto(&v2Out, fetchAttrs(i2, inst), i2, instID)
-					ctx.rasterTriangle(v0Out, v1Out, v2Out)
+					raster(v0Out, v1Out, v2Out)
 				}
 			}
 		}
@@ -1561,16 +1683,53 @@ func (d *GPUSoftwareDevice) execPass(pass GPUPass) error {
 			if err := draw(true, cmd.U0, cmd.U1, cmd.U2, cmd.U3, cmd.I0); err != nil {
 				return err
 			}
+		case GPUCmdDrawIndirect:
+			b, ok := d.buffers[cmd.ID]
+			if !ok {
+				return fmt.Errorf("gpu: unknown indirect draw buffer %d", cmd.ID)
+			}
+			if b.desc.Usage&GPUBufferIndirect == 0 {
+				return fmt.Errorf("gpu: indirect draw buffer %d lacks GPUBufferIndirect", cmd.ID)
+			}
+			if cmd.Offset%4 != 0 || cmd.Offset > uint64(len(b.data)) || uint64(len(b.data))-cmd.Offset < 16 {
+				return fmt.Errorf("gpu: indirect draw buffer out of bounds")
+			}
+			vertCount := binary.LittleEndian.Uint32(b.data[cmd.Offset : cmd.Offset+4])
+			instCount := binary.LittleEndian.Uint32(b.data[cmd.Offset+4 : cmd.Offset+8])
+			firstVert := binary.LittleEndian.Uint32(b.data[cmd.Offset+8 : cmd.Offset+12])
+			firstInst := binary.LittleEndian.Uint32(b.data[cmd.Offset+12 : cmd.Offset+16])
+			if err := draw(false, vertCount, instCount, firstVert, firstInst, 0); err != nil {
+				return err
+			}
+		case GPUCmdDrawIndexedIndirect:
+			b, ok := d.buffers[cmd.ID]
+			if !ok {
+				return fmt.Errorf("gpu: unknown indirect draw buffer %d", cmd.ID)
+			}
+			if b.desc.Usage&GPUBufferIndirect == 0 {
+				return fmt.Errorf("gpu: indirect draw buffer %d lacks GPUBufferIndirect", cmd.ID)
+			}
+			if cmd.Offset%4 != 0 || cmd.Offset > uint64(len(b.data)) || uint64(len(b.data))-cmd.Offset < 20 {
+				return fmt.Errorf("gpu: indirect draw buffer out of bounds")
+			}
+			idxCount := binary.LittleEndian.Uint32(b.data[cmd.Offset : cmd.Offset+4])
+			instCount := binary.LittleEndian.Uint32(b.data[cmd.Offset+4 : cmd.Offset+8])
+			firstIdx := binary.LittleEndian.Uint32(b.data[cmd.Offset+8 : cmd.Offset+12])
+			baseVert := int32(binary.LittleEndian.Uint32(b.data[cmd.Offset+12 : cmd.Offset+16]))
+			firstInst := binary.LittleEndian.Uint32(b.data[cmd.Offset+16 : cmd.Offset+20])
+			if err := draw(true, idxCount, instCount, firstIdx, firstInst, baseVert); err != nil {
+				return err
+			}
 		case GPUCmdPushDebugGroup:
-			d.debugEvents = append(d.debugEvents, GPUDebugEvent{Kind: "pass_push_group", Label: cmd.Label, Depth: d.debugDepth})
+			d.recordDebugEvent(GPUDebugEvent{Kind: "pass_push_group", Label: cmd.Label, Depth: d.debugDepth})
 			d.debugDepth++
 		case GPUCmdPopDebugGroup:
 			if d.debugDepth > 0 {
 				d.debugDepth--
 			}
-			d.debugEvents = append(d.debugEvents, GPUDebugEvent{Kind: "pass_pop_group", Depth: d.debugDepth})
+			d.recordDebugEvent(GPUDebugEvent{Kind: "pass_pop_group", Depth: d.debugDepth})
 		case GPUCmdInsertDebugMarker:
-			d.debugEvents = append(d.debugEvents, GPUDebugEvent{Kind: "pass_marker", Label: cmd.Label, Depth: d.debugDepth})
+			d.recordDebugEvent(GPUDebugEvent{Kind: "pass_marker", Label: cmd.Label, Depth: d.debugDepth})
 		}
 	}
 
@@ -1585,6 +1744,56 @@ func (d *GPUSoftwareDevice) execPass(pass GPUPass) error {
 	return nil
 }
 
+// startRasterWorkers sets ctx up to batch its triangles for parallel rasterization and returns the function that rasterizes the batch, or nil when the draw rasterizes serially: on a small target, with one worker, or when its shaders write storage, whose order across fragments is observable.
+func (d *GPUSoftwareDevice) startRasterWorkers(ctx *softDrawCtx, nb, nv, fLocalN int) func() {
+	workers := d.rasterWorkers
+	if workers <= 0 {
+		workers = 1
+		if ctx.targetW*ctx.targetH >= rasterParallelMinPixels {
+			workers = runtime.GOMAXPROCS(0)
+		}
+	}
+	if ctx.sp.writes {
+		workers = 1
+	}
+	workers = min(workers, (ctx.targetH+rasterBandRows-1)/rasterBandRows)
+	if workers <= 1 {
+		return nil
+	}
+	batch := &rasterBatch{nv: nv}
+	ctx.batch = batch
+	workerCtxs := make([]*softDrawCtx, workers)
+	for k := range workerCtxs {
+		w := *ctx
+		w.batch = nil
+		w.bands, w.band = workers, k
+		w.bindingCache = make([]irVal, nb)
+		w.bindingCached = make([]bool, nb)
+		w.fragLocals = make([]irVal, fLocalN)
+		w.interpVaryings = make([]irVal, nv)
+		w.callStack = nil
+		// Vertex shading and clipping stay on the draw's goroutine.
+		w.vertLocals, w.clipBufA, w.clipBufB = nil, nil, nil
+		workerCtxs[k] = &w
+	}
+	return func() {
+		if len(batch.tris) == 0 {
+			return
+		}
+		var wg sync.WaitGroup
+		for _, w := range workerCtxs {
+			wg.Go(func() {
+				for i := range batch.tris {
+					v0, v1, v2 := batch.triangle(i)
+					w.rasterClippedTriangle(v0, v1, v2)
+				}
+			})
+		}
+		wg.Wait()
+		batch.reset()
+	}
+}
+
 func (d *GPUSoftwareDevice) flushSwapchain() {
 	n := d.width * d.height
 	samples := max(d.swapSamples, 1)
@@ -1593,9 +1802,9 @@ func (d *GPUSoftwareDevice) flushSwapchain() {
 	if fmtVal == GPUFormatUndefined {
 		fmtVal = GPUFormatRGBA8Unorm
 	}
-	for p := 0; p < n; p++ {
+	for p := range n {
 		var avg [4]float32
-		for s := 0; s < samples; s++ {
+		for s := range samples {
 			si := (p*samples + s) * 4
 			avg[0] += d.swapColor[si+0]
 			avg[1] += d.swapColor[si+1]
@@ -1626,11 +1835,11 @@ func resolveColorBuffers(src []float32, srcSamples, srcW, srcH int, dst []float3
 	h := min(srcH, dstH)
 	samples := max(srcSamples, 1)
 	invSamp := float32(1.0) / float32(samples)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			sp := y*srcW + x
 			var avg [4]float32
-			for s := 0; s < samples; s++ {
+			for s := range samples {
 				si := (sp*samples + s) * 4
 				avg[0] += src[si+0]
 				avg[1] += src[si+1]
@@ -1716,11 +1925,12 @@ func (d *GPUSoftwareDevice) execComputePass(pass GPUPass) error {
 			dev:        d,
 			prog:       prog,
 			bindGroups: bindGroups,
+			sp:         pipe.prog,
 		}
 		block := prog.ComputeFunc.Block
-		for wgZ := uint32(0); wgZ < numZ; wgZ++ {
-			for wgY := uint32(0); wgY < numY; wgY++ {
-				for wgX := uint32(0); wgX < numX; wgX++ {
+		for wgZ := range numZ {
+			for wgY := range numY {
+				for wgX := range numX {
 					for lz := uint32(0); lz < ws[2]; lz++ {
 						for ly := uint32(0); ly < ws[1]; ly++ {
 							for lx := uint32(0); lx < ws[0]; lx++ {
@@ -1819,6 +2029,53 @@ type softDrawCtx struct {
 	scW, scH       int
 	blendConst     [4]float32
 	stencilRef     uint8
+
+	sp *softProgram
+	// callStack holds the locals of the shader functions being called, a frame per call, so a call allocates none.
+	callStack []irVal
+	// bands and band restrict rasterization to the rows this worker owns: those whose rasterBandRows-row band index is band modulo bands. Zero bands means every row.
+	bands, band int
+	// batch, when set, collects the draw's clipped triangles for the workers to rasterize instead of rasterizing them as they come.
+	batch *rasterBatch
+}
+
+// rasterBandRows is the height of the row bands the raster workers own in turn; the bands interleave so that a triangle covering a part of the target spreads across all workers.
+const rasterBandRows = 4
+
+// rasterBatchTris is how many triangles a draw collects before its workers rasterize them, bounding the memory of a large draw's copied vertices.
+const rasterBatchTris = 512
+
+// rasterParallelMinPixels is the smallest target the raster workers split: below it, starting them costs more than they save.
+const rasterParallelMinPixels = 128 * 128
+
+// rasterBatch is a draw's clipped triangles waiting for the raster workers, which run each over all of them in order, each on its own rows, so that every pixel sees the triangles in submission order and the result matches a serial raster.
+type rasterBatch struct {
+	tris     [][3]shadedVertex
+	varyings []irVal
+	nv       int
+}
+
+// add copies a triangle into the batch. Its varyings slices are set only when the batch is drained, in triangle, as appending may move their backing array.
+func (b *rasterBatch) add(v0, v1, v2 shadedVertex) {
+	b.varyings = append(b.varyings, v0.varyings[:b.nv]...)
+	b.varyings = append(b.varyings, v1.varyings[:b.nv]...)
+	b.varyings = append(b.varyings, v2.varyings[:b.nv]...)
+	b.tris = append(b.tris, [3]shadedVertex{{pos: v0.pos}, {pos: v1.pos}, {pos: v2.pos}})
+}
+
+func (b *rasterBatch) reset() {
+	b.tris = b.tris[:0]
+	b.varyings = b.varyings[:0]
+}
+
+// triangle returns batched triangle i with its varyings.
+func (b *rasterBatch) triangle(i int) (v0, v1, v2 shadedVertex) {
+	t := b.tris[i]
+	base := i * 3 * b.nv
+	t[0].varyings = b.varyings[base : base+b.nv : base+b.nv]
+	t[1].varyings = b.varyings[base+b.nv : base+2*b.nv : base+2*b.nv]
+	t[2].varyings = b.varyings[base+2*b.nv : base+3*b.nv : base+3*b.nv]
+	return t[0], t[1], t[2]
 }
 
 type shadedVertex struct {
@@ -1885,11 +2142,14 @@ func (c *softDrawCtx) runFragment(fragCoord [4]float32, varyings []irVal, frontF
 	if vm.discarded {
 		return outs, true
 	}
+	if p.FragmentVoid {
+		return outs, false
+	}
 	if no == 0 {
 		outs[0] = [4]float32{vm.retVal.f[0], vm.retVal.f[1], vm.retVal.f[2], vm.retVal.f[3]}
 		return outs, false
 	}
-	for i := 0; i < no; i++ {
+	for i := range no {
 		loc := uint32(i)
 		if i < len(p.FragmentOutputMeta) {
 			loc = p.FragmentOutputMeta[i].Location
@@ -2033,13 +2293,13 @@ func copyShadedVertex(dst *shadedVertex, src shadedVertex) {
 }
 
 func (c *softDrawCtx) lerpClipVertex(dst *shadedVertex, inV, outV shadedVertex, t float32) {
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		dst.pos[i] = inV.pos[i] + t*(outV.pos[i]-inV.pos[i])
 	}
 	// A linear (noperspective) varying is linear in screen space, so it is the ratio of two clip-space-linear quantities, w*value and w; lerp both and divide.
 	wIn, wOut, wNew := inV.pos[3], outV.pos[3], dst.pos[3]
 	nv := len(c.prog.Varyings)
-	for vi := 0; vi < nv; vi++ {
+	for vi := range nv {
 		interp := shaderir.InterpPerspective
 		if vi < len(c.prog.VaryingMeta) {
 			interp = c.prog.VaryingMeta[vi].Interpolation
@@ -2051,11 +2311,11 @@ func (c *softDrawCtx) lerpClipVertex(dst *shadedVertex, inV, outV shadedVertex, 
 		a, b := inV.varyings[vi], outV.varyings[vi]
 		out := irVal{typ: a.typ}
 		if interp == shaderir.InterpLinear && wNew > 0 {
-			for i := 0; i < 4; i++ {
+			for i := range 4 {
 				out.f[i] = ((1-t)*wIn*a.f[i] + t*wOut*b.f[i]) / wNew
 			}
 		} else {
-			for i := 0; i < 4; i++ {
+			for i := range 4 {
 				out.f[i] = a.f[i] + t*(b.f[i]-a.f[i])
 			}
 		}
@@ -2070,7 +2330,7 @@ func (c *softDrawCtx) clipAgainstPlane(in, out []shadedVertex, inN int, kind cli
 	outN := 0
 	prev := in[inN-1]
 	dPrev := clipPlaneDist(kind, prev.pos)
-	for i := 0; i < inN; i++ {
+	for i := range inN {
 		cur := in[i]
 		dCur := clipPlaneDist(kind, cur.pos)
 		if dCur >= 0 {
@@ -2103,7 +2363,7 @@ func (c *softDrawCtx) rasterTriangle(v0, v1, v2 shadedVertex) {
 		return
 	}
 	if inClipFastPath(v0.pos) && inClipFastPath(v1.pos) && inClipFastPath(v2.pos) {
-		c.rasterClippedTriangle(v0, v1, v2)
+		c.emitTriangle(v0, v1, v2)
 		return
 	}
 
@@ -2140,14 +2400,23 @@ func (c *softDrawCtx) rasterTriangle(v0, v1, v2 shadedVertex) {
 	}
 
 	// Preserve the original triangle's provoking vertex for flat varyings even if v0 was clipped out.
-	for vi := 0; vi < nv; vi++ {
+	for vi := range nv {
 		if vi < len(c.prog.VaryingMeta) && c.prog.VaryingMeta[vi].Interpolation == shaderir.InterpFlat {
 			curBuf[0].varyings[vi] = v0.varyings[vi]
 		}
 	}
 	for k := 1; k+1 < n; k++ {
-		c.rasterClippedTriangle(curBuf[0], curBuf[k], curBuf[k+1])
+		c.emitTriangle(curBuf[0], curBuf[k], curBuf[k+1])
 	}
+}
+
+// emitTriangle rasterizes a clipped triangle now, or batches it for the raster workers when the draw has them.
+func (c *softDrawCtx) emitTriangle(v0, v1, v2 shadedVertex) {
+	if c.batch != nil {
+		c.batch.add(v0, v1, v2)
+		return
+	}
+	c.rasterClippedTriangle(v0, v1, v2)
 }
 
 func (c *softDrawCtx) rasterClippedTriangle(v0, v1, v2 shadedVertex) {
@@ -2300,6 +2569,9 @@ func (c *softDrawCtx) rasterClippedTriangle(v0, v1, v2 shadedVertex) {
 	skipFragment := len(c.colorTargets) == 0 && c.prog.FragmentFunc.Block == nil
 
 	for py := minY; py <= maxY; py++ {
+		if c.bands > 1 && (py/rasterBandRows)%c.bands != c.band {
+			continue
+		}
 		for px := minX; px <= maxX; px++ {
 			coveredCount := 0
 			var centX, centY float32
@@ -3005,7 +3277,7 @@ func cloneIRVal(v irVal) irVal {
 
 func lerpIRVal(a, b, c irVal, wa, wb, wc float32) irVal {
 	out := irVal{typ: a.typ}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		out.f[i] = a.f[i]*wa + b.f[i]*wb + c.f[i]*wc
 	}
 	return out
@@ -3081,13 +3353,13 @@ func decodeBytes(t shaderir.Type, data []byte, offset int) irVal {
 		v.f[0], v.f[1], v.f[2], v.f[3] = readF32(offset), readF32(offset+4), readF32(offset+8), readF32(offset+12)
 	case shaderir.IVec2, shaderir.IVec3, shaderir.IVec4:
 		n := t.VectorElementCount()
-		for k := 0; k < n; k++ {
+		for k := range n {
 			v.i[k] = int32(readU32(offset + k*4))
 			v.f[k] = float32(v.i[k])
 		}
 	case shaderir.UVec2, shaderir.UVec3, shaderir.UVec4:
 		n := t.VectorElementCount()
-		for k := 0; k < n; k++ {
+		for k := range n {
 			v.u[k] = readU32(offset + k*4)
 			v.f[k] = float32(v.u[k])
 		}
@@ -3098,8 +3370,8 @@ func decodeBytes(t shaderir.Type, data []byte, offset int) irVal {
 		if rows == 3 {
 			colStride = 16 // WGSL's vec3 columns have 16-byte alignment.
 		}
-		for c := 0; c < cols; c++ {
-			for r := 0; r < rows; r++ {
+		for c := range cols {
+			for r := range rows {
 				v.f[c*rows+r] = readF32(offset + c*colStride + r*4)
 			}
 		}
@@ -3159,12 +3431,12 @@ func encodeBytes(t shaderir.Type, data []byte, offset int, v irVal) {
 		writeF32(offset+12, v.f[3])
 	case shaderir.IVec2, shaderir.IVec3, shaderir.IVec4:
 		n := t.VectorElementCount()
-		for k := 0; k < n; k++ {
+		for k := range n {
 			writeU32(offset+k*4, uint32(v.i[k]))
 		}
 	case shaderir.UVec2, shaderir.UVec3, shaderir.UVec4:
 		n := t.VectorElementCount()
-		for k := 0; k < n; k++ {
+		for k := range n {
 			writeU32(offset+k*4, v.u[k])
 		}
 	case shaderir.Mat2, shaderir.Mat3, shaderir.Mat4,
@@ -3174,8 +3446,8 @@ func encodeBytes(t shaderir.Type, data []byte, offset int, v irVal) {
 		if rows == 3 {
 			colStride = 16
 		}
-		for c := 0; c < cols; c++ {
-			for r := 0; r < rows; r++ {
+		for c := range cols {
+			for r := range rows {
 				writeF32(offset+c*colStride+r*4, v.f[c*rows+r])
 			}
 		}
@@ -3281,7 +3553,7 @@ func (vm *irVM) execFor(s shaderir.Stmt) {
 	if delta == 0 {
 		return
 	}
-	for iter := 0; iter < 4096; iter++ {
+	for range 4096 {
 		var ok bool
 		switch s.ForOp {
 		case shaderir.LessThanOp:
@@ -3525,6 +3797,11 @@ func (vm *irVM) evalExpr(e shaderir.Expr) irVal {
 			v, _ := constant.Int64Val(e.Const)
 			return irVal{typ: shaderir.Type{Main: shaderir.Int}, i: [4]int32{int32(v)}, f: [16]float32{float32(v)}}
 		case constant.Float:
+			if vm.ctx != nil && vm.ctx.sp != nil {
+				if f, ok := vm.ctx.sp.floats[e.Const]; ok {
+					return irVal{typ: shaderir.Type{Main: shaderir.Float}, f: [16]float32{f}}
+				}
+			}
 			f, _ := constant.Float64Val(e.Const)
 			return irVal{typ: shaderir.Type{Main: shaderir.Float}, f: [16]float32{float32(f)}}
 		}
@@ -3588,13 +3865,29 @@ func (vm *irVM) evalExpr(e shaderir.Expr) irVal {
 		switch e.Op {
 		case shaderir.Sub:
 			out := x
-			for i := 0; i < 4; i++ {
+			for i := range 4 {
 				out.f[i] = -x.f[i]
 				out.i[i] = -x.i[i]
 			}
 			return out
 		case shaderir.NotOp:
 			return irVal{typ: shaderir.Type{Main: shaderir.Bool}, b: !x.b}
+		case shaderir.ComplementOp:
+			out := irVal{typ: x.typ}
+			n := max(x.typ.VectorElementCount(), 1)
+			switch x.typ.Scalar() {
+			case shaderir.Int:
+				for k := range n {
+					out.i[k] = ^x.i[k]
+					out.f[k] = float32(out.i[k])
+				}
+			case shaderir.Uint:
+				for k := range n {
+					out.u[k] = ^x.u[k]
+					out.f[k] = float32(out.u[k])
+				}
+			}
+			return out
 		}
 	case shaderir.Binary:
 		return vm.evalBinary(e.Op, vm.evalExpr(e.Exprs[0]), vm.evalExpr(e.Exprs[1]))
@@ -3604,12 +3897,14 @@ func (vm *irVM) evalExpr(e shaderir.Expr) irVal {
 		}
 		return vm.evalExpr(e.Exprs[2])
 	case shaderir.FieldSelector:
-		if addr, ok := vm.resolveStorageAddr(e); ok {
-			v := decodeBytes(addr.typ, addr.buf.data[:addr.boundEnd], addr.offset)
-			if addr.swizzle != "" {
-				return evalSwizzle(v, addr.swizzle)
+		if vm.ctx.sp.hasStorageBindings {
+			if addr, ok := vm.resolveStorageAddr(e); ok {
+				v := decodeBytes(addr.typ, addr.buf.data[:addr.boundEnd], addr.offset)
+				if addr.swizzle != "" {
+					return evalSwizzle(v, addr.swizzle)
+				}
+				return v
 			}
-			return v
 		}
 		base := vm.evalExpr(e.Exprs[0])
 		switch m := e.Exprs[1]; m.Type {
@@ -3621,8 +3916,10 @@ func (vm *irVM) evalExpr(e shaderir.Expr) irVal {
 			return evalSwizzle(base, m.Swizzling)
 		}
 	case shaderir.Index:
-		if addr, ok := vm.resolveStorageAddr(e); ok {
-			return decodeBytes(addr.typ, addr.buf.data[:addr.boundEnd], addr.offset)
+		if vm.ctx.sp.hasStorageBindings {
+			if addr, ok := vm.resolveStorageAddr(e); ok {
+				return decodeBytes(addr.typ, addr.buf.data[:addr.boundEnd], addr.offset)
+			}
 		}
 		base := vm.evalExpr(e.Exprs[0])
 		idxVal := vm.evalExpr(e.Exprs[1])
@@ -3638,7 +3935,7 @@ func (vm *irVM) evalExpr(e shaderir.Expr) irVal {
 		case base.typ.IsMatrix():
 			rows := base.typ.MatrixRows()
 			out := irVal{typ: shaderir.Type{Main: shaderir.VectorOf(shaderir.Float, rows)}}
-			for r := 0; r < rows; r++ {
+			for r := range rows {
 				out.f[r] = base.f[idx*rows+r]
 			}
 			return out
@@ -3729,17 +4026,14 @@ func (vm *irVM) evalBinary(op shaderir.Op, a, b irVal) irVal {
 	}
 	// Component-wise float/int/uint arithmetic with scalar broadcast.
 	resT := a.typ
-	n := max(a.typ.VectorElementCount(), b.typ.VectorElementCount())
-	if n < 1 {
-		n = 1
-	}
+	n := max(max(a.typ.VectorElementCount(), b.typ.VectorElementCount()), 1)
 	if b.typ.VectorElementCount() > a.typ.VectorElementCount() {
 		resT = b.typ
 	}
 	out := irVal{typ: resT}
 	aScalar := a.typ.VectorElementCount() < 2
 	bScalar := b.typ.VectorElementCount() < 2
-	for k := 0; k < n; k++ {
+	for k := range n {
 		ai, bi := k, k
 		if aScalar {
 			ai = 0
@@ -3828,11 +4122,8 @@ func (vm *irVM) evalBinary(op shaderir.Op, a, b irVal) irVal {
 
 // vectorsEqual reports whether every lane of a equals the same lane of b, which VectorEqualOp means for the whole vector.
 func vectorsEqual(a, b irVal) bool {
-	n := max(a.typ.VectorElementCount(), b.typ.VectorElementCount())
-	if n < 1 {
-		n = 1
-	}
-	for i := 0; i < n; i++ {
+	n := max(max(a.typ.VectorElementCount(), b.typ.VectorElementCount()), 1)
+	for i := range n {
 		switch a.typ.Scalar() {
 		case shaderir.Int:
 			if a.i[i] != b.i[i] {
@@ -3925,9 +4216,9 @@ func evalMatMul(a, b irVal) irVal {
 	case a.typ.IsMatrix() && b.typ.IsFloatVector():
 		cols, rows := a.typ.MatrixCols(), a.typ.MatrixRows()
 		out := irVal{typ: shaderir.Type{Main: shaderir.VectorOf(shaderir.Float, rows)}}
-		for r := 0; r < rows; r++ {
+		for r := range rows {
 			var sum float32
-			for c := 0; c < cols; c++ {
+			for c := range cols {
 				sum += a.f[c*rows+r] * b.f[c]
 			}
 			out.f[r] = sum
@@ -3936,9 +4227,9 @@ func evalMatMul(a, b irVal) irVal {
 	case a.typ.IsFloatVector() && b.typ.IsMatrix():
 		cols, rows := b.typ.MatrixCols(), b.typ.MatrixRows()
 		out := irVal{typ: shaderir.Type{Main: shaderir.VectorOf(shaderir.Float, cols)}}
-		for c := 0; c < cols; c++ {
+		for c := range cols {
 			var sum float32
-			for r := 0; r < rows; r++ {
+			for r := range rows {
 				sum += a.f[r] * b.f[c*rows+r]
 			}
 			out.f[c] = sum
@@ -3948,8 +4239,8 @@ func evalMatMul(a, b irVal) irVal {
 		ac, ar := a.typ.MatrixCols(), a.typ.MatrixRows()
 		bc, br := b.typ.MatrixCols(), b.typ.MatrixRows()
 		out := irVal{typ: shaderir.Type{Main: shaderir.MatrixOf(bc, ar)}}
-		for c := 0; c < bc; c++ {
-			for r := 0; r < ar; r++ {
+		for c := range bc {
+			for r := range ar {
 				var sum float32
 				for k := 0; k < ac && k < br; k++ {
 					sum += a.f[k*ar+r] * b.f[c*br+k]
@@ -3961,14 +4252,14 @@ func evalMatMul(a, b irVal) irVal {
 	case a.typ.IsMatrix():
 		out := a
 		n := a.typ.MatrixCols() * a.typ.MatrixRows()
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out.f[i] *= b.f[0]
 		}
 		return out
 	case b.typ.IsMatrix():
 		out := b
 		n := b.typ.MatrixCols() * b.typ.MatrixRows()
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out.f[i] *= a.f[0]
 		}
 		return out
@@ -4064,20 +4355,35 @@ func unsupportedSoftBuiltin(p *shaderir.Program) shaderir.BuiltinFunc {
 	return ""
 }
 
+// function returns the program's function with the index, or nil.
+func (c *softDrawCtx) function(index int) *shaderir.Func {
+	if c.sp != nil {
+		if index >= 0 && index < len(c.sp.funcs) {
+			return c.sp.funcs[index]
+		}
+		return nil
+	}
+	for i := range c.prog.Funcs {
+		if c.prog.Funcs[i].Index == index {
+			return &c.prog.Funcs[i]
+		}
+	}
+	return nil
+}
+
 func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 	callee := e.Exprs[0]
 	if callee.Type == shaderir.FunctionExpr {
-		var fn *shaderir.Func
-		for i := range vm.ctx.prog.Funcs {
-			if vm.ctx.prog.Funcs[i].Index == callee.Index {
-				fn = &vm.ctx.prog.Funcs[i]
-				break
-			}
-		}
+		fn := vm.ctx.function(callee.Index)
 		if fn == nil {
 			return irVal{}
 		}
-		locals := make([]irVal, len(fn.InParams)+len(fn.Block.LocalVars))
+		// The frame goes on the call stack, above the caller's; calls made while evaluating the arguments push theirs above it. A call that grows the stack leaves earlier frames in the old array, where their callers still hold them.
+		n := len(fn.InParams) + len(fn.Block.LocalVars)
+		base := len(vm.ctx.callStack)
+		vm.ctx.callStack = slices.Grow(vm.ctx.callStack, n)[:base+n]
+		locals := vm.ctx.callStack[base : base+n : base+n]
+		clear(locals)
 		for i, a := range e.Exprs[1:] {
 			if i < len(fn.InParams) {
 				locals[i] = vm.evalExpr(a)
@@ -4086,7 +4392,7 @@ func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 		for i, lt := range fn.Block.LocalVars {
 			locals[len(fn.InParams)+i] = zeroIRVal(lt)
 		}
-		sub := &irVM{
+		sub := irVM{
 			ctx:           vm.ctx,
 			locals:        locals,
 			vertID:        vm.vertID,
@@ -4100,6 +4406,7 @@ func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 			localIdx:      vm.localIdx,
 		}
 		sub.execBlock(fn.Block)
+		vm.ctx.callStack = vm.ctx.callStack[:base]
 		if sub.discarded {
 			vm.discarded = true
 		}
@@ -4236,8 +4543,8 @@ func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 		src := args[0]
 		cols, rows := src.typ.MatrixCols(), src.typ.MatrixRows()
 		out := irVal{typ: shaderir.Type{Main: shaderir.MatrixOf(rows, cols)}}
-		for c := 0; c < cols; c++ {
-			for r := 0; r < rows; r++ {
+		for c := range cols {
+			for r := range rows {
 				out.f[r*cols+c] = src.f[c*rows+r]
 			}
 		}
@@ -4256,7 +4563,7 @@ func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 	case shaderir.Dot:
 		n := max(args[0].typ.VectorElementCount(), 1)
 		var sum float32
-		for i := 0; i < n; i++ {
+		for i := range n {
 			sum += args[0].f[i] * args[1].f[i]
 		}
 		return irVal{typ: shaderir.Type{Main: shaderir.Float}, f: [16]float32{sum}}
@@ -4270,14 +4577,14 @@ func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 	case shaderir.Length:
 		n := max(args[0].typ.VectorElementCount(), 1)
 		var sum float32
-		for i := 0; i < n; i++ {
+		for i := range n {
 			sum += args[0].f[i] * args[0].f[i]
 		}
 		return irVal{typ: shaderir.Type{Main: shaderir.Float}, f: [16]float32{float32(math.Sqrt(float64(sum)))}}
 	case shaderir.Normalize:
 		n := max(args[0].typ.VectorElementCount(), 1)
 		var sum float32
-		for i := 0; i < n; i++ {
+		for i := range n {
 			sum += args[0].f[i] * args[0].f[i]
 		}
 		inv := float32(0)
@@ -4285,25 +4592,25 @@ func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 			inv = float32(1.0 / math.Sqrt(float64(sum)))
 		}
 		out := irVal{typ: args[0].typ}
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out.f[i] = args[0].f[i] * inv
 		}
 		return out
 	case shaderir.Reflect:
 		n := max(args[0].typ.VectorElementCount(), 1)
 		var d float32
-		for i := 0; i < n; i++ {
+		for i := range n {
 			d += args[0].f[i] * args[1].f[i]
 		}
 		out := irVal{typ: args[0].typ}
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out.f[i] = args[0].f[i] - 2*d*args[1].f[i]
 		}
 		return out
 	case shaderir.Distance:
 		n := max(args[0].typ.VectorElementCount(), 1)
 		var sum float32
-		for i := 0; i < n; i++ {
+		for i := range n {
 			d := args[0].f[i] - args[1].f[i]
 			sum += d * d
 		}
@@ -4311,7 +4618,7 @@ func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 	case shaderir.Faceforward:
 		n := max(args[0].typ.VectorElementCount(), 1)
 		var d float32
-		for i := 0; i < n; i++ {
+		for i := range n {
 			d += args[2].f[i] * args[1].f[i]
 		}
 		if d < 0 {
@@ -4322,7 +4629,7 @@ func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 		n := max(args[0].typ.VectorElementCount(), 1)
 		eta := args[2].f[0]
 		var d float32
-		for i := 0; i < n; i++ {
+		for i := range n {
 			d += args[1].f[i] * args[0].f[i]
 		}
 		k := 1 - eta*eta*(1-d*d)
@@ -4331,7 +4638,7 @@ func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 			return out
 		}
 		scale := eta*d + float32(math.Sqrt(float64(k)))
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out.f[i] = eta*args[0].f[i] - scale*args[1].f[i]
 		}
 		return out
@@ -4720,7 +5027,7 @@ func sampleSoftLevel(tex *softTexture, desc GPUSamplerDesc, uu, vv float32, offX
 		c01 := readPx(x0, y0+1)
 		c11 := readPx(x0+1, y0+1)
 		out := irVal{typ: shaderir.Type{Main: shaderir.Vec4}}
-		for ch := 0; ch < 4; ch++ {
+		for ch := range 4 {
 			top := c00[ch]*(1-tx) + c10[ch]*tx
 			bot := c01[ch]*(1-tx) + c11[ch]*tx
 			out.f[ch] = top*(1-ty) + bot*ty
@@ -4807,7 +5114,7 @@ func sampleSoftLevel3D(tex *softTexture, desc GPUSamplerDesc, uu, vv, ww float32
 		c011 := readPx(x0, y0+1, z0+1)
 		c111 := readPx(x0+1, y0+1, z0+1)
 		out := irVal{typ: shaderir.Type{Main: shaderir.Vec4}}
-		for ch := 0; ch < 4; ch++ {
+		for ch := range 4 {
 			c00 := c000[ch]*(1-tx) + c100[ch]*tx
 			c10 := c010[ch]*(1-tx) + c110[ch]*tx
 			c01 := c001[ch]*(1-tx) + c101[ch]*tx
@@ -4967,17 +5274,14 @@ func packFloatVec(bt shaderir.BasicType, n int, args []irVal) irVal {
 		return out
 	}
 	if len(args) == 1 && args[0].typ.VectorElementCount() < 2 {
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out.f[i] = args[0].f[0]
 		}
 		return out
 	}
 	k := 0
 	for _, a := range args {
-		cnt := a.typ.VectorElementCount()
-		if cnt < 1 {
-			cnt = 1
-		}
+		cnt := max(a.typ.VectorElementCount(), 1)
 		for i := 0; i < cnt && k < n; i++ {
 			out.f[k] = a.f[i]
 			k++
@@ -5015,7 +5319,7 @@ func packIntVec(bt shaderir.BasicType, n int, args []irVal) irVal {
 	}
 	if len(args) == 1 && args[0].typ.VectorElementCount() < 2 {
 		v := irValIntAt(args[0], 0)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out.i[i] = v
 			out.f[i] = float32(v)
 		}
@@ -5040,7 +5344,7 @@ func packUintVec(bt shaderir.BasicType, n int, args []irVal) irVal {
 	}
 	if len(args) == 1 && args[0].typ.VectorElementCount() < 2 {
 		v := irValUintAt(args[0], 0)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			out.u[i] = v
 			out.f[i] = float32(v)
 		}
@@ -5072,10 +5376,7 @@ func packMat(bt shaderir.BasicType, dim int, args []irVal) irVal {
 	}
 	k := 0
 	for _, a := range args {
-		cnt := a.typ.VectorElementCount()
-		if cnt < 1 {
-			cnt = 1
-		}
+		cnt := max(a.typ.VectorElementCount(), 1)
 		for i := 0; i < cnt && k < dim*dim; i++ {
 			out.f[k] = a.f[i]
 			k++
@@ -5146,7 +5447,7 @@ func packMatrix(bt shaderir.BasicType, cols, rows int, args []irVal) irVal {
 func floatBits(a irVal, main shaderir.BasicType) irVal {
 	n := max(a.typ.VectorElementCount(), 1)
 	out := irVal{typ: shaderir.Type{Main: shaderir.VectorOf(main, n)}}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		bits := math.Float32bits(a.f[i])
 		if main == shaderir.Int {
 			out.i[i] = int32(bits)
@@ -5163,7 +5464,7 @@ func floatBits(a irVal, main shaderir.BasicType) irVal {
 func intBits(a irVal) irVal {
 	n := max(a.typ.VectorElementCount(), 1)
 	out := irVal{typ: shaderir.Type{Main: shaderir.VectorOf(shaderir.Float, n)}}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		out.f[i] = math.Float32frombits(uint32(a.i[i]))
 	}
 	return out
@@ -5173,7 +5474,7 @@ func intBits(a irVal) irVal {
 func uintBits(a irVal) irVal {
 	n := max(a.typ.VectorElementCount(), 1)
 	out := irVal{typ: shaderir.Type{Main: shaderir.VectorOf(shaderir.Float, n)}}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		out.f[i] = math.Float32frombits(a.u[i])
 	}
 	return out
@@ -5187,10 +5488,10 @@ func determinant3(f []float32) float32 {
 // determinant4 is the determinant of a 4x4 matrix stored by column, by cofactor expansion along its first column.
 func determinant4(f []float32) float32 {
 	var det float32
-	for r := 0; r < 4; r++ {
+	for r := range 4 {
 		sub := make([]float32, 0, 9)
 		for c := 1; c < 4; c++ {
-			for rr := 0; rr < 4; rr++ {
+			for rr := range 4 {
 				if rr == r {
 					continue
 				}
@@ -5210,7 +5511,7 @@ func determinant4(f []float32) float32 {
 func mapVec1(a irVal, fn func(float32) float32) irVal {
 	n := max(a.typ.VectorElementCount(), 1)
 	out := irVal{typ: a.typ}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		out.f[i] = fn(a.f[i])
 	}
 	return out
@@ -5218,16 +5519,13 @@ func mapVec1(a irVal, fn func(float32) float32) irVal {
 
 func mapVec2(a, b irVal, fn func(float32, float32) float32) irVal {
 	resT := a.typ
-	n := max(a.typ.VectorElementCount(), b.typ.VectorElementCount())
-	if n < 1 {
-		n = 1
-	}
+	n := max(max(a.typ.VectorElementCount(), b.typ.VectorElementCount()), 1)
 	if b.typ.VectorElementCount() > a.typ.VectorElementCount() {
 		resT = b.typ
 	}
 	out := irVal{typ: resT}
 	aS, bS := a.typ.VectorElementCount() < 2, b.typ.VectorElementCount() < 2
-	for i := 0; i < n; i++ {
+	for i := range n {
 		ai, bi := i, i
 		if aS {
 			ai = 0
@@ -5241,16 +5539,13 @@ func mapVec2(a, b irVal, fn func(float32, float32) float32) irVal {
 }
 
 func mapVec3(a, b, c irVal, fn func(float32, float32, float32) float32) irVal {
-	n := max(a.typ.VectorElementCount(), max(b.typ.VectorElementCount(), c.typ.VectorElementCount()))
-	if n < 1 {
-		n = 1
-	}
+	n := max(max(a.typ.VectorElementCount(), max(b.typ.VectorElementCount(), c.typ.VectorElementCount())), 1)
 	out := irVal{typ: a.typ}
 	if n > 1 && a.typ.VectorElementCount() < 2 {
 		out.typ = shaderir.Type{Main: shaderir.VectorOf(shaderir.Float, n)}
 	}
 	aS, bS, cS := a.typ.VectorElementCount() < 2, b.typ.VectorElementCount() < 2, c.typ.VectorElementCount() < 2
-	for i := 0; i < n; i++ {
+	for i := range n {
 		ai, bi, ci := i, i, i
 		if aS {
 			ai = 0
@@ -5267,17 +5562,14 @@ func mapVec3(a, b, c irVal, fn func(float32, float32, float32) float32) irVal {
 }
 
 func mapInt2(a, b irVal, fn func(int32, int32) int32) irVal {
-	n := max(a.typ.VectorElementCount(), b.typ.VectorElementCount())
-	if n < 1 {
-		n = 1
-	}
+	n := max(max(a.typ.VectorElementCount(), b.typ.VectorElementCount()), 1)
 	resT := a.typ
 	if b.typ.VectorElementCount() > a.typ.VectorElementCount() {
 		resT = b.typ
 	}
 	out := irVal{typ: resT}
 	aS, bS := a.typ.VectorElementCount() < 2, b.typ.VectorElementCount() < 2
-	for i := 0; i < n; i++ {
+	for i := range n {
 		ai, bi := i, i
 		if aS {
 			ai = 0
@@ -5292,17 +5584,14 @@ func mapInt2(a, b irVal, fn func(int32, int32) int32) irVal {
 }
 
 func mapUint2(a, b irVal, fn func(uint32, uint32) uint32) irVal {
-	n := max(a.typ.VectorElementCount(), b.typ.VectorElementCount())
-	if n < 1 {
-		n = 1
-	}
+	n := max(max(a.typ.VectorElementCount(), b.typ.VectorElementCount()), 1)
 	resT := a.typ
 	if b.typ.VectorElementCount() > a.typ.VectorElementCount() {
 		resT = b.typ
 	}
 	out := irVal{typ: resT}
 	aS, bS := a.typ.VectorElementCount() < 2, b.typ.VectorElementCount() < 2
-	for i := 0; i < n; i++ {
+	for i := range n {
 		ai, bi := i, i
 		if aS {
 			ai = 0
@@ -5317,13 +5606,10 @@ func mapUint2(a, b irVal, fn func(uint32, uint32) uint32) irVal {
 }
 
 func mapInt3(a, b, c irVal, fn func(int32, int32, int32) int32) irVal {
-	n := max(a.typ.VectorElementCount(), max(b.typ.VectorElementCount(), c.typ.VectorElementCount()))
-	if n < 1 {
-		n = 1
-	}
+	n := max(max(a.typ.VectorElementCount(), max(b.typ.VectorElementCount(), c.typ.VectorElementCount())), 1)
 	out := irVal{typ: a.typ}
 	aS, bS, cS := a.typ.VectorElementCount() < 2, b.typ.VectorElementCount() < 2, c.typ.VectorElementCount() < 2
-	for i := 0; i < n; i++ {
+	for i := range n {
 		ai, bi, ci := i, i, i
 		if aS {
 			ai = 0
@@ -5341,13 +5627,10 @@ func mapInt3(a, b, c irVal, fn func(int32, int32, int32) int32) irVal {
 }
 
 func mapUint3(a, b, c irVal, fn func(uint32, uint32, uint32) uint32) irVal {
-	n := max(a.typ.VectorElementCount(), max(b.typ.VectorElementCount(), c.typ.VectorElementCount()))
-	if n < 1 {
-		n = 1
-	}
+	n := max(max(a.typ.VectorElementCount(), max(b.typ.VectorElementCount(), c.typ.VectorElementCount())), 1)
 	out := irVal{typ: a.typ}
 	aS, bS, cS := a.typ.VectorElementCount() < 2, b.typ.VectorElementCount() < 2, c.typ.VectorElementCount() < 2
-	for i := 0; i < n; i++ {
+	for i := range n {
 		ai, bi, ci := i, i, i
 		if aS {
 			ai = 0

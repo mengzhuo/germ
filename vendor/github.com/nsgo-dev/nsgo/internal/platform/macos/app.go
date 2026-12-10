@@ -11,6 +11,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/engine"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
+	"github.com/nsgo-dev/nsgo/internal/platform/objcblock"
 )
 
 // The app's own surface and the surfaces it opens. Run starts the app on
@@ -36,28 +37,26 @@ func startOwn(app engine.App, opts Options) *surface {
 	s := newSurface(o, false)
 	s.opts = opts
 	own = s
-	s.env = s.environment()
+	s.env = s.environmentLazy()
 	if opts.Perf {
 		ownPerf = engine.NewPerfMonitor()
 	}
-	eopts := engine.Options{Updater: sparkleStatus(), ReadAsset: imageload.ReadAsset, Environment: s.env, NetworkWatcher: apple.NetworkWatcher{}, Perf: ownPerf, Thread: apple.RaiseThread,
+	eopts := engine.Options{Updater: sparkleStatus(), ReadAsset: imageload.ReadAsset, Environment: s.env, NetworkWatcher: apple.NetworkWatcher{}, EnvProbe: macEnvProbe{}, Perf: ownPerf, Thread: apple.RaiseThread,
 		Appearance: opts.Appearance, Host: opts.Host, Secrets: apple.Keychain{},
 		Windows: &engine.WindowOptions{Title: opts.Title, Width: opts.Width, Height: opts.Height, Frame: opts.Frame,
 			Material: opts.Material, Constraints: opts.Constraints, Transparent: opts.Transparent, NoShadow: opts.NoShadow,
-			SkipTaskbar: opts.SkipTaskbar, Hidden: opts.Hidden}}
+			SkipTaskbar: opts.SkipTaskbar, ExcludeFromCapture: opts.ExcludeFromCapture, Hidden: opts.Hidden, Maximized: opts.Maximized,
+			TitleBar: opts.TitleBar, TitleBarHeight: opts.TitleBarHeight}}
 	eopts.SetDirs(engine.AppDirs(opts.ID))
 	eopts.UserDir = engine.SystemUserDir(nil)
 	downloadDir := eopts.DataDir
 	if opts.Host.DataDir != "" {
 		downloadDir = opts.Host.DataDir
 	}
-	apple.ConfigureDownloads(downloadDir, opts.ID, false)
-	imageload.UseDiskCache(eopts.CacheDir)
+	macDownloadDir, macDownloadID = downloadDir, opts.ID
+	macCacheDir = eopts.CacheDir
 	s.engine = engine.Start(s, app, eopts)
 	s.reportFrameWindow(s.env)
-	e := s.engine
-	apple.SetNotificationPress(func(id string) { e.Dispatch(driver.Event{Kind: driver.EventNotificationPress, Text: id}) })
-	apple.SetPurchaseUpdates(e.Dispatch)
 	observeApp()
 	return s
 }
@@ -94,13 +93,16 @@ func (o *surface) openSurface(cfg driver.SurfaceConfig) {
 		s.envPin = o.envPin
 		s.attach(o.engine)
 		if tr := trays[cfg.Tray]; tr != nil {
-			tr.show(s)
+			if fn, ok := trayShows.Get(); ok {
+				fn(tr, s)
+			}
 		}
 		return
 	}
 	var window objc.ID
 	if cfg.Kind == driver.SurfacePanel {
-		window = newPanel(cfg)
+		// AppKit can otherwise make a panel key on a scripted click, even if it was shown without taking focus.
+		window = newPanel(cfg, o.test != nil && !o.test.activate)
 	} else {
 		style := uint(styleTitled | styleClosable | styleMiniaturizable | styleResizable)
 		if cfg.Transparent {
@@ -159,7 +161,17 @@ func (o *surface) openSurface(cfg driver.SurfaceConfig) {
 	}
 	s.setMaterial(cfg.Material)
 	s.setPointerEvents(cfg.PointerEvents)
+	// Before the window first shows, so no frame of it is ever captured.
+	if cfg.ExcludeFromCapture {
+		s.setExcludedFromCapture(true)
+	}
 	if cfg.Kind == driver.SurfaceWindow {
+		s.titleBar, s.titleHeight = cfg.TitleBar, cfg.TitleBarHeight
+		if cfg.TitleBar == driver.TitleBarHidden {
+			// Before it is placed and attached, so it never shows AppKit's title bar and the app's first layout and environment have the full-size content and the controls' area; the content, now the whole window, keeps the size asked for.
+			s.applyTitleBar()
+			window.Send(sel("setContentSize:"), apple.CGSize{Width: float64(cfg.Width), Height: float64(cfg.Height)})
+		}
 		s.applyBackground()
 		window.Send(selSetHasShadow, !cfg.NoShadow)
 		s.setSkipTaskbar(cfg.SkipTaskbar)
@@ -175,6 +187,10 @@ func (o *surface) openSurface(cfg driver.SurfaceConfig) {
 		} else {
 			window.Send(sel("center"))
 		}
+		if cfg.Maximized {
+			// Zoomed from the frame it would have shown at, which zooming back restores, before it attaches, so the app's first layout and environment already have the zoomed frame and the window never shows at its size first.
+			s.setMaximized(true)
+		}
 	}
 	// Attach once the frame is set so the app's first layout sees the
 	// window's opening screen and content size.
@@ -189,7 +205,7 @@ func (o *surface) openSurface(cfg driver.SurfaceConfig) {
 }
 
 // newPanel returns a panel of cfg's size, above the windows of every space: titled for its rounded corners and shadow, with no title bar or controls; or, transparent, borderless, clear and without a shadow, so that only what the app draws shows, its own corners and shadow among it.
-func newPanel(cfg driver.SurfaceConfig) objc.ID {
+func newPanel(cfg driver.SurfaceConfig, backgroundTest bool) objc.ID {
 	if classPanel == 0 {
 		no := func(objc.ID, objc.SEL) bool { return false }
 		yes := func(objc.ID, objc.SEL) bool { return true }
@@ -202,7 +218,7 @@ func newPanel(cfg driver.SurfaceConfig) objc.ID {
 		})
 	}
 	class := classPanel
-	if cfg.NoActivate {
+	if cfg.NoActivate || backgroundTest {
 		class = classStillPanel
 	}
 	size := apple.CGSize{Width: float64(cfg.Width), Height: float64(cfg.Height)}
@@ -233,7 +249,7 @@ func newPanel(cfg driver.SurfaceConfig) objc.ID {
 // attach attaches an opened surface to the app's engine, as start starts
 // one: at its view's size, in its environment.
 func (s *surface) attach(app *engine.Engine) {
-	s.env = s.environment()
+	s.env = s.environmentLazy()
 	s.engine = app.Attach(s.id, s)
 	size := objc.Send[apple.CGRect](s.native, selBounds).Size
 	s.engine.Resize(driver.Size{Width: driver.Points(size.Width), Height: driver.Points(size.Height)}, driver.Geometry{})
@@ -244,11 +260,12 @@ func (s *surface) attach(app *engine.Engine) {
 		return
 	}
 	s.observe()
-	if s.hideOnBlur {
+	// The test host controls when panels blur; the user's desktop does not.
+	if s.hideOnBlur && s.test == nil {
 		center := objc.ID(apple.Class("NSNotificationCenter")).Send(sel("defaultCenter"))
 		s.stops = append(s.stops, apple.Observe(center, apple.Global(appKitPath, "NSWindowDidResignKeyNotification"),
 			func(note objc.ID) {
-				if note.Send(sel("object")) == s.window && !s.settingPanelFrame && objc.Send[bool](s.window, sel("isVisible")) {
+				if note.Send(sel("object")) == s.window && !s.settingPanelFrame && objc.Send[bool](s.window, sel("isVisible")) && !s.keyToPanel() {
 					s.hidePanel(true)
 				}
 			}))
@@ -361,14 +378,51 @@ func (s *surface) fitPanel(f driver.WindowFrame) {
 	s.setPanelFrame(frame, f.Animated, time.Now())
 }
 
-// orderPanelFront shows a panel in front, as the key window unless it never takes the keyboard: then orderFrontRegardless leaves the key window, and the app in front, as they are.
+// orderPanelFront shows a panel in front, as the key window unless it never takes the keyboard: then orderFrontRegardless leaves the key window, and the app in front, as they are. A test's panel takes the keyboard only with the run's opt-in to activation, as making a panel key activates the test app, and hides only on Surface.BlurWindow.
 func (s *surface) orderPanelFront() {
-	if s.noActivate {
+	if s.noActivate || (s.test != nil && !s.test.activate) {
 		s.window.Send(sel("orderFrontRegardless"))
 	} else {
 		s.window.Send(sel("makeKeyAndOrderFront:"), objc.ID(0))
+		if s.hideOnBlur && s.test == nil {
+			s.watchOutsideClicks()
+		}
 	}
 	s.queuePanelRepick()
+}
+
+// watchOutsideClicks hides a HideOnBlur panel on a click into another app until it hides. Showing it leaves the app in front as it was, so a click back into that app, such as its window or Finder's desktop, changes no app in front and the panel never resigns key (#2946). A global monitor needs no Accessibility permission and never hears the app's own clicks, such as one on the tray icon that hides the panel itself.
+func (s *surface) watchOutsideClicks() {
+	if s.outsideClicks != 0 {
+		return
+	}
+	const leftDown, rightDown, otherDown = 1 << 1, 1 << 3, 1 << 25
+	// Hidden after the handler returns: hiding removes the monitor, which holds the block.
+	handler := objcblock.New(func(_ objc.Block, _ objc.ID) {
+		apple.OnMain(func() {
+			if s.closed || s.outsideClicks == 0 || s.settingPanelFrame {
+				return
+			}
+			if objc.Send[bool](s.window, sel("isVisible")) {
+				s.hidePanel(true)
+			} else {
+				s.stopOutsideClicks()
+			}
+		})
+	})
+	s.outsideClicks = objc.ID(apple.Class("NSEvent")).Send(sel("addGlobalMonitorForEventsMatchingMask:handler:"),
+		uint64(leftDown|rightDown|otherDown), handler).Send(sel("retain"))
+	handler.Release()
+}
+
+// stopOutsideClicks ends watchOutsideClicks.
+func (s *surface) stopOutsideClicks() {
+	if s.outsideClicks == 0 {
+		return
+	}
+	objc.ID(apple.Class("NSEvent")).Send(sel("removeMonitor:"), s.outsideClicks)
+	s.outsideClicks.Send(selRelease)
+	s.outsideClicks = 0
 }
 
 // placePanel returns the AppKit origin of a panel of size beside at, a rectangle in the coordinates of displays, on side: inside the visible frame of the display that holds at's center, else of the primary display.
@@ -396,6 +450,7 @@ func placePanel(at driver.Bounds, size apple.CGSize, side driver.WindowPlacement
 func (s *surface) hidePanel(blurred bool) {
 	s.panelMotion.Stop()
 	s.panelRepickAfter = 0
+	s.stopOutsideClicks()
 	s.window.Send(sel("orderOut:"), objc.ID(0))
 	s.repickPanel()
 	if !blurred {
@@ -430,8 +485,10 @@ func (s *surface) destroy() {
 		window.Send(sel("orderOut:"), objc.ID(0))
 	}
 	s.close()
-	delete(views, s.native)
-	s.native.Send(selRelease)
+	native := s.native
+	s.native = 0
+	delete(views, native)
+	native.Send(selRelease)
 	if window != 0 {
 		// Closed once the batch that destroyed it has returned.
 		apple.OnMain(func() {

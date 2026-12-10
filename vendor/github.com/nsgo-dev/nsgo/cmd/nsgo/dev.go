@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
 	"net"
 	"net/http"
@@ -15,7 +19,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -71,6 +74,7 @@ type devOptions struct {
 	clip       string // the URL the App Clip opens from, run in the app's place
 	server     *devServer
 	nativeDir  string // the native desktop session's window state and Windows build directories
+	services   bool   // whether to run nsgo.yaml's dev.services and give the apps dev.env, -services
 	preview    *previewSession
 }
 
@@ -79,7 +83,7 @@ func automationSupported(target, hostOS string) bool {
 	return automationTargetError(target, hostOS, false) == nil
 }
 
-// dev builds and runs the app, with a dev server its builds connect to: a failed build shows over the app, and Command or Control+R in the app, outside the browser, builds and starts it again unless the app binds the key itself, with OnKey or an enabled item of its application menu (internal/dev's Wrap). It exits once the app does. With nsgo.yaml's hot reload it watches Go sources, embedded files, go.mod, nsgo.yaml and catalogs, and keeps the running app when a build fails. After each Go build of an app with a tsconfig.json it writes the TSX's types to .nsgo/types, for editors.
+// dev builds and runs the app, with a dev server its builds connect to: a failed build shows over the app, and Command or Control+R in the app, outside the browser, builds and starts it again unless the app binds the key itself, with OnKey or an enabled item of its application menu (internal/dev's Wrap). It exits once the app does. With nsgo.yaml's hot reload it watches Go sources, embedded files, go.mod, nsgo.yaml and catalogs, and keeps the running app when a build fails; the files a plugin reloads itself, such as a TSX app's, it hands to the plugin without a Go build. After each Go build it runs the plugins' Built hook, for what editors read.
 func dev(ctx context.Context, p *project, opts devOptions) error {
 	if opts.debug {
 		if err := checkDevDebug(p, opts); err != nil {
@@ -113,6 +117,17 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 		return err
 	}
 	p.prepareDev(opts)
+	// The services start before the dev server, so a server of the app's on the dev server's port takes it and the dev server the next free one.
+	var services *devServices
+	defer func() { services.stop() }()
+	if opts.services {
+		if services, err = startDevServices(ctx, p); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+	}
 	if p.Dev.Target == "native" {
 		captureFrame := !opts.release && (runtime.GOOS == "darwin" || runtime.GOOS == "windows" || runtime.GOOS == "linux")
 		stageWindows := runtime.GOOS == "windows" && opts.debugger == nil
@@ -134,6 +149,9 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 	defer srv.close()
 	srv.dir = appProject.Dir
 	opts.server = srv
+	if opts.services {
+		srv.setAppEnv(devServiceEnv(p.Dev.Env))
+	}
 	if profile.kind != "" {
 		srv.mu.Lock()
 		srv.profile = &devProfile{opts: profile}
@@ -175,57 +193,77 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 	}
 	var exited chan error
 	first, started, hinted := true, false, false
+	var prevGraph *devGraphSnapshot
+	headerCache := map[fileStatKey]string{}
 	for {
 		progress := begin("building %s", p.Dev.Target)
 		if opts.hub != nil {
 			opts.hub.setBuilding(true)
 		}
-		// The catalogs' code first, which the build and the files watched
-		// may need. One listing serves both, listed again when the
-		// catalogs' new code may import more.
-		stage(ctx, "generating catalogs")
-		var pkgs []goPackage
-		var catalogErr error
-		if opts.preview != nil {
-			catalogErr = opts.preview.writeHost(ctx, p, opts.lang)
-		}
-		if catalogErr == nil {
-			pkgs, catalogErr = p.appPackages(ctx, ".")
-		}
-		if catalogErr == nil {
-			var wrote bool
-			if wrote, catalogErr = p.writeCatalogs(ctx, pkgs, false); wrote {
-				pkgs, _ = p.appPackages(ctx, ".")
+		var (
+			pkgs       []goPackage
+			dirs       []string
+			globs      []string
+			watched    []*watchedPlugin
+			catalogErr error
+		)
+		reusedGraph := false
+		if prevGraph != nil && prevGraph.canReuse(p, opts, s, headerCache) {
+			reusedGraph = true
+			pkgs = prevGraph.pkgs
+			dirs = prevGraph.dirs
+			globs = prevGraph.globs
+			watched = prevGraph.watched
+			p.devPackages = prevGraph.pkgs
+			p.devListedPackages = prevGraph.listedPkgs
+			p.devListedKey = prevGraph.listedKey
+		} else {
+			p.devPackages = nil
+			p.devListedPackages = nil
+			p.devListedKey = ""
+			// The catalogs' code first, which the build and the files watched
+			// may need. One listing serves both, listed again when the
+			// catalogs' new code may import more.
+			stage(ctx, "generating catalogs")
+			if opts.preview != nil {
+				catalogErr = opts.preview.writeHost(ctx, p, opts.lang)
 			}
-		}
-		stage(ctx, "finding sources")
-		dirs, globs := sourceDirs(p.Dir, pkgs), embedGlobs(pkgs)
-		// The commands the desktop packages hold rebuild them too.
-		for _, c := range p.Commands {
-			if cmdPkgs, err := p.appPackages(ctx, c.Package); err == nil {
-				dirs = append(dirs, sourceDirs(p.Dir, cmdPkgs)...)
-				globs = append(globs, embedGlobs(cmdPkgs)...)
+			if catalogErr == nil {
+				pkgs, catalogErr = p.appPackages(ctx, ".")
 			}
-		}
+			if catalogErr == nil {
+				var wrote bool
+				if wrote, catalogErr = p.writeCatalogs(ctx, pkgs, false); wrote {
+					pkgs, _ = p.appPackages(ctx, ".")
+				}
+			}
+			p.devPackages = pkgs
+			stage(ctx, "finding sources")
+			dirs, globs = sourceDirs(p.Dir, pkgs), embedGlobs(pkgs)
+			// The commands the desktop packages hold rebuild them too.
+			for _, c := range p.Commands {
+				if cmdPkgs, err := p.appPackages(ctx, c.Package); err == nil {
+					dirs = append(dirs, sourceDirs(p.Dir, cmdPkgs)...)
+					globs = append(globs, embedGlobs(cmdPkgs)...)
+				}
+			}
 
-		if p.Dev.Target == "android" {
-			for _, path := range p.Android.Classes {
-				dirs = append(dirs, p.resolve(path))
+			if p.Dev.Target == "android" {
+				for _, path := range p.Android.Classes {
+					dirs = append(dirs, p.resolve(path))
+				}
 			}
-		}
-		if opts.preview != nil {
-			dirs = append(dirs, opts.preview.source, opts.preview.projectDir, moduleRootOf(opts.preview.source))
-			if p.Theme != "" {
-				dirs = append(dirs, p.Theme)
+			if opts.preview != nil {
+				dirs = append(dirs, opts.preview.source, opts.preview.projectDir, moduleRootOf(opts.preview.source))
 			}
+			if p.Web.Host != "" {
+				dirs = append(dirs, p.resolve(p.Web.Host))
+			}
+			if hasCatalogs(p.I18n.Dir) {
+				dirs = append(dirs, p.I18n.Dir)
+			}
+			dirs, watched = p.pluginWatches(ctx, dirs)
 		}
-		if p.Web.Host != "" {
-			dirs = append(dirs, p.resolve(p.Web.Host))
-		}
-		if hasCatalogs(p.I18n.Dir) {
-			dirs = append(dirs, p.I18n.Dir)
-		}
-		dirs, sources := splitSources(p.Dir, dirs)
 		scanBuild := func() string {
 			files := scan(dirs) + embedMatches(globs)
 			if s.watch != nil {
@@ -243,6 +281,17 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 		}
 		if err == nil {
 			err = s.build(ctx, p)
+		}
+		if err == nil {
+			if reusedGraph {
+				prevGraph.refreshStats(dirs, p, s)
+			} else if opts.preview == nil && len(p.Commands) == 0 && len(p.Android.Classes) == 0 && p.Web.Host == "" {
+				prevGraph = newDevGraphSnapshot(p, s, pkgs, dirs, globs, watched, headerCache)
+			} else {
+				prevGraph = nil
+			}
+		} else if !reusedGraph {
+			prevGraph = nil
 		}
 		if err != nil && opts.debugger != nil {
 			os.RemoveAll(opts.debugger.buildDir)
@@ -323,16 +372,12 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 			if reloadNow {
 				srv.send("reload", "")
 			}
-			// Editors read the TSX's types from .nsgo/types; a Go build
-			// may have registered new ones.
-			if p.hasTSConfig() {
-				if err := writeTypes(ctx, p); err != nil && ctx.Err() == nil {
-					warn("%v", err)
-				}
-			}
+			// What editors read, such as a TSX app's types, which a Go
+			// build may have registered more of.
+			p.pluginsBuilt(ctx)
 		}
 		first = false
-		if reason := waitForChange(ctx, p, srv, scanBuild, sources, fingerprint, exited); reason != nil {
+		if reason := waitForChange(ctx, p, srv, scanBuild, watched, fingerprint, exited); reason != nil {
 			return *reason
 		}
 		// The flags and the rest of nsgo.yaml may have changed too.
@@ -346,6 +391,10 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 				warn("%v", err)
 			} else {
 				next.prepareDev(opts)
+				if opts.services {
+					services = reloadDevServices(ctx, services, p, next)
+					srv.setAppEnv(devServiceEnv(next.Dev.Env))
+				}
 				*p = *next
 			}
 		} else {
@@ -419,12 +468,15 @@ func (o devOptions) appFlags() []string {
 // for, or with hot reload a watched file changed. It returns the error
 // dev ends with when the run is over: ctx done, or the app exited.
 //
-// A change of the app's TSX alone builds no Go: its bundles are compiled
-// again and the running apps load them (compiler.App under nsgodev).
-func waitForChange(ctx context.Context, p *project, srv *devServer, scanBuild func() string, sources []string, fingerprint string, exited chan error) *error {
-	tick := time.NewTicker(300 * time.Millisecond)
+// A change of the files a plugin reloads alone builds no Go: the plugin
+// gives the running apps what changed (reloadPlugin).
+func waitForChange(ctx context.Context, p *project, srv *devServer, scanBuild func() string, watched []*watchedPlugin, fingerprint string, exited chan error) *error {
+	tick := time.NewTicker(75 * time.Millisecond)
 	defer tick.Stop()
-	tsx := scan(sources)
+	last := make([]string, len(watched))
+	for i, w := range watched {
+		last[i] = scan(w.files)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -440,12 +492,16 @@ func waitForChange(ctx context.Context, p *project, srv *devServer, scanBuild fu
 			}
 			if scanBuild() != fingerprint {
 				// Let the editor finish writing.
-				time.Sleep(100 * time.Millisecond)
+				time.Sleep(25 * time.Millisecond)
 				return nil
 			}
-			if now := scan(sources); now != tsx {
-				tsx = settled(sources, now)
-				reloadBundles(p, srv)
+			for i, w := range watched {
+				if now := scan(w.files); now != last[i] {
+					last[i] = settled(w.files, now)
+					if changed := w.changed(); len(changed) > 0 {
+						p.reloadPlugin(ctx, srv, w, changed)
+					}
+				}
 			}
 		}
 	}
@@ -465,65 +521,6 @@ func settled(files []string, last string) string {
 	return last
 }
 
-// unreadable matches a compile's failure to open a source, which on
-// Windows a file still held by what writes it gives.
-var unreadable = regexp.MustCompile(`: open [^:\n]+: `)
-
-// reloadBundles compiles the app's TSX again and sends the running apps
-// the bundles, or the failure to show over them. A source that cannot be
-// opened yet is read again a few times first.
-func reloadBundles(p *project, srv *devServer) {
-	progress := begin("compiling TSX")
-	bundles, err := compileBundles(p.Dir, true)
-	for try := 0; err != nil && try < 5 && unreadable.MatchString(err.Error()); try++ {
-		time.Sleep(200 * time.Millisecond)
-		bundles, err = compileBundles(p.Dir, true)
-	}
-	if err != nil {
-		progress.fail()
-		srv.send("error", strings.TrimSpace(err.Error()))
-		report(err)
-		return
-	}
-	srv.setBundles(bundles)
-	progress.done("reloaded TSX", "")
-	srv.send("ok", "")
-	for entry := range bundles {
-		srv.send("bundle", entry)
-	}
-}
-
-// bundleSource reports whether a file is one a TSX bundle compiles from.
-func bundleSource(name string) bool {
-	switch filepath.Ext(name) {
-	case ".tsx", ".ts", ".jsx", ".js", ".mjs", ".json":
-		info, err := os.Stat(name)
-		return err == nil && !info.IsDir()
-	}
-	return false
-}
-
-// splitSources takes bundle inputs out of dirs in place, but only if
-// the app has TSX entries to reload. Otherwise every file stays a Go
-// build input regardless of its extension.
-func splitSources(dir string, dirs []string) (rest, sources []string) {
-	rest = dirs[:0]
-	for _, d := range dirs {
-		if !bundleSource(d) {
-			rest = append(rest, d)
-			continue
-		}
-		if len(sources) == 0 {
-			entries, _ := tsxEntries(dir)
-			if len(entries) == 0 {
-				return dirs, nil
-			}
-		}
-		sources = append(sources, d)
-	}
-	return rest, sources
-}
-
 // devServer is what dev's builds connect to: it streams build results to the apps and pages it started, takes their reload requests and the commits -trace prints, and serves the web target. It answers only requests that name it by an address or this machine's name (ownHost), and, but for the pages' files, carry the run's token (handle).
 type devServer struct {
 	addr    *net.TCPAddr
@@ -536,11 +533,12 @@ type devServer struct {
 	mu      sync.Mutex
 	clients map[chan string]bool
 	// pages are the DevTools pages following the app's messages, and dir the app's directory, which their relative sites (a TSX file's) are in.
-	pages   map[chan string]bool
-	dir     string
-	last    string // the last error event, for apps that connect later
-	files   string
-	bundles map[string]string // the latest TSX bundles, by entry
+	pages map[chan string]bool
+	dir   string
+	last  string // the last error event, for apps that connect later
+	files string
+	// plugins are the files each plugin's last reload has the server serve, by plugin and name.
+	plugins map[string]map[string]string
 	// profile is the active runtime capture, set before the app starts.
 	profile *devProfile
 	// hub relays nsgo dev -automation's requests over the app's DevTools stream, nil without -automation.
@@ -554,12 +552,34 @@ type devServer struct {
 	readyID  string
 	// opened are the files open wrote, which close removes.
 	opened []string
+	// appEnv is dev.env as NAME=value, which the apps dev starts on this machine get; it changes with nsgo.yaml.
+	appEnv []string
 }
 
-// setBundles keeps the latest TSX bundles, which /_nsgo/bundle serves.
-func (s *devServer) setBundles(b map[string]string) {
+// setAppEnv sets the dev.env the next app started gets.
+func (s *devServer) setAppEnv(env []string) {
 	s.mu.Lock()
-	s.bundles = b
+	s.appEnv = env
+	s.mu.Unlock()
+}
+
+// appEnvironment is the dev.env the next app started gets, none without a dev server.
+func (s *devServer) appEnvironment() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.appEnv)
+}
+
+// setPluginFiles keeps the files a plugin's latest reload gave, which /_nsgo/plugin/<name>/ serves.
+func (s *devServer) setPluginFiles(name string, files map[string]string) {
+	s.mu.Lock()
+	if s.plugins == nil {
+		s.plugins = map[string]map[string]string{}
+	}
+	s.plugins[name] = files
 	s.mu.Unlock()
 }
 
@@ -593,17 +613,7 @@ func startDevServer(host string, port int) (*devServer, error) {
 	s.handle("/_nsgo/handoff", s.serveHandoff)
 	s.handle("/_nsgo/ready", s.serveReady)
 	s.serveDevTools()
-	s.handle("/_nsgo/bundle", func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		code, ok := s.bundles[r.URL.Query().Get("entry")]
-		s.mu.Unlock()
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		io.WriteString(w, code)
-	})
+	s.handle("/_nsgo/plugin/", s.servePluginFile)
 	s.handle("/_nsgo/reload", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST to reload", http.StatusMethodNotAllowed)
@@ -791,14 +801,15 @@ func outboundIP() net.IP {
 
 // send tells every client kind: "error" with a failed build's output,
 // "ok" once a build succeeds, "reload" for web pages to load it,
-// "bundle" with a TSX entry whose new bundle /_nsgo/bundle serves, and
-// "devtools" with a DevTools page's command for the app.
+// "devtools" with a DevTools page's command for the app, and a plugin's
+// name with one of its events, such as nsgo-tsx's with an entry whose new
+// bundle /_nsgo/plugin/tsx/<entry> serves.
 func (s *devServer) send(kind, text string) {
 	msg := kind
-	switch kind {
-	case "error":
+	switch {
+	case kind == "error":
 		msg += " " + strconv.Quote(text)
-	case "bundle", "devtools", "handoff":
+	case text != "":
 		msg += " " + text
 	}
 	s.mu.Lock()
@@ -815,6 +826,19 @@ func (s *devServer) send(kind, text string) {
 		default:
 		}
 	}
+}
+
+// servePluginFile serves /_nsgo/plugin/<name>/<file>: a file the plugin's latest reload gave.
+func (s *devServer) servePluginFile(w http.ResponseWriter, r *http.Request) {
+	name, file, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/_nsgo/plugin/"), "/")
+	s.mu.Lock()
+	content, ok := s.plugins[name][file]
+	s.mu.Unlock()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	io.WriteString(w, content)
 }
 
 // serveState keeps dev-only serializable values (core.DevKeep and base.NewNav)
@@ -1058,8 +1082,11 @@ func sessionFor(p *project, opts devOptions) (session, error) {
 		if mp, ok := miniProgramPlatformOf(p.Dev.Target); ok {
 			return miniprogramSession(mp, opts), nil
 		}
+		if mg, ok := miniGamePlatformOf(p.Dev.Target); ok {
+			return minigameSession(mg, opts), nil
+		}
 		return session{}, fmt.Errorf("unknown dev target %q; use native, tui, web, ios, ios_simulator, tvos, tvos_simulator, watchos, watchos_simulator, android or %s",
-			p.Dev.Target, strings.Join(miniProgramTargets(), ", "))
+			p.Dev.Target, strings.Join(slices.Concat(miniProgramTargets(), miniGameTargets()), ", "))
 	}
 }
 
@@ -1132,7 +1159,8 @@ func embedMatches(globs []string) string {
 
 // scan returns a fingerprint of the watched files' names, sizes and times:
 // the Go and YAML files of each directory (nsgo.yaml and catalogs), and
-// each file listed.
+// each file listed. Test files are left out, as no build of the app reads
+// them: writing one, as nsgo mcp's export does, restarts nothing.
 func scan(dirs []string) string {
 	var b strings.Builder
 	for _, dir := range dirs {
@@ -1143,7 +1171,7 @@ func scan(dirs []string) string {
 		entries, _ := os.ReadDir(dir)
 		for _, e := range entries {
 			name := e.Name()
-			if e.IsDir() || !(strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".yaml") || name == "go.mod" || name == "go.sum") {
+			if e.IsDir() || strings.HasSuffix(name, "_test.go") || !(strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".yaml") || name == "go.mod" || name == "go.sum") {
 				continue
 			}
 			if info, err := e.Info(); err == nil {
@@ -1154,9 +1182,192 @@ func scan(dirs []string) string {
 	return b.String()
 }
 
-// devEnv is the environment of a dev app this machine starts: where its dev server is, and the run's token for it.
+type fileStatEntry struct {
+	size    int64
+	modTime int64
+}
+
+type fileStatKey struct {
+	path    string
+	size    int64
+	modTime int64
+}
+
+type devGraphSnapshot struct {
+	pkgs        []goPackage
+	dirs        []string
+	globs       []string
+	watched     []*watchedPlugin
+	embedFP     string
+	targetWatch string
+	projectMeta string
+	fileStats   map[string]fileStatEntry
+	goHeaders   map[string]string
+	listedPkgs  []licensePackage
+	listedKey   string
+}
+
+func devProjectMeta(p *project) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%q\x00%q\x00%q\x00%q\x00%q\x00%q\x00%t\x00%t\x00%t\x00",
+		p.Dir, p.Dev.Target, p.I18n.Dir, p.I18n.Source, p.I18n.Coverage,
+		strings.Join(p.Build.Tags, ","), p.Release, p.devDebug, p.devAutomation)
+	if data, err := os.ReadFile(filepath.Join(p.Dir, "nsgo.yaml")); err == nil {
+		sum := sha256.Sum256(data)
+		b.WriteString(hex.EncodeToString(sum[:]))
+	}
+	return b.String()
+}
+
+func scanFileStats(dirs []string) map[string]fileStatEntry {
+	stats := make(map[string]fileStatEntry, len(dirs)*4)
+	for _, dir := range dirs {
+		if info, err := os.Stat(dir); err == nil && !info.IsDir() {
+			stats[dir] = fileStatEntry{size: info.Size(), modTime: info.ModTime().UnixNano()}
+			continue
+		}
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			name := e.Name()
+			if e.IsDir() || strings.HasSuffix(name, "_test.go") || !(strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".yaml") || name == "go.mod" || name == "go.sum") {
+				continue
+			}
+			if info, err := e.Info(); err == nil {
+				stats[filepath.Join(dir, name)] = fileStatEntry{size: info.Size(), modTime: info.ModTime().UnixNano()}
+			}
+		}
+	}
+	return stats
+}
+
+// goFileHeaderDigest returns a digest of path's package name, import paths,
+// build constraints and //go:embed directives. When a .go file's digest is
+// unchanged across an edit, the package dependency graph, catalogs, native
+// manifests and embed patterns cannot have changed.
+func goFileHeaderDigest(path string, st fileStatEntry, cache map[fileStatKey]string) (string, bool) {
+	key := fileStatKey{path: path, size: st.size, modTime: st.modTime}
+	if d, ok := cache[key]; ok {
+		return d, true
+	}
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path, src, parser.ImportsOnly)
+	if err != nil {
+		return "", false
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "pkg:%s\n", f.Name.Name)
+	for _, imp := range f.Imports {
+		if imp.Path != nil {
+			fmt.Fprintf(h, "imp:%s\n", imp.Path.Value)
+		}
+	}
+	// Include build constraints and //go:embed lines anywhere in the file.
+	for line := range bytes.SplitSeq(src, []byte("\n")) {
+		trimmed := bytes.TrimSpace(line)
+		if bytes.HasPrefix(trimmed, []byte("//go:build")) ||
+			bytes.HasPrefix(trimmed, []byte("// +build")) ||
+			bytes.HasPrefix(trimmed, []byte("//go:embed")) {
+			h.Write(trimmed)
+			h.Write([]byte{'\n'})
+		}
+	}
+	d := hex.EncodeToString(h.Sum(nil))
+	cache[key] = d
+	return d, true
+}
+
+func newDevGraphSnapshot(p *project, s session, pkgs []goPackage, dirs, globs []string, watched []*watchedPlugin, headerCache map[fileStatKey]string) *devGraphSnapshot {
+	stats := scanFileStats(dirs)
+	headers := make(map[string]string, len(stats))
+	for path, st := range stats {
+		if strings.HasSuffix(path, ".go") {
+			if d, ok := goFileHeaderDigest(path, st, headerCache); ok {
+				headers[path] = d
+			}
+		}
+	}
+	tw := ""
+	if s.watch != nil {
+		tw = s.watch(p)
+	}
+	return &devGraphSnapshot{
+		pkgs:        pkgs,
+		dirs:        dirs,
+		globs:       globs,
+		watched:     watched,
+		embedFP:     embedMatches(globs),
+		targetWatch: tw,
+		projectMeta: devProjectMeta(p),
+		fileStats:   stats,
+		goHeaders:   headers,
+		listedPkgs:  p.devListedPackages,
+		listedKey:   p.devListedKey,
+	}
+}
+
+func (g *devGraphSnapshot) canReuse(p *project, opts devOptions, s session, headerCache map[fileStatKey]string) bool {
+	if opts.preview != nil || len(p.Commands) > 0 || len(p.Android.Classes) > 0 || p.Web.Host != "" {
+		return false
+	}
+	if devProjectMeta(p) != g.projectMeta {
+		return false
+	}
+	if embedMatches(g.globs) != g.embedFP {
+		return false
+	}
+	tw := ""
+	if s.watch != nil {
+		tw = s.watch(p)
+	}
+	if tw != g.targetWatch {
+		return false
+	}
+	cur := scanFileStats(g.dirs)
+	if len(cur) != len(g.fileStats) {
+		return false
+	}
+	for path, st := range cur {
+		prev, ok := g.fileStats[path]
+		if !ok {
+			return false
+		}
+		if st == prev {
+			continue
+		}
+		// Only Go source files whose package/imports/build-tags/embeds are
+		// unchanged can skip relisting and catalog checks.
+		if !strings.HasSuffix(path, ".go") {
+			return false
+		}
+		prevHeader, hadHeader := g.goHeaders[path]
+		if !hadHeader {
+			return false
+		}
+		curHeader, ok := goFileHeaderDigest(path, st, headerCache)
+		if !ok || curHeader != prevHeader {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *devGraphSnapshot) refreshStats(dirs []string, p *project, s session) {
+	g.fileStats = scanFileStats(dirs)
+	g.embedFP = embedMatches(g.globs)
+	if s.watch != nil {
+		g.targetWatch = s.watch(p)
+	}
+	g.listedPkgs = p.devListedPackages
+	g.listedKey = p.devListedKey
+}
+
+// devEnv is the environment of a dev app this machine starts: where its dev server is, the run's token for it, and nsgo.yaml's dev.env unless -services=false.
 func devEnv(opts devOptions) []string {
-	env := []string{"NSGO_DEV_SERVER=" + opts.server.url(), "NSGO_DEV_TOKEN=" + opts.server.token}
+	env := append([]string{"NSGO_DEV_SERVER=" + opts.server.url(), "NSGO_DEV_TOKEN=" + opts.server.token}, opts.server.appEnvironment()...)
 	if opts.nativeDir != "" && !opts.release {
 		env = append(env, "NSGO_DEV_WINDOW_FRAME_FILE="+filepath.Join(opts.nativeDir, "frame"))
 	}
@@ -1275,6 +1486,8 @@ func webSession(opts devOptions) session {
 	var once sync.Once
 	return session{
 		build: func(ctx context.Context, p *project) error {
+			// The browser runs on this machine, so dev.env's addresses serve as they are.
+			p.devEnv = devEnvQuery(opts.server.appEnvironment(), "")
 			return buildWeb(ctx, p, p.cache("dev", "web"), true)
 		},
 		start: func(ctx context.Context, p *project) (app, error) {
@@ -1323,6 +1536,7 @@ func webAutomationSession(opts devOptions) session {
 	}
 	return session{
 		build: func(ctx context.Context, p *project) error {
+			p.devEnv = devEnvQuery(opts.server.appEnvironment(), "")
 			return buildWeb(ctx, p, p.cache("dev", "web"), true)
 		},
 		start: func(ctx context.Context, p *project) (app, error) {

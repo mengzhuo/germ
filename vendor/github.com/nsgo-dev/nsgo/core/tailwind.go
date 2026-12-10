@@ -41,18 +41,43 @@ var classStates = [stateCount]uint16{classChecked, classIndeterminate, classSele
 	classFocused, classFocusVisible, classPressed, classAriaBusy, classAriaChecked, classExpanded, classAriaInvalid, classAriaPressed,
 	classAriaSelected, classDisabled}
 
-// classVariants are the variants that read one state, group-* and peer-* too.
-var classVariants = map[string]struct {
-	bit   uint16
-	order uint16
-}{"checked": {classChecked, rankChecked}, "indeterminate": {classIndeterminate, rankIndeterminate},
-	"selected": {classSelected, rankSelected}, "focus-within": {classFocusWithin, rankFocusWithin},
-	"hover": {classHovered, rankHover}, "focus": {classFocused, rankFocus},
-	"focus-visible": {classFocusVisible, rankFocusVisible}, "active": {classPressed, rankActive},
-	"disabled": {classDisabled, rankDisabled}, "aria-busy": {classAriaBusy, rankAriaBusy},
-	"aria-checked": {classAriaChecked, rankAriaChecked}, "aria-expanded": {classExpanded, rankAriaExpanded},
-	"aria-invalid": {classAriaInvalid, rankAriaInvalid}, "aria-pressed": {classAriaPressed, rankAriaPressed},
-	"aria-selected": {classAriaSelected, rankAriaSelected}}
+// classVariantOf returns the state bit and rank for a state variant name,
+// including group-* and peer-*.
+func classVariantOf(name string) (struct{ bit, order uint16 }, bool) {
+	switch name {
+	case "checked":
+		return struct{ bit, order uint16 }{classChecked, rankChecked}, true
+	case "indeterminate":
+		return struct{ bit, order uint16 }{classIndeterminate, rankIndeterminate}, true
+	case "selected":
+		return struct{ bit, order uint16 }{classSelected, rankSelected}, true
+	case "focus-within":
+		return struct{ bit, order uint16 }{classFocusWithin, rankFocusWithin}, true
+	case "hover":
+		return struct{ bit, order uint16 }{classHovered, rankHover}, true
+	case "focus":
+		return struct{ bit, order uint16 }{classFocused, rankFocus}, true
+	case "focus-visible":
+		return struct{ bit, order uint16 }{classFocusVisible, rankFocusVisible}, true
+	case "active":
+		return struct{ bit, order uint16 }{classPressed, rankActive}, true
+	case "disabled":
+		return struct{ bit, order uint16 }{classDisabled, rankDisabled}, true
+	case "aria-busy":
+		return struct{ bit, order uint16 }{classAriaBusy, rankAriaBusy}, true
+	case "aria-checked":
+		return struct{ bit, order uint16 }{classAriaChecked, rankAriaChecked}, true
+	case "aria-expanded":
+		return struct{ bit, order uint16 }{classExpanded, rankAriaExpanded}, true
+	case "aria-invalid":
+		return struct{ bit, order uint16 }{classAriaInvalid, rankAriaInvalid}, true
+	case "aria-pressed":
+		return struct{ bit, order uint16 }{classAriaPressed, rankAriaPressed}, true
+	case "aria-selected":
+		return struct{ bit, order uint16 }{classAriaSelected, rankAriaSelected}, true
+	}
+	return struct{ bit, order uint16 }{}, false
+}
 
 // Positions among siblings: first:, last:, odd:, even:, only:.
 const (
@@ -581,7 +606,7 @@ func (l *classList) parsedFor(env *classEnv) bool {
 }
 
 // parseClasses parses a class string for Tailwind's default theme.
-func parseClasses(s string) *classList { return defaultTailwind.parse(s) }
+func parseClasses(s string) *classList { return defaultTailwindTheme().parse(s) }
 
 // UnknownClasses returns the classes of s that are no utility of
 // Tailwind's default theme, in order: what an element would log and
@@ -590,6 +615,9 @@ func UnknownClasses(s string) []string { return slices.Clone(parseClasses(s).unk
 
 // parseClasses caches a class string on its graph, with the color names of env's theme and of the host's tokens. A theme is read-only after SetTheme.
 func (rt *runtime) parseClasses(env *classEnv, s string) *classList {
+	if !tailwindEnabled {
+		return nil
+	}
 	t := env.theme.tailwind()
 	key := classSource{t, env.theme, env.hostColors.id, s}
 	if l, ok := rt.classCache.get(key); ok {
@@ -608,7 +636,7 @@ func (t *tailwindTheme) parseFor(s string, theme *Theme, host hostColors) *class
 	parser := *t
 	parser.palette, parser.hostColors = theme, host
 	l := &classList{tw: t, theme: theme, tokens: host.id, class: s}
-	for _, token := range strings.Fields(s) {
+	for token := range strings.FieldsSeq(s) {
 		if !parser.parseToken(l, token) {
 			l.unknown = append(l.unknown, token)
 		}
@@ -795,7 +823,7 @@ func (t *tailwindTheme) variant(v string, c *classCond) (classKey, bool) {
 	if inner, has := strings.CutPrefix(v, "has-"); has {
 		selector, ok := arbitrary(inner)
 		if !ok {
-			if _, known := classVariants[inner]; !known {
+			if _, known := classVariantOf(inner); !known {
 				return classKey{}, false
 			}
 			selector = ":" + inner
@@ -872,7 +900,7 @@ func (t *tailwindTheme) variant(v string, c *classCond) (classKey, bool) {
 		c.platform = OSWeb
 		return key(rankWeb)
 	}
-	if b, ok := classVariants[v]; ok {
+	if b, ok := classVariantOf(v); ok {
 		c.states |= b.bit
 		return key(b.order)
 	}
@@ -891,7 +919,7 @@ func (t *tailwindTheme) variant(v string, c *classCond) (classKey, bool) {
 		case state == "enabled":
 			p.notStates = classDisabled
 		default:
-			if b, ok := classVariants[state]; ok {
+			if b, ok := classVariantOf(state); ok {
 				p.states, order = b.bit, b.order
 			} else if data, ok := dataVariant(state); ok {
 				p.data, order = data, rankData
@@ -904,7 +932,7 @@ func (t *tailwindTheme) variant(v string, c *classCond) (classKey, bool) {
 	}
 	if rest, ok := strings.CutPrefix(v, "group-"); ok {
 		state, name, _ := strings.Cut(rest, "/")
-		b, known := classVariants[state]
+		b, known := classVariantOf(state)
 		data, isData := dataVariant(state)
 		if !known && !isData {
 			return classKey{}, false
@@ -1051,21 +1079,44 @@ func (c *classCond) matchesPointer(p Pointer) bool {
 // of states in its state fields, then what important classes give, and
 // the props they set.
 func (l *classList) resolve(env *classEnv) (normal, important Style, p classProps) {
-	parts := map[*Style]*classProps{}
+	var normalProps, importantProps classProps
+	p = l.resolveInto(env, &normal, &important, &normalProps, &importantProps)
+	return normal, important, p
+}
+
+// resolveInto resolves l into caller-owned scratch styles and props so
+// indirect rule declarations do not force local Styles to escape to the heap.
+func (l *classList) resolveInto(env *classEnv, normal, important *Style, normalProps, importantProps *classProps) (p classProps) {
+	if !tailwindEnabled {
+		return
+	}
+	*normal = Style{}
+	*important = Style{}
+	*normalProps = classProps{}
+	*importantProps = classProps{}
+	var parts map[*Style]*classProps
 	var order []*Style
 	type stateFill struct{ background, gradient bool }
-	resolvedFills := map[*Style]stateFill{}
+	var normalFill, importantFill stateFill
+	var resolvedFills map[*Style]stateFill
 	propsOf := func(s *Style) *classProps {
+		if s == normal {
+			return normalProps
+		}
+		if s == important {
+			return importantProps
+		}
+		if parts == nil {
+			parts = map[*Style]*classProps{}
+		}
 		if c := parts[s]; c != nil {
 			return c
 		}
-		c := &classProps{state: s != &normal && s != &important}
+		c := &classProps{state: true}
 		parts[s] = c
 		order = append(order, s)
 		return c
 	}
-	propsOf(&normal)
-	propsOf(&important)
 	for i := range l.rules {
 		r := &l.rules[i]
 		if len(r.relations) > 0 {
@@ -1074,9 +1125,9 @@ func (l *classList) resolve(env *classEnv) (normal, important Style, p classProp
 		if !r.cond.matches(env) {
 			continue
 		}
-		base := &normal
+		base := normal
 		if r.important {
-			base = &important
+			base = important
 		}
 		target := base
 		switch c := &r.cond; {
@@ -1114,22 +1165,45 @@ func (l *classList) resolve(env *classEnv) (normal, important Style, p classProp
 			for _, d := range r.decls {
 				d(&probe, &pp, env)
 			}
-			fill := resolvedFills[target]
-			fill.background = fill.background || probe.Background != 0
-			fill.gradient = fill.gradient || probe.Gradients != nil || pp.gradient != (gradientParts{})
-			resolvedFills[target] = fill
+			bg := probe.Background != 0
+			grad := probe.Gradients != nil || pp.gradient != (gradientParts{})
+			switch target {
+			case normal:
+				normalFill.background = normalFill.background || bg
+				normalFill.gradient = normalFill.gradient || grad
+			case important:
+				importantFill.background = importantFill.background || bg
+				importantFill.gradient = importantFill.gradient || grad
+			default:
+				if resolvedFills == nil {
+					resolvedFills = map[*Style]stateFill{}
+				}
+				fill := resolvedFills[target]
+				fill.background = fill.background || bg
+				fill.gradient = fill.gradient || grad
+				resolvedFills[target] = fill
+			}
 		}
 		for _, d := range r.decls {
 			d(target, tp, env)
 		}
 	}
+	normalProps.finish(normal)
+	if normalFill.background && !normalFill.gradient {
+		normal.Gradients = []Gradient{}
+	}
+	importantProps.finish(important)
+	if importantFill.background && !importantFill.gradient {
+		important.Gradients = []Gradient{}
+	}
 	for _, s := range order {
-		if s != &normal && s != &important {
-			parts[s].gradient.inherit(parts[&normal].gradient)
-		}
-		parts[s].finish(s)
-		if fill := resolvedFills[s]; fill.background && !fill.gradient {
-			s.Gradients = []Gradient{}
+		cp := parts[s]
+		cp.gradient.inherit(normalProps.gradient)
+		cp.finish(s)
+		if resolvedFills != nil {
+			if fill := resolvedFills[s]; fill.background && !fill.gradient {
+				s.Gradients = []Gradient{}
+			}
 		}
 	}
 	// A state's background shows over the view's gradient, as feedback:
@@ -1142,18 +1216,18 @@ func (l *classList) resolve(env *classEnv) (normal, important Style, p classProp
 		}
 	}
 	// The view's props: the important classes' over the others'.
-	p = *parts[&normal]
+	p = *normalProps
 	// Important spacing wins over the children's own margins.
-	if ip := parts[&important]; ip.hasSpaceX || ip.hasSpaceY {
-		if ip.hasSpaceX {
-			p.spaceX, p.hasSpaceX, p.reverseX = ip.spaceX, true, ip.reverseX || p.reverseX
+	if importantProps.hasSpaceX || importantProps.hasSpaceY {
+		if importantProps.hasSpaceX {
+			p.spaceX, p.hasSpaceX, p.reverseX = importantProps.spaceX, true, importantProps.reverseX || p.reverseX
 		}
-		if ip.hasSpaceY {
-			p.spaceY, p.hasSpaceY, p.reverseY = ip.spaceY, true, ip.reverseY || p.reverseY
+		if importantProps.hasSpaceY {
+			p.spaceY, p.hasSpaceY, p.reverseY = importantProps.spaceY, true, importantProps.reverseY || p.reverseY
 		}
 		p.spaceImportant = true
 	}
-	return normal, important, p
+	return p
 }
 
 // stateStyle returns the style of the state core merges last among

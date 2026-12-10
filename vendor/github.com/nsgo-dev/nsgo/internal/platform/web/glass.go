@@ -1,4 +1,4 @@
-//go:build js && wasm
+//go:build js && wasm && !nsgo_noglass
 
 package web
 
@@ -472,7 +472,7 @@ func (s *surface) pixelRatio() float64 {
 
 // syncGlassView registers or unregisters v when its ViewStyle changes and marks the glass stage dirty for the end of the mount batch.
 func (s *surface) syncGlassView(v *view) {
-	want := v.style.Glass != driver.GlassNone
+	want := v.viewStyle().Glass != driver.GlassNone
 	if !want && (s.glass == nil || !s.glass.views[v]) {
 		// An ancestor of a glass view may have changed blend/mask/opacity.
 		if s.glass != nil && len(s.glass.views) > 0 {
@@ -536,13 +536,13 @@ func (s *surface) glassEligible(v *view) bool {
 	if v == nil || s.root == nil || v == s.root || s.view(v.id) != v {
 		return false
 	}
-	if v.style.Glass == driver.GlassNone || v.style.Hidden || v.style.Opacity <= 0 {
+	vs := *v.viewStyle()
+	if vs.Glass == driver.GlassNone || vs.Hidden || vs.Opacity <= 0 {
 		return false
 	}
 	if !v.el.Get("isConnected").Bool() || !s.root.el.Call("contains", v.el).Bool() {
 		return false
 	}
-	vs := v.style
 	if v.animated.Set != 0 {
 		vs = v.animated.Apply(vs)
 	}
@@ -552,7 +552,7 @@ func (s *surface) glassEligible(v *view) bool {
 	// Walk ancestors between v and s.root: refuse any ancestor that triggers Chrome's nested-drawable hang (blend/mask/translucent backdrop) or nested glass.
 	for el := v.el.Get("parentElement"); el.Truthy() && !el.Equal(s.root.el); el = el.Get("parentElement") {
 		if anc := s.viewOf(el); anc != nil {
-			as := anc.style
+			as := *anc.viewStyle()
 			if anc.animated.Set != 0 {
 				as = anc.animated.Apply(as)
 			}
@@ -713,13 +713,10 @@ func (s *surface) activateGlassStage() bool {
 	if g.gl.failed {
 		return false
 	}
-	if !g.styled && s.doc.Call("getElementById", "nsgo-glass-style").IsNull() {
-		st := s.doc.Call("createElement", "style")
-		st.Set("id", "nsgo-glass-style")
-		st.Set("textContent", glassStageCSS)
-		s.doc.Get("head").Call("appendChild", st)
+	if !g.styled {
+		pageStyle(s.doc, "nsgo-glass-style", glassStageCSS)
+		g.styled = true
 	}
-	g.styled = true
 
 	stage := s.doc.Call("createElement", "canvas")
 	stage.Set("className", "nsgo-glass-stage")
@@ -877,7 +874,7 @@ func (s *surface) paintGlassStage() {
 		if s.view(v.id) != v || !v.glassActive {
 			continue
 		}
-		vs := v.style
+		vs := *v.viewStyle()
 		if v.animated.Set != 0 {
 			vs = v.animated.Apply(vs)
 		}
@@ -1067,8 +1064,7 @@ func drawGlassOuterShadows(ctx js.Value, vs *driver.ViewStyle, x, y, w, h float6
 	}
 	var specs []shadowSpec
 	if e := vs.Effects; e != nil {
-		for i := len(e.Shadows) - 1; i >= 0; i-- {
-			sh := e.Shadows[i]
+		for _, sh := range slices.Backward(e.Shadows) {
 			if !sh.Inset && sh.Color != 0 {
 				specs = append(specs, shadowSpec{
 					ox: float64(sh.Offset.X) * dpr, oy: float64(sh.Offset.Y) * dpr,

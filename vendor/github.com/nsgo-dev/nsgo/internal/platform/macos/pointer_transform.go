@@ -20,7 +20,7 @@ func (v *view) pointerMatrix() driver.Matrix3D {
 	m := apple.PointerMatrix(v.native.Send(selLayer))
 	if p := v.up; p != nil {
 		f := v.nativeFrame()
-		m = driver.ChildPerspective(p.style.ChildPerspective, p.frame.Size, f.Origin).Mul(m)
+		m = driver.ChildPerspective(p.viewStyle().ChildPerspective, p.frame.Size, f.Origin).Mul(m)
 	}
 	return m
 }
@@ -30,12 +30,15 @@ func (v *view) windowPoint(at apple.CGPoint) apple.CGPoint {
 	var p apple.CGPoint
 	if parent := v.up; parent != nil {
 		p = parent.windowPoint(at)
-		p = objc.Send[apple.CGPoint](v.native.Send(selSuperview), selConvertPoint, p, parent.native)
+		// An overlay's panel holds it in its root view's coordinates.
+		if !adopted(v) {
+			p = objc.Send[apple.CGPoint](v.native.Send(selSuperview), selConvertPoint, p, parent.native)
+		}
 		f := v.nativeFrame()
 		p.X -= float64(f.Origin.X)
 		p.Y -= float64(f.Origin.Y)
 	} else {
-		p = objc.Send[apple.CGPoint](v.native, selConvertPoint, at, objc.ID(0))
+		p = fromWindow(v.native, at)
 	}
 	local, ok := v.pointerMatrix().Unproject(driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)})
 	if !ok {

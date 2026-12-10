@@ -206,19 +206,31 @@ func (s *surface) canvasPlayer(v *view, ctx js.Value, ratio, w, h float64, tile 
 	p.OriginX, p.OriginY = tile.x, tile.y
 	p.Font = fontCSS
 	p.NewCanvas = s.scratchCanvas
-	p.Image = func(src driver.ImageSource, readable bool) (js.Value, float64, bool) {
-		im := s.loadCanvasImage(src, v, readable)
-		return im.img, im.density, im.loaded
+	if mkImg, ok := webCanvasImages.Get(); ok {
+		p.Image = mkImg(s, v)
 	}
 	p.MeshCanvas = s.scratchMeshCanvas
 	if shade := shadeCanvas; shade != nil {
 		p.Shade = func(op *driver.DrawOp) bool { return shade(s, v, p, op) }
 	}
-	p.Texture = func(src driver.ImageSource) canvasmesh.Texture {
+	if mkTex, ok := webCanvasTextures.Get(); ok {
+		p.Texture = mkTex(s, v)
+	}
+	return p
+}
+
+func (s *surface) canvasImageResolver(v *view) func(driver.ImageSource, bool) (js.Value, float64, bool) {
+	return func(src driver.ImageSource, readable bool) (js.Value, float64, bool) {
+		im := s.loadCanvasImage(src, v, readable)
+		return im.img, im.density, im.loaded
+	}
+}
+
+func (s *surface) canvasTextureResolver(v *view) func(driver.ImageSource) canvasmesh.Texture {
+	return func(src driver.ImageSource) canvasmesh.Texture {
 		tex, _ := s.meshTexture(src, v)
 		return tex
 	}
-	return p
 }
 
 // setCanvasExact draws a canvas inside zoomed scroll contents or an axis-aligned scale transform pixel for pixel while its bitmap is exactly as large as the screen shows it. Chrome composes nested scale transforms with filtering even when they add up to one pixel per pixel, which greys a sharp edge; nearest sampling of a bitmap at that size changes nothing else. During a zoom, under rotation/skew, or past the raster bounds, the bitmap is scaled for the screen and keeps smooth sampling.
@@ -382,7 +394,7 @@ func (s *surface) visibleCanvasRect(v *view, w, h float64) (canvasRect, bool) {
 	}
 	for el := v.el.Get("parentElement"); el.Truthy() && !el.Equal(s.host); el = el.Get("parentElement") {
 		av := s.viewOf(el)
-		if av == nil || (av.sc == nil && !av.style.Clip) {
+		if av == nil || (av.sc == nil && !av.viewStyle().Clip) {
 			continue
 		}
 		r := el.Call("getBoundingClientRect")
@@ -439,9 +451,9 @@ func (s *surface) canvasAxisAligned(v *view) bool {
 
 // followTransform updates v's transform zoom and skew attributes from its current style and animated values, replaying canvases inside when its scale changes. Animated and CSS-transitioned transforms debounce replay until the motion rests; static style changes replay at once.
 func (s *surface) followTransform(v *view, animated bool) {
-	vs := v.style
+	vs := *v.viewStyle()
 	if v.animated.Set != 0 {
-		vs = v.animated.Apply(v.style)
+		vs = v.animated.Apply(vs)
 	}
 	scale := float64(vs.Transform.RasterScale())
 	if scale <= 0 {
@@ -472,7 +484,7 @@ func (s *surface) followTransform(v *view, animated bool) {
 		return
 	}
 	s.smoothCanvases(v.el)
-	tr := v.style.Transition
+	tr := v.viewStyle().Transition
 	transitioning := !animated && tr.Duration > 0 && (tr.Properties == 0 || tr.Properties&driver.TransitionTransform != 0)
 	if animated || transitioning {
 		wait := zoomRasterWait
@@ -622,6 +634,9 @@ func (s *surface) releaseCanvasImage(key string) {
 		if v != nil && v.gl != nil {
 			v.gl.textures.trim()
 		}
+		if v != nil && v.fx != nil && v.fx.gl != nil {
+			v.fx.gl.textures.trim()
+		}
 	}
 }
 
@@ -630,6 +645,9 @@ func (s *surface) setImageCacheLimit(maxBytes int64) {
 	for _, v := range s.views {
 		if v != nil && v.gl != nil {
 			v.gl.textures.setLimit(maxBytes)
+		}
+		if v != nil && v.fx != nil && v.fx.gl != nil {
+			v.fx.gl.textures.setLimit(maxBytes)
 		}
 	}
 }
@@ -643,8 +661,11 @@ func (s *surface) loadImage(src driver.ImageSource, v *view) *canvasImage {
 // loadCanvasImage is loadImage for a canvas draw; readable asks for an image whose pixels a tint can read.
 func (s *surface) loadCanvasImage(src driver.ImageSource, v *view, readable bool) *canvasImage {
 	if src.Offscreen != nil {
-		canvas, density, ok := s.offscreenCanvas(src.Offscreen, v)
-		return &canvasImage{img: canvas, density: density, loaded: ok}
+		if getOff, ok := webOffscreenCanvas.Get(); ok {
+			canvas, density, ok := getOff(s, src.Offscreen, v)
+			return &canvasImage{img: canvas, density: density, loaded: ok}
+		}
+		return &canvasImage{}
 	}
 	if src.Pixels != nil {
 		return s.canvasFrame(src)
@@ -687,6 +708,8 @@ func (s *surface) loadCanvasImage(src driver.ImageSource, v *view, readable bool
 					case s.view(w.id) != w:
 					case w.kind == driver.KindShader:
 						s.shadeLater(w)
+					case w.fx != nil:
+						s.startTicking()
 					default:
 						if ch := canvases.Load(); ch != nil {
 							ch.paint(s, w)
@@ -734,7 +757,11 @@ func (s *surface) meshTexture(src driver.ImageSource, v *view) (canvasmesh.Textu
 		return canvasmesh.RGBA(src.Pixels, src.Size), true
 	case src.Offscreen != nil:
 		off := src.Offscreen
-		canvas, density, ok := s.offscreenCanvas(off, v)
+		getOff, ok := webOffscreenCanvas.Get()
+		if !ok {
+			return canvasmesh.Texture{}, false
+		}
+		canvas, density, ok := getOff(s, off, v)
 		e := s.offscreen[off.ID]
 		if !ok || e == nil || !e.canvas.Equal(canvas) {
 			return canvasmesh.Texture{}, ok

@@ -74,8 +74,12 @@ var (
 	avahiVanished   uintptr
 	avahiSignal     uintptr
 	avahiCallReady  uintptr
+)
 
-	bindAvahi = sync.OnceFunc(func() {
+var bindAvahiOnce sync.Once
+
+func bindAvahi() {
+	bindAvahiOnce.Do(func() {
 		bindSession()
 		bindSecrets()
 		purego.RegisterLibFunc(&gBusWatchName, gioLib, "g_bus_watch_name")
@@ -88,13 +92,13 @@ var (
 		avahiSignal = newCallback(avahiObjectSignal)
 		avahiCallReady = newCallback(avahiCallFinished)
 	})
-)
+}
 
 func (d *avahiDiscovery) handle(item *driver.MountItem, dispatch func(driver.Event)) {
-	if item.Discovery == nil {
+	if item.Discovery() == nil {
 		return
 	}
-	id, req := item.Count, *item.Discovery
+	id, req := item.Count, *item.Discovery()
 	d.stop(id)
 	if req.Op != driver.DiscoveryAdvertise && req.Op != driver.DiscoveryBrowse {
 		return

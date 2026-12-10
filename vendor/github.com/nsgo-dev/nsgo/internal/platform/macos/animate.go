@@ -61,7 +61,7 @@ func (s *surface) frameRateRange() apple.CAFrameRateRange {
 	if s.preferredRate.Preferred > 0 && !s.animating() && s.selecting == nil && s.perf == nil {
 		return s.preferredRate.Clamped(maximum)
 	}
-	return apple.CAFrameRateRange{Minimum: min(maximum, 80), Maximum: maximum, Preferred: maximum}
+	return apple.FrameRateRange(maximum)
 }
 
 func (s *surface) applyFrameRate() {
@@ -340,7 +340,7 @@ func (v *view) updateTransformTransition(prev driver.ViewStyle) {
 		delete(s.transitions, v)
 		return
 	}
-	v.transformTr = driver.StartStyleTransition(v.transformTr, prev, v.style, s.clock(), driver.TransitionTransform, v.animated)
+	v.transformTr = driver.StartStyleTransition(v.transformTr, prev, *v.viewStyle(), s.clock(), driver.TransitionTransform, v.animated)
 	if v.transformTr != nil {
 		if s.transitions == nil {
 			s.transitions = map[*view]bool{}
@@ -370,7 +370,20 @@ func (v *view) restyle() { v.restyleWith(false) }
 func (v *view) restyleWith(transition bool) { v.restyleAt(transition, v.surface.clock()) }
 
 func (v *view) restyleAt(transition bool, now time.Duration) {
-	base := v.style
+	style := v.viewStyle()
+	bound := v.animated.Set
+	m := v.surface.motions[v]
+	hasAppear := m != nil && m.Appear != nil
+	if v.transformTr == nil && bound == 0 && !hasAppear && (transition || style.Transition == (driver.Transition{})) {
+		if style.Interaction != nil && !v.disabled {
+			patched := style.Interaction.Apply(*style, v.over, v.pressing.Load())
+			v.styleLayer(&patched, 0)
+			return
+		}
+		v.styleLayer(style, 0)
+		return
+	}
+	base := *style
 	if v.transformTr != nil {
 		var done bool
 		base, done = v.transformTr.At(now)
@@ -379,7 +392,9 @@ func (v *view) restyleAt(transition bool, now time.Duration) {
 			delete(v.surface.transitions, v)
 		}
 	}
-	bound := v.animated.Set
+	if base.Interaction != nil && !v.disabled {
+		base = base.Interaction.Apply(base, v.over, v.pressing.Load())
+	}
 	vs := base
 	if bound != 0 {
 		vs = v.animated.Apply(base)
@@ -387,7 +402,7 @@ func (v *view) restyleAt(transition bool, now time.Duration) {
 	if !transition {
 		vs.Transition = driver.Transition{}
 	}
-	if m := v.surface.motions[v]; m != nil && m.Appear != nil {
+	if hasAppear {
 		p, _ := m.Appear.At(now - m.AppearStart)
 		if m.Appear.Property == driver.LayoutScale {
 			sx, sy := vs.Transform.Scales()
@@ -421,7 +436,7 @@ func (v *view) styleLayer(vs *driver.ViewStyle, bound uint16) {
 	// A view created by an earlier batch shows the default style.
 	var shown *driver.ViewStyle
 	if v.styled || v.born != v.surface.batch {
-		shown = &v.drawn
+		shown = v.drawnStyle()
 	}
 	if v.layer == 0 {
 		v.layer = objc.ID(apple.Msg(v.native, selLayer))
@@ -435,8 +450,13 @@ func (v *view) styleLayer(vs *driver.ViewStyle, bound uint16) {
 		// RestyleLayer may create per-side rings after setBackdrop ran; move them above the backdrop now that they exist.
 		apple.MoveBorders(layer, v.borderHost())
 	}
-	v.drawn, v.styled = *vs, true
-	v.transform = vs.Transform
+	if vs == v.style || vs == &driver.DefaultViewStyle {
+		v.drawn = vs
+	} else {
+		cp := *vs
+		v.drawn = &cp
+	}
+	v.styled = true
 	if vs.Transform != (driver.Transform{}) || vs.Animation.Keyframes != 0 {
 		v.transformed = true
 	}
@@ -444,17 +464,23 @@ func (v *view) styleLayer(vs *driver.ViewStyle, bound uint16) {
 
 // layoutHost binds the surface's views, placement and clock to the layout animations apple shares with UIKit and AppKit.
 func (s *surface) layoutHost() apple.LayoutHost[*view] {
-	return apple.LayoutHost[*view]{
-		Motions: s.motions, Ghosts: &s.ghosts,
-		ID:     func(v *view) driver.NodeID { return v.id },
-		Native: func(v *view) objc.ID { return v.native },
-		Framed: func(v *view) bool { return v.framed },
-		Frame:  func(v *view) driver.Bounds { return v.frame },
-		Shift:  func(v *view) driver.Point { return v.shift },
-		Place:  (*view).place, Restyle: (*view).restyle,
-		Now: s.clock, Tick: s.startTicking,
-		Start: func(*driver.LayoutTransition) time.Duration { return s.clock() },
+	if !s.layoutHostReady {
+		s.cachedLayoutHost = apple.LayoutHost[*view]{
+			Motions: s.motions, Ghosts: &s.ghosts,
+			ID:     func(v *view) driver.NodeID { return v.id },
+			Native: func(v *view) objc.ID { return v.native },
+			Framed: func(v *view) bool { return v.framed },
+			Frame:  func(v *view) driver.Bounds { return v.frame },
+			Shift:  func(v *view) driver.Point { return v.shift },
+			Place:  (*view).place, Restyle: (*view).restyle,
+			Now: s.clock, Tick: s.startTicking,
+			Start: func(*driver.LayoutTransition) time.Duration { return s.clock() },
+		}
+		s.layoutHostReady = true
+	} else {
+		s.cachedLayoutHost.Motions = s.motions
 	}
+	return s.cachedLayoutHost
 }
 
 // layoutBatch is what a batch with a layout animation tracks.
@@ -472,18 +498,18 @@ func (v *view) place(f driver.Bounds) {
 	v.layerGeom.SetSize(f.Size)
 	f.Origin.X += v.shift.X
 	f.Origin.Y += v.shift.Y
-	v.native.Send(selSetFrame, apple.Rect(float64(f.Origin.X), float64(f.Origin.Y),
+	apple.MsgRect(v.native, selSetFrame, apple.Rect(float64(f.Origin.X), float64(f.Origin.Y),
 		float64(f.Size.Width), float64(f.Size.Height)))
 	if v.layer == 0 {
 		v.layer = objc.ID(apple.Msg(v.native, selLayer))
 	}
 	layer := v.layer
-	if v.transform != (driver.Transform{}) {
-		apple.SetTransformGeometry(layer, v.transform, &v.layerGeom)
+	if tr := v.drawnStyle().Transform; tr != (driver.Transform{}) {
+		apple.SetTransformGeometry(layer, tr, &v.layerGeom)
 	}
 	apple.LayoutDecor(layer)
 	if v.backdrop != 0 && !v.glass {
-		v.fitBackdrop(&v.style)
+		v.fitBackdrop(v.viewStyle())
 	}
 	if resized {
 		v.sizeContent()
@@ -492,7 +518,7 @@ func (v *view) place(f driver.Bounds) {
 		}
 		if (v.clipHeld || v.sc == nil) && v.content != v.native {
 			// As last drawn, animated corners and all: only the view's own layer leaves the clip out. The perspective's centre follows the size too.
-			held := v.drawn
+			held := *v.drawnStyle()
 			held.Clip = v.clipHeld
 			v.fitHolder(&held)
 		}

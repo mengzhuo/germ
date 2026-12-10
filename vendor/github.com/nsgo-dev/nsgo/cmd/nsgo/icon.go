@@ -7,6 +7,7 @@ import (
 	"debug/pe"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/build"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"text/template"
 
 	"github.com/nsgo-dev/nsgo/cmd/nsgo/apk"
@@ -169,10 +171,12 @@ func readIcon(path string) (image.Image, error) {
 	return img, nil
 }
 
+var bestPNGEncoder = png.Encoder{CompressionLevel: png.BestCompression}
+
 // scaledPNG encodes img scaled to size×size pixels.
 func scaledPNG(img image.Image, size int) []byte {
 	var out bytes.Buffer
-	png.Encode(&out, scaled(img, size))
+	bestPNGEncoder.Encode(&out, scaled(img, size))
 	return out.Bytes()
 }
 
@@ -210,7 +214,8 @@ func scaledTo(img image.Image, w, h int) *image.NRGBA {
 
 // writeMacIcon puts the app's icon into a macOS bundle's Resources and
 // returns the Info.plist entries naming it. An Icon Composer .icon
-// compiles with actool, an .icns is copied, and a PNG becomes an .icns.
+// compiles with actool on Xcode 26 or later; older Xcode uses a sibling
+// .icns or the PNG. An .icns is copied, and a PNG becomes an .icns.
 func writeMacIcon(ctx context.Context, p *project, resources string) (string, error) {
 	minimum, err := p.appleMinimum(nil)
 	if err != nil {
@@ -218,7 +223,33 @@ func writeMacIcon(ctx context.Context, p *project, resources string) (string, er
 	}
 	switch filepath.Ext(p.Icon.Apple) {
 	case ".icon":
-		return compileIcon(ctx, p.Icon.Apple, resources, "macosx", minimum, nil)
+		version, err := actoolVersion(ctx)
+		if err != nil {
+			return "", err
+		}
+		supported, err := actoolSupportsIconComposer(version)
+		if err != nil {
+			return "", err
+		}
+		if supported {
+			return compileAssetsWith(ctx, version, []string{p.Icon.Apple}, iconAssetName(p.Icon.Apple), resources, "macosx", minimum, nil)
+		}
+		fallback := strings.TrimSuffix(p.Icon.Apple, ".icon") + ".icns"
+		if data, err := os.ReadFile(fallback); err == nil {
+			warnIn(ctx, "Xcode's actool does not support Icon Composer icons; using %s instead of %s", rel(fallback), rel(p.Icon.Apple))
+			return iconFilePlist, os.WriteFile(filepath.Join(resources, "AppIcon.icns"), data, 0o644)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		img, err := p.iconImage()
+		if err != nil {
+			return "", err
+		}
+		if img == nil {
+			return "", fmt.Errorf("the Icon Composer app icon needs Xcode 26 or later; provide %s or a PNG icon", rel(fallback))
+		}
+		warnIn(ctx, "Xcode's actool does not support Icon Composer icons; using %s instead of %s", rel(p.Icon.PNG), rel(p.Icon.Apple))
+		return iconFilePlist, os.WriteFile(filepath.Join(resources, "AppIcon.icns"), icns(img), 0o644)
 	case ".icns":
 		data, err := os.ReadFile(p.Icon.Apple)
 		if err != nil {
@@ -285,6 +316,9 @@ func writeIOSAssets(ctx context.Context, p *project, sys *appleOS, app string, s
 		if err != nil {
 			return "", err
 		}
+		if img != nil {
+			img = fullBleedIcon(img)
+		}
 	}
 	if img == nil && p.LaunchScreen == nil {
 		if len(inputs) == 0 {
@@ -314,6 +348,70 @@ func writeIOSAssets(ctx context.Context, p *project, sys *appleOS, app string, s
 	}
 	inputs = append(inputs, catalog)
 	return compileAssets(ctx, inputs, name, app, sdk, minimum, sys.idioms)
+}
+
+// fullBleedIcon is img as iOS wants an app icon: opaque and filling its square. iOS rounds an icon itself and draws transparent pixels black, so the shared PNG, often a desktop tile inset on transparent corners as macOS's grid draws it, would show inside a black frame. A tile is cropped to fill the square, and its rounded corners take the color along its edge, which iOS's own mask then cuts away; artwork on a transparent background, with no tile, is laid on white. An opaque image is returned as it is.
+func fullBleedIcon(img image.Image) image.Image {
+	b := img.Bounds()
+	art := image.Rectangle{}
+	opaque := true
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			_, _, _, a := img.At(x, y).RGBA()
+			if a != 0xffff {
+				opaque = false
+			}
+			if a != 0 {
+				art = art.Union(image.Rect(x, y, x+1, y+1))
+			}
+		}
+	}
+	if opaque {
+		return img
+	}
+	var back color.Color = color.White
+	if d := art.Dx() - art.Dy(); !art.Empty() && d*d*2500 <= art.Dx()*art.Dx() && edgeMostlyOpaque(img, art) {
+		// A square tile inside a transparent margin: its edge is opaque but for the rounded corners.
+		back = edgeColor(subImage(img, art))
+	} else {
+		art = b
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, art.Dx(), art.Dy()))
+	draw.Draw(dst, dst.Bounds(), image.NewUniform(back), image.Point{}, draw.Src)
+	draw.Draw(dst, dst.Bounds(), img, art.Min, draw.Over)
+	return dst
+}
+
+// edgeMostlyOpaque reports whether most pixels along r's edge in img are opaque, as a rounded tile's are.
+func edgeMostlyOpaque(img image.Image, r image.Rectangle) bool {
+	var on, all int
+	check := func(x, y int) {
+		all++
+		if _, _, _, a := img.At(x, y).RGBA(); a == 0xffff {
+			on++
+		}
+	}
+	for x := r.Min.X; x < r.Max.X; x++ {
+		check(x, r.Min.Y)
+		check(x, r.Max.Y-1)
+	}
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		check(r.Min.X, y)
+		check(r.Max.X-1, y)
+	}
+	return on*2 > all
+}
+
+// subImage is the part r of img.
+func subImage(img image.Image, r image.Rectangle) image.Image {
+	if s, ok := img.(interface {
+		SubImage(image.Rectangle) image.Image
+	}); ok {
+		return s.SubImage(r)
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, r.Dx(), r.Dy()))
+	draw.Draw(dst, dst.Bounds(), img, r.Min, draw.Src)
+	return dst
 }
 
 // writeTVOSIcon compiles the app's icon into an Apple TV bundle: the
@@ -482,7 +580,7 @@ func tvImage(icon image.Image, back color.Color, w, h int) []byte {
 		draw.Draw(dst, image.Rectangle{Min: at, Max: at.Add(image.Pt(size, size))}, scaled(icon, size), image.Point{}, draw.Over)
 	}
 	var out bytes.Buffer
-	png.Encode(&out, dst)
+	bestPNGEncoder.Encode(&out, dst)
 	return out.Bytes()
 }
 
@@ -507,7 +605,7 @@ func tvFit(icon image.Image, back color.Color, w, h int) []byte {
 		draw.Draw(dst, image.Rectangle{Min: at, Max: at.Add(image.Pt(iw, ih))}, scaledTo(icon, iw, ih), image.Point{}, draw.Over)
 	}
 	var out bytes.Buffer
-	png.Encode(&out, dst)
+	bestPNGEncoder.Encode(&out, dst)
 	return out.Bytes()
 }
 
@@ -551,18 +649,124 @@ func compileIcon(ctx context.Context, input, out, platform, minimum string, idio
 	return compileAssets(ctx, []string{input}, iconAssetName(input), out, platform, minimum, idioms)
 }
 
+// actoolSupportsIconComposer reports whether actool's Xcode can compile
+// Icon Composer .icon files, introduced in Xcode 26.
+func actoolSupportsIconComposer(version string) (bool, error) {
+	value, err := decodePlist([]byte(version))
+	if err != nil {
+		return false, fmt.Errorf("read actool version: %w", err)
+	}
+	root, ok := value.(map[string]any)
+	if !ok {
+		return false, errors.New("read actool version: expected a dictionary")
+	}
+	info, ok := root["com.apple.actool.version"].(map[string]any)
+	if !ok {
+		return false, errors.New("read actool version: missing com.apple.actool.version")
+	}
+	short, ok := info["short-bundle-version"].(string)
+	if !ok {
+		return false, errors.New("read actool version: missing short-bundle-version")
+	}
+	parsed, valid := appleVersion(short)
+	if !valid {
+		return false, fmt.Errorf("read actool version: invalid short-bundle-version %q", short)
+	}
+	return parsed[0] >= 26, nil
+}
+
+var actoolVersionCache sync.Map // string -> string
+
+type actoolDiskCache struct {
+	Key     string `json:"k"`
+	Version string `json:"v"`
+}
+
+func xcodeVersionKey() string {
+	devDir := os.Getenv("DEVELOPER_DIR")
+	pathEnv := os.Getenv("PATH")
+	var b strings.Builder
+	b.WriteString(devDir)
+	b.WriteByte(0)
+	b.WriteString(pathEnv)
+	// Include Xcode's version.plist stat when using the default Developer dir or explicit DEVELOPER_DIR.
+	roots := []string{}
+	if devDir != "" {
+		roots = append(roots, filepath.Dir(devDir))
+	} else {
+		roots = append(roots, "/Applications/Xcode.app/Contents")
+		if link, err := os.Readlink("/var/db/xcode_select_link"); err == nil {
+			b.WriteByte(0)
+			b.WriteString(link)
+			roots = append(roots, filepath.Dir(link))
+		}
+	}
+	for _, root := range roots {
+		if fi, err := os.Stat(filepath.Join(root, "version.plist")); err == nil {
+			fmt.Fprintf(&b, "\x00%s:%d:%d", root, fi.Size(), fi.ModTime().UnixNano())
+			break
+		}
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:16])
+}
+
+// actoolVersion returns what actool --version prints, the plist naming its Xcode's version.
+func actoolVersion(ctx context.Context) (string, error) {
+	if !hasCustomRunner(ctx) {
+		key := xcodeVersionKey()
+		if v, ok := actoolVersionCache.Load(key); ok {
+			return v.(string), nil
+		}
+		if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+			cachePath := filepath.Join(cacheDir, "nsgo", "actool-version.json")
+			if raw, err := os.ReadFile(cachePath); err == nil {
+				var c actoolDiskCache
+				if json.Unmarshal(raw, &c) == nil && c.Key == key && c.Version != "" {
+					actoolVersionCache.Store(key, c.Version)
+					return c.Version, nil
+				}
+			}
+		}
+		version, err := output(ctx, "xcrun", "actool", "--version")
+		if err != nil {
+			return "", fmt.Errorf("the asset catalog needs Xcode's actool: %w", err)
+		}
+		actoolVersionCache.Store(key, version)
+		if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+			dir := filepath.Join(cacheDir, "nsgo")
+			if os.MkdirAll(dir, 0o755) == nil {
+				if raw, err := json.Marshal(actoolDiskCache{Key: key, Version: version}); err == nil {
+					_ = os.WriteFile(filepath.Join(dir, "actool-version.json"), raw, 0o644)
+				}
+			}
+		}
+		return version, nil
+	}
+	version, err := output(ctx, "xcrun", "actool", "--version")
+	if err != nil {
+		return "", fmt.Errorf("the asset catalog needs Xcode's actool: %w", err)
+	}
+	return version, nil
+}
+
 // compileAssets writes actool's output to out and caches it by tool version, arguments and source files. name is empty for catalogs without an icon.
 func compileAssets(ctx context.Context, inputs []string, name, out, platform, minimum string, idioms []string) (string, error) {
+	version, err := actoolVersion(ctx)
+	if err != nil {
+		return "", err
+	}
+	return compileAssetsWith(ctx, version, inputs, name, out, platform, minimum, idioms)
+}
+
+// compileAssetsWith is compileAssets for the actool whose version is already read.
+func compileAssetsWith(ctx context.Context, version string, inputs []string, name, out, platform, minimum string, idioms []string) (string, error) {
 	args := []string{"--platform", platform, "--minimum-deployment-target", minimum}
 	if name != "" {
 		args = append(args, "--app-icon", name)
 	}
 	for _, idiom := range idioms {
 		args = append(args, "--target-device", idiom)
-	}
-	version, err := output(ctx, "xcrun", "actool", "--version")
-	if err != nil {
-		return "", fmt.Errorf("the asset catalog needs Xcode's actool: %w", err)
 	}
 	sum := sha256.New()
 	fmt.Fprintf(sum, "%s\n%q\n", version, args)

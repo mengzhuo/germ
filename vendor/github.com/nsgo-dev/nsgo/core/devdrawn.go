@@ -2,6 +2,7 @@ package core
 
 import (
 	"math"
+	"slices"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -236,7 +237,7 @@ func (t *Tree) syncDevDrawn(now time.Time) {
 			v := d.view(it.ID)
 			old := v.shownLaid()
 			v.laid = it.Frame
-			tr := it.Transition
+			tr := it.Transition()
 			if la != nil && la.Update != nil && !d.batchCreated[it.ID] && v.kind != driver.KindModal {
 				tr = la.Update
 			}
@@ -314,12 +315,12 @@ func (t *Tree) syncDevDrawn(now time.Time) {
 
 		case driver.ItemAnimation:
 			beforeGen := d.anim.Generation()
-			d.anim.Apply(it.Animation)
+			d.anim.Apply(it.Animation())
 			if d.anim.Running() {
 				// Anchor newly started runs at now so later steps measure exact elapsed time.
 				d.anim.Step(d.elapsed(now))
 			}
-			if hasGeomAnimOp(it.Animation) || (d.anim.Generation() != beforeGen && d.animAffectsBounds(t)) {
+			if hasGeomAnimOp(it.Animation()) || (d.anim.Generation() != beforeGen && d.animAffectsBounds(t)) {
 				moved = true
 			}
 
@@ -792,8 +793,8 @@ func (t *Tree) hitDrawnWith(n *node, p Point, ok func(*node) bool) (NodeID, Poin
 	}
 	if inside {
 		kids := n.nativeChildren()
-		for i := len(kids) - 1; i >= 0; i-- {
-			if id, in := t.hitDrawnWith(kids[i], local, ok); id != 0 {
+		for _, kid := range slices.Backward(kids) {
+			if id, in := t.hitDrawnWith(kid, local, ok); id != 0 {
 				return id, in
 			}
 		}

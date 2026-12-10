@@ -43,9 +43,12 @@ func (s *surface) withoutUpdateChecks(id uint32, b *driver.MountBatch) *driver.M
 				continue
 			}
 			if c.Key != "" && !c.PageOnly {
-				updates.EnableDownload()
+				enableUpdateDownload(s)
+			} else {
+				enableUpdateHTTP(s)
 			}
-			updates.Answer(it.Count, func(ctx context.Context) driver.Update { return updates.Find(ctx, c) },
+			r := updates.RequestOf(&it)
+			updates.Answer(it.Count, func(ctx context.Context) driver.Update { return updates.Find(ctx, c, r) },
 				func(ev driver.Event) { s.dispatchTo(id, ev) })
 		}
 	}

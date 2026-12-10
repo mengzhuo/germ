@@ -3,9 +3,9 @@
 package linux
 
 import (
-	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net/url"
@@ -77,6 +77,8 @@ var (
 	webkitWebViewStopLoading                       func(uintptr)
 	webkitWebViewEvaluateJavascript                func(uintptr, *byte, int, *byte, *byte, uintptr, uintptr, uintptr)
 	webkitWebViewEvaluateJavascriptFinish          func(view, result, gerr uintptr) uintptr
+	webkitWebViewGetSnapshot                       func(view uintptr, region, options int32, cancellable, callback, data uintptr)
+	webkitWebViewGetSnapshotFinish                 func(view, result, gerr uintptr) uintptr
 	webkitWebViewExecuteEditingCommand             func(uintptr, *byte)
 	webkitWebViewExecuteEditingCommandWithArgument func(uintptr, *byte, *byte)
 	webkitWebViewGetZoomLevel                      func(uintptr) float64
@@ -196,6 +198,12 @@ func bindWebKit(webkit, jsc, soup uintptr) {
 	reg(&webkitDownloadCancel, "webkit_download_cancel")
 	reg(&webkitCookieManagerSetPersistent, "webkit_cookie_manager_set_persistent_storage")
 	reg(&webkitWebViewGetUserContentManager, "webkit_web_view_get_user_content_manager")
+	reg(&webkitFilterStoreNew, "webkit_user_content_filter_store_new")
+	reg(&webkitFilterStoreSave, "webkit_user_content_filter_store_save")
+	reg(&webkitFilterStoreSaveFinish, "webkit_user_content_filter_store_save_finish")
+	reg(&webkitFilterStoreRemove, "webkit_user_content_filter_store_remove")
+	reg(&webkitContentAddFilter, "webkit_user_content_manager_add_filter")
+	reg(&webkitFilterUnref, "webkit_user_content_filter_unref")
 	reg(&webkitWebViewGetSettings, "webkit_web_view_get_settings")
 	reg(&webkitWebViewSetBackgroundColor, "webkit_web_view_set_background_color")
 	reg(&webkitWebViewSetIsMuted, "webkit_web_view_set_is_muted")
@@ -209,6 +217,8 @@ func bindWebKit(webkit, jsc, soup uintptr) {
 	reg(&webkitWebViewStopLoading, "webkit_web_view_stop_loading")
 	reg(&webkitWebViewEvaluateJavascript, "webkit_web_view_evaluate_javascript")
 	reg(&webkitWebViewEvaluateJavascriptFinish, "webkit_web_view_evaluate_javascript_finish")
+	reg(&webkitWebViewGetSnapshot, "webkit_web_view_get_snapshot")
+	reg(&webkitWebViewGetSnapshotFinish, "webkit_web_view_get_snapshot_finish")
 	reg(&webkitWebViewExecuteEditingCommand, "webkit_web_view_execute_editing_command")
 	reg(&webkitWebViewExecuteEditingCommandWithArgument, "webkit_web_view_execute_editing_command_with_argument")
 	reg(&webkitWebViewGetZoomLevel, "webkit_web_view_get_zoom_level")
@@ -327,6 +337,7 @@ type web struct {
 	background    [4]float32                   // WebKit's own, for views without an opaque one
 	pointer       driver.Point                 // where the pointer is in the page
 	scroll        uintptr                      // capture scroll controller for NoScroll pages
+	ruling        bool                         // WebKit compiles WebConfig.Subresources' filter, which loads wait for
 
 	lastNavigation   driver.WebNavigation
 	navigationQueued bool
@@ -515,7 +526,7 @@ func (w *window) makeWeb(v *view) {
 	wv.widget = gObjectNew(webkitWebViewGetType(), cstr("network-session"), session, uintptr(0))
 	wv.content = webkitWebViewGetUserContentManager(wv.widget)
 	var token [16]byte
-	_, _ = rand.Read(token[:])
+	fillWebRandom(token[:])
 	wv.token, wv.page = hex.EncodeToString(token[:])+":", ""
 	webPages[wv.widget] = webPage{window: w, view: v}
 	registerWebSchemes(wv)
@@ -532,6 +543,9 @@ func (w *window) makeWeb(v *view) {
 	w.connect(v, wv.widget, "create", cbWebCreate)
 	w.connect(v, wv.widget, "permission-request", cbWebPermission)
 	w.connect(v, wv.widget, "map", cbWebMap)
+	if p := wv.config.Subresources; p != nil {
+		w.restrictSubresources(v, p)
+	}
 	w.connect(v, wv.content, "script-message-received::"+webHandler, cbWebMessage)
 	// Focus can belong to a widget inside WebKit's page, so follow the whole subtree rather than only the WebView's has-focus property.
 	focus := gtkEventControllerFocusNew()
@@ -839,7 +853,7 @@ func webFolders(id string) (data, cache string) {
 // after mapping too.
 func (w *window) loadWeb(v *view) {
 	wv := v.web
-	if gtkWidgetGetMapped(wv.widget) == 0 {
+	if gtkWidgetGetMapped(wv.widget) == 0 || wv.ruling {
 		wv.pending = true
 		return
 	}
@@ -884,6 +898,10 @@ func (w *window) loadWeb(v *view) {
 
 // webCommand has v's page do c, with value for messages and scripts.
 func (w *window) webCommand(v *view, c driver.WebCommand, value string, data any) {
+	if req, ok := data.(*webSnapshotRequest); ok && c == driver.WebSnapshotPage {
+		w.snapshotWeb(v, req)
+		return
+	}
 	if v.web == nil || v.web.widget == 0 {
 		return // the placeholder has no page
 	}
@@ -1520,4 +1538,15 @@ func webScrollDecelerateCallback(controller uintptr, vx, vy float64, data uintpt
 	at.Y += v.web.pointer.Y
 	w.lastPointer = at
 	w.wheelDecelerate(gtkEventControllerGetCurrentEventState(controller), vx, vy, true)
+}
+
+// fillWebRandom fills dst from /dev/urandom without importing crypto/rand
+// (whose FIPS140 self-check init pulls SHA-3 and AES into every Linux binary).
+func fillWebRandom(dst []byte) {
+	f, err := os.Open("/dev/urandom")
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = io.ReadFull(f, dst)
 }

@@ -1,5 +1,7 @@
 package core
 
+import "github.com/nsgo-dev/nsgo/internal/driver"
+
 // TextSelection is the selection of a Selectable view, as OnTextSelection receives it.
 type TextSelection struct {
 	// Text is the selected text as a copy gives it: texts on one row joined by a tab and the others by a line break.
@@ -8,8 +10,10 @@ type TextSelection struct {
 	Markdown string
 	// HTML is the selection as HTML, preserving the block and inline structure of TextViews and styled texts in the area; empty without a selection.
 	HTML string
-	// Bounds is the box of the texts the selection touches, in the view: no Size without a selection. Ref.Bounds of the view gives the surface's.
+	// Bounds is the box of the selected characters' lines, in the view, as an Overlay's AnchorBounds takes it once moved into the surface by Ref.Bounds of the view: no Size without a selection. A platform that reports no Ranges gives the box of the texts the selection touches instead.
 	Bounds Bounds
+	// FocusBounds is the zero-width, line-high caret where the selection ends as the user moved it, in the view: the end of a forward drag, the start of a backward one. It has no Size where the platform does not report it.
+	FocusBounds Bounds
 	// Ranges is what each text of the view has selected, in the view's document order: the UTF-16 offsets of each one's content it holds, with the text's Ref to tell texts of the same content apart. It is nil on a platform that does not report it; Text and Bounds alone then say only what a copy and a menu do.
 	Ranges []SelectedText
 }
@@ -21,6 +25,62 @@ type TextSelection struct {
 type SelectedText struct {
 	Ref        *Ref
 	Start, End int
+}
+
+// selectionRangeBounds returns the box of the lines ranges select and the caret at focus, in area, from the texts' own layouts, for a platform that reports no SelectionGeometry.
+func (t *Tree) selectionRangeBounds(area *node, ranges []driver.SelectedRange, end driver.SelectedCaret) (Bounds, Bounds) {
+	if area == nil || len(ranges) == 0 {
+		return Bounds{}, Bounds{}
+	}
+	areaBounds := t.surfaceBounds(area)
+	var out Bounds
+	var boxes []Bounds
+	hasBox := false
+	for _, r := range ranges {
+		if r.End <= r.Start {
+			continue
+		}
+		nd := t.node(r.ID)
+		if nd == nil || nd.deleted || nd.text == nil || nd.text.layout == nil {
+			continue
+		}
+		boxes = driver.RangeRects(nd.text.layout, r.Start, r.End, boxes[:0])
+		if len(boxes) == 0 {
+			continue
+		}
+		nb := t.surfaceBounds(nd)
+		dx := nb.Origin.X - areaBounds.Origin.X + nd.text.shownBox.Origin.X
+		dy := nb.Origin.Y - areaBounds.Origin.Y + nd.text.shownBox.Origin.Y
+		for _, b := range boxes {
+			if b.Size.Width <= 0 && b.Size.Height <= 0 {
+				continue
+			}
+			shifted := Bounds{
+				Origin: Point{X: b.Origin.X + dx, Y: b.Origin.Y + dy},
+				Size:   b.Size,
+			}
+			if !hasBox {
+				out = shifted
+				hasBox = true
+				continue
+			}
+			x0 := min(out.Origin.X, shifted.Origin.X)
+			y0 := min(out.Origin.Y, shifted.Origin.Y)
+			x1 := max(out.Origin.X+out.Size.Width, shifted.Origin.X+shifted.Size.Width)
+			y1 := max(out.Origin.Y+out.Size.Height, shifted.Origin.Y+shifted.Size.Height)
+			out = Bounds{Origin: Point{X: x0, Y: y0}, Size: Size{Width: x1 - x0, Height: y1 - y0}}
+		}
+	}
+	var focus Bounds
+	if nd := t.node(end.ID); end.ID != 0 && nd != nil && !nd.deleted && nd.text != nil && nd.text.layout != nil {
+		if b, ok := driver.CaretRect(nd.text.layout, end.Caret); ok {
+			nb := t.surfaceBounds(nd)
+			b.Origin.X += nb.Origin.X - areaBounds.Origin.X + nd.text.shownBox.Origin.X
+			b.Origin.Y += nb.Origin.Y - areaBounds.Origin.Y + nd.text.shownBox.Origin.Y
+			focus = b
+		}
+	}
+	return out, focus
 }
 
 // SelectionBlockKind identifies the semantic block role of a View or Text when serializing a TextSelection to Markdown and HTML; base/textview sets it on the blocks it renders.

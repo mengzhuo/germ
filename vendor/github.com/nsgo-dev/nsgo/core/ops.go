@@ -8,7 +8,8 @@ import (
 )
 
 // Element is an element built one change at a time, as nsh-core's
-// operations (ops.rs) build what NSH's renderer runs: the tsx package's.
+// operations (ops.rs) build what NSH's renderer runs: for a renderer
+// outside core, such as a script runtime's.
 // It is made detached, shows where it is inserted into another element or
 // mounted as a Node, and is released with the owner it was made under.
 type Element struct {
@@ -20,7 +21,7 @@ type Element struct {
 
 // NewElement returns a detached element whose props are props: a View, a
 // Text, a Scroll, an Input or an Image. Its functions are read when it is made and on each Set, never
-// bound: the tsx runtime binds what changes itself. With nil props it is
+// bound: the renderer binds what changes itself. With nil props it is
 // a region, whose children lay out as its parent's.
 func NewElement(cx *Scope, props Node) *Element {
 	t, owner := cx.tree(), cx.current()
@@ -38,6 +39,7 @@ func NewElement(cx *Scope, props Node) *Element {
 	case Input:
 		n = t.newNode(driver.KindInput, nil, owner)
 	case Image:
+		enableService(t, driver.ImageEnabler.EnableImages)
 		n = t.newNode(driver.KindImage, nil, owner)
 	default:
 		panic(fmt.Sprintf("core: no element of %T", props))
@@ -139,6 +141,7 @@ func (t *Tree) place(c, p, at *node) {
 		addChild(p, c)
 	}
 	c.parent = p
+	dropLayoutStyles(c)
 	t.childrenChanged(p)
 	// It inherits from its new parent, and brings its marks.
 	t.carry(c)
@@ -157,7 +160,9 @@ func (t *Tree) place(c, p, at *node) {
 // detach takes n out of its parent's children.
 func (t *Tree) detach(n *node) {
 	if p := n.parent; p != nil {
-		p.children = slices.DeleteFunc(p.children, func(c *node) bool { return c == n })
+		if i := slices.Index(p.children, n); i >= 0 {
+			p.children = slices.Delete(p.children, i, i+1)
+		}
 		n.parent = nil
 		t.childrenChanged(p)
 	}
@@ -179,9 +184,11 @@ func (t *Tree) setView(n *node, v View) {
 	t.setClasses(n, class)
 	t.bindAccessibility(nil, n, a11y{actions: v.AccessibilityActions, actionsFunc: v.AccessibilityActionsFunc, accessible: v.Accessible,
 		important: v.ImportantForAccessibility})
+	t.bindSelectionActions(nil, n, v.SelectionActions, v.SelectionActionsFunc)
 	p := *n.props
 	p.Href = v.Web.href(n.owner)
 	p.Label = readText(v.Label, v.LabelFunc)
+	p.TestID = readText(v.TestID, v.TestIDFunc)
 	p.Hint = readText(v.Hint, v.HintFunc)
 	p.Description = readText(v.AccessibilityDescription, v.AccessibilityDescriptionFunc)
 	if v.AccessibilityValue != nil {
@@ -208,6 +215,16 @@ func (t *Tree) setView(n *node, v View) {
 	if v.AccessibilityLevel != nil {
 		p.Level = v.AccessibilityLevel()
 	}
+	if v.AccessibilityPosition != nil {
+		p.Position = v.AccessibilityPosition()
+	}
+	p.DragFiles = nil
+	if v.Desktop.DragFiles != nil {
+		if files := v.Desktop.DragFiles(); len(files) > 0 {
+			files = slices.Clone(files)
+			p.DragFiles = &files
+		}
+	}
 	n.setProps(p)
 	var part PartStates
 	if v.PartStates != nil {
@@ -229,7 +246,7 @@ func (t *Tree) setText(cx *Scope, n *node, v Text) {
 	n.setBase(t, &base)
 	t.setClasses(n, v.Class)
 	n.setHandlers(handlers{press: v.OnPress, longPress: v.OnLongPress, layout: v.OnLayout})
-	p := driver.ViewProps{Role: v.Role, Label: readText(v.Label, v.LabelFunc), Hint: readText(v.Hint, v.HintFunc), LiveRegion: liveRegion(v.Role, v.LiveRegion), TestID: v.TestID,
+	p := driver.ViewProps{Role: v.Role, Label: readText(v.Label, v.LabelFunc), Hint: readText(v.Hint, v.HintFunc), LiveRegion: liveRegion(v.Role, v.LiveRegion), TestID: readText(v.TestID, v.TestIDFunc),
 		Selectable: v.Selectable, PointerEvents: v.PointerEvents}
 	n.ownPointer = v.PointerEvents
 	t.pointersMoved = t.pointerStyled
@@ -283,6 +300,7 @@ func (t *Tree) setText(cx *Scope, n *node, v Text) {
 			}
 			tn.spans = append(tn.spans, spanNode{content: copied, copyItem: driver.CloneClipboardItem(sp.CopyItem), attach: w})
 			tn.attachments++
+			t.hasAttachments = true
 			continue
 		}
 		s := sp.Content
@@ -310,11 +328,10 @@ func (t *Tree) setText(cx *Scope, n *node, v Text) {
 // setScroll sets scroll view n's parts from v, reading its functions
 // once.
 func (t *Tree) setScroll(n *node, v Scroll) {
-	defaults := scrollDefaults
+	base := v.Style
 	if v.NoShrink {
-		defaults.FlexShrink = 0
+		base = Style{FlexShrink: NoShrink}.Merge(base)
 	}
-	base := defaults.Merge(v.Style)
 	if v.StyleFunc != nil {
 		base = base.Merge(v.StyleFunc())
 	}
@@ -409,7 +426,7 @@ func (t *Tree) setInput(n *node, v Input) {
 	}
 	in.noScale, in.maxScale = v.NoFontScaling, v.MaxFontSizeMultiplier
 	in.selection, in.keyPress, in.composition = v.OnSelectionChange, v.OnKeyPress, v.OnCompositionChange
-	in.contentSize, in.caret, in.paste, in.editAction = v.OnContentSizeChange, v.OnCaretMove, v.OnPaste, v.OnEditAction
+	in.contentSize, in.caret, in.paste, in.editAction, in.textCommand = v.OnContentSizeChange, v.OnCaretMove, v.OnPaste, v.OnEditAction, v.OnTextCommand
 	if in.suggest != nil {
 		if in.selection == nil {
 			in.selection = func(TextRange) {}
@@ -438,7 +455,8 @@ func (t *Tree) setInput(n *node, v Input) {
 		KeyboardType: keyboardType, Multiline: v.Multiline, MaxLength: max(v.MaxLength, 0),
 		SubmitBehavior: v.SubmitBehavior, ReturnKey: v.ReturnKeyType, AutoCapitalize: v.AutoCapitalize,
 		NoAutoCorrect: v.NoAutoCorrect, AutoComplete: v.AutoComplete, KeyboardAppearance: v.IOS.KeyboardAppearance,
-		HideCaret: v.HideCaret, HideIndicator: hideIndicator, PasteBehavior: v.PasteBehavior, Disabled: read(v.Disabled)}
+		HideCaret: v.HideCaret, HideIndicator: hideIndicator, PasteBehavior: v.PasteBehavior, Disabled: read(v.Disabled),
+		ReportTextCommands: v.OnTextCommand != nil}
 	t.refreshBar(n)
 	in.valueFn = nil
 	if v.Value != nil {
@@ -464,7 +482,7 @@ func (t *Tree) setImage(n *node, v Image) {
 	t.setRef(n, v.Ref)
 	n.setHandlers(handlers{press: v.OnPress, layout: v.OnLayout, loadStart: v.OnLoadStart, loadEnd: v.OnLoadEnd,
 		progress: v.OnProgress, load: v.OnLoad, loadError: v.OnError})
-	n.setProps(driver.ViewProps{Role: RoleImage, Label: readText(v.Label, v.LabelFunc), TestID: v.TestID, ElementsHidden: v.ElementsHidden})
+	n.setProps(driver.ViewProps{Role: RoleImage, Label: readText(v.Label, v.LabelFunc), TestID: readText(v.TestID, v.TestIDFunc), ElementsHidden: v.ElementsHidden})
 	src := v.Source
 	if v.SourceFunc != nil {
 		src = v.SourceFunc()
@@ -532,11 +550,11 @@ func readText(value string, fn func() string) string {
 }
 
 // RenderEffect runs fn now and again, before the app's effects, whenever
-// what it read changes, as element bindings do: the tsx package's
+// what it read changes, as element bindings do: an external renderer's
 // bindings (NSH's render effects).
 func (cx *Scope) RenderEffect(fn func()) { cx.renderEffect(fn) }
 
 // Run runs fn untracked with cx owning what it creates, whichever owner
-// runs now, as Solid's runWithOwner: the tsx package's roots and rows
-// (NSH's with_root). A panic goes to the nearest Catch above cx.
+// runs now, as Solid's runWithOwner: an external renderer's roots and
+// rows (NSH's with_root). A panic goes to the nearest Catch above cx.
 func (cx *Scope) Run(fn func()) { cx.rt.run(cx, fn) }

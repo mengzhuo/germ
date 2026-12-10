@@ -1,3 +1,5 @@
+//go:build !nsgo_noscancode
+
 // Package codescan reads QR codes and barcodes from a camera's frames in Go, for the platforms whose system reads none (Android, Windows and Linux): a frame's luminance, its Y plane or converted from BGRA, goes in and the first code of the kinds a driver.ScanRequest asks for comes out. It reads every kind but PDF417, which gozxing has no reader for.
 package codescan
 
@@ -94,7 +96,7 @@ func Decode(lum []byte, width, height int, r driver.ScanRequest) *driver.Scanned
 	if width <= 0 || height <= 0 || len(lum) < width*height {
 		return nil
 	}
-	hints := map[gozxing.DecodeHintType]interface{}{gozxing.DecodeHintType_TRY_HARDER: true}
+	hints := map[gozxing.DecodeHintType]any{gozxing.DecodeHintType_TRY_HARDER: true}
 	var turned []byte
 	for k := driver.CodeQR; k <= driver.CodeITF; k++ {
 		if !r.Wants(k) || readers[k] == nil {
@@ -116,7 +118,7 @@ func Decode(lum []byte, width, height int, r driver.ScanRequest) *driver.Scanned
 }
 
 // read reads one code with reader from a frame of luminance lum.
-func read(reader gozxing.Reader, lum []byte, width, height int, hints map[gozxing.DecodeHintType]interface{}) (string, bool) {
+func read(reader gozxing.Reader, lum []byte, width, height int, hints map[gozxing.DecodeHintType]any) (string, bool) {
 	source, err := gozxing.NewPlanarYUVLuminanceSource(lum, width, height, 0, 0, width, height, false)
 	if err != nil {
 		return "", false

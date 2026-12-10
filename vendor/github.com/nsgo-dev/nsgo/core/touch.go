@@ -198,7 +198,7 @@ func (n *node) hearsTouches() bool {
 }
 
 // alive reports whether n is still mounted.
-func (n *node) alive() bool { return n != nil && !n.deleted && !n.owner.disposed }
+func (n *node) alive() bool { return n != nil && !n.deleted && !n.owner.Disposed() }
 
 // touchPhase is the TouchPhase of a platform's report.
 func touchPhase(p GesturePhase) TouchPhase {
@@ -287,8 +287,8 @@ func (t *Tree) touched(ev driver.Event) {
 			t.within(n.owner, func() { f(local) })
 		}
 	}
-	for i := len(path) - 1; i >= 0; i-- {
-		hear(path[i], path[i].h.touchCapture)
+	for _, p := range slices.Backward(path) {
+		hear(p, p.h.touchCapture)
 	}
 	for _, n := range path {
 		hear(n, n.h.touch)

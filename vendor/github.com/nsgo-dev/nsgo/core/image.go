@@ -47,6 +47,7 @@ func (f *pixelFrame) of(src ImageSource) *image.RGBA {
 }
 
 func (t *Tree) mountImage(cx *Scope, parent *node, v Image) {
+	enableService(t, driver.ImageEnabler.EnableImages)
 	n := t.newNode(driver.KindImage, parent, cx)
 	t.setClasses(n, v.Class)
 	t.bindStyle(cx, n, v.Style, v.StyleFunc)
@@ -57,8 +58,12 @@ func (t *Tree) mountImage(cx *Scope, parent *node, v Image) {
 	if v.LabelFunc != nil {
 		t.bindAccessibilityText(cx, n, &n.ownProps().Label, v.LabelFunc)
 	}
+	if v.TestIDFunc != nil {
+		t.bindAccessibilityText(cx, n, &n.ownProps().TestID, v.TestIDFunc)
+	}
 	n.ownExtra().image = &imageNode{config: driver.ImageConfig{Source: v.Source, Placeholder: v.Placeholder,
-		ResizeMode: v.ResizeMode, Sampling: v.Sampling, BlurRadius: v.BlurRadius, FadeDuration: v.FadeDuration, HitTestAlpha: alphaThreshold(v.HitTestAlpha)}}
+		ResizeMode: v.ResizeMode, Sampling: v.Sampling, BlurRadius: v.BlurRadius, FadeDuration: v.FadeDuration,
+		MaxPixels: v.MaxPixels, HitTestAlpha: alphaThreshold(v.HitTestAlpha)}}
 	if v.SourceFunc != nil {
 		cx.renderEffect(func() {
 			src := v.SourceFunc()
@@ -137,13 +142,14 @@ func (cx *Scope) ImageSize(src ImageSource, done func(pixels Size, err error)) {
 			driver.SetImageSourceCheck(&src, imageSourceCheck(a))
 		}
 	}
+	enableService(t, driver.ImageSizeEnabler.EnableImageSizes)
 	t.alertID++
 	if t.imageInfos == nil {
 		t.imageInfos = map[uint32]imageInfoWait{}
 	}
 	t.imageInfos[t.alertID] = imageInfoWait{cx.current(), done}
 	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemImageInfo, Count: t.alertID,
-		Image: &driver.ImageConfig{Source: src}})
+		Payload: &driver.ImageConfig{Source: src}})
 	t.changed = true
 }
 
@@ -165,12 +171,13 @@ const DefaultImageCacheLimit int64 = driver.DefaultImageCacheLimit
 func (cx *Scope) SetImageCacheLimit(maxBytes int64) {
 	owner := cx.current()
 	t := owner.tree()
-	if t == nil || owner.disposed {
+	if t == nil || owner.Disposed() {
 		return
 	}
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
+	enableService(t, driver.CanvasImageEnabler.EnableCanvasImages)
 	t.commands = append(t.commands, driver.MountItem{
 		Kind:  driver.ItemImageCacheLimit,
 		Bytes: maxBytes,
@@ -186,7 +193,7 @@ func (cx *Scope) SetImageCacheLimit(maxBytes int64) {
 func (cx *Scope) KeepImage(src ImageSource) (release func()) {
 	owner := cx.current()
 	t := owner.tree()
-	if t == nil || owner.disposed || src.Pixels != nil || src.Empty() {
+	if t == nil || owner.Disposed() || src.Pixels != nil || src.Empty() {
 		return func() {}
 	}
 	src = t.pickScale(src)
@@ -207,6 +214,7 @@ func (cx *Scope) KeepImage(src ImageSource) (release func()) {
 		return func() {}
 	}
 	t.enableCanvas()
+	enableService(t, driver.CanvasImageEnabler.EnableCanvasImages)
 	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemKeepImage, Value: key})
 	t.changed = true
 	var done atomic.Bool
@@ -244,7 +252,7 @@ func (t *Tree) answerImageInfo(ev driver.Event) {
 	}
 	delete(t.imageInfos, ev.Count)
 	owner := w.owner
-	if owner.disposed {
+	if owner.Disposed() {
 		owner = t.root
 	}
 	var err error

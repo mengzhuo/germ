@@ -12,6 +12,7 @@ package windows
 
 import (
 	"runtime"
+	"slices"
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -58,8 +59,8 @@ func pick(v *view, p driver.Point) *view {
 	self, children := v.reach(p)
 	if children {
 		local := v.contentPoint(v.local(p))
-		for i := len(v.children) - 1; i >= 0; i-- {
-			if h := pick(v.children[i], local); h != nil {
+		for _, v0 := range slices.Backward(v.children) {
+			if h := pick(v0, local); h != nil {
 				return h
 			}
 		}
@@ -354,12 +355,14 @@ func (w *window) viewCursor() bool {
 		return false
 	}
 	if custom != nil {
-		if h := w.customHCURSOR(custom); h != 0 {
-			if w.customCursors != nil {
-				w.customCursors.active = h
+		if getCursor, ok := winCustomCursor.Get(); ok {
+			if h := getCursor(w, custom); h != 0 {
+				if w.customCursors != nil {
+					w.customCursors.active = h
+				}
+				setCursor.Call(h)
+				return true
 			}
-			setCursor.Call(h)
-			return true
 		}
 		c = custom.EffectiveFallback(c)
 	}

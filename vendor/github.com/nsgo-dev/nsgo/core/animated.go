@@ -436,7 +436,12 @@ func (a *animations) add(o driver.AnimationOp) {
 
 // own releases n when cx goes.
 func (a *animations) own(cx *Scope, n *animNode) {
-	cx.current().addCleanup(func() { a.add(driver.AnimationOp{Kind: driver.AnimRelease, Node: n.id}) })
+	cx.current().addCleanup(func() {
+		if a.t.root.Disposed() {
+			return
+		}
+		a.add(driver.AnimationOp{Kind: driver.AnimRelease, Node: n.id})
+	})
 }
 
 // derive makes a node with op from src, owned by the running owner, else
@@ -481,7 +486,7 @@ func (t *Tree) emitAnimation() {
 	if len(t.anim.ops) == 0 {
 		return
 	}
-	t.items = append(t.items, driver.MountItem{Kind: driver.ItemAnimation, Animation: t.anim.ops})
+	t.items = append(t.items, driver.MountItem{Kind: driver.ItemAnimation, Payload: t.anim.ops})
 	t.anim.ops = nil
 }
 
@@ -519,6 +524,9 @@ type boundValues struct {
 func (t *Tree) rebind(n *node, b boundValues) {
 	old := n.bound
 	if old == nil {
+		if b == (boundValues{}) {
+			return
+		}
 		old = &boundValues{}
 	}
 	id := func(v *AnimatedValue) uint32 {
@@ -547,7 +555,8 @@ func (t *Tree) rebind(n *node, b boundValues) {
 			n.nodeExtra.bound = nil
 		}
 	} else {
-		n.ownExtra().bound = &b
+		cp := b
+		n.ownExtra().bound = &cp
 	}
 }
 

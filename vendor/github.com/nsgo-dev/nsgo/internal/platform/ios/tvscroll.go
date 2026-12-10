@@ -25,9 +25,19 @@ var (
 	selCanBecomeFocused     = sel("canBecomeFocused")
 )
 
-var indirectTouchTypeNumber = sync.OnceValue(func() objc.ID {
-	return objc.ID(apple.Class("NSNumber")).Send(sel("numberWithInteger:"), int(touchTypeIndirect)).Send(sel("retain"))
-})
+var (
+	indirectTouchTypeNumberOnce sync.Once
+	indirectTouchTypeNumberVal  objc.ID
+)
+
+func indirectTouchTypeNumber() objc.ID {
+	indirectTouchTypeNumberOnce.Do(func() {
+		indirectTouchTypeNumberVal = func() objc.ID {
+			return objc.ID(apple.Class("NSNumber")).Send(sel("numberWithInteger:"), int(touchTypeIndirect)).Send(sel("retain"))
+		}()
+	})
+	return indirectTouchTypeNumberVal
+}
 
 // initTVScroll snapshots UIKit's default panGestureRecognizer.allowedTouchTypes
 // on tvOS so indirect scrolling can be enabled and cleanly restored.
@@ -86,7 +96,7 @@ func (v *view) setTVIndirectPan(on bool) {
 // interactive and inside the active tvOS focus scope (modal / capture overlay).
 func (v *view) tvScrollEligible() bool {
 	if !onTV() || v.sc == nil || v.native == 0 || v.native.Send(sel("window")) == 0 ||
-		hiddenWithin(v.native) || v.props.Disabled || v.props.PointerEvents == driver.PointerEventsNone {
+		hiddenWithin(v.native) || v.viewProps().Disabled || v.viewProps().PointerEvents == driver.PointerEventsNone {
 		return false
 	}
 	capture := v.surface.topmostCapture()

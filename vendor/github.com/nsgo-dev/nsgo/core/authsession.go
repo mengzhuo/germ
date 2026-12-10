@@ -68,6 +68,7 @@ func (cx *Scope) AuthSession(url func(redirect string) string, opts AuthSessionO
 		done("", AuthUnavailable)
 		return func() {}
 	}
+	enableService(t, driver.AuthSessionEnabler.EnableAuthSessions)
 	t.alertID++
 	s := &authSession{tree: t, owner: cx.current(), id: t.alertID, url: url, done: done}
 	if t.auths == nil {
@@ -125,7 +126,7 @@ func checkAuthOptions(opts *AuthSessionOptions) error {
 
 func (s *authSession) send(r driver.AuthRequest) {
 	r.Scheme, r.Host, r.Path, r.Ephemeral = s.request.Scheme, s.request.Host, s.request.Path, s.request.Ephemeral
-	s.tree.commands = append(s.tree.commands, driver.MountItem{Kind: driver.ItemAuthSession, Count: s.id, Auth: &r})
+	s.tree.commands = append(s.tree.commands, driver.MountItem{Kind: driver.ItemAuthSession, Count: s.id, Payload: &r})
 	s.tree.changed = true
 }
 
@@ -165,7 +166,7 @@ func (s *authSession) release() bool {
 // within runs fn under the session's owner, or the root once it is gone.
 func (s *authSession) within(fn func()) {
 	owner := s.owner
-	if owner.disposed {
+	if owner.Disposed() {
 		owner = s.tree.root
 	}
 	s.tree.within(owner, fn)

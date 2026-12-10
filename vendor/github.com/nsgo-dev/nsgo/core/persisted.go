@@ -72,10 +72,15 @@ func (p *Persisted[T]) read() persistedValue[T] {
 // Get returns the value, subscribing the running computation to its entry.
 func (p *Persisted[T]) Get() T { return p.value.Get().v }
 
+// GetUntracked returns the value without subscribing the running computation, as Signal.GetUntracked does.
+func (p *Persisted[T]) GetUntracked() T { return p.value.GetUntracked().v }
+
 // Err returns why the entry the storage holds reads as the default: it does not decode, it is at a version the app cannot read, or its migration failed; nil when it reads as stored or there is none. It subscribes the running computation.
 func (p *Persisted[T]) Err() error { return p.value.Get().err }
 
-// Set stores v at the current version. It fails when v does not encode, and with a *StorageFullError when the storage would grow past its quota, keeping what it held.
+// Set stores v at the current version. It fails when v does not encode, when the storage could not be loaded, when the backend cannot write it, or with a *StorageFullError when the storage would grow past its quota. On failure, the value is not applied and Get keeps returning the old value.
+//
+// For UI state that should still respond when saving fails, keep it in a Signal seeded from GetUntracked and persist changes with Set alongside it, so a failed save loses only the next launch's value.
 func (p *Persisted[T]) Set(v T) error {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -89,7 +94,7 @@ func (p *Persisted[T]) Set(v T) error {
 }
 
 // Update stores what fn returns for the current value.
-func (p *Persisted[T]) Update(fn func(T) T) error { return p.Set(fn(p.value.GetUntracked().v)) }
+func (p *Persisted[T]) Update(fn func(T) T) error { return p.Set(fn(p.GetUntracked())) }
 
 // Reset removes the entry, so the value reads as the default.
 func (p *Persisted[T]) Reset() { p.st.RemoveItem(p.key) }

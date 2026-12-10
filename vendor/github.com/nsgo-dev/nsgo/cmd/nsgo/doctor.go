@@ -20,7 +20,7 @@ import (
 )
 
 // minGo is the oldest Go that builds NSGo apps, go.mod's go line.
-const minGo = "go1.27.3"
+const minGo = "go1.27.4"
 
 // switchGo is the oldest Go that downloads a newer toolchain a module needs.
 const switchGo = "go1.21"
@@ -137,7 +137,7 @@ func harmonySigningStatus(ctx context.Context, dir string) verdict {
 	return yes().with("HarmonyOS HAP signing is configured and the profile matches " + p.ID)
 }
 
-// goBuilds is whether the Go found builds NSGo apps: minGo or later, or an older one that switches to minGo when a module asks for it. A GOTOOLCHAIN naming one toolchain, as go1.27.3, is the Go found, as go env runs it.
+// goBuilds is whether the Go found builds NSGo apps: minGo or later, or an older one that switches to minGo when a module asks for it. A GOTOOLCHAIN naming one toolchain, as go1.27.4, is the Go found, as go env runs it.
 func (m *machine) goBuilds() bool {
 	return m.goVersion != "" && (version.Compare(m.goVersion, minGo) >= 0 || m.goDownloads() || m.goFromPath())
 }
@@ -265,9 +265,9 @@ func (m *machine) build(target string) verdict {
 
 // run says whether this machine runs target's apps, with what is missing.
 func (m *machine) run(target string) verdict {
-	if strings.HasPrefix(target, "tui_") {
+	if after, ok := strings.CutPrefix(target, "tui_"); ok {
 		if target != tuiTarget(m.goos, m.goarch) {
-			return elsewhere("runs on " + strings.TrimPrefix(target, "tui_"))
+			return elsewhere("runs on " + after)
 		}
 		return yes().with("interactive terminal")
 	}
@@ -303,7 +303,12 @@ func (m *machine) run(target string) verdict {
 	if target == "web" {
 		return yes()
 	}
-	if mp, ok := miniProgramPlatformOf(target); ok {
+	mp, ok := miniProgramPlatformOf(target)
+	if mg, game := miniGamePlatformOf(target); game {
+		// A mini game opens in its platform's mini program tool.
+		mp, ok = mg.miniProgramPlatform(), true
+	}
+	if ok {
 		// WeChat's tool runs on macOS and Windows, the others' only on macOS.
 		if m.goos != "darwin" && (mp.name != "wechat" || m.goos != "windows") {
 			return elsewhere(mp.title + "'s developer tool runs on macOS")
@@ -417,7 +422,7 @@ func (m *machine) probeAndroid(ctx context.Context) {
 // ready, leaving out unauthorized and offline ones.
 func parseAdbDevices(out string) []string {
 	var serials []string
-	for _, l := range strings.Split(out, "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		if f := strings.Fields(l); len(f) == 2 && f[1] == "device" {
 			serials = append(serials, f[0])
 		}
@@ -449,7 +454,7 @@ func systemName(ctx context.Context) string {
 
 // osRelease is os-release's PRETTY_NAME.
 func osRelease(data string) string {
-	for _, l := range strings.Split(data, "\n") {
+	for l := range strings.SplitSeq(data, "\n") {
 		if v, ok := strings.CutPrefix(l, "PRETTY_NAME="); ok {
 			if u, err := strconv.Unquote(v); err == nil {
 				return u

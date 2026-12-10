@@ -11,6 +11,7 @@ import (
 	"log"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -115,10 +116,15 @@ func (t *testSurface) WindowSurface(id uint32) testhost.Surface {
 
 func (t *testSurface) RequestClose() error {
 	t.follow()
-	if t.s.window == 0 {
+	var window objc.ID
+	onMainSync(func() {
+		if window = t.s.window; window != 0 {
+			window.Send(sel("performClose:"), objc.ID(0))
+		}
+	})
+	if window == 0 {
 		return errors.New("this surface has no window to close")
 	}
-	onMainSync(func() { t.s.window.Send(sel("performClose:"), objc.ID(0)) })
 	return nil
 }
 
@@ -158,9 +164,11 @@ func (t *testSurface) postMouse(kind uint, p driver.Point, clicks int, mods driv
 	if t.s.testPointer != nil {
 		*t.s.testPointer = t.windowPoint(p)
 	}
+	// Over an overlay's panel, the panel's, as the system delivers it.
+	window, at := t.s.windowAt(t.windowPoint(p))
 	ev := objc.ID(apple.Class("NSEvent")).Send(
 		sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
-		kind, t.windowPoint(p), flags, uptime(), objc.Send[int](t.s.window, sel("windowNumber")), objc.ID(0), 0, clicks, float32(1))
+		kind, at, flags, uptime(), objc.Send[int](window, sel("windowNumber")), objc.ID(0), 0, clicks, float32(1))
 	rememberTestInput(ev)
 	nsApp().Send(sel("postEvent:atStart:"), ev, false)
 }
@@ -326,15 +334,22 @@ func (t *testSurface) mouseButtonStep(at driver.Point, button driver.MouseButton
 	}
 }
 
-// BlurWindow implements testhost.BlurWindowSurface, releasing held keys and mouse buttons as NSWindowDidResignKeyNotification does.
+// BlurWindow releases held input and simulates a HideOnBlur panel losing the focus in a test.
 func (t *testSurface) BlurWindow() error {
 	t.follow()
+	t.heldFlags = 0
+	clear(t.heldModifiers)
+	clear(t.heldCodes)
 	onMainSync(func() {
 		if t.s.closed {
 			return
 		}
 		t.s.releaseKeys()
 		t.s.releaseMouseButtons()
+		t.s.cancelPan()
+		if t.test != nil && t.s.hideOnBlur && !t.s.noActivate && objc.Send[bool](t.s.window, sel("isVisible")) {
+			t.s.hidePanel(true)
+		}
 	})
 	return nil
 }
@@ -417,6 +432,7 @@ var (
 	cgWindowListCreateImage          func(bounds apple.CGRect, option uint32, window uint32, imageOption uint32) uintptr
 	cgWindowListCreateImageFromArray func(bounds apple.CGRect, windows uintptr, imageOption uint32) uintptr
 	cfWindowIDArrayCreate            func(allocator uintptr, values *uintptr, count int, callbacks uintptr) uintptr
+	cgImageCreateWithImageInRect     func(image uintptr, r apple.CGRect) uintptr
 	cgPopupMenuLevel                 int32
 	screenshotFallbackOnce           sync.Once
 )
@@ -437,6 +453,7 @@ func loadCG() {
 	// Deprecated since macOS 14; a system without it captures through AppKit instead of failing to load.
 	if _, err := purego.Dlsym(cg, "CGWindowListCreateImage"); err == nil {
 		purego.RegisterLibFunc(&cgWindowListCreateImage, cg, "CGWindowListCreateImage")
+		purego.RegisterLibFunc(&cgImageCreateWithImageInRect, cg, "CGImageCreateWithImageInRect")
 	}
 	if addr, err := purego.Dlsym(cg, "CGWindowListCreateImageFromArray"); err == nil {
 		cf, err := purego.Dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", purego.RTLD_NOW)
@@ -498,8 +515,11 @@ func (t *testSurface) Scroll(at driver.Point, delta driver.Point) error {
 // screenPoint is p in the global display coordinates CGEvents use: from
 // the main screen's top left.
 func (t *testSurface) screenPoint(p driver.Point) apple.CGPoint {
-	wp := t.windowPoint(p)
-	sp := objc.Send[apple.CGPoint](t.s.window, sel("convertPointToScreen:"), wp)
+	return windowPointOnScreen(t.s.window, t.windowPoint(p))
+}
+
+func windowPointOnScreen(w objc.ID, wp apple.CGPoint) apple.CGPoint {
+	sp := objc.Send[apple.CGPoint](w, sel("convertPointToScreen:"), wp)
 	screens := objc.ID(apple.Class("NSScreen")).Send(sel("screens"))
 	main := screens.Send(sel("objectAtIndex:"), uint(0))
 	h := objc.Send[apple.CGRect](main, sel("frame")).Size.Height
@@ -508,14 +528,10 @@ func (t *testSurface) screenPoint(p driver.Point) apple.CGPoint {
 
 // hit is the view at at, as the window's hit testing finds it.
 func (t *testSurface) hit(at driver.Point) objc.ID {
-	root := t.s.native
-	wp := t.windowPoint(at)
-	return root.Send(sel("hitTest:"), objc.Send[apple.CGPoint](root.Send(sel("superview")), sel("convertPoint:fromView:"), wp, objc.ID(0)))
+	return t.s.hitTestAt(t.windowPoint(at), false)
 }
 
-// Hover moves the mouse over at: posted moves reach only the first
-// responder, so the views under it hear what their tracking areas would
-// report.
+// Hover moves the mouse over at: posted moves reach only the first responder, so the views under it hear what their tracking areas would report. Tracking areas fire whatever a press would hit, so the views under it are found from the deepest one that takes the pointer (hitAt), not from the pressable ancestor hitTest: gives a press: a view inside a button is entered with the button (#3039).
 func (t *testSurface) Hover(at driver.Point) error {
 	t.follow()
 	onMainSync(func() {
@@ -526,19 +542,14 @@ func (t *testSurface) Hover(at driver.Point) error {
 		var under []objc.ID
 		root := t.s.native
 		if at.X >= 0 && at.Y >= 0 {
-			for n := t.hit(at); n != 0 && n != root; n = n.Send(selSuperview) {
+			for n := t.s.hitAt(t.windowPoint(at)); n != 0 && n != root; n = n.Send(selSuperview) {
 				if v := views[n]; v != nil && v.native == n {
 					under = append(under, n)
 				}
 			}
 		}
 		in := func(list []objc.ID, n objc.ID) bool {
-			for _, o := range list {
-				if o == n {
-					return true
-				}
-			}
-			return false
+			return slices.Contains(list, n)
 		}
 		for _, n := range t.hovered {
 			// A view the app removed since is gone with its events.
@@ -546,16 +557,17 @@ func (t *testSurface) Hover(at driver.Point) error {
 				n.Send(sel("mouseExited:"), objc.ID(0))
 			}
 		}
-		for i := len(under) - 1; i >= 0; i-- {
-			if !in(t.hovered, under[i]) {
-				under[i].Send(sel("mouseEntered:"), objc.ID(0))
+		for _, u := range slices.Backward(under) {
+			if !in(t.hovered, u) {
+				u.Send(sel("mouseEntered:"), objc.ID(0))
 			}
 		}
 		t.hovered = under
 		if len(under) > 0 {
+			window, loc := t.s.windowAt(t.windowPoint(at))
 			ev := objc.ID(apple.Class("NSEvent")).Send(
 				sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
-				uint(evMoved), t.windowPoint(at), uint(0), uptime(), objc.Send[int](t.s.window, sel("windowNumber")), objc.ID(0), 0, 0, float32(0))
+				uint(evMoved), loc, uint(0), uptime(), objc.Send[int](window, sel("windowNumber")), objc.ID(0), 0, 0, float32(0))
 			rememberTestInput(ev)
 			for _, n := range under {
 				n.Send(sel("mouseMoved:"), ev)
@@ -592,7 +604,7 @@ func (t *testSurface) modifier(code uint16, flags uint) {
 		if objc.Send[bool](t.s.window, sel("isKeyWindow")) {
 			nsApp().Send(sel("postEvent:atStart:"), ev, false)
 		} else if ev = t.s.filter(ev); ev != 0 {
-			if r := t.s.window.Send(sel("firstResponder")); r != 0 {
+			if r := t.s.firstResponder(); r != 0 {
 				r.Send(sel("flagsChanged:"), ev)
 			}
 		}
@@ -613,7 +625,7 @@ func (t *testSurface) key(kind uint, code uint16, flags uint, chars, ignoring st
 			nsApp().Send(sel("postEvent:atStart:"), ev, false)
 		} else if ev = t.s.filter(ev); ev != 0 {
 			// A background app can have no key window. Its monitors still see queued keys, but AppKit never hands them to the responder: run the same filter and deliver to that responder, without activating the app.
-			r := t.s.window.Send(sel("firstResponder"))
+			r := t.s.firstResponder()
 			switch {
 			case kind == evKeyDown && flags&(flagCommand|flagControl) != 0 && t.keyEquivalent(ev):
 				// A view or the menu bar took it.
@@ -669,7 +681,7 @@ func (t *testSurface) performUntargeted(item objc.ID) bool {
 	if action == 0 || item.Send(sel("target")) != 0 || t.s.window == 0 {
 		return false
 	}
-	r := t.s.window.Send(sel("firstResponder"))
+	r := t.s.firstResponder()
 	if r == 0 {
 		r = t.s.window
 	}
@@ -678,12 +690,12 @@ func (t *testSurface) performUntargeted(item objc.ID) bool {
 
 // activates reports whether the run opted in to activating the test app for the keyboard (nsgo test -target macos -activate). Live surfaces never activate here.
 func (t *testSurface) activates() bool {
-	return t.test != nil && os.Getenv("NSGO_TEST_ACTIVATE") == "1"
+	return t.test != nil && t.test.activate
 }
 
 // keyboard readies the window for a key step. A live surface's window becomes key within the app, without activating it, as the test host gives a test's window as it opens. A test's window is activated only with the run's opt-in; otherwise key delivers to it in the background.
 func (t *testSurface) keyboard() error {
-	if t.test != nil && (!t.fixed || t.activates()) {
+	if t.test != nil && (!t.fixed || t.s.kind == driver.SurfacePanel || t.activates()) {
 		return t.PrepareKeyboard()
 	}
 	onMainSync(func() {
@@ -697,7 +709,7 @@ func (t *testSurface) keyboard() error {
 // PrepareKeyboard implements testhost.KeyboardSurface. With the run's opt-in it activates the app and waits up to 2 seconds for it to be active with its window key: AppKit activates asynchronously, so the wait polls from the test goroutine rather than blocking the main thread. Without the opt-in it leaves the user's active app alone and does nothing.
 func (t *testSurface) PrepareKeyboard() error {
 	t.follow()
-	if !t.activates() {
+	if !t.activates() || t.s.noActivate {
 		return nil
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -768,7 +780,7 @@ func (t *testSurface) Compose(text string) error {
 	}
 	var err error
 	onMainSync(func() {
-		r := t.s.window.Send(sel("firstResponder"))
+		r := t.s.firstResponder()
 		if r == 0 || !objc.Send[bool](r, sel("respondsToSelector:"), sel("setMarkedText:selectedRange:replacementRange:")) {
 			err = errors.New("no text input client has the keyboard")
 			return
@@ -792,7 +804,7 @@ func (t *testSurface) Commit(text string) error {
 	}
 	var err error
 	onMainSync(func() {
-		r := t.s.window.Send(sel("firstResponder"))
+		r := t.s.firstResponder()
 		if r == 0 || !objc.Send[bool](r, sel("respondsToSelector:"), sel("insertText:replacementRange:")) {
 			err = errors.New("no text input client has the keyboard")
 			return
@@ -808,10 +820,9 @@ func (t *testSurface) Key(key string) error {
 	if err := t.keyboard(); err != nil {
 		return err
 	}
-	parts := strings.Split(strings.ToLower(key), "+")
-	name := parts[len(parts)-1]
+	modifiers, name := driver.SplitKeyStroke(strings.ToLower(key))
 	var flags uint
-	for _, m := range parts[:len(parts)-1] {
+	for _, m := range modifiers {
 		switch m {
 		case "mod", "cmd", "meta", "command":
 			flags |= flagCommand
@@ -845,7 +856,7 @@ func (t *testSurface) Key(key string) error {
 			if t.s.filter(ev) == 0 {
 				return
 			}
-			if r := t.s.window.Send(sel("firstResponder")); r != 0 {
+			if r := t.s.firstResponder(); r != 0 {
 				r.Send(sel("tryToPerform:with:"), sel(action), objc.ID(0))
 			}
 		})
@@ -877,8 +888,8 @@ func (t *testSurface) hold(key string, down bool) error {
 	if err := t.keyboard(); err != nil {
 		return err
 	}
-	name := strings.ToLower(key)
-	if strings.Contains(name, "+") {
+	modifiers, name := driver.SplitKeyStroke(strings.ToLower(key))
+	if len(modifiers) != 0 {
 		return fmt.Errorf("%q is a chord: a key goes down or comes up alone", key)
 	}
 	k, err := testKeyNamed(name, key)
@@ -1000,17 +1011,9 @@ func testKeyNamed(name, key string) (testKey, error) {
 	return testKey{code: c, chars: chars}, nil
 }
 
-// Back is Escape, twice in a field, whose first only leaves it.
+// Back is Escape, which goes back from a field too.
 func (t *testSurface) Back() error {
 	t.follow()
-	var editing bool
-	onMainSync(func() {
-		r := t.s.window.Send(sel("firstResponder"))
-		editing = r != 0 && objc.Send[bool](r, sel("isKindOfClass:"), objc.ID(apple.Class("NSText")))
-	})
-	if editing {
-		t.Key("escape")
-	}
 	return t.Key("escape")
 }
 
@@ -1061,17 +1064,31 @@ func (t *testSurface) Answer(id uint32, index int) error {
 // an AppKit cacheDisplayInRect: redraw omits. Returns retry=true when the
 // window is visible and not minimized but WindowServer has not finished
 // compositing a full frame yet. Must be called on the main thread.
-func (t *testSurface) compositedAttempt(bounds apple.CGRect) (data []byte, retry bool) {
-	w := t.s.window
-	if w == 0 || bounds.Size.Width <= 0 || bounds.Size.Height <= 0 ||
-		!objc.Send[bool](w, sel("isVisible")) || objc.Send[bool](w, sel("isMiniaturized")) {
+func (s *surface) compositedAttempt(bounds apple.CGRect) (data []byte, retry bool) {
+	v, w := s.native, s.window
+	if s.closed || !screenshotWindowVisible(w, bounds) {
 		return nil, false
 	}
+	// Display and layer commits can call back into AppKit and close the
+	// surface. Keep these objects alive until those calls have returned.
+	v.Send(sel("retain"))
+	defer v.Send(selRelease)
+	w.Send(sel("retain"))
+	defer w.Send(selRelease)
 	// Flush pending AppKit display and Core Animation layer commits so
 	// WindowServer's composite reflects the settled scene.
-	t.s.commitPending()
+	s.commitPending()
+	if s.closed {
+		return nil, false
+	}
 	w.Send(sel("displayIfNeeded"))
+	if s.closed {
+		return nil, false
+	}
 	objc.ID(apple.Class("CATransaction")).Send(sel("flush"))
+	if s.closed {
+		return nil, false
+	}
 	number := objc.Send[int](w, sel("windowNumber"))
 	if number <= 0 {
 		return nil, true
@@ -1079,8 +1096,8 @@ func (t *testSurface) compositedAttempt(bounds apple.CGRect) (data []byte, retry
 	if loadCG(); cgWindowListCreateImage == nil && cgWindowListCreateImageFromArray == nil {
 		return nil, false
 	}
-	// screenPoint is in the global top-left coordinates CGWindowListCreateImage takes.
-	origin := t.screenPoint(driver.Point{})
+	wp := objc.Send[apple.CGPoint](v, sel("convertPoint:toView:"), apple.CGPoint{}, objc.ID(0))
+	origin := windowPointOnScreen(w, wp)
 	const (
 		windowListIncludingWindow    = 1 << 3
 		windowImageBoundsIgnoreFrame = 1 << 0
@@ -1088,9 +1105,9 @@ func (t *testSurface) compositedAttempt(bounds apple.CGRect) (data []byte, retry
 	)
 	rect := apple.Rect(origin.X, origin.Y, bounds.Size.Width, bounds.Size.Height)
 	const imageOptions = windowImageBoundsIgnoreFrame | windowImageBestResolution
-	image := t.popupImage(rect, uint32(number), imageOptions)
+	image := s.popupImage(rect, uint32(number), imageOptions)
 	if image == 0 && cgWindowListCreateImage != nil {
-		image = cgWindowListCreateImage(rect, windowListIncludingWindow, uint32(number), imageOptions)
+		image = windowImage(w, rect, uint32(number), windowListIncludingWindow, imageOptions)
 	}
 	if image == 0 {
 		return nil, true
@@ -1114,6 +1131,11 @@ func (t *testSurface) compositedAttempt(bounds apple.CGRect) (data []byte, retry
 	}
 	data, _ = pngFromBitmapRep(rep)
 	return data, data == nil
+}
+
+func screenshotWindowVisible(w objc.ID, bounds apple.CGRect) bool {
+	return w != 0 && bounds.Size.Width > 0 && bounds.Size.Height > 0 &&
+		objc.Send[bool](w, sel("isVisible")) && !objc.Send[bool](w, sel("isMiniaturized"))
 }
 
 // bitmapRepIsAllZero reports whether rep is an alpha-bearing interleaved bitmap
@@ -1146,18 +1168,17 @@ func bitmapRepIsAllZero(rep objc.ID) bool {
 // compositedSC captures the window through ScreenCaptureKit's current-process
 // API (macOS 14.4+, no Screen Recording permission required) when
 // CGWindowListCreateImage is unavailable or did not produce a composite.
-func (t *testSurface) compositedSC() []byte {
+func (s *surface) compositedSC() []byte {
 	ch := make(chan []byte, 1)
 	var minW, minH int
 	var opaque, started bool
 	onMainSync(func() {
-		v, w := t.s.native, t.s.window
-		if v == 0 || w == 0 || (t.s.popup != 0 && t.s.tracking) ||
-			!objc.Send[bool](w, sel("isVisible")) || objc.Send[bool](w, sel("isMiniaturized")) {
+		v, w := s.native, s.window
+		if s.closed || v == 0 || w == 0 || (s.popup != 0 && s.tracking) {
 			return
 		}
 		bounds := objc.Send[apple.CGRect](v, selBounds)
-		if bounds.Size.Width <= 0 || bounds.Size.Height <= 0 {
+		if !screenshotWindowVisible(w, bounds) {
 			return
 		}
 		number := objc.Send[int](w, sel("windowNumber"))
@@ -1172,6 +1193,7 @@ func (t *testSurface) compositedSC() []byte {
 		minH = int(math.Floor(bounds.Size.Height * scale))
 		opaque = objc.Send[bool](w, sel("isOpaque"))
 		loadCapture()
+		// Only the window number and geometry cross the asynchronous boundary.
 		started = captureOwnWindow(uint32(number), frame, region, scale, func(data []byte, err error) {
 			if err != nil {
 				ch <- nil
@@ -1217,10 +1239,31 @@ func imageIsAllTransparent(img image.Image) bool {
 	return true
 }
 
+// windowImage captures the whole window and crops it to rect, in the global top-left coordinates CGWindowListCreateImage takes. A capture of rect itself keeps only the part of the window that is on a screen and leaves the rest transparent, as when a window larger than its screen is centred on it; the whole window's composite does not depend on the screen. https://github.com/nsgo-dev/nsgo/issues/2788
+func windowImage(w objc.ID, rect apple.CGRect, number, option, imageOptions uint32) uintptr {
+	whole := cgWindowListCreateImage(apple.Rect(math.Inf(1), math.Inf(1), 0, 0), option, number, imageOptions)
+	if whole == 0 {
+		return 0
+	}
+	defer apple.Release(whole)
+	frame := objc.Send[apple.CGRect](w, sel("frame"))
+	main := objc.ID(apple.Class("NSScreen")).Send(sel("screens")).Send(sel("objectAtIndex:"), uint(0))
+	top := objc.Send[apple.CGRect](main, sel("frame")).Size.Height - frame.Origin.Y - frame.Size.Height
+	// A composite that is not yet the window's current size is stale; the caller tries again.
+	scale := objc.Send[float64](w, sel("backingScaleFactor"))
+	width, height := apple.ImageSize(whole)
+	if width != int(math.Round(frame.Size.Width*scale)) || height != int(math.Round(frame.Size.Height*scale)) {
+		return 0
+	}
+	return cgImageCreateWithImageInRect(whole, apple.Rect(
+		math.Round((rect.Origin.X-frame.Origin.X)*scale), math.Round((rect.Origin.Y-top)*scale),
+		math.Round(rect.Size.Width*scale), math.Round(rect.Size.Height*scale)))
+}
+
 // popupImage uses only explicit window IDs: other apps' windows must never
 // appear in the capture, even if they overlap the window or its menu.
-func (t *testSurface) popupImage(bounds apple.CGRect, window, options uint32) uintptr {
-	if t.s.popup == 0 || !t.s.tracking || cgWindowListCreateImageFromArray == nil || !loadWindowList() {
+func (s *surface) popupImage(bounds apple.CGRect, window, options uint32) uintptr {
+	if s.popup == 0 || !s.tracking || cgWindowListCreateImageFromArray == nil || !loadWindowList() {
 		return 0
 	}
 	const windowListAboveWindow = 1 << 1
@@ -1282,6 +1325,22 @@ func pngFromBitmapRep(rep objc.ID) ([]byte, error) {
 	return apple.Bytes(data), nil
 }
 
+// screenshotOnMain checks lifetime before touching AppKit and again after
+// rendering, which can reenter the main loop and tear the surface down.
+func (s *surface) screenshotOnMain(fn func()) error {
+	var closed bool
+	onMainSync(func() {
+		if !s.closed {
+			fn()
+		}
+		closed = s.closed
+	})
+	if closed {
+		return testhost.ErrSurfaceClosed
+	}
+	return nil
+}
+
 // Screenshot implements testhost.Surface.
 func (t *testSurface) Screenshot() ([]byte, error) {
 	res, err := t.ScreenshotDetailed()
@@ -1293,6 +1352,7 @@ func (t *testSurface) Screenshot() ([]byte, error) {
 // fall back to AppKit's cacheDisplayInRect: redraw.
 func (t *testSurface) ScreenshotDetailed() (testhost.ScreenshotResult, error) {
 	t.follow()
+	s := t.s
 	const (
 		compositeWait = 500 * time.Millisecond
 		compositeStep = 20 * time.Millisecond
@@ -1302,19 +1362,19 @@ func (t *testSurface) ScreenshotDetailed() (testhost.ScreenshotResult, error) {
 	deadline := time.Now().Add(compositeWait)
 	for {
 		var retry bool
-		onMainSync(func() {
-			v := t.s.native
+		if err := s.screenshotOnMain(func() {
+			v := s.native
 			if v == 0 {
 				return
 			}
 			bounds := objc.Send[apple.CGRect](v, selBounds)
-			pngData, retry = t.compositedAttempt(bounds)
-			if pngData == nil {
-				w := t.s.window
-				trySC = w != 0 && bounds.Size.Width > 0 && bounds.Size.Height > 0 &&
-					objc.Send[bool](w, sel("isVisible")) && !objc.Send[bool](w, sel("isMiniaturized"))
+			pngData, retry = s.compositedAttempt(bounds)
+			if pngData == nil && !s.closed {
+				trySC = screenshotWindowVisible(s.window, bounds)
 			}
-		})
+		}); err != nil {
+			return testhost.ScreenshotResult{}, err
+		}
 		if pngData != nil {
 			return testhost.ScreenshotResult{PNG: pngData}, nil
 		}
@@ -1324,35 +1384,49 @@ func (t *testSurface) ScreenshotDetailed() (testhost.ScreenshotResult, error) {
 		time.Sleep(compositeStep)
 	}
 	if trySC {
-		if pngData = t.compositedSC(); pngData != nil {
-			return testhost.ScreenshotResult{PNG: pngData}, nil
-		}
+		pngData = s.compositedSC()
 	}
-	onMainSync(func() {
-		pngData = t.fallbackScreenshot()
-	})
+	fallback := pngData == nil
+	// A ScreenCaptureKit result may arrive after its surface was destroyed.
+	// Check again before accepting its pixels or asking AppKit to redraw.
+	if err := s.screenshotOnMain(func() {
+		if fallback {
+			pngData = s.fallbackScreenshot()
+		}
+	}); err != nil {
+		return testhost.ScreenshotResult{}, err
+	}
 	if pngData == nil {
 		return testhost.ScreenshotResult{}, errors.New("the window drew nothing")
 	}
-	return testhost.ScreenshotResult{PNG: pngData, Fallback: true}, nil
+	return testhost.ScreenshotResult{PNG: pngData, Fallback: fallback}, nil
 }
 
 // fallbackScreenshot redraws the surface through AppKit's cacheDisplayInRect:
 // when WindowServer's composite is unavailable. Must be called on the main thread.
-func (t *testSurface) fallbackScreenshot() []byte {
-	v := t.s.native
-	if v == 0 {
+func (s *surface) fallbackScreenshot() []byte {
+	v := s.native
+	if s.closed || v == 0 {
 		return nil
+	}
+	v.Send(sel("retain"))
+	defer v.Send(selRelease)
+	if w := s.window; w != 0 {
+		w.Send(sel("retain"))
+		defer w.Send(selRelease)
 	}
 	bounds := objc.Send[apple.CGRect](v, selBounds)
 	screenshotFallbackOnce.Do(func() {
 		log.Printf("nsgo: macOS composited screenshot unavailable; falling back to cacheDisplayInRect: (shadows, animations and visual effects may be missing)")
 	})
 	rep := v.Send(sel("bitmapImageRepForCachingDisplayInRect:"), bounds)
-	if rep == 0 {
+	if s.closed || rep == 0 {
 		return nil
 	}
 	v.Send(sel("cacheDisplayInRect:toBitmapImageRep:"), bounds, rep)
+	if s.closed {
+		return nil
+	}
 	pngData, _ := pngFromBitmapRep(rep)
 	return pngData
 }
@@ -1383,12 +1457,12 @@ func (t *testSurface) Resize(size driver.Size) error {
 	return nil
 }
 
-func (t *testSurface) SetEnvironment(env driver.Environment) error {
+func (t *testSurface) SetEnvironment(pin testhost.EnvironmentPin) error {
 	t.follow()
 	if t.test == nil {
 		return errors.New("a running app's window follows the system's settings")
 	}
-	t.test.pin.Set(&env)
+	t.test.pin.Set(pin)
 	t.own.engine.Repin()
 	// The windows the app opened report their last environment again, which the new pin applies over, as Repin does for the own surface.
 	onMainSync(func() {

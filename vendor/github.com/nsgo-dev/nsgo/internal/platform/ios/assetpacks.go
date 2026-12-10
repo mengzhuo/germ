@@ -19,22 +19,41 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/platform/objcblock"
 )
 
-func init() {
-	driver.AssetPacks.Ready = iosAssetPackReady
-	driver.AssetPacks.Open = openIOSAssetPackFile
+type iosAssetPacks struct{}
+
+func (iosAssetPacks) AssetPackReady(ctx context.Context, name string) (bool, error) {
+	return iosAssetPackReady(ctx, name)
 }
 
-var iosAssetPackManager = sync.OnceValue(func() objc.ID {
-	bundle := objc.ID(apple.Class("NSBundle")).Send(sel("mainBundle"))
-	enabled := bundle.Send(sel("objectForInfoDictionaryKey:"), apple.NSString("BAHasManagedAssetPacks"))
-	if enabled == 0 || !objc.Send[bool](enabled, sel("boolValue")) {
-		return 0
-	}
-	if _, err := purego.Dlopen("/System/Library/Frameworks/BackgroundAssets.framework/BackgroundAssets", purego.RTLD_NOW|purego.RTLD_GLOBAL); err != nil {
-		return 0
-	}
-	return objc.ID(apple.Class("BAAssetPackManager")).Send(sel("sharedManager"))
-})
+func (iosAssetPacks) OpenAssetPackFile(name, path string) (io.ReadCloser, error) {
+	return openIOSAssetPackFile(name, path)
+}
+
+func init() {
+	driver.AssetPackHost = iosAssetPacks{}
+}
+
+var (
+	iosAssetPackManagerOnce sync.Once
+	iosAssetPackManagerVal  objc.ID
+)
+
+func iosAssetPackManager() objc.ID {
+	iosAssetPackManagerOnce.Do(func() {
+		iosAssetPackManagerVal = func() objc.ID {
+			bundle := objc.ID(apple.Class("NSBundle")).Send(sel("mainBundle"))
+			enabled := bundle.Send(sel("objectForInfoDictionaryKey:"), apple.NSString("BAHasManagedAssetPacks"))
+			if enabled == 0 || !objc.Send[bool](enabled, sel("boolValue")) {
+				return 0
+			}
+			if _, err := purego.Dlopen("/System/Library/Frameworks/BackgroundAssets.framework/BackgroundAssets", purego.RTLD_NOW|purego.RTLD_GLOBAL); err != nil {
+				return 0
+			}
+			return objc.ID(apple.Class("BAAssetPackManager")).Send(sel("sharedManager"))
+		}()
+	})
+	return iosAssetPackManagerVal
+}
 
 func iosAssetPackReady(ctx context.Context, name string) (bool, error) {
 	if err := ctx.Err(); err != nil {

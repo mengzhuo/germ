@@ -11,12 +11,15 @@ type accordionContext struct {
 	value            func() []string
 	multiple, locked func() bool
 	change           func([]string)
+	// roving moves the focus between the triggers.
+	roving *rovingGroup
 }
 
 // accordionItem is what a trigger and a panel find of their item.
 type accordionItem struct {
 	open, disabled func() bool
 	toggle         func()
+	roving         *rovingGroup
 }
 
 var (
@@ -28,7 +31,10 @@ var (
 // header, one at a time or, with Multiple, several. Value holds the open
 // AccordionItems' values: a trigger's press reports the next ones with
 // OnChange. It has no look, and assistive technology hears a group. Each
-// trigger is a Tab stop of its own, as gpui-base's are.
+// trigger is a Tab stop of its own, as gpui-base's are, and while one has
+// the focus Up and Down move it to the previous and next enabled trigger,
+// around the ends, and Home and End to the first and last, as WAI-ARIA's
+// accordion pattern has it.
 type Accordion struct {
 	Value func() []string
 	// Multiple leaves the others open as one opens.
@@ -50,14 +56,16 @@ type Accordion struct {
 
 // Render implements core.Node.
 func (a Accordion) Render(cx *core.Scope) core.Node {
-	accordionKey.Provide(cx, &accordionContext{value: a.Value, multiple: a.Multiple, locked: a.Disabled,
+	roving := makeRoving(cx, true)
+	roving.stops, roving.axis, roving.hasAxis = true, Vertical, true
+	accordionKey.Provide(cx, &accordionContext{value: a.Value, multiple: a.Multiple, locked: a.Disabled, roving: roving,
 		change: func(v []string) {
 			if a.OnChange != nil {
 				a.OnChange(v)
 			}
 		}})
 	return core.View{Class: a.Class, Style: a.Style, StyleFunc: a.StyleFunc, Role: core.RoleGroup, Label: a.Label, TestID: a.TestID, OnLayout: a.OnLayout, Tooltip: a.Tooltip,
-		Children: a.Children}
+		Children: append(slices.Clip(a.Children), roving.keys())}
 }
 
 // AccordionItem is one section of an Accordion: an AccordionHeader with
@@ -83,7 +91,11 @@ func (i AccordionItem) Render(cx *core.Scope) core.Node {
 	a := accordionKey.Use(cx)
 	open := core.NewMemo(cx, func() bool { return a != nil && a.value != nil && slices.Contains(a.value(), i.Value) })
 	disabled := core.NewMemo(cx, func() bool { return is(i.Disabled) || a != nil && is(a.locked) })
-	accordionItemKey.Provide(cx, &accordionItem{open: open.Get, disabled: disabled.Get, toggle: func() {
+	var roving *rovingGroup
+	if a != nil {
+		roving = a.roving
+	}
+	accordionItemKey.Provide(cx, &accordionItem{open: open.Get, disabled: disabled.Get, roving: roving, toggle: func() {
 		if a == nil {
 			return
 		}
@@ -152,8 +164,9 @@ func (t AccordionTrigger) Render(cx *core.Scope) core.Node {
 	if item == nil {
 		item = &accordionItem{open: func() bool { return false }, disabled: func() bool { return false }, toggle: func() {}}
 	}
-	return core.View{Class: t.Class, Style: t.Style, StyleFunc: t.StyleFunc, Role: core.RoleButton, Label: t.Label, Hint: t.Hint, TestID: t.TestID, OnLayout: t.OnLayout, Tooltip: t.Tooltip,
+	v := core.View{Class: t.Class, Style: t.Style, StyleFunc: t.StyleFunc, Role: core.RoleButton, Label: t.Label, Hint: t.Hint, TestID: t.TestID, OnLayout: t.OnLayout, Tooltip: t.Tooltip,
 		Disabled: item.disabled, Expanded: item.open, ShowsExpanded: true, OnPress: func(core.PressEvent) { item.toggle() }, Children: t.Children}
+	return rovingJoin(cx, item.roving, v, nil, nil)
 }
 
 // AccordionPanel is the content of an AccordionItem, shown while it is

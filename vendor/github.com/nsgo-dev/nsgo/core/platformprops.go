@@ -6,7 +6,7 @@ package core
 
 // IOSViewProps are a View's props only iOS has.
 type IOSViewProps struct {
-	// BackdropMaterial is the system material iOS draws the view's backdrop blur with. macOS draws its closest material for one other than BackdropUltraThin, and blurs by the radius for that.
+	// BackdropMaterial is the system material iOS draws the view's backdrop blur with. macOS draws its closest material for one other than BackdropUltraThin, and blurs by the radius for that; in a transparent window or panel, that material frosts the desktop and the windows behind it, even over the app's own drawing there, within the view's corner radius, every corner rounded by the top-left one.
 	BackdropMaterial BackdropMaterial
 }
 
@@ -23,6 +23,37 @@ type AndroidViewProps struct {
 type DesktopViewProps struct {
 	// WindowDrag makes the view a handle that moves the desktop window.
 	WindowDrag WindowDrag
+	// DragFiles returns the absolute paths of local files a drag on the view carries out of the app, to Finder, Explorer, a file manager or another app that takes files, on macOS, Windows and Linux; the files dropped back on an OnFileDrop view arrive as its file: URLs. The drag starts once the press moves past the platform's drag distance, the view's PanActivation on macOS and Windows and GTK's threshold on Linux, so a press that moves less stays a press, and it takes the pointer from OnPan; mobile platforms and the web ignore it. While it returns none, or the view is Disabled, a drag on the view drags nothing out. Give the view a press, menu or keyboard path to the same action, such as desktop.RevealFile, for those who cannot drag.
+	DragFiles func() []string
+	// DragFilesMove lets the destination move the files rather than copy them, as Finder and Explorer do within one volume; otherwise they are copied.
+	DragFilesMove bool
+	// OnDragFilesEnd receives what the destination did with the files once a drag DragFiles started ends, DragCancelled when nothing took them.
+	OnDragFilesEnd func(DragOperation)
+}
+
+// DragOperation is what the destination of a drag of files out of the app did with them.
+type DragOperation uint8
+
+const (
+	// DragCancelled is a drag cancelled, or dropped where nothing took the files.
+	DragCancelled DragOperation = iota
+	// DragCopied, DragMoved and DragLinked are files the destination copied, moved, or linked to (an alias or a shortcut).
+	DragCopied
+	DragMoved
+	DragLinked
+)
+
+// String returns the operation's name.
+func (o DragOperation) String() string {
+	switch o {
+	case DragCopied:
+		return "copied"
+	case DragMoved:
+		return "moved"
+	case DragLinked:
+		return "linked"
+	}
+	return "cancelled"
 }
 
 // WebViewProps are a View's props only the web has.

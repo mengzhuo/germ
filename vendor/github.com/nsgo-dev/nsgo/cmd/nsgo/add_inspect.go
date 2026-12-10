@@ -14,8 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-
-	projectcfg "github.com/nsgo-dev/nsgo/project"
 )
 
 // addAppConfig is what nsgo add reads from the app's nsgo.yaml (or defaults when there is no nsgo.yaml): the expanded build targets, the app's build tags and its license policy.
@@ -92,7 +90,7 @@ func addTargetSlices(target string) ([]addTargetSlice, error) {
 		return []addTargetSlice{{nativeTarget: nativeTarget(target), env: []string{"GOOS=darwin", "GOARCH=" + goArch(arch), "CGO_ENABLED=0"}}}, nil
 	case "windows", "linux":
 		return []addTargetSlice{{nativeTarget: nativeTarget(target), env: []string{"GOOS=" + sys, "GOARCH=" + goArch(arch), "CGO_ENABLED=0"}}}, nil
-	case "web", "miniprogram", "harmonyos":
+	case "web", "miniprogram", "minigame", "harmonyos":
 		return []addTargetSlice{{env: []string{"GOOS=js", "GOARCH=wasm", "CGO_ENABLED=0"}, tags: targetTags(target)}}, nil
 	case "ios", "tvos", "watchos":
 		return []addTargetSlice{{nativeTarget: nativeTarget(target), env: []string{"GOOS=ios", "GOARCH=arm64", "CGO_ENABLED=1"}, tags: targetTags(target)}}, nil
@@ -174,6 +172,7 @@ type addTargetReport struct {
 	target   string
 	natives  []addTargetNative
 	excluded []addExcludedPackage
+	cgo      []string
 	errors   []string
 }
 
@@ -280,6 +279,7 @@ func (p *addPlan) inspectItem(ctx context.Context, overlay string, item *addItem
 
 	type sliceResult struct {
 		pkgs []licensePackage
+		cgo  []cgoDiagnostic
 		err  error
 	}
 	results := make(map[sliceKey]sliceResult, len(jobKeys))
@@ -300,9 +300,14 @@ func (p *addPlan) inspectItem(ctx context.Context, overlay string, item *addItem
 				baseEnv = p.m.env
 			}
 			fullEnv := append(slices.Clone(baseEnv), job.env...)
-			listed, err := listLicensePackages(ctx, p.m.goCmd, p.m.dir, fullEnv, job.tags, []string{"-e", "-mod=readonly"}, overlay, pkgs)
+			flags := []string{"-mod=readonly"}
+			listed, err := listLicensePackages(ctx, p.m.goCmd, p.m.dir, fullEnv, job.tags, append([]string{"-e"}, flags...), overlay, pkgs)
+			var ds []cgoDiagnostic
+			if err == nil && checksCgo(job.env) {
+				ds, err = inspectLinkedCgo(ctx, p.m.goCmd, p.m.dir, fullEnv, job.tags, flags, overlay, pkgs, listed)
+			}
 			mu.Lock()
-			results[key] = sliceResult{pkgs: listed, err: err}
+			results[key] = sliceResult{pkgs: listed, cgo: ds, err: err}
 			mu.Unlock()
 		})
 	}
@@ -327,7 +332,7 @@ func (p *addPlan) inspectItem(ctx context.Context, overlay string, item *addItem
 	for i, target := range p.app.targets {
 		report := addTargetReport{target: target}
 		scratch := &project{
-			Config:          projectcfg.Config{Dir: p.m.dir},
+			Dir:             p.m.dir,
 			nativeLibraries: map[string][]nativeLibrary{},
 			nativeLinuxDeps: map[string][]nativeLinuxDeps{},
 		}
@@ -339,8 +344,17 @@ func (p *addPlan) inspectItem(ctx context.Context, overlay string, item *addItem
 		for _, sl := range targetSlices[i] {
 			tags := uniqueTags(slices.Concat(flagTags, p.app.tags, sl.tags))
 			key := sliceKey{env: strings.Join(sl.env, "\x00"), tags: strings.Join(tags, ",")}
-			listed := results[key].pkgs
-			for _, pkg := range listed {
+			res := results[key]
+			for _, d := range res.cgo {
+				msg := d.message(cgoTargetName(target, sl.env))
+				if d.refuse {
+					insp.refusals = append(insp.refusals, msg)
+				} else {
+					msg = "warn " + msg
+				}
+				report.cgo = append(report.cgo, msg)
+			}
+			for _, pkg := range res.pkgs {
 				if pkg.Error != nil {
 					if !explicit && pkg.ImportPath == item.path && strings.Contains(pkg.Error.Err, "no Go files in ") {
 						continue
@@ -424,7 +438,7 @@ func (p *addPlan) inspectItem(ctx context.Context, overlay string, item *addItem
 				}
 			}
 		}
-		if len(report.natives) > 0 || len(report.excluded) > 0 || len(report.errors) > 0 {
+		if len(report.natives) > 0 || len(report.excluded) > 0 || len(report.errors) > 0 || len(report.cgo) > 0 {
 			insp.targets = append(insp.targets, report)
 		}
 	}
@@ -593,7 +607,7 @@ func licenseMatchesRegistry(detected []string, registrySPDX string) bool {
 func spdxLicenseIDs(expr string) []string {
 	replacer := strings.NewReplacer("(", " ", ")", " ")
 	var ids []string
-	for _, tok := range strings.Fields(replacer.Replace(expr)) {
+	for tok := range strings.FieldsSeq(replacer.Replace(expr)) {
 		switch strings.ToUpper(tok) {
 		case "AND", "OR", "WITH":
 			continue
@@ -684,7 +698,7 @@ func formatLicenseIDs(types, unknown []string) string {
 	}
 }
 
-// formatTargetLines formats a target report's native libraries, excluded packages and manifest errors.
+// formatTargetLines formats a target report's native libraries, excluded packages and diagnostics.
 func formatTargetLines(r addTargetReport) []string {
 	var lines []string
 	if len(r.natives) > 0 {
@@ -707,5 +721,5 @@ func formatTargetLines(r addTargetReport) []string {
 	for _, errMsg := range r.errors {
 		lines = append(lines, fmt.Sprintf("%s: %s", r.target, errMsg))
 	}
-	return lines
+	return append(lines, r.cgo...)
 }

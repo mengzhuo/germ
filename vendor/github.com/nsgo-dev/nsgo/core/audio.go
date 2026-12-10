@@ -210,7 +210,7 @@ func (rt *runtime) audioEvent(ev driver.Event) {
 
 // sendAudio queues r for sound or player id in t's batch.
 func (t *Tree) sendAudio(id uint32, r driver.AudioRequest) {
-	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemAudio, Count: id, Audio: &r})
+	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemAudio, Count: id, Payload: &r})
 	t.changed = true
 }
 
@@ -225,7 +225,8 @@ func (cx *Scope) AudioOutputLatency(done func(latency time.Duration, known bool)
 		owner.Post(func() { done(0, false) })
 		return
 	}
-	t.request(cx, driver.MountItem{Kind: driver.ItemAudio, Audio: &driver.AudioRequest{Command: driver.AudioReadLatency}}, func(ev driver.Event) {
+	enableService(t, driver.AudioEnabler.EnableAudio)
+	t.request(cx, driver.MountItem{Kind: driver.ItemAudio, Payload: &driver.AudioRequest{Command: driver.AudioReadLatency}}, func(ev driver.Event) {
 		if !owner.Disposed() {
 			if e, _ := ev.Data.(*driver.AudioEvent); e != nil {
 				done(e.Latency, e.Latency > 0)
@@ -304,7 +305,7 @@ type Sound struct {
 // LoadSound has the platform read and decode src into memory once and calls done with the sound or why not, an AudioError: the core's part of audio.LoadSound, which apps use. A source this engine's surface already holds, the same URI or bytes of the same digest, shares its decoded sound. The sound belongs to cx itself rather than the running owner, so loading with the app's scope from a handler keeps it until cx goes or Close is called; done, which runs in a later turn, never runs once cx went.
 func (cx *Scope) LoadSound(src AudioSource, done func(*Sound, error)) {
 	owner := cx
-	if owner.disposed {
+	if owner.Disposed() {
 		return
 	}
 	fail := func(err error) {
@@ -355,6 +356,8 @@ func (cx *Scope) LoadSound(src AudioSource, done func(*Sound, error)) {
 		}
 		audioSrc := driver.ImageSource{URI: src.URI, Data: src.Data}
 		driver.SetImageSourceCheck(&audioSrc, check)
+		// Each sound and player starts by loading or opening, so the backend links its audio from these alone.
+		enableService(t, driver.AudioEnabler.EnableAudio)
 		t.sendAudio(b.id, driver.AudioRequest{Command: driver.AudioLoad, Source: audioSrc,
 			MaxBytes: limits.MaxEncodedBytes, MaxDuration: limits.MaxDuration, MaxDecodedBytes: limits.MaxDecodedBytes})
 	}
@@ -620,6 +623,7 @@ func (p *AudioPlayer) open() {
 	p.rt.audioState().players[p.id] = p
 	audioSrc := driver.ImageSource{URI: p.src.URI, Data: p.src.Data}
 	driver.SetImageSourceCheck(&audioSrc, p.check)
+	enableService(p.tree, driver.AudioEnabler.EnableAudio)
 	p.tree.sendAudio(p.id, driver.AudioRequest{Command: driver.AudioOpen, Source: audioSrc,
 		Volume: p.effectiveVolume(), Rate: p.rate, Loop: p.loop, LoopStart: max(0, p.opts.LoopStart), Session: p.opts.AudioSession, ProgressInterval: p.opts.ProgressInterval,
 		Position: p.position})

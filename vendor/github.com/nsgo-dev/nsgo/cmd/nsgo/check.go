@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -15,16 +14,11 @@ import (
 	"time"
 )
 
-// nsgo check: the catalogs and their code, go vet, then TypeScript's checker on the app's TSX against
-// the declarations its packages give (.nsgo/types). A directory without nsgo.yaml has no app's TSX
-// to check; one with nsgo.yaml but no Go, as a package's TSX app that a host runs, has nothing to
-// vet, and its TSX is checked against every module NSGo gives.
+// nsgo check: the catalogs and their code, go vet, then the checks of the app's plugins, such as
+// nsgo-tsx's type-checking. A directory without nsgo.yaml has no plugins; one with nsgo.yaml but no Go,
+// as a package's TSX app that a host runs, has nothing to vet, and runs its plugins' checks alone.
 
-// tsgo is TypeScript 7's compiler, built from its Go sources and cached
-// by Go, so checking needs only Go.
-const tsgo = "github.com/microsoft/typescript-go/cmd/tsgo@v0.0.0-20260820064610-89d5d5b2849a"
-
-// check checks p: its catalogs, go vet and its TSX. Without targets go vet runs for the host, and in NSGo's repository for the dev client too; with targets it runs for them alone, up to jobs at once (checkTargets). jobs above 0 also bounds each go vet's compile workers (-p); 0 vets one target at a time with go's own default. Checks of one module wait for each other (lockCheck).
+// check checks p: its catalogs, go vet and its plugins' checks. Without targets go vet runs for the host, and in NSGo's repository for the dev client too; with targets it runs for them alone, up to jobs at once (checkTargets). jobs above 0 also bounds each go vet's compile workers (-p); 0 vets one target at a time with go's own default. Checks of one module wait for each other (lockCheck).
 func check(ctx context.Context, p *project, target string, jobs int) error {
 	if jobs < 0 {
 		return fmt.Errorf("-jobs is %d; use 1 or more, or 0 for one target at a time", jobs)
@@ -47,8 +41,9 @@ func check(ctx context.Context, p *project, target string, jobs int) error {
 		return err
 	}
 	if !p.bare && !hasGo(p.Dir) {
-		return checkTSX(ctx, p)
+		return p.checkPlugins(ctx)
 	}
+	ctx = withSmallJSONCache(ctx)
 	if target == "" {
 		if err := checkHost(ctx, p, jobs); err != nil {
 			return err
@@ -59,12 +54,26 @@ func check(ctx context.Context, p *project, target string, jobs int) error {
 	if p.bare {
 		return nil
 	}
-	return checkTSX(ctx, p)
+	return p.checkPlugins(ctx)
 }
 
 // checkHost vets p for the host and, in NSGo's own repository, the dev client.
 func checkHost(ctx context.Context, p *project, jobs int) error {
 	s := begin("vetting")
+	if target := hostTargetName(); target != "" && !p.bare {
+		env, err := vetEnv(ctx, target)
+		if err == nil {
+			var warnings []string
+			warnings, err = checkTargetCgo(ctx, p, target, env)
+			for _, w := range warnings {
+				warn("%s", w)
+			}
+		}
+		if err != nil {
+			s.fail()
+			return err
+		}
+	}
 	if err := vetVariants(ctx, p, nil, nil, jobs); err != nil {
 		s.fail()
 		return err
@@ -78,35 +87,99 @@ func checkHost(ctx context.Context, p *project, jobs int) error {
 	// The dev client builds only into nsgo dev's builds, which take the nsgodev tag, and the automation agent with nsgoautomation, so NSGo's own repository vets them as they build them.
 	if path, err := importPathOf(p.Dir); err == nil && path == nsgoModule {
 		s = begin("vetting the dev client")
-		if err := goToolWithTags(ctx, p, nil, []string{"nsgodev"}, vetArgs(jobs, ".", "./internal/dev")...); err != nil {
-			s.fail()
-			return err
-		}
-		if err := vetAutomation(ctx, p, []string{"GOOS=darwin", "GOARCH=arm64", "CGO_ENABLED=0"}, jobs, "macos"); err != nil {
-			s.fail()
-			return err
-		}
-		if err := goToolWithTags(ctx, p, []string{"GOOS=android", "GOARCH=arm64", "CGO_ENABLED=0"}, []string{"nsgodev", "nsgoautomation"}, vetArgs(jobs, ".", "./internal/dev", "./nsgotest", "./internal/platform/android")...); err != nil {
-			s.fail()
-			return err
-		}
-		if err := goToolWithTags(ctx, p, []string{"GOOS=windows", "GOARCH=arm64", "CGO_ENABLED=0"}, []string{"nsgodev", "nsgoautomation"}, vetArgs(jobs, ".", "./internal/dev", "./nsgotest", "./internal/platform/windows")...); err != nil {
-			s.fail()
-			return err
+		vetTasks := []func(context.Context, int) error{
+			func(ctx context.Context, w int) error {
+				return goToolWithTags(ctx, p, nil, []string{"nsgodev"}, vetArgs(w, ".", "./internal/dev")...)
+			},
+			func(ctx context.Context, w int) error {
+				return vetAutomation(ctx, p, []string{"GOOS=darwin", "GOARCH=arm64", "CGO_ENABLED=0"}, w, "macos")
+			},
+			func(ctx context.Context, w int) error {
+				return goToolWithTags(ctx, p, []string{"GOOS=android", "GOARCH=arm64", "CGO_ENABLED=0"}, []string{"nsgodev", "nsgoautomation"}, vetArgs(w, ".", "./internal/dev", "./nsgotest", "./internal/platform/android")...)
+			},
+			func(ctx context.Context, w int) error {
+				return goToolWithTags(ctx, p, []string{"GOOS=windows", "GOARCH=arm64", "CGO_ENABLED=0"}, []string{"nsgodev", "nsgoautomation"}, vetArgs(w, ".", "./internal/dev", "./nsgotest", "./internal/platform/windows")...)
+			},
+			func(ctx context.Context, w int) error {
+				return goToolWithTags(ctx, p, []string{"GOOS=js", "GOARCH=wasm"}, []string{"nsgodev", "nsgoautomation"}, vetArgs(w, ".", "./internal/dev", "./nsgotest", "./internal/platform/web")...)
+			},
 		}
 		if runtime.GOOS == "linux" {
-			if err := vetAutomation(ctx, p, nil, jobs, "linux"); err != nil {
-				s.fail()
-				return err
-			}
+			vetTasks = append(vetTasks, func(ctx context.Context, w int) error {
+				return vetAutomation(ctx, p, nil, w, "linux")
+			})
 		}
-		if err := goToolWithTags(ctx, p, []string{"GOOS=js", "GOARCH=wasm"}, []string{"nsgodev", "nsgoautomation"}, vetArgs(jobs, ".", "./internal/dev", "./nsgotest", "./internal/platform/web")...); err != nil {
+		if err := runCheckTasks(ctx, jobs, vetTasks); err != nil {
 			s.fail()
 			return err
 		}
 		s.done("vetted the dev client", "")
+		s = begin("checking go fix")
+		fixTasks := []func(context.Context, int) error{
+			func(ctx context.Context, w int) error {
+				return goToolWithTags(ctx, p, nil, nil, fixArgs(w, "./...")...)
+			},
+			func(ctx context.Context, w int) error {
+				return goToolWithTags(ctx, p, nil, []string{"nsgodev"}, fixArgs(w, ".", "./internal/dev")...)
+			},
+		}
+		if err := runCheckTasks(ctx, jobs, fixTasks); err != nil {
+			s.fail()
+			return err
+		}
+		s.done("checked go fix", "")
 	}
 	return nil
+}
+
+// runCheckTasks runs independent vet or fix tasks concurrently (up to jobs or half the CPUs),
+// bounding each command's -p so total compiler concurrency stays within the machine's CPUs.
+func runCheckTasks(ctx context.Context, jobs int, tasks []func(context.Context, int) error) error {
+	if len(tasks) <= 1 || hasCustomRunner(ctx) {
+		for _, fn := range tasks {
+			if err := fn(ctx, jobs); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	conc := jobs
+	if conc <= 0 {
+		conc = max(1, runtime.NumCPU()/2)
+	}
+	conc = min(conc, len(tasks))
+	workerP := compileWorkers(conc)
+	if jobs > 0 && jobs < workerP {
+		workerP = jobs
+	}
+	taskCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errs := make([]error, len(tasks))
+	slots := make(chan struct{}, conc)
+	var wg sync.WaitGroup
+	for i, fn := range tasks {
+		select {
+		case slots <- struct{}{}:
+		case <-taskCtx.Done():
+		}
+		if taskCtx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if err := fn(taskCtx, workerP); err != nil {
+				errs[i] = err
+				cancel()
+			}
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 // vetAutomation checks the tagged agent and the platform surface it drives.
@@ -117,6 +190,15 @@ func vetAutomation(ctx context.Context, p *project, env []string, jobs int, plat
 // vetArgs is go vet's arguments for patterns, with -p jobs when jobs is above 0.
 func vetArgs(jobs int, patterns ...string) []string {
 	args := []string{"vet"}
+	if jobs > 0 {
+		args = append(args, "-p", strconv.Itoa(jobs))
+	}
+	return append(args, patterns...)
+}
+
+// fixArgs is go fix's arguments for checking modernization without modifying files, with -p jobs when jobs is above 0.
+func fixArgs(jobs int, patterns ...string) []string {
+	args := []string{"fix", "-diff"}
 	if jobs > 0 {
 		args = append(args, "-p", strconv.Itoa(jobs))
 	}
@@ -155,6 +237,49 @@ func vetVariants(ctx context.Context, p *project, env, extra []string, jobs int)
 		return tagged
 	}
 	return errors.Join(base, tagged)
+}
+
+// checkTargetCgo uses the same package patterns and tag variants as vet, but
+// still probes both slices of a universal build even when vet runs only once.
+func checkTargetCgo(ctx context.Context, p *project, target string, env []string) ([]string, error) {
+	if !checksCgo(env) {
+		return nil, nil
+	}
+	envs := [][]string{env}
+	if target == "macos_universal" {
+		envs = append(envs, slices.Concat(env, []string{"GOARCH=amd64"}))
+	}
+	var warnings []string
+	var errs []error
+	extra := targetTags(target)
+	for _, e := range envs {
+		name := cgoTargetName(target, e)
+		seen := map[cgoDiagnostic]bool{}
+		for _, release := range []bool{false, true} {
+			if release && (len(p.Build.ReleaseTags) == 0 || p.buildReleaseTags || ctx.Err() != nil) {
+				break
+			}
+			variant := *p
+			variant.buildReleaseTags = variant.buildReleaseTags || release
+			tags, err := goTags(ctx, &variant, e, extra...)
+			if err != nil {
+				return warnings, err
+			}
+			ds, err := inspectAppCgo(ctx, p.Dir, e, tags, []string{"-test"}, "", "./...")
+			if err != nil {
+				return warnings, err
+			}
+			ds = slices.DeleteFunc(ds, func(d cgoDiagnostic) bool {
+				duplicate := seen[d]
+				seen[d] = true
+				return duplicate
+			})
+			if err := reportCgo(name, ds, func(w string) { warnings = append(warnings, w) }); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return warnings, errors.Join(errs...)
 }
 
 const emptyVetReason = "no packages match ./... under the build constraints"
@@ -216,6 +341,15 @@ func checkTargets(ctx context.Context, p *project, target string, jobs int) erro
 			}
 			s := begin("vetting for %s", name)
 			if err == nil {
+				warnings, cgoErr := checkTargetCgo(ctx, p, name, env)
+				outcomes[i].warnings = warnings
+				if cgoErr != nil {
+					s.fail()
+					outcomes[i].err = cgoErr
+					return
+				}
+			}
+			if err == nil {
 				err = vetVariants(ctx, p, env, targetTags(name), jobs)
 				if err != nil && ctx.Err() == nil && err.Error() == emptyVetError {
 					s.fail()
@@ -242,11 +376,28 @@ func checkTargets(ctx context.Context, p *project, target string, jobs int) erro
 					err = fmt.Errorf("automation: %w", err)
 				}
 			}
-			if err == nil && repository && strings.HasPrefix(name, "miniprogram_") {
-				// Mini programs build their own nsgodev transport without net/http.
+			if err == nil && repository && (strings.HasPrefix(name, "miniprogram_") || strings.HasPrefix(name, "minigame_")) {
+				// Mini programs and mini games build their own nsgodev transport without net/http.
 				err = goToolWithTags(ctx, p, env, slices.Concat(targetTags(name), []string{"nsgodev"}), vetArgs(jobs, ".", "./internal/dev", "./internal/devtools", "./internal/backend")...)
 				if err != nil {
 					err = fmt.Errorf("dev client: %w", err)
+				}
+			}
+			if err == nil && repository && strings.HasPrefix(name, "minigame_") {
+				// A mini game that draws with shaders builds without nsgo_noshader, which takes the screen's WebGL code in.
+				err = goToolWithTags(ctx, p, env, minigameGPUTags, vetArgs(jobs, "./internal/platform/miniprogram/...", "./internal/platform/webgl/...")...)
+				if err != nil {
+					err = fmt.Errorf("WebGL: %w", err)
+				}
+			}
+			if err == nil && repository {
+				// Guard every checked target with go fix -diff so modernization regressions fail check.
+				err = goToolWithTags(ctx, p, env, targetTags(name), fixArgs(jobs, "./...")...)
+				if err == nil {
+					err = goToolWithTags(ctx, p, env, slices.Concat(targetTags(name), []string{"nsgotest"}), fixArgs(jobs, "./internal/platform/...")...)
+				}
+				if err != nil {
+					err = fmt.Errorf("go fix: %w", err)
 				}
 			}
 			if err != nil {
@@ -254,7 +405,12 @@ func checkTargets(ctx context.Context, p *project, target string, jobs int) erro
 				outcomes[i].err = fmt.Errorf("%s: %w", name, err)
 				return
 			}
-			outcomes[i].warnings = checkLinkedModuleTargets(ctx, p, name, env, targetTags(name))
+			outcomes[i].warnings = append(outcomes[i].warnings, checkLinkedModuleTargets(ctx, p, name, env, targetTags(name))...)
+			if !repository && strings.HasPrefix(name, "miniprogram_") {
+				if use, err := shaderUse(ctx, p, env, targetTags(name)...); err == nil && use != "" {
+					outcomes[i].warnings = append(outcomes[i].warnings, name+": "+miniProgramShaderWarning(use))
+				}
+			}
 			s.done("vetted for "+name, "")
 		})
 	}
@@ -280,9 +436,9 @@ func checkTargets(ctx context.Context, p *project, target string, jobs int) erro
 			failures = append(failures, o.err)
 		default:
 			vetted = true
-			for _, w := range o.warnings {
-				warn("%s", w)
-			}
+		}
+		for _, w := range o.warnings {
+			warn("%s", w)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -295,26 +451,6 @@ func checkTargets(ctx context.Context, p *project, target string, jobs int) erro
 		return errors.New("nothing was vetted: every requested target was skipped")
 	}
 	return errors.Join(failures...)
-}
-
-// checkTSX writes the app's types and type-checks its TSX. An app
-// without a tsconfig.json has no TSX, so no types are written.
-func checkTSX(ctx context.Context, p *project) error {
-	if !p.hasTSConfig() {
-		note("no tsconfig.json: nothing to type-check (a TSX app's extends .nsgo/tsconfig.json)")
-		return nil
-	}
-	if err := writeTypes(ctx, p); err != nil {
-		return err
-	}
-	config := filepath.Join(p.Dir, "tsconfig.json")
-	s := begin("type-checking")
-	if err := goTool(ctx, p.Dir, nil, "run", tsgo, "-p", config, "--pretty", "false"); err != nil {
-		s.fail()
-		return err
-	}
-	s.done("type-checked", "")
-	return nil
 }
 
 // lockCheck waits until no other nsgo check runs in dir's module, saying once which process it waits for, and returns what ends its own turn. The lock is the operating system's on .nsgo/check.lock at the module's root, so a check that crashed or was killed holds it no longer; the file stays, as removing it would let a check that opened it before take a lock no later one sees.
@@ -408,7 +544,7 @@ func vetEnv(ctx context.Context, target string) ([]string, error) {
 		return []string{"GOOS=darwin", "GOARCH=" + goArch(arch), "CGO_ENABLED=0"}, nil
 	case "windows", "linux":
 		return []string{"GOOS=" + os, "GOARCH=" + goArch(arch), "CGO_ENABLED=0"}, nil
-	case "web", "miniprogram":
+	case "web", "miniprogram", "minigame":
 		return []string{"GOOS=js", "GOARCH=wasm"}, nil
 	case "harmonyos":
 		return []string{"GOOS=js", "GOARCH=wasm"}, nil
@@ -430,174 +566,10 @@ func vetEnv(ctx context.Context, target string) ([]string, error) {
 	return nil, fmt.Errorf("unknown target %q", target)
 }
 
-// typesInit is the file the tool adds to the app's main package, through
-// go's -overlay, to write the declarations of the modules its TSX
-// imports: run last of the package's init functions, after every
-// tsx.Register, it writes them, with the names token() reads from the
-// app's theme file (nsgo.yaml's theme) over the default theme's, and ends
-// the program before main, so the tool links no tsx.
-const typesInit = `package main
-
-import (
-	"fmt"
-	"os"
-	"path/filepath"
-
-	"github.com/nsgo-dev/nsgo/core"
-	"github.com/nsgo-dev/nsgo/tsx"
-)
-
-func init() {
-	dir := os.Getenv("NSGO_TYPES")
-	if dir == "" {
-		return
-	}
-	write := func() error {
-		if err := tsx.WriteDeclarations(dir); err != nil {
-			return err
-		}
-		file := os.Getenv("NSGO_THEME")
-		if file == "" {
-			return nil
-		}
-		data, err := os.ReadFile(file)
-		if err != nil {
-			return fmt.Errorf("nsgo.yaml: theme: %w", err)
-		}
-		theme, err := core.ParseTheme(data)
-		if err != nil {
-			return fmt.Errorf("nsgo.yaml: theme: %w", err)
-		}
-		return os.WriteFile(filepath.Join(dir, "types", "nsgo", "tokens.d.ts"), []byte(tsx.TokenDeclarations(theme)), 0o644)
-	}
-	if err := write(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	os.Exit(0)
-}
-`
-
-// tsxModules are the packages registering every TSX module NSGo gives,
-// which a directory of TSX alone is checked against: a host decides
-// which its packages may import.
-var tsxModules = []string{"diff", "editor", "richeditor", "terminal", "textview", "ui", "ui/chat", "ui/richeditor"}
-
 // hasGo reports whether dir holds Go files.
 func hasGo(dir string) bool {
 	files, _ := filepath.Glob(filepath.Join(dir, "*.go"))
 	return len(files) > 0
-}
-
-// hasTSConfig reports whether the app has a tsconfig.json, as a TSX
-// app's does, extending .nsgo/tsconfig.json.
-func (p *project) hasTSConfig() bool {
-	_, err := os.Stat(filepath.Join(p.Dir, "tsconfig.json"))
-	return err == nil
-}
-
-// writeTypes writes the declarations of the modules the app's TSX can
-// import to .nsgo/types, running its main package with typesInit. It
-// first checks that go sees typesInit in the package, so the app itself
-// never runs.
-func writeTypes(ctx context.Context, p *project) error {
-	s := begin("writing types")
-	if err := generateTypes(ctx, p); err != nil {
-		s.fail()
-		return err
-	}
-	s.done("wrote types", "→ "+filepath.Join(".nsgo", "types"))
-	return nil
-}
-
-func generateTypes(ctx context.Context, p *project) error {
-	dir := p.cache()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	if !hasGo(p.Dir) {
-		return generateModuleTypes(ctx, p)
-	}
-	file, err := p.cacheFile("types", ".go", typesInit)
-	if err != nil {
-		return err
-	}
-	ov, err := p.overlay(map[string]string{"zz_nsgo_types.go": file})
-	if err != nil {
-		return err
-	}
-	listTypes := func() ([]byte, error) {
-		tags, err := goTags(ctx, p, nil)
-		if err != nil {
-			return nil, err
-		}
-		args := append([]string{"list", "-overlay", ov}, tagsArgs(tags)...)
-		list := exec.CommandContext(ctx, "go", append(args, "-f", "{{.Name}} {{.GoFiles}}", ".")...)
-		list.Dir = p.Dir
-		return list.CombinedOutput()
-	}
-	out, err := listTypes()
-	// The types import tsx, which go mod tidy, not seeing them, may have
-	// left out what it needs.
-	if err != nil && lacksModule(string(out)) {
-		if err := p.tidy(ctx); err != nil {
-			return err
-		}
-		out, err = listTypes()
-	}
-	if err != nil {
-		return fmt.Errorf("go list failed\n%s", strings.TrimSpace(string(out)))
-	}
-	if name, files, _ := strings.Cut(strings.TrimSpace(string(out)), " "); name != "main" ||
-		!strings.Contains(files, "zz_nsgo_types.go") {
-		return fmt.Errorf("cannot write types: %s is not a main package go adds zz_nsgo_types.go to (%s)", p.Dir, out)
-	}
-	return runTypes(ctx, p, "-overlay", ov, ".")
-}
-
-// generateModuleTypes writes the types of every module NSGo gives, for a
-// directory of TSX alone, from a main package of typesInit the tool makes
-// in its cache.
-func generateModuleTypes(ctx context.Context, p *project) error {
-	imports := ""
-	for _, m := range tsxModules {
-		imports += "\t_ \"github.com/nsgo-dev/nsgo/tsx/" + m + "\"\n"
-	}
-	src := strings.Replace(typesInit, "import (\n", "import (\n"+imports, 1) + "\nfunc main() {}\n"
-	pkgDir := p.cache("typesmain")
-	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(pkgDir, "main.go"), []byte(src), 0o644); err != nil {
-		return err
-	}
-	return runTypes(ctx, p, "./"+filepath.ToSlash(filepath.Join(".nsgo", "typesmain")))
-}
-
-// runTypes builds the package of buildArgs with typesInit and runs it.
-func runTypes(ctx context.Context, p *project, buildArgs ...string) error {
-	dir := p.cache()
-	bin := filepath.Join(dir, "nsgo-types")
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
-	}
-	if err := goToolWithTags(ctx, p, nil, nil, append([]string{"build", "-o", bin}, buildArgs...)...); err != nil {
-		return err
-	}
-	// typesInit ends the program before main; the timeout guards the
-	// machine should it not.
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin)
-	cmd.Dir = p.Dir
-	cmd.Env = append(os.Environ(), "NSGO_TYPES="+dir)
-	if p.Theme != "" {
-		cmd.Env = append(cmd.Env, "NSGO_THEME="+filepath.Join(p.Dir, p.Theme))
-	}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("writing types failed: %w\n%s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
 }
 
 // goToolWithTags is goTool in p's directory with goTags' tags, extra the tool's, after args[0], the go command's subcommand; GOFLAGS's other flags still apply.
@@ -607,16 +579,52 @@ func goToolWithTags(ctx context.Context, p *project, env, extra []string, args .
 		return err
 	}
 	args = append(append([]string{args[0]}, tagsArgs(tags)...), args[1:]...)
-	if args[0] == "vet" {
+	given := env
+	if args[0] == "vet" || args[0] == "fix" {
 		if slices.Contains(extra, "nsgominiprogram") {
 			env, err = miniProgramJSONEnv(ctx, p.Dir, env)
 		} else {
-			// Include test dependencies and leave package load errors to vet.
-			env, err = smallJSON(ctx, p.Dir, env, append([]string{"-e", "-test"}, args[1:]...)...)
+			// Include test dependencies and leave package load errors to vet or fix.
+			listArgs := append([]string{"-e", "-test"}, args[1:]...)
+			if args[0] == "fix" {
+				listArgs = slices.DeleteFunc(listArgs, func(a string) bool { return a == "-diff" })
+			}
+			env, err = smallJSON(ctx, p.Dir, env, listArgs...)
 		}
 		if err != nil {
 			return err
 		}
 	}
-	return goTool(ctx, p.Dir, env, args...)
+	err = goTool(ctx, p.Dir, env, args...)
+	if err != nil && args[0] == "fix" {
+		return fmt.Errorf("%w\napply it at the module's root with: %s", err, fixCommand(given, args))
+	}
+	return err
+}
+
+// fixCommand is the shell command that applies what go fix -diff args reports, in env.
+func fixCommand(env, args []string) string {
+	words := slices.Clone(env)
+	words = append(words, "go")
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-diff":
+			continue
+		case "-p":
+			i++
+			continue
+		}
+		words = append(words, args[i])
+	}
+	for i, w := range words {
+		if strings.ContainsFunc(w, unsafeInShell) {
+			words[i] = "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+// unsafeInShell reports whether r needs quoting in a POSIX shell word.
+func unsafeInShell(r rune) bool {
+	return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_=./,:+@%", r)
 }

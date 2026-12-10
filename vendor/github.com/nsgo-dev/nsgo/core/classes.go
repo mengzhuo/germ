@@ -26,6 +26,9 @@ type nodeClasses struct {
 
 // setClasses gives n the classes in class, resolved now.
 func (t *Tree) setClasses(n *node, class string) {
+	if !tailwindEnabled {
+		return
+	}
 	t.queuePeerSiblings(n)
 	if n.cls != nil && n.cls.list.spacing {
 		t.queueClassKids(n)
@@ -40,8 +43,7 @@ func (t *Tree) setClasses(n *node, class string) {
 		}
 		class = " "
 	}
-	var env classEnv
-	Untracked(n.owner, func() bool { env = t.classEnv(n); return true })
+	env := t.classEnvUntracked(n)
 	l := t.rt.parseClasses(&env, class)
 	if n.cls != nil && n.cls.list == l {
 		return
@@ -54,10 +56,14 @@ func (t *Tree) setClasses(n *node, class string) {
 		c.position = old.position
 	}
 	n.cls = c
+	deferPositional := false
 	if l.positional && (old == nil || !old.list.positional) {
 		// The node's place is not known yet: its parent's walk resolves it again before the tree resolves, so mounting N positional children never searches N siblings each.
 		if p := n.nativeParent(); p != nil {
 			t.queueClassKids(p)
+			if !n.created && !l.spacing {
+				deferPositional = true
+			}
 		}
 	}
 	if len(l.peers) > 0 || l.peerDependent {
@@ -65,7 +71,9 @@ func (t *Tree) setClasses(n *node, class string) {
 		t.queuePeerParent(n.nativeParent())
 	}
 	t.trackClassRelations(n)
-	t.resolveClasses(n)
+	if !deferPositional || c.related {
+		t.resolveClasses(n)
+	}
 	// A replacement theme may define a previously unknown color.
 	if (l.env || len(l.unknown) > 0 || hasEnvSpans(n)) && !c.bound {
 		c.bound = true
@@ -108,12 +116,14 @@ func joinClasses(a, b string) string {
 // followSpanClasses has text n follow the environment for its spans'
 // classes, when they depend on it.
 func (t *Tree) followSpanClasses(n *node) {
+	if !tailwindEnabled {
+		return
+	}
 	if !hasEnvSpans(n) {
 		return
 	}
 	if n.cls == nil {
-		var env classEnv
-		Untracked(n.owner, func() bool { env = t.classEnv(n); return true })
+		env := t.classEnvUntracked(n)
 		n.cls = &nodeClasses{list: t.rt.parseClasses(&env, " "), env: env, normal: &zeroStyle, important: &zeroStyle}
 	}
 	if !n.cls.bound {
@@ -127,6 +137,9 @@ func (t *Tree) followSpanClasses(n *node) {
 // the motion setting or the theme. The effect is the node's owner's, not
 // that of a binding that set the classes, so it lasts as long as n.
 func (t *Tree) followEnv(n *node) {
+	if !tailwindEnabled {
+		return
+	}
 	first := true
 	t.within(n.owner, func() {
 		n.owner.renderEffect(func() {
@@ -158,13 +171,24 @@ func (t *Tree) followEnv(n *node) {
 	})
 }
 
+// classEnvUntracked reads classEnv without tracking signals or allocating a closure.
+func (t *Tree) classEnvUntracked(n *node) classEnv {
+	prev := t.rt.observer
+	t.rt.observer = nil
+	env := t.classEnv(n)
+	t.rt.observer = prev
+	return env
+}
+
 // classEnv reads the environment n's classes resolve for, tracked.
 func (t *Tree) classEnv(n *node) classEnv {
+	if !tailwindEnabled {
+		return classEnv{}
+	}
 	o := n.owner
 	e := o.Env()
-	pal := o.Palette()
 	return classEnv{dark: o.Dark(), window: e.Window(), rtl: e.RTL(), reduce: e.ReduceMotion(), contrast: e.IncreaseContrast(), os: e.OS(),
-		pointer: e.Pointer(), palette: &pal, tw: o.Theme().tailwind(), theme: o.Theme(), hostColors: e.tokens.Get()}
+		pointer: e.Pointer(), palette: o.palettePtr(), tw: o.Theme().tailwind(), theme: o.Theme(), hostColors: e.tokens.Get()}
 }
 
 // resolveClasses resolves n's classes for their environment and n's place among its siblings, as its parent's last child walk found it.
@@ -174,6 +198,9 @@ func (t *Tree) resolveClasses(n *node) {
 
 // resolveClassesAt resolves n's classes at position, found by a walk of its parent's children.
 func (t *Tree) resolveClassesAt(n *node, position uint8) {
+	if !tailwindEnabled {
+		return
+	}
 	c := n.cls
 	c.position = position
 	env := c.env
@@ -191,17 +218,17 @@ func (t *Tree) resolveClassesAt(n *node, position uint8) {
 		env.has = func(s *classSelector) bool { return s.has(t, n) }
 	}
 	env.position = position
-	normal, important, props := c.list.resolve(&env)
+	props := c.list.resolveInto(&env, &t.cnormal, &t.cimportant, &t.cnprops, &t.ciprops)
 	if g := c.list.groups; len(g) > 0 {
 		// An unnamed group takes a name, as only named groups are groups
 		// to Style; GroupStyle's empty Name follows any.
-		normal.Group = g[len(g)-1]
-		if normal.Group == "" {
-			normal.Group = "group"
+		t.cnormal.Group = g[len(g)-1]
+		if t.cnormal.Group == "" {
+			t.cnormal.Group = "group"
 		}
 	}
-	c.normal = t.internStyle(&normal)
-	c.important = t.internStyle(&important)
+	c.normal = t.internStyle(&t.cnormal)
+	c.important = t.internStyle(&t.cimportant)
 	c.props = props
 }
 
@@ -403,11 +430,10 @@ type spanClasses struct {
 // spanStyle returns a span's style: its classes' under its own, resolved
 // for text n's environment.
 func (t *Tree) spanStyle(n *node, class string, style Style) (Style, *spanClasses) {
-	if class == "" {
+	if !tailwindEnabled || class == "" {
 		return style, nil
 	}
-	var env classEnv
-	Untracked(n.owner, func() bool { env = t.classEnv(n); return true })
+	env := t.classEnvUntracked(n)
 	l := t.rt.parseClasses(&env, class)
 	t.rt.reportClassesWithoutPeers(l, "span classes")
 	sc := &spanClasses{list: l, base: style}
@@ -435,7 +461,7 @@ func hasEnvSpans(n *node) bool {
 
 // resolveSpanClasses resolves the classes of text n's spans again.
 func (t *Tree) resolveSpanClasses(n *node) {
-	if n.text == nil || n.cls == nil {
+	if !tailwindEnabled || n.text == nil || n.cls == nil {
 		return
 	}
 	env := n.cls.env
@@ -464,7 +490,7 @@ func (rt *runtime) reportClassesWithoutPeers(l *classList, where string) {
 	if !l.peerDependent {
 		return
 	}
-	for _, token := range strings.Fields(l.class) {
+	for token := range strings.FieldsSeq(l.class) {
 		if slices.Contains(l.unknown, token) {
 			continue
 		}

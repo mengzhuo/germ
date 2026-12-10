@@ -32,7 +32,7 @@ func (a *App) tabStrip(cx *core.Scope) core.Node {
 	}
 	children = append(children,
 		ui.IconButton{Icon: lucide.Plus, OnPress: a.Open, Label: a.messages().NewTab, TestID: "new-tab"},
-		core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1}},
+		core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}},
 		ui.IconButton{Icon: lucide.Settings, Label: a.messages().Settings.Title, OnPress: a.OpenSettings, TestID: "open-settings"},
 	)
 	return core.View{
@@ -40,7 +40,7 @@ func (a *App) tabStrip(cx *core.Scope) core.Node {
 		Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOn},
 		Style: core.Style{
 			Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4,
-			FlexShrink: 0,
+			FlexShrink: core.NoShrink,
 		},
 		StyleFunc: func() core.Style {
 			bar, safe := desktop.TitleBar(cx), core.Insets(cx)
@@ -81,7 +81,7 @@ func (a *App) tabButton(cx *core.Scope, tb tabView, index int, active bool) core
 		Style: core.Style{
 			Direction: core.Row, AlignItems: core.AlignCenter,
 			Height: core.Pt(32), MinWidth: core.Pt(68), MaxWidth: core.Pt(220),
-			FlexShrink: 1, Group: "germ-tab", CornerRadius: 7,
+			FlexShrink: core.Shrink(1), Group: "germ-tab", CornerRadius: 7,
 			BorderCurve: core.BorderCurveContinuous,
 		},
 		StyleFunc: face,
@@ -92,7 +92,7 @@ func (a *App) tabButton(cx *core.Scope, tb tabView, index int, active bool) core
 				Label:    tb.fullLabel(index), TestID: fmt.Sprintf("tab-%d", index),
 				Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOff},
 				Style: core.Style{
-					FlexGrow: 1, FlexShrink: 1, MinWidth: core.Pt(0),
+					FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0),
 					Height: core.Pt(32), Padding: core.Edges{Left: 12, Right: 4},
 					AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
 				},
@@ -103,7 +103,7 @@ func (a *App) tabButton(cx *core.Scope, tb tabView, index int, active bool) core
 					Content: tb.label(index), TestID: fmt.Sprintf("tab-label-%d", index),
 					MaxLines: 1, EllipsizeMode: core.EllipsizeTail,
 					Style: core.Style{
-						FontSize: 12, FlexShrink: 1, MinWidth: core.Pt(0),
+						FontSize: 12, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0),
 						WhiteSpace: core.WhiteSpaceNoWrap, TextOverflow: core.EllipsizeTail,
 					},
 				}},
@@ -113,7 +113,7 @@ func (a *App) tabButton(cx *core.Scope, tb tabView, index int, active bool) core
 				Label:   a.messages().CloseTab, TestID: fmt.Sprintf("tab-close-%d", index),
 				Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOff},
 				Style: core.Style{
-					Width: core.Pt(24), Height: core.Pt(24), FlexShrink: 0,
+					Width: core.Pt(24), Height: core.Pt(24), FlexShrink: core.NoShrink,
 					Margin: core.Edges{Right: 4}, AlignItems: core.AlignCenter,
 					JustifyContent: core.JustifyCenter, CornerRadius: 6,
 				},

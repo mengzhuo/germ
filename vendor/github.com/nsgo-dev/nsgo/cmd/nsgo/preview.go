@@ -19,8 +19,6 @@ import (
 	"slices"
 	"strings"
 	"text/template"
-
-	projectcfg "github.com/nsgo-dev/nsgo/project"
 )
 
 const previewTag = "nsgopreview"
@@ -98,10 +96,8 @@ func (ps *previewSession) project() (*project, error) {
 	}
 	sum := sha256.Sum256([]byte(ps.source))
 	p := &project{
-		Config: projectcfg.Config{
-			Dir: ps.host, Name: "Component Previews", ID: fmt.Sprintf("dev.nsgo.preview.p%x", sum[:8]),
-			Version: "0.0.0", Appearance: config.Appearance, I18n: config.I18n,
-		},
+		Dir: ps.host, Name: "Component Previews", ID: fmt.Sprintf("dev.nsgo.preview.p%x", sum[:8]),
+		Version: "0.0.0", Appearance: config.Appearance, I18n: config.I18n,
 		resourceDir: filepath.Join(config.Dir, resourcesDir),
 	}
 	p.Dev.Target, p.Dev.HotReload = config.Dev.Target, config.Dev.HotReload
@@ -109,10 +105,8 @@ func (ps *previewSession) project() (*project, error) {
 		p.Dev.Target = "native"
 	}
 	p.Build.Tags = append(slices.Clone(config.Build.Tags), previewTag)
+	p.Build.AllowResources = config.Build.AllowResources
 	p.Mobile = config.Mobile
-	if config.Theme != "" {
-		p.Theme = config.resolve(config.Theme)
-	}
 	return p, nil
 }
 
@@ -205,8 +199,8 @@ func (ps *previewSession) writeHost(ctx context.Context, p *project, initialLoca
 	}
 
 	data := struct {
-		ImportPath, AppCatalog, Theme, InitialLocale string
-		Names, Languages                             []string
+		ImportPath, AppCatalog, InitialLocale string
+		Names, Languages                      []string
 	}{ImportPath: selected.ImportPath, Names: names, InitialLocale: initialLocale}
 	if p.I18n.Dir != "" && hasCatalogs(p.I18n.Dir) {
 		// A generated host imports the app's catalog to use all its locales
@@ -225,13 +219,6 @@ func (ps *previewSession) writeHost(ctx context.Context, p *project, initialLoca
 		if data.AppCatalog == data.ImportPath {
 			data.AppCatalog = ""
 		}
-	}
-	if p.Theme != "" {
-		theme, err := os.ReadFile(p.Theme)
-		if err != nil {
-			return fmt.Errorf("preview theme: %w", err)
-		}
-		data.Theme = string(theme)
 	}
 	host, err := template.New("preview host").Delims("/*%", "%*/").Parse(previewHostSource)
 	if err != nil {

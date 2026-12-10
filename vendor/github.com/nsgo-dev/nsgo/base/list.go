@@ -53,7 +53,8 @@ type List struct {
 	Footer        core.Node
 	// Empty shows while Count is 0.
 	Empty core.Node
-	// OnLoadMore runs as the end of the rows comes near, for the next page.
+	// OnLoadMore runs as the end of the rows comes near, for the next page,
+	// and as the keys reach the last row.
 	OnLoadMore func()
 	// Label names the list for assistive technology.
 	Label string
@@ -86,6 +87,8 @@ type listKeys struct {
 	animate     bool
 	// announce has the screen reader's focus follow the cursor to row i.
 	announce func(i int)
+	// loadAt is the count the keys last ran OnLoadMore for, -1 for none.
+	loadAt int
 }
 
 // key returns row i's key.
@@ -147,6 +150,12 @@ func (k *listKeys) moveTo(i int, extend bool) {
 	})
 	k.reveal(i)
 	k.announce(i)
+	// The keys reaching the last row ask for more, once per count, as a
+	// list that shows every row never scrolls near its end.
+	if i == n-1 && k.list.OnLoadMore != nil && k.loadAt != n {
+		k.loadAt = n
+		k.list.OnLoadMore()
+	}
 }
 
 // extendTo chooses the rows from the anchor to row i, keeping the anchor.
@@ -334,7 +343,7 @@ func (l List) Render(cx *core.Scope) core.Node {
 	}
 	// spoken is the row the screen reader's focus goes to, -1 for none.
 	spoken := core.NewSignal(cx, -1)
-	k := &listKeys{list: &l, columns: columns, first: -1, last: -1, ref: ref, animate: !core.Untracked(cx, env.ReduceMotion),
+	k := &listKeys{list: &l, columns: columns, first: -1, last: -1, loadAt: -1, ref: ref, animate: !core.Untracked(cx, env.ReduceMotion),
 		announce: func(i int) {
 			if core.Untracked(cx, env.ScreenReader) {
 				spoken.Set(i)

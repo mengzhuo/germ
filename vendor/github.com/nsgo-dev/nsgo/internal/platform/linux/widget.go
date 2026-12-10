@@ -7,6 +7,7 @@ import (
 	"math"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/ebitengine/purego"
 
@@ -87,6 +88,8 @@ var (
 type widgetRef struct {
 	w *window
 	v *view
+	// popup is the overlay's popup a popup's painter draws (overlaypopup.go).
+	popup *overlayPopup
 }
 
 // widgets maps NsgoView instances to their views. GTK calls the vfuncs on
@@ -231,7 +234,7 @@ func (w *window) newViewWidget(v *view) uintptr {
 	}
 	widget := newAccessibleWidget(viewType, role)
 	gObjectRefSink(widget)
-	setWidget(widget, widgetRef{w, v})
+	setWidget(widget, widgetRef{w: w, v: v})
 	if v != nil {
 		gSignalConnectData(widget, cstrNotifyHasFocus, cbControlFocus, w.handle, 0, 0)
 	}
@@ -346,26 +349,24 @@ func (w *window) markAllocNeeded(v *view) {
 	}
 }
 
-// moved tells GTK that v's frame, transform or visibility AND its own drawing
-// changed: its parent places it again and v re-snapshots.
+// moved tells GTK that v's frame, transform or visibility AND its own drawing changed: its parent places it again and v re-snapshots. A tray icon's tree draws its icon again instead (queueTrayDraw), as do reposition and changed.
 func (w *window) moved(v *view) {
 	if v.widget == 0 {
 		return
 	}
+	w.queueTrayDraw()
 	if parent := gtkWidgetGetParent(v.widget); parent != 0 {
 		w.queueAllocate(parent)
 	}
 	gtkWidgetQueueDraw(v.widget)
 }
 
-// reposition tells GTK that only v's placement or transform in its parent
-// changed: its parent re-allocates it with the new transform while GTK keeps
-// v's cached GskRenderNode intact. Views whose own snapshot depends on their
-// transform (BackfaceHidden or shader effects) still queue a draw.
+// reposition tells GTK that only v's placement or transform in its parent changed: its parent re-allocates it with the new transform while GTK keeps v's cached GskRenderNode intact. Views whose own snapshot depends on their transform (BackfaceHidden or shader effects) still queue a draw.
 func (w *window) reposition(v *view) {
 	if v.widget == 0 {
 		return
 	}
+	w.queueTrayDraw()
 	if parent := gtkWidgetGetParent(v.widget); parent != 0 {
 		w.queueAllocate(parent)
 	}
@@ -377,6 +378,7 @@ func (w *window) reposition(v *view) {
 // changed tells GTK that something v draws changed.
 func (w *window) changed(v *view) {
 	if v.widget != 0 {
+		w.queueTrayDraw()
 		gtkWidgetQueueDraw(v.widget)
 	}
 }
@@ -419,6 +421,27 @@ func (w *window) allocateSurface(width, height int32) {
 		if w.embedded && w.engine == nil {
 			w.lastWidth, w.lastHeight = size.Width, size.Height
 			w.startEngine(w.app, w.opts, size)
+		}
+		// On non-composited X11 (window.solid-csd) or themes with window border/padding,
+		// GTK's client-side frame comes out of default_size and shrinks the content
+		// below opts.Width x opts.Height. Expand default_size once by that chrome so
+		// the content matches the requested size while keeping the resize frame.
+		if w.win != 0 && !w.embedded && w.chrome.titleBar == driver.TitleBarHidden && !w.transparent && !w.opts.Maximized && w.opts.Width > 0 && w.opts.Height > 0 {
+			bindWindowLimits()
+			if surface := gtkNativeGetSurface(w.win); surface != 0 {
+				shortW := int32(w.opts.Width) - width
+				shortH := int32(w.opts.Height) - height
+				if (shortW > 0 || shortH > 0) && shortW >= 0 && shortH >= 0 && shortW <= 32 && shortH <= 32 &&
+					gdkSurfaceGetWidth(surface) >= int32(w.opts.Width) && gdkSurfaceGetHeight(surface) >= int32(w.opts.Height) {
+					wantW := int32(w.opts.Width) + shortW
+					wantH := int32(w.opts.Height) + shortH
+					w.post(func() {
+						if !w.closing && w.win != 0 && w.chrome.titleBar == driver.TitleBarHidden && !w.transparent && gtkWindowIsMaximized(w.win) == 0 {
+							gtkWindowSetDefaultSize(w.win, wantW, wantH)
+						}
+					})
+				}
+			}
 		}
 	}
 	// GTK may have set the surface's input region as it allocated the window.
@@ -543,6 +566,10 @@ func (w *window) place(v *view, ox, oy float32) {
 	width := int32(math.Ceil(max(float64(f.Size.Width), 0)))
 	height := int32(math.Ceil(max(float64(f.Size.Height), 0)))
 	v.placed = false
+	// Inserting, removing or refocusing a child queues a GTK resize up its
+	// ancestors, and GTK expects a measure to settle it before allocating
+	// the widget. The core already sized v, so the measure only does that.
+	gtkWidgetGetPreferredSize(v.widget, nil, nil)
 	gtkWidgetAllocate(v.widget, width, height, -1, t)
 	v.allocated = width > 0 || height > 0
 	if !v.placed {
@@ -602,6 +629,7 @@ func (w *window) snapshotSurface(snap uintptr) {
 	if root != nil && root.widget != 0 && gtkWidgetGetParent(root.widget) == w.surface {
 		gtkWidgetSnapshotChild(w.surface, root.widget, snap)
 	}
+	w.snapshotCaption(snap, rect.w)
 	w.snapshotPerf(snap, rect.w)
 }
 
@@ -633,6 +661,7 @@ var (
 	gtkWidgetGetNextSibling         func(uintptr) uintptr
 	gtkWidgetAllocate               func(uintptr, int32, int32, int32, uintptr)
 	gtkWidgetMeasure                func(uintptr, int32, int32, *int32, *int32, *int32, *int32)
+	gtkWidgetGetPreferredSize       func(uintptr, unsafe.Pointer, unsafe.Pointer)
 	gtkWidgetSnapshotChild          func(uintptr, uintptr, uintptr)
 	gtkWidgetSetChildVisible        func(uintptr, int32)
 	gtkWidgetGetChildVisible        func(uintptr) int32
@@ -694,6 +723,7 @@ func bindWidget() {
 	bindSyscall(&gtkWidgetGetNextSibling, gtkLib, "gtk_widget_get_next_sibling")
 	bindSyscall(&gtkWidgetAllocate, gtkLib, "gtk_widget_allocate")
 	gtk(&gtkWidgetMeasure, "gtk_widget_measure")
+	bindSyscall(&gtkWidgetGetPreferredSize, gtkLib, "gtk_widget_get_preferred_size")
 	bindSyscall(&gtkWidgetSnapshotChild, gtkLib, "gtk_widget_snapshot_child")
 	bindSyscall(&gtkWidgetSetChildVisible, gtkLib, "gtk_widget_set_child_visible")
 	bindSyscall(&gtkWidgetGetChildVisible, gtkLib, "gtk_widget_get_child_visible")

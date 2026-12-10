@@ -25,26 +25,11 @@ import (
 // (commitPending): a press, a mouse move, a scroll gesture's start, a
 // selection.
 //
-// A scroll view moves along its main axis only. Trackpads follow the
-// system: a gesture rubber-bands past the edges unless NoBounces and
-// springs back when the fingers lift, and the momentum after it is the
-// system's, shown in step with the display (scrollbar.Resampler), which
-// bounces at the edge it reaches; snapping views snap from the release
-// instead. Mouse wheels move 10
-// points a line, stop at the edges, and snapping views settle once the
-// notches stop. A scroll stays on the view it began in: a gesture and its
-// momentum until they end, wheel notches while they come within 200 ms.
-// Mouse drags never scroll; the mouse drags the indicator as a scroll
-// bar. Pulling a refreshable view past its top refreshes it, and a
-// spinner, or the app's own indicator, keeps room above the content while
-// it refreshes. A view that zooms moves along both axes instead
-// (zoom.go). DecelerationRate shapes only snaps; the keyboard props do
-// nothing on the Mac, as in NSH.
+// A scroll view moves along its main axis only. Trackpads follow the system: a gesture rubber-bands past the edges unless NoBounces and springs back when the fingers lift, and the momentum after it is the system's, shown in step with the display (scrollbar.Resampler), which bounces at the edge it reaches; snapping views snap from the release instead. Mouse wheels move 40 points a line, as Safari and Chrome do, stop at the edges, and snapping views settle once the notches stop. A scroll stays on the view it began in: a gesture and its momentum until they end, wheel notches while they come within 200 ms. Mouse drags never scroll; the mouse drags the indicator as a scroll bar. Pulling a refreshable view past its top refreshes it, and a spinner, or the app's own indicator, keeps room above the content while it refreshes. A view that zooms moves along both axes instead (zoom.go). DecelerationRate shapes only snaps; the keyboard props do nothing on the Mac, as in NSH.
 
 const (
-	// wheelLine is how far a mouse wheel's line scrolls, and wheelLatch
-	// how long its notches stay on the view they began on.
-	wheelLine  = 10
+	// wheelLine is how far a mouse wheel's line scrolls, as in Safari and Chrome on the Mac, and wheelLatch how long its notches stay on the view they began on.
+	wheelLine  = 40
 	wheelLatch = 200 * time.Millisecond
 	// momentumWait is how soon after a gesture the system's momentum
 	// begins, if it does.
@@ -55,10 +40,7 @@ const (
 	// nothing draws, while an endless animation holds it back briefly.
 	commitDelay = 140 * time.Millisecond
 	restWait    = time.Second
-	// A press within thumbGrab of the edge and thumbSlop of the
-	// indicator's ends grabs it, as it is thinner than a pointer is
-	// precise. Its thickness, inset and margins are scrollbar's.
-	thumbGrab driver.Points = 12
+	// A press on the edge's strip (scrollbar.Bar.OnEdge) within thumbSlop of the shown indicator's ends grabs it, as it is thinner than a pointer is precise. Its thickness, inset and margins are scrollbar's.
 	thumbSlop driver.Points = 4
 )
 
@@ -167,14 +149,21 @@ func eventTime(event objc.ID) time.Duration {
 // newScroll makes scroll view v's container, where its children go. The
 // container clips them, as NSClipView does: the view's own layer clips as
 // its style says.
+var (
+	selSetBounds        = sel("setBounds:")
+	selSetMasksToBounds = sel("setMasksToBounds:")
+	selSetOpacity       = sel("setOpacity:")
+	selSetPosition      = sel("setPosition:")
+)
+
 func (v *view) newScroll() {
 	v.sc = &scrollState{zoom: 1, zoomed: 1}
 	v.hover = trackingArea(v.native, true)
-	v.content = objc.ID(classContainer).Send(selNew)
-	v.content.Send(selSetWantsLayer, true)
-	v.content.Send(selLayer).Send(sel("setMasksToBounds:"), true)
-	v.native.Send(selAddSubview, v.content)
-	v.content.Send(selRelease)
+	v.content = objc.ID(apple.Msg(objc.ID(classContainer), selNew))
+	apple.Msg(v.content, selSetWantsLayer, 1)
+	apple.Msg(objc.ID(apple.Msg(v.content, selLayer)), selSetMasksToBounds, 1)
+	apple.Msg(v.native, selAddSubview, uintptr(v.content))
+	apple.Msg(v.content, selRelease)
 }
 
 // main returns p along the view's axis.
@@ -313,6 +302,7 @@ func (v *view) placeZoom(at driver.Point, z float64, showIndicator bool) {
 	s.report = true
 	apple.WithoutAnimation(func() {
 		v.applyOffset()
+		v.drawInputsInSight()
 		v.pinSticky()
 		v.updateOverlay()
 	})
@@ -348,11 +338,54 @@ func (v *view) applyOffset() {
 	shift := driver.Point{X: (s.committed.X - s.at.X) / z, Y: (s.committed.Y - s.at.Y) / z}
 	if shift != s.shift {
 		s.shift = shift
-		apple.SetSublayerTranslation(v.content.Send(selLayer), float64(shift.X), float64(shift.Y))
+		apple.SetSublayerTranslation(objc.ID(apple.Msg(v.content, selLayer)), float64(shift.X), float64(shift.Y))
 	}
 	if shift != (driver.Point{}) {
 		v.armCommit()
 	}
+}
+
+// drawInputsInSight commits the offset while the translation shows a
+// text input where AppKit's geometry does not: AppKit draws a field's or
+// a text view's text only within the visible rect its bounds give, so
+// one the translation brings into sight would show without its text
+// until the commit.
+func (v *view) drawInputsInSight() {
+	if v.sc.shift == (driver.Point{}) {
+		return
+	}
+	for in := range v.surface.inputs {
+		if !in.inside(v) {
+			continue
+		}
+		part, ok := in.shownPart()
+		if !ok {
+			continue
+		}
+		drawn := objc.Send[apple.CGRect](in.native, selVisibleRect)
+		if !holds(drawn, part) {
+			v.commit()
+			return
+		}
+	}
+}
+
+// inside reports whether v is in scroll view sc's content.
+func (v *view) inside(sc *view) bool {
+	for n := v.up; n != nil; n = n.up {
+		if n == sc {
+			return true
+		}
+	}
+	return false
+}
+
+// holds reports whether r holds b, give or take half a point.
+func holds(r apple.CGRect, b driver.Bounds) bool {
+	const slop = 0.5
+	return float64(b.Origin.X) >= r.Origin.X-slop && float64(b.Origin.Y) >= r.Origin.Y-slop &&
+		float64(b.Origin.X+b.Size.Width) <= r.Origin.X+r.Size.Width+slop &&
+		float64(b.Origin.Y+b.Size.Height) <= r.Origin.Y+r.Size.Height+slop
 }
 
 // armCommit commits the offset to the container's bounds commitDelay
@@ -423,12 +456,12 @@ func (v *view) commit() {
 	apple.WithoutAnimation(func() {
 		if s.committed != s.at || s.zoomed != s.zoom {
 			s.committed, s.zoomed = s.at, s.zoom
-			v.content.Send(sel("setBounds:"), v.contentBounds())
+			apple.MsgRect(v.content, selSetBounds, v.contentBounds())
 			v.followScrollClip()
 		}
 		if s.shift != (driver.Point{}) {
 			s.shift = driver.Point{}
-			apple.SetSublayerTranslation(v.content.Send(selLayer), 0, 0)
+			apple.SetSublayerTranslation(objc.ID(apple.Msg(v.content, selLayer)), 0, 0)
 		}
 	})
 }
@@ -456,15 +489,15 @@ func (v *view) sizeScroll() {
 	s := v.sc
 	w, h := float64(v.frame.Size.Width), float64(v.frame.Size.Height)
 	apple.WithoutAnimation(func() {
-		v.content.Send(selSetFrame, apple.Rect(0, 0, w, h))
+		apple.MsgRect(v.content, selSetFrame, apple.Rect(0, 0, w, h))
 		if b := v.contentBounds(); objc.Send[apple.CGRect](v.content, selBounds) != b {
-			v.content.Send(sel("setBounds:"), b)
+			apple.MsgRect(v.content, selSetBounds, b)
 		}
 		v.followScrollClip()
 		// AppKit lays the layer out again.
-		apple.SetSublayerTranslation(v.content.Send(selLayer), float64(s.shift.X), float64(s.shift.Y))
+		apple.SetSublayerTranslation(objc.ID(apple.Msg(v.content, selLayer)), float64(s.shift.X), float64(s.shift.Y))
 		if s.overlay != 0 {
-			s.overlay.Send(selSetFrame, apple.Rect(0, 0, w, h))
+			apple.MsgRect(s.overlay, selSetFrame, apple.Rect(0, 0, w, h))
 		}
 	})
 	v.updateOverlay()
@@ -1190,24 +1223,12 @@ func (v *view) bar() scrollbar.Bar {
 		Content: driver.Size{Width: s.content.Width * z, Height: s.content.Height * z}, Offset: s.at, Inset: s.config.Behavior.ContentInset}
 }
 
-func (v *view) onThumbTrack(p driver.Point) bool {
-	w, h := v.frame.Size.Width, v.frame.Size.Height
-	if p.X < 0 || p.X > w || p.Y < 0 || p.Y > h {
-		return false
-	}
-	if v.sc.config.Horizontal {
-		return p.Y >= h-thumbGrab
-	}
-	if v.surface != nil && v.surface.rtl {
-		return p.X <= thumbGrab
-	}
-	return p.X >= w-thumbGrab
-}
+// onThumbTrack reports whether p, in the view, is on the indicator's track along the edge, which narrows on a view short across it (scrollbar.Bar.GrabWidth).
+func (v *view) onThumbTrack(p driver.Point) bool { return v.bar().OnEdge(p) }
 
-// grabsThumb reports whether a mouse press at p, in the view, grabs the
-// indicator, faded out or not: on the desktop it is a scroll bar.
+// grabsThumb reports whether a mouse press at p, in the view, grabs the indicator, which on the desktop is a scroll bar. Only a shown one takes the press, whether the view's move or the pointer on its track (hovered) showed it, as AppKit's overlay scrollers do: a faded indicator leaves the press to the content beneath (#3089).
 func (v *view) grabsThumb(p driver.Point) bool {
-	if !v.indicates() || v.sc.config.Behavior.NoScroll || !v.onThumbTrack(p) {
+	if !v.indicates() || v.sc.config.Behavior.NoScroll || v.sc.alpha <= 0 || !v.onThumbTrack(p) {
 		return false
 	}
 	r, _, ok := v.thumbRect()
@@ -1274,7 +1295,7 @@ func (v *view) hovered(loc apple.CGPoint) {
 	if !v.indicates() || v.sc.config.Behavior.NoScroll {
 		return
 	}
-	p := objc.Send[apple.CGPoint](v.native, selConvertPoint, loc, objc.ID(0))
+	p := fromWindow(v.native, loc)
 	if !v.onThumbTrack(driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)}) {
 		return
 	}
@@ -1353,28 +1374,28 @@ func (v *view) updateOverlay() {
 			old := s.drawn
 			if s.thumb == 0 {
 				s.thumb = v.overlayLayer()
-				s.thumb.Send(sel("setCornerRadius:"), float64(scrollbar.Thickness)/2)
+				apple.MsgSetFloat64(s.thumb, selSetCornerRadius, float64(scrollbar.Thickness)/2)
 				old = indicatorLook{alpha: -1, dark: !look.dark, hidden: true}
 			}
 			f := look.frame
 			if !look.hidden && f.Size != old.frame.Size {
-				s.thumb.Send(sel("setBounds:"), apple.Rect(0, 0, float64(f.Size.Width), float64(f.Size.Height)))
+				apple.MsgRect(s.thumb, selSetBounds, apple.Rect(0, 0, float64(f.Size.Width), float64(f.Size.Height)))
 			}
 			if !look.hidden && f.Origin != old.frame.Origin {
-				s.thumb.Send(sel("setPosition:"), apple.CGPoint{X: float64(f.Origin.X), Y: float64(f.Origin.Y)})
+				apple.MsgSetPoint(s.thumb, selSetPosition, apple.CGPoint{X: float64(f.Origin.X), Y: float64(f.Origin.Y)})
 			}
 			if !look.hidden && look.dark != old.dark {
 				color := gray(0, 0.45)
 				if look.dark {
 					color = gray(1, 0.55)
 				}
-				s.thumb.Send(sel("setBackgroundColor:"), color)
+				apple.Msg(s.thumb, selSetBackgroundColor, color)
 			}
 			if !look.hidden && look.alpha != old.alpha {
-				s.thumb.Send(sel("setOpacity:"), look.alpha)
+				apple.MsgSetFloat32(s.thumb, selSetOpacity, look.alpha)
 			}
 			if look.hidden != old.hidden {
-				s.thumb.Send(selSetHidden, look.hidden)
+				apple.Msg(s.thumb, selSetHidden, boolArg(look.hidden))
 			}
 			if look.hidden {
 				look.frame, look.alpha, look.dark = old.frame, old.alpha, old.dark

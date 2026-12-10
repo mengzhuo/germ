@@ -46,12 +46,43 @@ type Notification struct {
 	ID string
 	// Title and Body are its text.
 	Title, Body string
-	// Silent shows it without the system's sound or vibration.
+	// Silent shows it without the system's sound or vibration, whatever Sound says.
 	Silent bool
+	// Sound is the sound it plays, the system's default when zero, where Env.CanNotificationSound says the platform plays one of the app's; elsewhere it plays the default.
+	Sound NotificationSound
 	// At, when later than now (Scope.WallTime), schedules it to show then, where Env.CanScheduleNotifications says the platform does (whether the app runs or not on macOS, iOS, watchOS, Android and Windows, and while the app or page runs on Linux and the web); zero or earlier shows it at once.
 	At time.Time
 	// Repeat shows it again and again, at At's time of day, its clock reading in At's location, which the device keeps to in its own time zone, and for NotificationWeekly on At's weekday: first at the next such time after now, whatever At's date. It needs At.
 	Repeat NotificationRepeat
+	// Actions are the buttons it shows, in order, where Env.CanNotificationActions says the platform does; elsewhere it shows without them. Choosing one calls OnNotificationAction's handlers and closes the notification, without bringing the app to the front.
+	Actions []NotificationAction
+}
+
+// NotificationAction is a button of a notification (Notification.Actions).
+type NotificationAction struct {
+	// ID is the app's name for it, which NotificationResponse.ActionID reports, and Title its label.
+	ID, Title string
+	// Destructive marks it as one that deletes or refuses, which macOS, iOS and watchOS show in red and Windows 11 as a critical button.
+	Destructive bool
+	// Reply lets the user type a reply, which NotificationResponse.Text reports, where Env.CanNotificationReply says the platform does; elsewhere it is a plain button. ReplyPlaceholder is the hint the empty field shows.
+	Reply            bool
+	ReplyPlaceholder string
+}
+
+// NotificationResponse is the user's choice of a notification's action (OnNotificationAction).
+type NotificationResponse struct {
+	// NotificationID is the notification's ID and ActionID the action's.
+	NotificationID, ActionID string
+	// Text is what the user typed into a reply action, "" for another.
+	Text string
+}
+
+// NotificationSound is the sound a notification plays (Notification.Sound): File where the platform plays the app's own files, else Name where it names its own sounds, else the system's default.
+type NotificationSound struct {
+	// File is a sound file in the app's resources, its path under resources/ as an asset: URL's ("sounds/approval.caf"): a .caf, .aiff or .wav of 30 seconds or less for macOS, iOS and watchOS, any file Android plays, and on Windows, only in an MSIX package, an .m4a, .mp3, .wav, .wma, .aac or .flac.
+	File string
+	// Name is a sound the platform names: one of Windows' ms-winsoundevent sounds ("Notification.Reminder"), or a name of the freedesktop sound naming specification on Linux ("message-new-instant"). Apple platforms and Android have none.
+	Name string
 }
 
 // NotificationRepeat is how often a scheduled notification shows (Notification.Repeat).
@@ -66,8 +97,8 @@ const (
 	NotificationWeekly
 )
 
-// ErrNotification is ShowNotification's error for a notification without an ID or a title, or with a Repeat it does not know or no At to repeat.
-var ErrNotification = errors.New("nsgo: a notification needs an ID and a title, and a repeated one a time")
+// ErrNotification is ShowNotification's error for a notification without an ID or a title, with a Repeat it does not know or no At to repeat, with an action without an ID or a title or with another's ID, or with a Sound.File that is not a path in the app's resources.
+var ErrNotification = errors.New("nsgo: a notification needs an ID and a title, a repeated one a time, each action an ID of its own and a title, and a sound file a path in the app's resources")
 
 // NotificationPermission answers done with whether the app may show notifications, without asking the user. On macOS checking uses the notification center as asking does, so from then on the app's Dock badge shows only while the user allows its badges.
 func (cx *Scope) NotificationPermission(done func(NotificationPermission)) {
@@ -99,6 +130,7 @@ func (cx *Scope) notificationPermission(ask bool, done func(NotificationPermissi
 		}
 		return
 	}
+	enableService(t, driver.NotificationEnabler.EnableNotifications)
 	t.request(cx, driver.MountItem{Kind: driver.ItemNotificationPermission, On: ask}, func(ev driver.Event) {
 		if done != nil {
 			done(NotificationPermission(ev.Index))
@@ -106,10 +138,22 @@ func (cx *Scope) notificationPermission(ask bool, done func(NotificationPermissi
 	})
 }
 
-// ShowNotification shows n, also while the app is in front, or schedules it for its At or Repeat, and answers done, when not nil, with whether the system took it: false without the permission, and for a scheduled one where Env.CanScheduleNotifications is false. It returns ErrNotification, calling no done, for n without an ID or a title, or with a Repeat but no At.
+// ShowNotification shows n, also while the app is in front, or schedules it for its At or Repeat, and answers done, when not nil, with whether the system took it: false without the permission, and for a scheduled one where Env.CanScheduleNotifications is false. It returns ErrNotification, calling no done, for n without an ID or a title, with a Repeat but no At, with an action without an ID or a title or with another's ID, or with a Sound.File that is not a path in the app's resources.
 func (cx *Scope) ShowNotification(n Notification, done func(shown bool)) error {
 	if n.ID == "" || n.Title == "" || n.Repeat > NotificationWeekly || n.Repeat != NotificationOnce && n.At.IsZero() {
 		return ErrNotification
+	}
+	actions := make([]driver.NotificationAction, len(n.Actions))
+	for i, a := range n.Actions {
+		if a.ID == "" || a.Title == "" || slices.ContainsFunc(n.Actions[:i], func(o NotificationAction) bool { return o.ID == a.ID }) {
+			return ErrNotification
+		}
+		actions[i] = driver.NotificationAction(a)
+	}
+	if f := n.Sound.File; f != "" {
+		if p, err := assetPath("asset:" + f); err != nil || p != f {
+			return ErrNotification
+		}
 	}
 	answer := func(shown bool) {
 		if done != nil {
@@ -122,6 +166,12 @@ func (cx *Scope) ShowNotification(n Notification, done func(shown bool)) error {
 		return nil
 	}
 	dn := driver.Notification{ID: n.ID, Title: n.Title, Body: n.Body, Silent: n.Silent, Repeat: driver.NotificationRepeat(n.Repeat)}
+	if !n.Silent {
+		dn.Sound = driver.NotificationSound(n.Sound)
+	}
+	if len(actions) > 0 {
+		dn.Actions = actions
+	}
 	if now := cx.WallTime(); n.Repeat != NotificationOnce {
 		dn.At = nextRepeat(n.At, n.Repeat, now)
 	} else if n.At.After(now) {
@@ -131,7 +181,8 @@ func (cx *Scope) ShowNotification(n Notification, done func(shown bool)) error {
 		answer(false)
 		return nil
 	}
-	t.request(cx, driver.MountItem{Kind: driver.ItemShowNotification, Notification: &dn},
+	enableService(t, driver.NotificationEnabler.EnableNotifications)
+	t.request(cx, driver.MountItem{Kind: driver.ItemShowNotification, Payload: &dn},
 		func(ev driver.Event) { answer(ev.Finished) })
 	return nil
 }
@@ -144,6 +195,7 @@ func nextRepeat(at time.Time, r NotificationRepeat, now time.Time) time.Time {
 // CloseNotification removes the notification called id, if it still shows, or keeps it from showing if it is scheduled.
 func (cx *Scope) CloseNotification(id string) {
 	if t := cx.tree(); t != nil && id != "" && !cx.denied(serviceNotifications, "") {
+		enableService(t, driver.NotificationEnabler.EnableNotifications)
 		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemCloseNotification, Value: id})
 		t.changed = true
 	}
@@ -152,6 +204,7 @@ func (cx *Scope) CloseNotification(id string) {
 // CloseNotifications removes every notification ShowNotification showed or scheduled, also those earlier runs left where the system keeps them: on macOS, iOS, watchOS, Windows and Android. Linux and the web reach only those this run showed or scheduled. It leaves the app's other notifications alone, such as Android's Live Updates and its foreground services', and the badge.
 func (cx *Scope) CloseNotifications() {
 	if t := cx.tree(); t != nil && !cx.denied(serviceNotifications, "") {
+		enableService(t, driver.NotificationEnabler.EnableNotifications)
 		// An empty Value, which CloseNotification never sends, means all.
 		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemCloseNotification})
 		t.changed = true
@@ -164,6 +217,7 @@ func (cx *Scope) SetBadge(count int) {
 	if t == nil || cx.denied(serviceNotifications, "") {
 		return
 	}
+	enableService(t, driver.NotificationEnabler.EnableNotifications)
 	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemBadge, Count: uint32(min(max(count, 0), 1<<31-1))})
 	t.changed = true
 }
@@ -173,13 +227,13 @@ type notificationPressHandler struct {
 	fn    func(id string)
 }
 
-// OnNotificationPress runs fn, while the current owner lives, with the ID
-// of a notification the user pressed, which brings the app to the front.
-// Presses that came before any handler, as the one that started the app,
-// go to the first one registered.
+// OnNotificationPress runs fn, while the current owner lives, with the ID of a notification the user pressed, which brings the app to the front. Presses that came before any handler, as the one that started the app, go to the first one registered. The choice of one of its actions goes to OnNotificationAction instead.
 func (cx *Scope) OnNotificationPress(fn func(id string)) {
 	if cx.denied(serviceNotifications, "") {
 		return
+	}
+	if t := cx.tree(); t != nil {
+		enableService(t, driver.NotificationEnabler.EnableNotifications)
 	}
 	rt := cx.rt
 	h := &notificationPressHandler{owner: cx.current(), fn: fn}
@@ -208,5 +262,46 @@ func (rt *runtime) notificationPressed(id string) {
 	}
 	for _, h := range slices.Clone(rt.notificationPresses) {
 		rt.tree.within(h.owner, func() { h.fn(id) })
+	}
+}
+
+type notificationActionHandler struct {
+	owner *Scope
+	fn    func(NotificationResponse)
+}
+
+// OnNotificationAction runs fn, while the current owner lives, with the action of a notification (Notification.Actions) the user chose, and the reply typed into a reply action. Choices that came before any handler, as one that started the app, go to the first one registered. On Android a choice made while the app does not run reaches it as it next starts.
+func (cx *Scope) OnNotificationAction(fn func(NotificationResponse)) {
+	if cx.denied(serviceNotifications, "") {
+		return
+	}
+	if t := cx.tree(); t != nil {
+		enableService(t, driver.NotificationEnabler.EnableNotifications)
+	}
+	rt := cx.rt
+	h := &notificationActionHandler{owner: cx.current(), fn: fn}
+	rt.notificationActions = append(rt.notificationActions, h)
+	h.owner.addCleanup(func() {
+		rt.notificationActions = slices.DeleteFunc(rt.notificationActions, func(o *notificationActionHandler) bool { return o == h })
+	})
+	if rs := rt.actionsPending; len(rs) > 0 {
+		rt.actionsPending = nil
+		// Not while the caller builds its view: the handler may well change what it shows.
+		h.owner.Post(func() {
+			for _, r := range rs {
+				h.fn(r)
+			}
+		})
+	}
+}
+
+// notificationActed hands the choice of a notification's action to the handlers, or keeps it for the first one.
+func (rt *runtime) notificationActed(r NotificationResponse) {
+	if len(rt.notificationActions) == 0 {
+		rt.actionsPending = append(rt.actionsPending, r)
+		return
+	}
+	for _, h := range slices.Clone(rt.notificationActions) {
+		rt.tree.within(h.owner, func() { h.fn(r) })
 	}
 }

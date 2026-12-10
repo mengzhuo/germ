@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -48,17 +49,18 @@ func Main(m *testing.M) {
 //		})
 //	}
 //
-// Headless it is os.Exit(run()). Under `nsgo test -target` it gives the main thread to the platform, as macOS, iOS and Windows need their windows' loop there, and runs run beside it; the process ends only once run has returned, so its teardown completes first. A target runs each test in a process of its own, so there run, and its setup and teardown, run once per test.
+// On headless macOS, the main thread runs a windowless run loop so apple.OnMain works during setup, tests and teardown. Under nsgo test -target, the test host uses the main thread as needed; a target runs each test in its own process, so run, including its setup and teardown, runs once per test. The process ends with run's exit code only after run returns.
 func MainFunc(run func() int) {
-	if h := testhost.Current(); onTarget() && h != nil {
-		mainRan = true
-		h.Main(run)
-		return
+	if onTarget() {
+		if h := testhost.Current(); h != nil {
+			mainRan = true
+			h.Main(run)
+			return
+		}
+		os.Exit(run())
 	}
-	os.Exit(run())
+	mainHeadless(run)
 }
-
-func init() { testhost.PostToTest = func(app any, fn func()) { app.(*App).postTest(fn) } }
 
 // onTarget reports whether `nsgo test -target` runs the tests.
 func onTarget() bool { return os.Getenv("NSGO_TEST_TARGET") != "" }
@@ -104,6 +106,73 @@ type target struct {
 	heldCodes map[string]string
 	// heldButtons are the mouse buttons MouseDown holds on the surface, with the last point pressed, so MouseUp of a button not held fails and cleanup releases them.
 	heldButtons map[driver.MouseButton]driver.Point
+	// answered are the permissions the test answers in the platform's place, as syncAnswers last read them from the model, and taken the requests take took for them, each with the dispatch of the surface asking, until the model applying it claims it; mu guards both. applying is the surface whose batch drain applies.
+	answered map[core.Permission]bool
+	taken    map[takenRequest]func(driver.Event)
+	applying uint32
+}
+
+// takenRequest names a request a surface's batch carries: its surface's number and the request's.
+type takenRequest struct{ surface, id uint32 }
+
+// root is the target that follows all of the app's surfaces.
+func (t *target) root() *target {
+	if t.owner != nil {
+		return t.owner
+	}
+	return t
+}
+
+// syncAnswers reads from the model which permissions the test answers in the platform's place (App.Permissions), for take, on the test's goroutine.
+func (t *target) syncAnswers() {
+	a := t.a
+	var answered map[core.Permission]bool
+	add := func(p core.Permission) {
+		if answered == nil {
+			answered = map[core.Permission]bool{}
+		}
+		answered[p] = true
+	}
+	for p := range a.PermissionAnswers {
+		add(p)
+	}
+	for p := range a.granted {
+		add(p)
+	}
+	if a.NotificationAnswer != core.NotificationsNotAsked {
+		add(core.PermissionNotifications)
+	}
+	t.mu.Lock()
+	t.answered = answered
+	t.mu.Unlock()
+}
+
+// take reports whether the test answers it, a permission request or a notification to show of the surface numbered surface, in the platform's place (testhost.Options.Answer), keeping dispatch for the model to answer it with as it applies the batch. It runs on the engine's goroutine.
+func (t *target) take(surface uint32, it *driver.MountItem, dispatch func(driver.Event)) bool {
+	p := core.PermissionNotifications
+	if it.Kind == driver.ItemPermission {
+		p = core.Permission(it.Permission().Name)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.answered[p] {
+		return false
+	}
+	if t.taken == nil {
+		t.taken = map[takenRequest]func(driver.Event){}
+	}
+	t.taken[takenRequest{surface, it.Count}] = dispatch
+	return true
+}
+
+// claim returns the dispatch take kept for the request numbered id of the batch drain applies, nil for one the platform answers.
+func (t *target) claim(id uint32) func(driver.Event) {
+	key := takenRequest{t.applying, id}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	dispatch := t.taken[key]
+	delete(t.taken, key)
+	return dispatch
 }
 
 // targetUpdate is a batch or an event reported by the named surface.
@@ -114,6 +183,8 @@ type targetUpdate struct {
 	main    bool
 	closed  bool
 	event   driver.Event
+	// shown counts the alerts a live model's batch shows as the surface reported it (App.reported).
+	shown []uint64
 }
 
 // observe queues the next batch of a surface, including the app's own
@@ -126,10 +197,17 @@ func (t *target) observe(surface uint32, b *driver.MountBatch) {
 	}
 	driver.RetainBatchDrawings(b)
 	u := targetUpdate{surface: surface, batch: b, aside: t.windowed && surface == 0}
+	if t.live {
+		for _, it := range b.Items {
+			if it.Kind == driver.ItemAlert {
+				u.shown = append(u.shown, alertCount.Add(1))
+			}
+		}
+	}
 	if u.aside {
 		for _, it := range b.Items {
-			if it.Kind == driver.ItemOpenSurface && it.Surface != nil && it.Surface.Main {
-				t.main = it.Surface.ID
+			if it.Kind == driver.ItemOpenSurface && it.Surface() != nil && it.Surface().Main {
+				t.main = it.Surface().ID
 			}
 		}
 	} else {
@@ -145,7 +223,7 @@ func (t *target) observe(surface uint32, b *driver.MountBatch) {
 // destroys reports whether b is the last batch of an opened surface, which the engine sends as its tree goes.
 func destroys(b *driver.MountBatch) bool {
 	return slices.ContainsFunc(b.Items, func(it driver.MountItem) bool {
-		return it.Kind == driver.ItemWindow && it.Window != nil && it.Window.Action == driver.WindowDestroy
+		return it.Kind == driver.ItemWindow && it.Window() != nil && it.Window().Action == driver.WindowDestroy
 	})
 }
 
@@ -157,6 +235,13 @@ func (t *target) surfaceEvent(surface uint32, ev driver.Event) {
 		if !t.live {
 			return
 		}
+	case driver.EventTrayVisible:
+		t.mu.Lock()
+		if t.lost == "" {
+			t.updates = append(t.updates, targetUpdate{surface: surface, event: ev})
+		}
+		t.mu.Unlock()
+		return
 	default:
 		return
 	}
@@ -242,11 +327,7 @@ func (a *App) startTarget(view func(cx *core.Scope) core.Node, fn func(app *core
 	// The test's own graph shares the app's store, as another window
 	// would, for Storage.
 	a.root = core.NewRoot(core.RootOptions{
-		Post: func(fn func()) {
-			a.mu.Lock()
-			a.posts = append(a.posts, fn)
-			a.mu.Unlock()
-		},
+		Post:  a.PostTest,
 		Clock: a.Clock, Storage: a.store, Secrets: a.Secrets,
 	})
 	a.t.Cleanup(func() {
@@ -257,10 +338,11 @@ func (a *App) startTarget(view func(cx *core.Scope) core.Node, fn func(app *core
 		t.releaseHeld()
 		a.root.Dispose()
 		t.releaseUpdates()
-		a.releaseDrawings()
+		a.releaseSurfaceDrawings()
 	})
 	a.seed()
 	a.anim = driver.NewAnimator(func(driver.Event) {})
+	t.syncAnswers()
 	s, err := h.Open(func(cx *core.Scope) core.Node {
 		t.mu.Lock()
 		t.appScope = cx
@@ -297,7 +379,7 @@ func (a *App) targetOptions(t *target) testhost.Options {
 	}
 	// The test sets PickImages after Start, so the answer reads it as each pick comes, on the test's goroutine; without one the user cancels, as headless.
 	pickImages := func(r driver.PickRequest, done func([]driver.PickedFile)) {
-		a.postTest(func() {
+		a.PostTest(func() {
 			var files []driver.PickedFile
 			if a.PickImages != nil {
 				files = a.PickImages(imagePick(r))
@@ -307,7 +389,7 @@ func (a *App) targetOptions(t *target) testhost.Options {
 	}
 	// The test sets TakePhoto after Start, so the answer reads it as each request comes, on the test's goroutine; without one the user cancels, as headless.
 	takePhoto := func(r driver.PickRequest, done func(*driver.PickedFile, error)) {
-		a.postTest(func() {
+		a.PostTest(func() {
 			pick := imagePick(r)
 			a.Photos = append(a.Photos, pick)
 			if a.TakePhoto == nil {
@@ -320,7 +402,7 @@ func (a *App) targetOptions(t *target) testhost.Options {
 	}
 	// ScanCode too, as TakePhoto.
 	scanCode := func(r driver.ScanRequest, done func(*driver.ScannedCode, error)) {
-		a.postTest(func() {
+		a.PostTest(func() {
 			var code *driver.ScannedCode
 			var err error
 			if a.ScanCode != nil {
@@ -332,7 +414,8 @@ func (a *App) targetOptions(t *target) testhost.Options {
 	return testhost.Options{
 		CheckCommits: !automationBuild && !a.measure,
 		Updater:      a.updater,
-		Size:         size, Windows: t.windowed, Environment: a.env, Storage: a.store, Secrets: a.Secrets, Host: a.host, Clock: clock,
+		Environment:  a.environmentPin(),
+		Size:         size, Windows: t.windowed, Storage: a.store, Secrets: a.Secrets, Host: a.host, Clock: clock,
 		FPS:        os.Getenv("NSGO_TEST_FPS") != "",
 		Observe:    t.observe,
 		Event:      t.surfaceEvent,
@@ -341,6 +424,7 @@ func (a *App) targetOptions(t *target) testhost.Options {
 		ScanCode:   scanCode,
 		DiskSpace:  a.diskSpace,
 		UserDirs:   a.targetUserDirs(),
+		Answer:     t.take,
 		TransitionEnds: func(pending func() bool) {
 			t.mu.Lock()
 			t.transitionsEnding = pending
@@ -383,14 +467,20 @@ func (t *target) drain() bool {
 	for _, u := range updates {
 		if b := u.batch; b != nil {
 			t.a.traceBatch(b, 0)
+			t.applying = u.surface
 			switch {
 			case u.aside:
 				t.applyOwn(b)
 			case t.live:
+				t.a.reported = u.shown
 				t.applyLive(b)
 			default:
 				t.applySurface(u)
 			}
+			continue
+		}
+		if u.event.Kind == driver.EventTrayVisible {
+			t.a.setTrayVisibleRecord(u.event.Count, u.event.Finished)
 			continue
 		}
 		a := t.a
@@ -408,7 +498,9 @@ func (t *target) drain() bool {
 
 func (a *App) applyPlatformEvent(ev driver.Event) {
 	if ev.Kind == driver.EventAlert {
-		a.alerts = slices.DeleteFunc(a.alerts, func(c driver.AlertConfig) bool { return c.ID == ev.Count })
+		if i := slices.IndexFunc(a.alerts, func(c driver.AlertConfig) bool { return c.ID == ev.Count }); i >= 0 {
+			a.removeAlert(i)
+		}
 		return
 	}
 	v := a.views[ev.ID]
@@ -476,7 +568,7 @@ func (t *target) applyOwn(b *driver.MountBatch) {
 	aside := *b
 	aside.Items = slices.DeleteFunc(slices.Clone(b.Items), func(it driver.MountItem) bool {
 		if it.Kind == driver.ItemMenu {
-			t.ownMenu = it.Menu
+			t.ownMenu = it.Menu()
 			return true
 		}
 		return false
@@ -491,6 +583,7 @@ func (t *target) mainClosed() {
 	t.surface = t.source
 	a.releaseDrawings()
 	a.views, a.rootID, a.Keymap, a.keyBindings = map[driver.NodeID]*View{}, 0, nil, nil
+	a.keyMatcher.SetKeymap(nil)
 	a.SystemGestures = core.SystemGestureOptions{}
 	delete(a.menus, nil)
 	a.showMenu()
@@ -533,6 +626,7 @@ func (t *target) settleUntil(deadline time.Time) {
 		t.quiet = t.owner.quiet
 		return
 	}
+	t.syncAnswers()
 	t.runPosts()
 	if !t.sync(deadline) {
 		t.drain()
@@ -622,8 +716,8 @@ func (t *target) runPosts() bool {
 	posts := t.a.posts
 	t.a.posts = nil
 	t.a.mu.Unlock()
-	for _, fn := range posts {
-		fn()
+	for _, post := range posts {
+		post.run()
 	}
 	return len(posts) > 0
 }
@@ -806,8 +900,12 @@ func (t *target) advance(d time.Duration, run bool) {
 	t.settle()
 }
 
-func (t *target) setEnvironment(env driver.Environment) {
-	t.check(t.surface.SetEnvironment(env))
+func (a *App) environmentPin() testhost.EnvironmentPin {
+	return testhost.EnvironmentPin{Full: a.env, VerticalBarEdge: a.verticalBarEdge, Locale: a.locale}
+}
+
+func (t *target) setEnvironment() {
+	t.check(t.surface.SetEnvironment(t.a.environmentPin()))
 	t.settle()
 }
 
@@ -1169,11 +1267,40 @@ func (a *App) Screenshot(name string) {
 	if fallback {
 		sum += ":fallback"
 	}
+	// A target whose console cannot carry the chunks, as an iPhone's, has the tool copy the PNG from a file instead.
+	if dir := os.Getenv("NSGO_TEST_SCREENSHOT_DIR"); dir != "" {
+		file, err := writeScreenshotFile(dir, png)
+		if err == nil {
+			fmt.Printf("nsgo-screenshot ~%s 1/1 %s @%s\n", encoded, sum, file)
+			return
+		}
+		a.t.Logf("nsgotest: screenshot %q: %v; printing it instead", name, err)
+	}
 	const chunk = 3000
 	n := (len(data) + chunk - 1) / chunk
 	for i := range n {
 		fmt.Printf("nsgo-screenshot ~%s %d/%d %s %s\n", encoded, i+1, n, sum, data[i*chunk:min((i+1)*chunk, len(data))])
 	}
+}
+
+// screenshotFiles numbers the screenshot files a test process writes.
+var screenshotFiles atomic.Int64
+
+// writeScreenshotFile saves png under dir, a directory relative to the home directory, and returns the file's path relative to it.
+func writeScreenshotFile(dir string, png []byte) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	file := filepath.Join(dir, fmt.Sprintf("shot-%d-%d.png", os.Getpid(), screenshotFiles.Add(1)))
+	path := filepath.Join(home, file)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, png, 0o644); err != nil {
+		return "", err
+	}
+	return filepath.ToSlash(file), nil
 }
 
 // screenshotPNG settles and captures the app as the platform shows it.
@@ -1188,12 +1315,7 @@ func (t *target) screenshotPNG() ([]byte, bool, error) {
 }
 
 func pathHasParent(name string) bool {
-	for _, part := range strings.FieldsFunc(filepath.ToSlash(name), func(r rune) bool { return r == '/' }) {
-		if part == ".." {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(strings.FieldsFunc(filepath.ToSlash(name), func(r rune) bool { return r == '/' }), "..")
 }
 
 // targetUserDirs are the folders a target test pins, nil for the target to make its own.

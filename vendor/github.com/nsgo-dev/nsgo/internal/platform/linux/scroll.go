@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"slices"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -125,8 +126,7 @@ func (w *window) wheelZoom(p driver.Point, delta float64) bool {
 		return false
 	}
 	under := scrollsAt(root, p, nil)
-	for i := len(under) - 1; i >= 0; i-- {
-		v := under[i]
+	for _, v := range slices.Backward(under) {
 		if !v.scroll.Zooms() || v.scroll.NoPinchZoom {
 			continue
 		}
@@ -250,13 +250,19 @@ func (w *window) releaseBar() {
 	w.settle(d.v, 0)
 }
 
-// scrollBy moves v's offset by d unclamped, carrying a snap or a bar
-// drag in flight along: the core keeps the visible content in place as
-// rows above it change size.
+// scrollBy moves v's offset by d unclamped, carrying a finger's drag, a
+// glide, a snap or a bar drag in flight along: the core keeps the visible
+// content in place as rows above it change size.
 func (w *window) scrollBy(v *view, d driver.Point) {
 	var drag *scrollbar.Drag
 	if b := w.barDrag; b != nil && b.v == v {
 		drag = &b.drag
+	}
+	by := scrollbar.Along(&v.scroll, d)
+	w.touching.Shift(v, by)
+	if m := v.glide; m != nil {
+		m.Shift(by)
+		m.Fit(&v.scroll, v.frame.Size, v.size, v.refreshing, time.Now())
 	}
 	w.moveOffset(v, scrollbar.RebaseOffset(&v.scroll, v.offset, d, v.scrolling, drag))
 }

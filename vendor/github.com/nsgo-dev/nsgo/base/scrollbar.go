@@ -51,7 +51,8 @@ const defaultThumbLength = 48
 // placed by the app like any other view. It owns the thumb's length and
 // place, which follow the target's content, viewport and offset, dragging
 // the thumb or pressing the track, which scrolls the target, and when it
-// shows; it has no look of its own. Hidden, it takes no presses. Turn the
+// shows; it has no look of its own. Escape during a drag of the thumb
+// ends it where it started. Hidden, it takes no presses. Turn the
 // target's own indicator off with HideIndicator.
 type Scrollbar struct {
 	// Scroll is the view it follows and moves, read in every commit.
@@ -86,10 +87,13 @@ type scrollbarCtl struct {
 	overThumb  *core.Signal[bool]
 	dragging   *core.Signal[bool]
 	from       float32
-	deadline   time.Time
-	opacity    *core.AnimatedValue
-	position   *core.AnimatedValue
-	fade       scrollbarFade
+	// start is where the target was as the drag began, which Escape
+	// returns it to.
+	start    float32
+	deadline time.Time
+	opacity  *core.AnimatedValue
+	position *core.AnimatedValue
+	fade     scrollbarFade
 }
 
 // scrollbarFade is the bar's fade toward shown (1) or hidden (0), sampled
@@ -315,6 +319,7 @@ func (c *scrollbarCtl) pressTrack(e core.ResponderEvent) {
 	along := c.main(e.Position) - c.main(c.railOrigin)
 	thumb := core.Untracked(c.cx, c.thumb)
 	offset := c.offsetAt(along - thumb/2)
+	c.start = c.offset()
 	c.from = offset
 	c.dragging.Set(true)
 	c.scrollTo(offset)
@@ -327,7 +332,27 @@ func (c *scrollbarCtl) pressThumb(core.ResponderEvent) {
 		r = c.scrollRange()
 	})
 	c.from = min(max(offset, 0), r)
+	c.start = c.from
 	c.dragging.Set(true)
+}
+
+// offset is the target's offset now, within its range.
+func (c *scrollbarCtl) offset() float32 {
+	var offset, r float32
+	c.cx.Untrack(func() {
+		_, _, offset, _ = c.along()
+		r = c.scrollRange()
+	})
+	return min(max(offset, 0), r)
+}
+
+// cancelDrag ends a drag of the thumb where it started.
+func (c *scrollbarCtl) cancelDrag() {
+	if !c.dragging.GetUntracked() {
+		return
+	}
+	c.scrollTo(c.start)
+	c.release(core.ResponderEvent{})
 }
 
 func (c *scrollbarCtl) dragBy(e core.ResponderEvent) {
@@ -407,13 +432,13 @@ func (s Scrollbar) Render(cx *core.Scope) core.Node {
 	}
 	horizontal := s.Horizontal
 	thickness := core.NewAnimatedValue(cx, 0)
-	thumb := core.View{NoFocus: true, Class: s.ThumbClass, Style: core.Style{FlexGrow: 1, FlexShrink: 1, FlexBasis: core.Pt(0)}.Merge(s.ThumbStyle), StyleFunc: s.ThumbStyleFunc,
+	thumb := core.View{NoFocus: true, Class: s.ThumbClass, Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), FlexBasis: core.Pt(0)}.Merge(s.ThumbStyle), StyleFunc: s.ThumbStyleFunc,
 		OnMouseEnter: func(core.MouseEvent) { c.overThumb.Set(true) },
 		OnMouseLeave: func(core.MouseEvent) { c.overThumb.Set(false) },
 		Responder:    c.responder(c.pressThumb)}
 	// The thumb's place and length, on a view of the bar's own, which the
 	// app's transitions on the thumb never reach.
-	holder := core.View{Style: core.Style{FlexShrink: 0},
+	holder := core.View{Style: core.Style{FlexShrink: core.NoShrink},
 		StyleFunc: func() core.Style {
 			out := core.Style{PointerEvents: inner()}
 			if horizontal {
@@ -432,7 +457,7 @@ func (s Scrollbar) Render(cx *core.Scope) core.Node {
 	if horizontal {
 		railAnimated = &core.AnimatedStyle{TranslateY: slide}
 	}
-	rail := core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1, FlexBasis: core.Pt(0), Animated: railAnimated},
+	rail := core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), FlexBasis: core.Pt(0), Animated: railAnimated},
 		StyleFunc: func() core.Style {
 			out := core.Style{PointerEvents: inner()}
 			if horizontal {
@@ -470,7 +495,8 @@ func (s Scrollbar) Render(cx *core.Scope) core.Node {
 		OnMouseEnter: func(core.MouseEvent) { c.hoverTrack(true) },
 		OnMouseLeave: func(core.MouseEvent) { c.hoverTrack(false) },
 		Responder:    c.responder(c.pressTrack),
-		Children:     []core.Node{rail}}
+		Children: []core.Node{rail, bindWhile(c.dragging.Get, core.KeyAlways, false,
+			controlKey{"escape", false, c.cancelDrag})}}
 }
 
 // ScrollbarLook is the look of the built-in bars of one axis, placed in the

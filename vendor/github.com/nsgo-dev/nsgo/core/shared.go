@@ -8,6 +8,10 @@ import "github.com/nsgo-dev/nsgo/internal/driver"
 type (
 	// DisplayInfo describes a display reported by Env.Display and Env.Displays.
 	DisplayInfo = driver.DisplayInfo
+	// CameraDevice is a camera Env.Cameras lists and CameraPreview.Device names by its ID.
+	CameraDevice = driver.CameraDevice
+	// CameraPreviewError is what CameraPreview's component emits as "error", which a test reports with nsgotest's App.Emit and the preview turns into the error OnError receives.
+	CameraPreviewError = driver.CameraPreviewError
 	// FrontmostAppInfo is the application in front on the desktop, which Scope.FrontmostApp returns: the core's part of desktop.FrontmostAppInfo.
 	FrontmostAppInfo = driver.FrontmostAppInfo
 	// AndroidEventMapper is implemented by an Android component that
@@ -25,6 +29,9 @@ type (
 	// AccessibilityValue is a range's or a textual element's value
 	// (accessibilityValue).
 	AccessibilityValue = driver.AccessibilityValue
+	// AccessibilityPosition is where a view is among the rows or items
+	// around it, rendered or not (View.AccessibilityPosition).
+	AccessibilityPosition = driver.AccessibilityPosition
 	// Accessible says whether a view is one element for assistive technology.
 	Accessible = driver.Accessible
 	// AlertAction is one button of an alert.
@@ -87,8 +94,6 @@ type (
 	Drawing = driver.Drawing
 	// CanvasVertex is a corner of a triangle drawn by Drawing.DrawVertices.
 	CanvasVertex = driver.CanvasVertex
-	// CanvasMesh is the triangle list a DrawVertices op recorded, in DrawOp.Mesh.
-	CanvasMesh = driver.CanvasMesh
 	// EaseMode applies a curve as is, mirrored, or both halves.
 	EaseMode = driver.EaseMode
 	// Easing is how a timing animation or an interpolation segment progresses:
@@ -151,6 +156,10 @@ type (
 	LineDash = driver.LineDash
 	// Path is a path to fill, stroke or clip with, as the web's Path2D.
 	Path = driver.Path
+	// PathSegment is a piece of a path, as Path.Segments reads it.
+	PathSegment = driver.PathSegment
+	// PathSegmentKind is what a PathSegment draws.
+	PathSegmentKind = driver.PathSegmentKind
 	// Paint is what Fill and Stroke paint with: a color, nothing or the
 	// text color. The zero Paint is unset, so the property inherits.
 	Paint = driver.Paint
@@ -170,6 +179,8 @@ type (
 	// TextBaseline is the line of a canvas text that the point it is drawn
 	// at sits on.
 	TextBaseline = driver.TextBaseline
+	// TextRendering is how a canvas text places its glyphs.
+	TextRendering = driver.TextRendering
 	// TextMetrics are a text's measurements in a font.
 	TextMetrics = driver.TextMetrics
 	// GradientSpread is how a CanvasGradient paints beyond offsets 0 and 1.
@@ -186,6 +197,10 @@ type (
 	ThermalState = driver.ThermalState
 	// LowPowerMode is the system's energy-saving setting.
 	LowPowerMode = driver.LowPowerMode
+	// Battery is the device's charge and charging state: Env.Battery.
+	Battery = driver.Battery
+	// BatteryState says whether the device draws power from its battery.
+	BatteryState = driver.BatteryState
 	// Geometry is how a fold or hinge divides a surface: Env.Geometry.
 	Geometry = driver.Geometry
 	// Region is a part of a surface an app can lay out in.
@@ -283,11 +298,16 @@ type (
 	WebDownload = driver.WebDownload
 	// WebDownloadState is how far a WebDownload got.
 	WebDownloadState = driver.WebDownloadState
-	// WebInput is input a web view's page takes as the user's own
-	// (Ref.SendInput): WebClick, WebText or WebKey.
+	// WebInput is input a web view's page takes as the user's own (Ref.SendInput): WebClick, WebText, WebKey, WebMove, WebDown, WebUp or WebWheel, whose Button, Clicks and Modifiers say more.
 	WebInput = driver.WebInput
 	// WebInputKind is what a WebInput gives.
 	WebInputKind = driver.WebInputKind
+	// WebInputFeatures are the trusted input an Environment's web views take beyond a primary click, text and a key, which Env.CanSendWebInput checks.
+	WebInputFeatures = driver.WebInputFeatures
+	// WebSubresources is what a web view's pages may load besides the top-level page (WebView.Subresources): the http, https, ws and wss URLs of Hosts, patterns as Access.WebHosts writes them, and the URLs of Schemes, such as "data" and "blob".
+	WebSubresources = driver.WebSubresources
+	// WebSnapshot is what Ref.Snapshot renders of a web view's page.
+	WebSnapshot = driver.WebSnapshot
 	// PasteEvent is what the user pasted into an input, read from the clipboard as they pasted: its HTML when the clipboard holds it, its plain text (empty without any), files with their bytes, such as an image copied in another app, and the file: URLs of local files copied in a file manager, which FileFromURL opens.
 	PasteEvent = driver.PasteEvent
 	// PastedFile is a file the clipboard held: its name when it has one, its
@@ -319,6 +339,9 @@ type (
 	ScrollBehavior = driver.ScrollBehavior
 	// Selectable says whether the user can select a text.
 	Selectable = driver.Selectable
+	// SelectionAction is a custom action added to a selection area's native selection menu;
+	// OnSelectionAction receives its Name.
+	SelectionAction = driver.SelectionAction
 	// Size is a width and a height in points.
 	Size = driver.Size
 	// SnapAlignment is where a snapped item sits in the viewport.
@@ -395,6 +418,10 @@ type (
 	WindowFrame = driver.WindowFrame
 	// WindowLevel is where a window stacks among the others.
 	WindowLevel = driver.WindowLevel
+	// NativeHandle is a desktop window's identity on its platform: the core's part of desktop.NativeHandle, which apps use.
+	NativeHandle = driver.NativeHandle
+	// NativeHandleKind names the platform handle a NativeHandle holds: the core's part of desktop.NativeHandleKind, which apps use.
+	NativeHandleKind = driver.NativeHandleKind
 	// WindowWorkspaces are the workspaces a window shows on.
 	WindowWorkspaces = driver.WindowWorkspaces
 	// WindowPointerEvents is where a desktop window takes the pointer: the core's part of desktop.WindowPointerEvents, which apps use.
@@ -405,7 +432,7 @@ type (
 	// WindowControls is how a hidden title bar shows the system's window
 	// controls: hidden, or macOS's traffic lights moved.
 	WindowControls = driver.WindowControls
-	// WindowControlsStyle chooses the appearance of Windows caption buttons.
+	// WindowControlsStyle chooses the appearance of the caption buttons NSGo draws on Windows and Linux.
 	WindowControlsStyle = driver.WindowControlsStyle
 	// MenuBarMode says when Windows and Linux show the menu bar.
 	MenuBarMode = driver.MenuBarMode
@@ -447,6 +474,14 @@ type (
 	WindowMaterial = driver.WindowMaterial
 )
 
+// The kinds of NativeHandle: the core's part of desktop.NativeHandleAppKit and the others, which apps use.
+const (
+	NativeHandleNone   = driver.NativeHandleNone
+	NativeHandleAppKit = driver.NativeHandleAppKit
+	NativeHandleWin32  = driver.NativeHandleWin32
+	NativeHandleX11    = driver.NativeHandleX11
+)
+
 const (
 	OSMacOS   = driver.OSMacOS
 	OSIOS     = driver.OSIOS
@@ -476,6 +511,21 @@ const (
 	WebInputClick = driver.WebInputClick
 	WebInputText  = driver.WebInputText
 	WebInputKey   = driver.WebInputKey
+	WebInputMove  = driver.WebInputMove
+	WebInputDown  = driver.WebInputDown
+	WebInputUp    = driver.WebInputUp
+	WebInputWheel = driver.WebInputWheel
+)
+
+const (
+	WebInputFeatureButtons          = driver.WebInputFeatureButtons
+	WebInputFeatureMultiClick       = driver.WebInputFeatureMultiClick
+	WebInputFeatureKeyModifiers     = driver.WebInputFeatureKeyModifiers
+	WebInputFeaturePointerModifiers = driver.WebInputFeaturePointerModifiers
+	WebInputFeatureHover            = driver.WebInputFeatureHover
+	WebInputFeatureDrag             = driver.WebInputFeatureDrag
+	WebInputFeatureWheel            = driver.WebInputFeatureWheel
+	WebInputFeaturesAll             = driver.WebInputFeaturesAll
 )
 
 const (
@@ -492,6 +542,11 @@ const (
 	LowPowerUnknown = driver.LowPowerUnknown
 	LowPowerOff     = driver.LowPowerOff
 	LowPowerOn      = driver.LowPowerOn
+
+	BatteryUnknown   = driver.BatteryUnknown
+	BatteryUnplugged = driver.BatteryUnplugged
+	BatteryCharging  = driver.BatteryCharging
+	BatteryFull      = driver.BatteryFull
 )
 
 const (
@@ -701,8 +756,21 @@ const (
 )
 
 const (
+	TextRenderingAuto               = driver.TextRenderingAuto
+	TextRenderingGeometricPrecision = driver.TextRenderingGeometricPrecision
+)
+
+const (
 	NonZero = driver.NonZero
 	EvenOdd = driver.EvenOdd
+)
+
+const (
+	PathMoveTo  = driver.PathMoveTo
+	PathLineTo  = driver.PathLineTo
+	PathQuadTo  = driver.PathQuadTo
+	PathCubicTo = driver.PathCubicTo
+	PathClose   = driver.PathClose
 )
 
 const (
@@ -784,13 +852,16 @@ const (
 	// RoleCombobox picks a value from a list it opens.
 	RoleCombobox    = driver.RoleCombobox
 	RoleProgressBar = driver.RoleProgressBar
-	// RoleTable and RoleGrid are a table and an interactive one, around
-	// RoleRowGroup, RoleRow, RoleColumnHeader and RoleCell.
+	// RoleTable and RoleGrid are a table and an interactive one, and
+	// RoleTreeGrid a grid whose rows nest, around RoleRowGroup, RoleRow,
+	// RoleColumnHeader, RoleRowHeader, which names its row, and RoleCell.
 	RoleTable        = driver.RoleTable
 	RoleGrid         = driver.RoleGrid
+	RoleTreeGrid     = driver.RoleTreeGrid
 	RoleRowGroup     = driver.RoleRowGroup
 	RoleRow          = driver.RoleRow
 	RoleColumnHeader = driver.RoleColumnHeader
+	RoleRowHeader    = driver.RoleRowHeader
 	RoleCell         = driver.RoleCell
 )
 
@@ -918,14 +989,18 @@ const (
 )
 
 const (
+	// TitleBarDefault is the system's title bar, blending with the app: in the color along the top of its content, with the system's title, window controls, dragging and menus. Content without an opaque color at its top keeps the system's colors.
 	TitleBarDefault = driver.TitleBarDefault
-	TitleBarHidden  = driver.TitleBarHidden
+	// TitleBarHidden lets the app fill the window up to its top edge and draw its own title bar.
+	TitleBarHidden = driver.TitleBarHidden
+	// TitleBarSystem is the system's opaque title bar in the system's colors, whatever the app's content shows.
+	TitleBarSystem = driver.TitleBarSystem
 )
 
 const (
-	// WindowControlsDefault draws NSGo's compact rounded caption buttons on Windows.
+	// WindowControlsDefault draws NSGo's compact rounded caption buttons on Windows and Linux.
 	WindowControlsDefault = driver.WindowControlsDefault
-	// WindowControlsSystem draws Windows 11's full-height caption buttons, flush with the window's edge.
+	// WindowControlsSystem draws Windows 11's full-height caption buttons, flush with the window's edge, on Windows and Linux.
 	WindowControlsSystem = driver.WindowControlsSystem
 )
 
@@ -1226,4 +1301,12 @@ func ParsePath(data string) (*Path, error) { return driver.ParsePath(data) }
 func MustParsePath(data string) *Path { return driver.MustParsePath(data) }
 
 // ParseSVG parses an SVG document.
-func ParseSVG(data []byte) (*SVG, error) { return driver.ParseSVG(data) }
+func ParseSVG(data []byte) (*SVG, error) {
+	enableIconMount()
+	return driver.ParseSVG(data)
+}
+
+// ImageScaleValues are the pixel densities an image asset can ship in, as
+// its file name's suffix says ("@1.5x" to "@4x"; the file without one is
+// 1x), in the order of ImageScales' bits.
+var ImageScaleValues = driver.ImageScaleValues

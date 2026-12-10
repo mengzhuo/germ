@@ -33,7 +33,7 @@ type (
 	// controls: hidden for the app to draw its own, or macOS's traffic
 	// lights moved.
 	WindowControls = core.WindowControls
-	// WindowControlsStyle chooses the look of the caption buttons NSGo draws on Windows.
+	// WindowControlsStyle chooses the look of the caption buttons NSGo draws on Windows and Linux.
 	WindowControlsStyle = core.WindowControlsStyle
 	// WindowMaterial is a translucent material behind the window's
 	// content: one of macOS's vibrancy materials, or of Windows 11's
@@ -42,14 +42,18 @@ type (
 )
 
 const (
+	// TitleBarDefault is the system's title bar, blending with the app: in the color along the top of its content, with the system's title, window controls, dragging and menus. Content without an opaque color at its top keeps the system's colors.
 	TitleBarDefault = core.TitleBarDefault
-	TitleBarHidden  = core.TitleBarHidden
+	// TitleBarHidden lets the app fill the window up to its top edge and draw its own title bar.
+	TitleBarHidden = core.TitleBarHidden
+	// TitleBarSystem is the system's opaque title bar in the system's colors, whatever the app's content shows.
+	TitleBarSystem = core.TitleBarSystem
 )
 
 const (
-	// WindowControlsDefault draws NSGo's compact rounded caption buttons on Windows.
+	// WindowControlsDefault draws NSGo's compact rounded caption buttons on Windows and Linux.
 	WindowControlsDefault = core.WindowControlsDefault
-	// WindowControlsSystem draws Windows 11's full-height caption buttons, flush with the window's edge.
+	// WindowControlsSystem draws Windows 11's full-height caption buttons, flush with the window's edge, on Windows and Linux.
 	WindowControlsSystem = core.WindowControlsSystem
 )
 
@@ -132,15 +136,12 @@ func QuickLook(cx *core.Scope, paths []string, index int) bool {
 // SetTitle sets the window's title on desktops and the page's on the web.
 func SetTitle(cx *core.Scope, title string) { cx.SetTitle(title) }
 
-// SetTitleBar hides the system's title bar so the app can draw its own height points tall (0: the platform's height), or restores it. The platform centers its window controls in that height. TitleBar then reports the area they keep. A window with a hidden title bar has no menu bar on Windows and Linux; on Windows, Alt and F10 open the application menu as a popup from the window's top corner instead, and Alt with a top-level item's first letter opens that item's menu.
+// SetTitleBar hides the system's title bar so the app can draw its own height points tall (0: the platform's height), or restores it. The platform centers its window controls in that height. A window that should never show the system's title bar opens with WindowOptions.TitleBar and TitleBarHeight instead, the main window with nsgo.WindowTitleBar. TitleBar then reports the area they keep. A window with a hidden title bar has no menu bar on Windows and Linux; on Windows, Alt and F10 open the application menu as a popup from the window's top corner instead, and Alt with a top-level item's first letter opens that item's menu.
 func SetTitleBar(cx *core.Scope, style TitleBarStyle, height core.Points) {
 	cx.SetTitleBar(style, height)
 }
 
-// TitleBar returns what a hidden title bar covers: Top is its height,
-// Left and Right the widths the system's window controls take at its
-// ends. It is zero while the system draws the title bar, in full screen
-// and off desktops.
+// TitleBar returns what a hidden title bar covers: Top is its height, Left and Right the widths the system's window controls take at its ends. It is zero while the system draws the title bar, in a transparent window, in full screen and off desktops. A window opened with a hidden title bar (WindowOptions.TitleBar, nsgo.WindowTitleBar) reads the bar's height on top as its content mounts, and the platform's area, the controls' widths and its own height for 0 included, from the first frame it shows; one hidden with SetTitleBar reads it once the platform applies it.
 func TitleBar(cx *core.Scope) core.Edges { return cx.Env().TitleBar() }
 
 // SetWindowControls hides the system's window controls in a hidden
@@ -178,6 +179,14 @@ func CanMakeWindowsTransparent(cx *core.Scope) bool { return cx.Env().CanMakeWin
 // CanSkipTaskbar reports whether SkipTaskbar and SetSkipTaskbar keep the scope's window off the taskbar: on Windows, on Linux under X11, and on macOS, where they keep it out of the Window menu and Cmd+` and SetDockVisible is the Dock's. Wayland has no way for an app to, and it is false there, on phones and the web, and for a view a host embeds, the app's own scope, a panel or a tray icon.
 func CanSkipTaskbar(cx *core.Scope) bool { return cx.Env().CanSkipTaskbar() }
 
+// SetWindowExcludedFromCapture keeps the scope's window or panel out of screenshots, screen recordings and screen sharing, as a recorder's controls, an annotation overlay or a password prompt needs, or lets them capture it again; WindowOptions.ExcludeFromCapture, PanelOptions.ExcludeFromCapture and nsgo.WindowExcludedFromCapture open one so from its first frame. macOS sets the window's sharing type to none, which AppKit documents as keeping other processes from reading its contents; whether a given recorder honours it is up to the capture API it uses, so check the ones that matter to the app; macOS 26 was seen, without a display, to keep a window's sharing type at none when it was turned back on, and the window then stays excluded and the app's log says so. Windows 10 version 2004 and later leave the window out of what is captured, showing what is behind it, rather than blacking it out. While the window is excluded, Scope.Capture of anything in it reports an error rather than an image. CanExcludeWindowsFromCapture says whether it takes effect.
+func SetWindowExcludedFromCapture(cx *core.Scope, on bool) { cx.SetWindowExcludedFromCapture(on) }
+
+// CanExcludeWindowsFromCapture reports whether ExcludeFromCapture and SetWindowExcludedFromCapture keep the scope's window or panel out of captures: on macOS, and on Windows 10 version 2004 and later. It is false on earlier Windows, where only a black rectangle could stand in for the window, on Linux, whose X11 and Wayland have no such hint, on phones and the web, and for a view a host embeds, the app's own scope or a tray icon, which show in no window of their own.
+func CanExcludeWindowsFromCapture(cx *core.Scope) bool {
+	return cx.Env().CanExcludeWindowsFromCapture()
+}
+
 // ShowsMaterial reports whether a material shows behind the window's
 // content, where the app leaves it transparent. Where it is false, give
 // those parts a background of their own.
@@ -188,8 +197,7 @@ func ShowsMaterial(cx *core.Scope) bool {
 // Transparent reports whether the scope's window or panel draws nothing of its own now, no background, frame or shadow, so what is behind it shows wherever the content draws nothing: a panel opened with PanelOptions.Transparent, or a window opened with WindowOptions.Transparent or nsgo.WindowTransparent or made so by SetWindowTransparent, where the platform could. CanMakeWindowsTransparent says whether a window could be transparent, Transparent whether it is: it turns false as SetWindowTransparent gives the window its frame back, and stays false where the platform could not clear it, as on Linux without a compositor or on Windows in a window not opened transparent. Where it is false, give the content a background of its own.
 func Transparent(cx *core.Scope) bool { return cx.Env().WindowTransparent() }
 
-// Maximized reports whether the window is maximized or zoomed, so a
-// maximize button of the app's own can show restore.
+// Maximized reports whether the window is maximized or zoomed, so a maximize button of the app's own can show restore. It is valid from the window's first frame: a window opened with WindowOptions.Maximized or nsgo.WindowMaximized reads true from the start, and one opened otherwise false, until the user or the app maximizes it; it then follows what the platform reports as the window changes. It is false for a panel, a view a host embeds, the app's own scope, on phones and the web.
 func Maximized(cx *core.Scope) bool { return cx.Env().Maximized() }
 
 // FullScreen reports whether the window is in full screen.
@@ -205,6 +213,9 @@ func Minimized(cx *core.Scope) bool { return cx.Env().Minimized() }
 // only the size GTK keeps, which ignores those states, and Move says no
 // position came; zero without a window.
 func Frame(cx *core.Scope) WindowFrame { return cx.Env().WindowFrame() }
+
+// NativeWindow returns the identity on its platform of the window or panel cx's view is in, as Window.NativeHandle returns it for a window the app holds, tracked. It reaches the main window the platform opens for nsgo.Run(Root) on Windows and Linux, which has no Window, so MainWindow returns nil there. It returns false in the app's own scope where that is no window, in a view a host embeds, before the platform reported the handle and where the platform has none.
+func NativeWindow(cx *core.Scope) (NativeHandle, bool) { return cx.Env().NativeWindow() }
 
 // Monitors returns the displays and their bounds in desktop screen coordinates.
 func Monitors(cx *core.Scope) []core.DisplayInfo { return cx.Env().Displays() }
@@ -222,6 +233,9 @@ func MinimizeWindow(cx *core.Scope) { cx.MinimizeWindow() }
 
 // ToggleMaximize maximizes (zooms) the window, or restores it.
 func ToggleMaximize(cx *core.Scope) { cx.ToggleMaximize() }
+
+// SetMaximized maximizes (zooms) the window, or restores it, doing nothing when it already is so, unlike ToggleMaximize, so an app sets the state without reading it first. Called before the window first shows, as from its content as it mounts, it opens the window so instead of showing it at its size first, as WindowOptions.Maximized does. Constraints with NoMaximize keep the window from maximizing.
+func SetMaximized(cx *core.Scope, on bool) { cx.SetMaximized(on) }
 
 // ToggleFullScreen enters or leaves full screen.
 // On the web, call it from a press handler. Browser refusals go to the log.

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/caption"
 	"github.com/nsgo-dev/nsgo/internal/platform/field"
 	"github.com/nsgo-dev/nsgo/internal/platform/finger"
 	"github.com/nsgo-dev/nsgo/internal/platform/hover"
@@ -186,8 +187,12 @@ func (v *view) detach() {
 
 // chrome is the desktop window's title bar and application menu.
 type chrome struct {
-	titleBar          driver.TitleBarStyle
-	height            driver.Points // the app's title bar height
+	titleBar driver.TitleBarStyle
+	height   driver.Points // the app's title bar height
+	// background is the opaque color along the top of the content, which the default title bar blends with, or 0 when the core knows none (WindowSetBackground); titleProvider is the style that paints the bar in it, under the window's titleName.
+	background        driver.Color
+	titleProvider     uintptr
+	titleName         string
 	fullScreen        bool
 	fullScreenRequest *fullScreenRequest
 	// constraints are the app's limits on the window.
@@ -212,14 +217,17 @@ func (w *window) hidden() bool {
 	return w.chrome.titleBar == driver.TitleBarHidden && !w.chrome.fullScreen
 }
 
-// titleBarArea is what a hidden title bar still covers. GTK hides its
-// decorations and draws no window controls of ours, so only the app's
-// own bar height can be reported.
+// titleBarArea is what a hidden title bar still covers: the bar and the
+// caption buttons the surface draws (caption.go), or the app's own bar
+// height where it draws none.
 func (w *window) titleBarArea() driver.Edges {
 	if !w.hidden() {
 		return driver.Edges{}
 	}
-	return driver.Edges{Top: w.chrome.height}
+	if !w.captionButtons() {
+		return driver.Edges{Top: w.chrome.height}
+	}
+	return driver.Edges{Top: caption.Height(w.chrome.height), Right: caption.Right(w.caption.controls)}
 }
 
 // shortcutOf returns e's shortcut, its role's when it has none.
@@ -262,6 +270,8 @@ func (v *view) ScrollbarContains(local driver.Point) bool {
 	return v.kind == driver.KindScroll && !v.scroll.HideIndicator && !v.scroll.Behavior.NoScroll && v.bar().Contains(local)
 }
 
+func (v *view) PointerModal() bool { return v.kind == driver.KindModal }
+
 func (v *view) PointerReach(p driver.Point) (local driver.Point, self, children bool) {
 	local = v.local(p)
 	if math.IsInf(float64(local.X), 0) || math.IsInf(float64(local.Y), 0) {
@@ -286,6 +296,7 @@ func viewsAt(v *view, p driver.Point, match func(*view) bool, out []*view) ([]*v
 // state.
 func (w *window) movePointer(at driver.Point, state uint32) {
 	w.lastPointer, w.pointerIn, w.pointerState = at, true, state
+	w.captionMotion(at)
 	w.hoverViews()
 	w.updatePointerCursor()
 	w.mouseMoved(state)
@@ -294,51 +305,95 @@ func (w *window) movePointer(at driver.Point, state uint32) {
 	}
 }
 
-// updatePointerCursor shows the cursor a text's span names under the pointer on the text's widget, and gives the widget back its own as the pointer leaves the span: GTK shows the cursor of the widget under the pointer, which a span is not.
+// updatePointerCursor shows the resize-edge cursor, view cursor, or text-span
+// cursor under the pointer, restoring a widget's own cursor as the pointer
+// leaves an edge or span: GTK shows the cursor of the deepest picked widget.
 func (w *window) updatePointerCursor() {
-	if !w.pointerIn && w.cursorText == nil {
+	if !w.pointerIn && w.cursorText == nil && w.cursorEdge == nil {
 		return
 	}
-	var text *view
-	if root := w.view(w.root); root != nil && w.pointerIn {
-		text = hit(root, w.lastPointer, func(v *view) bool { return v.kind == driver.KindText })
+	root := w.view(w.root)
+	if w.pointerIn {
+		if _, edgeCursor, ok := w.resizeEdge(w.lastPointer); ok {
+			key := "edge:" + edgeCursor
+			if !w.surfaceCursorSet || w.surfaceCursorKey != key {
+				gtkWidgetSetCursorFromName(w.surface, cstr(edgeCursor))
+				w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = driver.CursorAuto, key, true
+			}
+			var target *view
+			if root != nil {
+				if v := hit(root, w.lastPointer, func(*view) bool { return true }); v != nil && v.widget != 0 {
+					target = v
+				}
+			}
+			if old := w.cursorText; old != nil {
+				w.cursorText = nil
+				if old != target {
+					w.setCursor(old)
+				}
+			}
+			if old := w.cursorEdge; old != nil && old != target {
+				w.cursorEdge = nil
+				w.setCursor(old)
+			}
+			if target != nil {
+				if !target.cursorSet || target.cursorKey != key {
+					gtkWidgetSetCursorFromName(target.widget, cstr(edgeCursor))
+					target.cursor, target.cursorKey, target.cursorSet = driver.CursorAuto, key, true
+				}
+				w.cursorEdge = target
+			}
+			return
+		}
 	}
-	if root := w.view(w.root); root != nil && w.pointerIn {
+	if old := w.cursorEdge; old != nil {
+		w.cursorEdge = nil
+		w.setCursor(old)
+	}
+	var text *view
+	if w.pointerIn {
 		cursor := driver.CursorAuto
 		var custom *driver.CustomCursor
-		for v := hit(root, w.lastPointer, func(*view) bool { return true }); v != nil; v = v.parent {
-			st := v.shownStyle()
-			if st.CursorImage != nil {
-				cursor, custom = st.Cursor, st.CursorImage
-				break
-			}
-			if c := st.Cursor; c != driver.CursorAuto {
-				cursor = c
-				break
-			}
-		}
-		var customCur uintptr
-		var customKey string
-		if custom != nil {
-			customCur, customKey = w.customGdkCursor(custom, cursor)
-			if customCur == 0 {
-				cursor = custom.EffectiveFallback(cursor)
+		if root != nil {
+			text = hit(root, w.lastPointer, func(v *view) bool { return v.kind == driver.KindText })
+			for v := hit(root, w.lastPointer, func(*view) bool { return true }); v != nil; v = v.parent {
+				st := v.shownStyle()
+				if st.CursorImage != nil {
+					cursor, custom = st.Cursor, st.CursorImage
+					break
+				}
+				if c := st.Cursor; c != driver.CursorAuto {
+					cursor = c
+					break
+				}
 			}
 		}
-		switch {
-		case w.surfaceCursorSet && customKey != "" && customKey == w.surfaceCursorKey:
-			// Already showing this custom cursor.
-		case customCur != 0:
-			gtkWidgetSetCursor(w.surface, customCur)
-			w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = cursor, customKey, true
-		case w.surfaceCursorSet && w.surfaceCursorKey == "" && cursor == w.surfaceCursor:
-			// GTK makes a new cursor for every name it is given.
-		case cursor == driver.CursorAuto:
-			gtkWidgetSetCursorFromName(w.surface, nil)
-			w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = cursor, "", true
-		default:
-			gtkWidgetSetCursorFromName(w.surface, cstr(cursor.Name()))
-			w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = cursor, "", true
+		if w.surface != 0 {
+			var customCur uintptr
+			var customKey string
+			if custom != nil {
+				if getCur, ok := linuxCustomCursor.Get(); ok {
+					customCur, customKey = getCur(w, custom, cursor)
+				}
+				if customCur == 0 {
+					cursor = custom.EffectiveFallback(cursor)
+				}
+			}
+			switch {
+			case w.surfaceCursorSet && customKey != "" && customKey == w.surfaceCursorKey:
+				// Already showing this custom cursor.
+			case customCur != 0:
+				gtkWidgetSetCursor(w.surface, customCur)
+				w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = cursor, customKey, true
+			case w.surfaceCursorSet && w.surfaceCursorKey == "" && cursor == w.surfaceCursor:
+				// GTK makes a new cursor for every name it is given.
+			case cursor == driver.CursorAuto:
+				gtkWidgetSetCursorFromName(w.surface, nil)
+				w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = cursor, "", true
+			default:
+				gtkWidgetSetCursorFromName(w.surface, cstr(cursor.Name()))
+				w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = cursor, "", true
+			}
 		}
 	}
 	c, ok := driver.CursorAuto, false
@@ -356,7 +411,7 @@ func (w *window) updatePointerCursor() {
 		w.cursorText = nil
 		w.setCursor(old)
 	}
-	if ok && (text.cursor != c || text.cursorKey != "" || !text.cursorSet) {
+	if ok && text.widget != 0 && (text.cursor != c || text.cursorKey != "" || !text.cursorSet) {
 		text.cursor, text.cursorKey, text.cursorSet = c, "", true
 		gtkWidgetSetCursorFromName(text.widget, cstr(c.Name()))
 	}
@@ -395,8 +450,7 @@ func (w *window) mouseMoved(state uint32) {
 		return
 	}
 	under, _ := viewsAt(root, w.lastPointer, func(v *view) bool { return v.events.Has(driver.EventMouseMove) }, nil)
-	for i := len(under) - 1; i >= 0; i-- {
-		v := under[i]
+	for _, v := range slices.Backward(under) {
 		local := v.surfacePoint(w.lastPointer)
 		w.engine.Dispatch(driver.Event{Kind: driver.EventMouseMove, ID: v.id, Point: local, Page: w.lastPointer,
 			Modifiers: modifiers(state), Button: hover.Pressed(state, mouseButtons)})
@@ -542,14 +596,16 @@ func (w *window) contextMenu(at driver.Point) {
 
 // setCursor shows the cursor v's style names, or lets its parent's show.
 func (w *window) setCursor(v *view) {
-	if v.widget == 0 {
+	if v.widget == 0 || w.cursorEdge == v {
 		return
 	}
 	cursor := v.style.Cursor
 	var customCur uintptr
 	var customKey string
 	if v.style.CursorImage != nil {
-		customCur, customKey = w.customGdkCursor(v.style.CursorImage, cursor)
+		if getCur, ok := linuxCustomCursor.Get(); ok {
+			customCur, customKey = getCur(w, v.style.CursorImage, cursor)
+		}
 		if customCur == 0 {
 			cursor = v.style.CursorImage.EffectiveFallback(cursor)
 		}

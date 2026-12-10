@@ -1,4 +1,4 @@
-// Package wgsl compiles the shaders TSX apps write in WGSL, as NSH's are,
+// Package wgsl compiles shaders written in WGSL, as NSH's are,
 // into package shaderir's programs, which every backend draws as it draws
 // a Kage program (package shader).
 //
@@ -28,7 +28,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 )
 
-// Limits on what a shader may be, as NSH's.
+// Limits on a shade-function shader, as in NSH.
 const (
 	MaxSourceBytes  = 64 << 10
 	MaxUniformBytes = 4096

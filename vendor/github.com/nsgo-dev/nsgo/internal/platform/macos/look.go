@@ -3,6 +3,8 @@
 package macos
 
 import (
+	"log"
+
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -13,15 +15,18 @@ import (
 
 var selSetHasShadow = sel("setHasShadow:")
 
-// applyBackground makes the window clear behind the app's views while it is transparent or shows a material, else opaque in AppKit's window color.
+// applyBackground makes the window clear behind the app's views while it is transparent or shows a material, else opaque in the color along the top of its content where the default title bar blends with it (blendsTitleBar), or in AppKit's window color.
 func (s *surface) applyBackground() {
 	clear := s.transparent || s.effect != 0
-	color := sel("windowBackgroundColor")
-	if clear {
-		color = selClearColor
+	color := objc.ID(apple.Class("NSColor")).Send(sel("windowBackgroundColor"))
+	switch {
+	case clear:
+		color = objc.ID(apple.Class("NSColor")).Send(selClearColor)
+	case s.blendsTitleBar():
+		color = nsColor(s.background)
 	}
 	s.window.Send(selSetOpaque, !clear)
-	s.window.Send(selSetBackgroundColor, objc.ID(apple.Class("NSColor")).Send(color))
+	s.window.Send(selSetBackgroundColor, color)
 }
 
 // setTransparent makes a window borderless and clear, or gives it back its title bar and background.
@@ -41,6 +46,7 @@ func (s *surface) setTransparent(on bool) {
 	w.Send(sel("setStyleMask:"), mask)
 	w.Send(sel("setFrame:display:"), objc.Send[apple.CGRect](w, sel("frameRectForContentRect:"), content), true)
 	s.applyBackground()
+	s.reblend()
 	if !on {
 		// The title bar the app hid, and its traffic lights, as it left them.
 		s.applyTitleBar()
@@ -69,6 +75,24 @@ func (s *surface) setSkipTaskbar(on bool) {
 		behavior &^= ignoresCycle
 	}
 	w.Send(sel("setCollectionBehavior:"), behavior)
+}
+
+// setExcludedFromCapture sets the window's sharing type to none, which AppKit documents as keeping its contents from other processes, so screenshots, screen recordings and screen sharing leave it out, or back to read-only, AppKit's default. The window server may keep a window that already has its window-server window at none, as macOS 26 was seen to in a session without a display, so excludedFromCapture follows the sharing type the window reports afterwards, not the one asked for, and the app's log says when the two differ.
+func (s *surface) setExcludedFromCapture(on bool) {
+	if s.window == 0 {
+		return
+	}
+	const sharingNone, sharingReadOnly = 0, 1
+	sharing := uint(sharingReadOnly)
+	if on {
+		sharing = sharingNone
+	}
+	s.window.Send(sel("setSharingType:"), sharing)
+	got := objc.Send[uint](s.window, sel("sharingType"))
+	s.excludedFromCapture = got == sharingNone
+	if got != sharing {
+		log.Printf("nsgo: the window reports sharing type %d after it was set to %d; excluded from capture: %t", got, sharing, s.excludedFromCapture)
+	}
 }
 
 // ownWindow reports whether the surface shows in a window of its own, which turns transparent and leaves the Window menu: not a view a host embeds, the app's own surface or a tray icon's, which show in none, or a panel.

@@ -49,7 +49,7 @@ func Touch(cx *core.Scope) bool {
 const RowHeight core.Points = 36
 
 // FillRest grows to fill its container.
-var FillRest = core.Style{FlexGrow: 1, FlexShrink: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)}
+var FillRest = core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), MinHeight: core.Pt(0)}
 
 // transparent is no color that is set, unlike 0: a border kept for its
 // width, a fill a state replaces.
@@ -65,6 +65,19 @@ func ReduceMotion(cx *core.Scope) bool { return core.Untracked(cx, cx.Env().Redu
 // quick is the transition of a control's fill and edge between states.
 var quick = core.Transition{Duration: 120 * time.Millisecond, Easing: core.EaseOut,
 	Properties: core.TransitionBackground | core.TransitionBorder}
+
+// The motion of popups, as macOS's: a menu or a dropdown (Menu,
+// ContextMenu, Select, Combobox, DatePicker) shows at once and fades out,
+// a Popover grows in from slightly smaller, and a Tooltip fades. Under
+// reduced motion base's popupMotion skips both phases.
+var (
+	popupPop        = core.Transition{Duration: 140 * time.Millisecond, Easing: core.EaseOut, Properties: core.TransitionOpacity | core.TransitionTransform}
+	popupFaded      = core.Style{Opacity: core.Alpha(0)}
+	popoverStarting = core.Style{Opacity: core.Alpha(0), Transform: core.Transform{Scale: 0.96}}
+	tooltipFade     = core.Transition{Duration: 120 * time.Millisecond, Easing: core.EaseOut, Properties: core.TransitionOpacity | core.TransitionTransform}
+	tooltipStart    = core.Style{Opacity: core.Alpha(0), Transform: core.Transform{Scale: 0.96}}
+	tooltipEnd      = core.Style{Opacity: core.Alpha(0)}
+)
 
 // The type the components set text in, by role: small print, running
 // text, a control's text, a dialog's or a group's title, a page's
@@ -150,7 +163,7 @@ func sheetContent(cx *core.Scope, side core.Placement, children []core.Node, noG
 	case core.PlaceRight:
 		safe = core.EnvEdges{Top: core.EnvSafeArea, Right: core.EnvSafeArea, Bottom: core.EnvSafeArea}
 	}
-	contentStyle := core.Style{Padding: pad, PaddingEnv: safe, Gap: 12, FlexShrink: 1}.Merge(style)
+	contentStyle := core.Style{Padding: pad, PaddingEnv: safe, Gap: 12, FlexShrink: core.Shrink(1)}.Merge(style)
 	return []core.Node{core.View{Style: contentStyle, StyleFunc: styleFunc,
 		Children: append(out, children...)}}
 }

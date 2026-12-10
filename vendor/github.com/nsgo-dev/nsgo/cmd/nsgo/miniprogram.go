@@ -5,13 +5,13 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/andybalholm/brotli"
@@ -51,10 +51,12 @@ type miniProgramPlatform struct {
 	project, tourist string
 	// tool is its developer tool on macOS, download where to get it.
 	tool, download string
+	// canvasNodes is set where a canvas view draws on a canvas node of its own; elsewhere it is shown as a picture, encoded each time it changes.
+	canvasNodes bool
 }
 
 var miniProgramPlatforms = []miniProgramPlatform{
-	{name: "wechat", title: "WeChat", markup: "wxml", style: "wxss", script: "wxs", prefix: "wx:", tag: "wxs",
+	{name: "wechat", title: "WeChat", markup: "wxml", style: "wxss", script: "wxs", prefix: "wx:", tag: "wxs", canvasNodes: true,
 		project: "project.config.json", tourist: "touristappid", tool: "/Applications/wechatwebdevtools.app",
 		download: "https://developers.weixin.qq.com/miniprogram/dev/devtools/download.html"},
 	{name: "qq", title: "QQ", markup: "qml", style: "qss", script: "qs", prefix: "qq:", tag: "qs",
@@ -127,22 +129,21 @@ func buildMiniProgram(ctx context.Context, p *project, mp miniProgramPlatform, d
 	if err != nil {
 		return err
 	}
-	// A mini program runs no code it did not ship, which the page's
-	// engine would, and goja does not fit in its package.
-	tsx, err := linkedDir(ctx, p, env, "github.com/nsgo-dev/nsgo/tsx", miniprogramTags...)
-	if err != nil {
+	if use, err := shaderUse(ctx, p, env, miniprogramTags...); err != nil {
 		return err
+	} else if use != "" {
+		warnIn(ctx, "%s", miniProgramShaderWarning(use))
 	}
-	if tsx != "" {
-		return fmt.Errorf("mini programs run Go apps alone: this app links package tsx: %w", errors.ErrUnsupported)
+	if warning := miniProgramGameWarning(p, mp); warning != "" {
+		warnIn(ctx, "%s", warning)
 	}
-	module, err := buildMiniProgramModule(ctx, p, wasm, env, nil)
+	module, err := buildMiniProgramModule(ctx, p, wasm, env, miniprogramTags, nil)
 	if err != nil {
 		return err
 	}
 	if len(module) > packageLimit {
 		stage(ctx, "compiling Go without inlining")
-		if module, err = buildMiniProgramModule(ctx, p, wasm, env, []string{"-gcflags=all=-l"}); err != nil {
+		if module, err = buildMiniProgramModule(ctx, p, wasm, env, miniprogramTags, []string{"-gcflags=all=-l"}); err != nil {
 			return err
 		}
 	}
@@ -150,7 +151,7 @@ func buildMiniProgram(ctx context.Context, p *project, mp miniProgramPlatform, d
 		// nsgo dev -automation links its agent, which the developer tool's simulator may still load past the limit; builds without it leave it out.
 		if !p.devAutomation || p.Release {
 			return fmt.Errorf("the module is %s compressed, past the %s a mini program's package holds; "+
-				"leave out what the app does not show on phones, such as the editor, the terminal or TSX",
+				"leave out what the app does not show on phones, such as the editor or the terminal",
 				formatSize(int64(len(module))), formatSize(packageLimit))
 		}
 		warnIn(ctx, "the module with -automation's agent is %s compressed, past the %s %s's package holds; builds without -automation leave the agent out",
@@ -166,6 +167,29 @@ func buildMiniProgram(ctx context.Context, p *project, mp miniProgramPlatform, d
 	return nil
 }
 
+// miniProgramShaderWarning says that use, what shaderUse found, draws nothing in a mini program, whose render layer runs no shader: a program compiled with core's Must functions panics as the app starts.
+func miniProgramShaderWarning(use string) string {
+	return fmt.Sprintf("%s draws with shaders, which mini programs cannot run: CompileWGSL and CompileShader return errors.ErrUnsupported, MustCompileWGSL and MustCompileShader panic as the app starts, and gpu.View shows its children alone; build a mini game (minigame_wechat, minigame_douyin) to draw them", use)
+}
+
+// miniProgramGameWarning says, for a game built for a platform whose mini programs show canvases as pictures, that a canvas redrawn every frame is a PNG round trip per frame there; "" otherwise.
+func miniProgramGameWarning(p *project, mp miniProgramPlatform) string {
+	if !p.Game || mp.canvasNodes {
+		return ""
+	}
+	var pictures []string
+	for _, other := range miniProgramPlatforms {
+		if !other.canvasNodes {
+			pictures = append(pictures, other.title)
+		}
+	}
+	if n := len(pictures); n > 1 {
+		pictures = append(pictures[:n-2], pictures[n-2]+" and "+pictures[n-1])
+	}
+	return fmt.Sprintf("game: true, but %s mini programs show a canvas as a picture, encoded as a PNG and sent to the render layer each time it changes, so a canvas redrawn every frame plays as a slideshow on miniprogram_%s; build a mini game (minigame_wechat, minigame_douyin) or miniprogram_wechat, which draws canvases on a canvas node",
+		strings.Join(pictures, ", "), mp.name)
+}
+
 // miniProgramLdflags returns the extra linker flags for a dev mini program module: stripped with -s -w so dev builds fit the 2 MB package cap while keeping full file paths for DevTools and core.App().Development true. Release builds are stripped already.
 func miniProgramLdflags(p *project) []string {
 	if p.Release {
@@ -174,10 +198,9 @@ func miniProgramLdflags(p *project) []string {
 	return []string{"-s -w"}
 }
 
-// buildMiniProgramModule builds the module to wasm and returns it
-// compressed.
-func buildMiniProgramModule(ctx context.Context, p *project, wasm string, env, flags []string) ([]byte, error) {
-	if err := goBuildWith(ctx, p, wasm, env, buildExtra{tags: miniprogramTags, flags: flags}, miniProgramLdflags(p)...); err != nil {
+// buildMiniProgramModule builds the module to wasm with tags, a mini program's or a mini game's, and returns it compressed.
+func buildMiniProgramModule(ctx context.Context, p *project, wasm string, env, tags, flags []string) ([]byte, error) {
+	if err := goBuildWith(ctx, p, wasm, env, buildExtra{tags: tags, flags: flags}, miniProgramLdflags(p)...); err != nil {
 		return nil, err
 	}
 	data, err := os.ReadFile(wasm)
@@ -230,6 +253,10 @@ func writeMiniProgram(p *project, mp miniProgramPlatform, dir string, module []b
 		if err != nil {
 			return err
 		}
+	}
+	atlas := slices.Concat(atlasJS, []byte("\nmodule.exports = drawAtlas\n"))
+	if err := writeFile(filepath.Join(dir, "nsgo", "atlas.js"), atlas); err != nil {
+		return err
 	}
 	goroot, err := exec.Command("go", "env", "GOROOT").Output()
 	if err != nil {

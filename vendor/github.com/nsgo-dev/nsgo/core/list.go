@@ -1,9 +1,11 @@
 package core
 
 import (
+	"log"
 	"slices"
 	"time"
 
+	"github.com/nsgo-dev/nsgo/internal/devtools"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
@@ -26,10 +28,20 @@ type List struct {
 	// go, and rows inserted or removed above the viewport keep the
 	// visible rows in place.
 	Key func(i int) any
+	// RowType returns row i's reusable cell kind, a comparable value such as
+	// a string or enum. When set, spare cells are pooled by type so lists
+	// with mixed row shapes recycle each kind without Dynamic tearing down
+	// and rebuilding native views. Inside Row, row.Type() stays constant for
+	// the cell's lifetime.
+	RowType func(i int) any
 	// Row builds a cell's content; row says which row it shows.
 	Row func(cx *Scope, row ListRow) Node
 	// EstimatedSize is a row's expected size along the list; 50 when 0.
 	EstimatedSize Points
+	// MaxCells bounds the spare cells a list keeps for reuse; beyond it
+	// the oldest are disposed with their content, freeing what they hold,
+	// such as decoded images. 0 keeps every spare cell.
+	MaxCells int
 	// NumColumns lays that many rows side by side across the list, each
 	// line of rows as long as its longest.
 	NumColumns    int
@@ -216,6 +228,7 @@ type ViewToken struct {
 // it follows the cell to its next row.
 type ListRow struct {
 	index, count *Signal[int]
+	rowType      any
 }
 
 // Index returns the row's index.
@@ -223,6 +236,10 @@ func (p ListRow) Index() int { return p.index.Get() }
 
 // Count returns the number of rows.
 func (p ListRow) Count() int { return p.count.Get() }
+
+// Type returns the cell's row type from List.RowType, or nil when
+// List.RowType is not set. It stays constant for the cell's lifetime.
+func (p ListRow) Type() any { return p.rowType }
 
 // First reports whether the row is the first.
 func (p ListRow) First() bool { return p.index.Get() == 0 }
@@ -267,6 +284,9 @@ type listNode struct {
 	// bind; paced counts those bound in commit pacedIn.
 	waiting        []int
 	paced, pacedIn int
+	reusedInPass   int
+	newCellNodes   uint64
+	reuseWarned    bool
 }
 
 // Paced binding, as NSH's: a fast scroll or a jump asks for a screen of
@@ -277,6 +297,9 @@ type listNode struct {
 const (
 	paceCells = 4
 	paceTime  = 2 * time.Millisecond
+	// listReuseChurnThreshold is the number of native view nodes created
+	// during a single cell reuse that triggers a one-time diagnostic warning.
+	listReuseChurnThreshold = 4
 )
 
 // pace reports whether the commit may bind another of ln's waiting rows,
@@ -322,10 +345,11 @@ func (t *Tree) pacing() bool {
 func (t *Tree) Pacing() bool { return t.paceStop != nil }
 
 type listCell struct {
-	scope *Scope
-	pos   ListRow
-	node  *node // the cell view
-	index int
+	scope   *Scope
+	pos     ListRow
+	node    *node // the cell view
+	index   int
+	rowType any
 }
 
 // listCommand is a scroll a Ref asked a list for, resolved with the
@@ -380,7 +404,7 @@ func (t *Tree) mountList(cx *Scope, parent *node, l List) {
 	} else {
 		v = t.newNode(driver.KindScroll, parent, cx)
 		t.setClasses(v, l.Class)
-		t.bindStyle(cx, v, scrollDefaults.Merge(l.Style), l.StyleFunc)
+		t.bindStyle(cx, v, l.Style, l.StyleFunc)
 	}
 	ln.view = v
 	v.ownExtra().list = ln
@@ -413,7 +437,7 @@ func (t *Tree) mountList(cx *Scope, parent *node, l List) {
 
 	ln.count = NewSignal(cx, 0)
 	ln.spacer = t.newNode(driver.KindView, v, cx)
-	*ln.spacer.ownBase() = Style{FlexShrink: 0}
+	*ln.spacer.ownBase() = Style{FlexShrink: NoShrink}
 	t.restyle(ln.spacer)
 	extra := func(kind int, content Node) {
 		c := t.newNode(driver.KindView, v, cx)
@@ -513,14 +537,48 @@ func (t *Tree) loadMore(ln *listNode, v *node) {
 
 // spare makes c a spare cell: what runs in it waits until it shows a row again.
 func (ln *listNode) spare(c *listCell) {
-	c.scope.rt.park(c.scope.park)
+	c.scope.Batch(func() {
+		c.scope.rt.park(c.scope.park)
+		c.scope.park.spare.Set(true)
+	})
 	ln.free = append(ln.free, c)
+}
+
+// rowType returns row i's reusable kind, or nil when List.RowType is unset.
+func (ln *listNode) rowType(i int) any {
+	if ln.spec.RowType == nil {
+		return nil
+	}
+	return ln.spec.RowType(i)
+}
+
+// takeFree pops the most recently spared cell matching rt, or nil if none.
+func (ln *listNode) takeFree(rt any) *listCell {
+	k := len(ln.free)
+	if k == 0 {
+		return nil
+	}
+	if ln.spec.RowType == nil {
+		c := ln.free[k-1]
+		ln.free[k-1] = nil
+		ln.free = ln.free[:k-1]
+		return c
+	}
+	for j := k - 1; j >= 0; j-- {
+		if ln.free[j].rowType == rt {
+			c := ln.free[j]
+			ln.free = slices.Delete(ln.free, j, j+1)
+			return c
+		}
+	}
+	return nil
 }
 
 // reuse makes spare cell c show row i, running what waited in it with i in one batch.
 func (ln *listNode) reuse(c *listCell, i int) {
 	c.scope.Batch(func() {
 		c.scope.rt.unpark(c.scope.park)
+		c.scope.park.spare.Set(false)
 		c.pos.index.Set(i)
 	})
 }
@@ -609,7 +667,7 @@ func (t *Tree) outer(ln *listNode) (outerInput, bool) {
 	if sc := o.scroll; sc != nil {
 		in.scrolls = true
 		at := sc.main(sc.offset)
-		if sc.to != nil {
+		if sc.to != nil && !sc.to.Animated {
 			at = sc.main(sc.to.Point)
 		}
 		in.offset = at + sc.main(sc.by)
@@ -627,6 +685,8 @@ func (t *Tree) outer(ln *listNode) (outerInput, bool) {
 // another layout.
 func (t *Tree) updateList(v *node) bool {
 	ln := v.list
+	ln.reusedInPass = 0
+	ln.newCellNodes = 0
 	st := &ln.st
 	var outer outerInput
 	if st.parent {
@@ -744,7 +804,7 @@ func (t *Tree) updateList(v *node) bool {
 		return ok && i >= first && i <= last || slices.Contains(stickies, i) || slices.Contains(held, i)
 	}
 	for i, c := range ln.byIndex {
-		if !wanted(i) {
+		if !wanted(i) || (ln.spec.RowType != nil && i < count && ln.rowType(i) != c.rowType) {
 			delete(ln.byIndex, i)
 			ln.spare(c)
 		}
@@ -754,12 +814,16 @@ func (t *Tree) updateList(v *node) bool {
 			return
 		}
 		changed = true
+		rt := ln.rowType(i)
 		var c *listCell
-		if k := len(ln.free); k > 0 {
-			c, ln.free = ln.free[k-1], ln.free[:k-1]
+		if reused := ln.takeFree(rt); reused != nil {
+			c = reused
+			ln.reusedInPass++
 			ln.reuse(c, i)
 		} else {
-			c = t.newCell(ln, i)
+			before := t.nodesCreated
+			c = t.newCell(ln, i, rt)
+			ln.newCellNodes += t.nodesCreated - before
 		}
 		c.index = i
 		ln.byIndex[i] = c
@@ -801,6 +865,18 @@ func (t *Tree) updateList(v *node) bool {
 	}
 	t.loadMore(ln, v)
 	t.reportViewable(ln)
+
+	// Beyond MaxCells, the oldest spare cells go with what they hold.
+	if most := ln.spec.MaxCells; most > 0 && len(ln.free) > most {
+		gone := len(ln.free) - most
+		for _, c := range ln.free[:gone] {
+			t.restick(ln, c, false)
+			c.scope.Dispose()
+			t.discard(c.node)
+		}
+		ln.free = slices.Delete(ln.free, 0, gone)
+		t.setChildren(ln.cells, slices.DeleteFunc(ln.cells.children, func(n *node) bool { return n.deleted }))
+	}
 
 	// Spare cells hide until a row needs them.
 	for _, c := range ln.free {
@@ -1048,14 +1124,14 @@ func (t *Tree) setSpacer(ln *listNode, total Points) {
 	t.restyle(ln.spacer)
 }
 
-func (t *Tree) newCell(ln *listNode, i int) *listCell {
-	c := &listCell{scope: &Scope{}, index: i}
+func (t *Tree) newCell(ln *listNode, i int, rowType any) *listCell {
+	c := &listCell{scope: &Scope{}, index: i, rowType: rowType}
 	ln.owner.adopt(c.scope)
-	p := &parking{guard: ln.guard}
+	p := &parking{guard: ln.guard, spare: NewSignal(c.scope, false)}
 	c.scope.park = p
 	// A cell disposed while spare no longer counts as parked.
 	c.scope.addCleanup(func() { c.scope.rt.unpark(p) })
-	c.pos = ListRow{index: NewSignal(c.scope, i), count: NewSignal(c.scope, ln.count.GetUntracked())}
+	c.pos = ListRow{index: NewSignal(c.scope, i), count: NewSignal(c.scope, ln.count.GetUntracked()), rowType: rowType}
 	t.within(c.scope, func() {
 		c.node = t.newNode(driver.KindView, ln.cells, c.scope)
 		b := c.node.ownBase()
@@ -1090,9 +1166,11 @@ func (t *Tree) updateLists() bool {
 	var parents []*node
 	for _, l := range t.lists {
 		if l.scroll != nil {
+			clear(l.scroll.dependents)
 			l.scroll.dependents = l.scroll.dependents[:0]
 		}
 		if o := l.list.outer; o != nil && o.scroll != nil {
+			clear(o.scroll.dependents)
 			o.scroll.dependents = o.scroll.dependents[:0]
 		}
 	}
@@ -1110,13 +1188,36 @@ func (t *Tree) updateLists() bool {
 			parents = append(parents, l)
 			continue
 		}
-		changed = t.within2(l, func() bool { return t.updateList(l) }) || changed
+		changed = t.runListUpdate(l) || changed
 	}
 	clear(t.lists[len(live):]) // still in the array, which would keep the lists removed
 	t.lists = live
 	slices.SortStableFunc(parents, func(a, b *node) int { return a.list.depth - b.list.depth })
 	for _, l := range parents {
-		changed = t.within2(l, func() bool { return t.updateList(l) }) || changed
+		changed = t.runListUpdate(l) || changed
+	}
+	return changed
+}
+
+// runListUpdate runs updateList inside its batch and, once the batch flushes,
+// warns once if reusing cells rebuilt subtrees instead of updating in place.
+func (t *Tree) runListUpdate(l *node) bool {
+	before := t.nodesCreated
+	changed := t.within2(l, func() bool { return t.updateList(l) })
+	ln := l.list
+	if !ln.reuseWarned && ln.reusedInPass > 0 {
+		delta := t.nodesCreated - before
+		if delta > ln.newCellNodes {
+			rebuilt := delta - ln.newCellNodes
+			if rebuilt >= uint64(ln.reusedInPass)*listReuseChurnThreshold {
+				ln.reuseWarned = true
+				label := ""
+				if ln.spec.TestID != "" {
+					label = " " + ln.spec.TestID
+				}
+				log.Printf("core: List%s created %d views while reusing %d cell(s); avoid Dynamic inside List.Row or set List.RowType to recycle by row kind", label, rebuilt, ln.reusedInPass)
+			}
+		}
 	}
 	return changed
 }
@@ -1151,6 +1252,7 @@ func (t *Tree) sendSticky() {
 			views[v] = true
 		}
 	}
+	clear(t.stuckIn)
 	t.stuckIn = t.stuckIn[:0]
 	for v := range views {
 		if t.detached(v) {
@@ -1173,7 +1275,7 @@ func (t *Tree) sendSticky() {
 		}
 		if !slices.Equal(cells, sc.sticky) {
 			sc.sticky = cells
-			t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemStickyCells, ID: v.id, Sticky: slices.Clone(cells)})
+			t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemStickyCells, ID: v.id, Payload: slices.Clone(cells)})
 			t.changed = true
 		}
 	}
@@ -1232,7 +1334,7 @@ func pinRange(n *node) (*node, stickyRange, bool) {
 	if parent == sv {
 		end = main(Point{X: sv.scroll.content.Width, Y: sv.scroll.content.Height})
 	} else {
-		l := &parent.lstate.Rounded
+		l := parent.roundedLayout()
 		box := contentBox(l)
 		begin = main(pos) + main(box.Origin)
 		end = main(pos) + main(box.Origin) + main(Point{X: box.Size.Width, Y: box.Size.Height})
@@ -1261,16 +1363,16 @@ func (t *Tree) listCommand(ln *listNode, c listCommand) {
 // scrollTo sends scroll view n to p, counting the scroll.
 func (t *Tree) scrollTo(n *node, p Point, animated bool) {
 	n.scroll.issue(true, animated, p)
-	if t.devDrawn != nil {
+	if devtools.Available && t.devDrawn != nil {
 		t.devDrawnScroll(n, p)
 	}
-	if t.auditRead != nil && t.auditRead() {
+	if devtools.Available && t.auditRead != nil && t.auditRead() {
 		t.framesMoved = true
 	}
 	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemScrollTo, ID: n.id, Point: p, Animated: animated})
 	t.changed = true
-	if !animated {
-		t.followAnchoredOverlays()
+	if !animated && t.overlayOps != nil {
+		t.overlayOps.followAnchoredOverlays(t)
 	}
 }
 
@@ -1314,17 +1416,21 @@ func (t *Tree) emitScrollBy(n *node, before bool) {
 					break
 				}
 			}
-			sc.offset.X += d.X
-			sc.offset.Y += d.Y
 			if !c.Animated {
-				t.followAnchoredOverlays()
+				sc.offset.X += d.X
+				sc.offset.Y += d.Y
+				if t.overlayOps != nil {
+					t.overlayOps.followAnchoredOverlays(t)
+				}
 			}
 			return
 		}
 	}
 	sc.issue(false, false, d)
 	t.items = append(t.items, driver.MountItem{Kind: driver.ItemScrollBy, ID: n.id, Point: d})
-	t.followAnchoredOverlays()
+	if t.overlayOps != nil {
+		t.overlayOps.followAnchoredOverlays(t)
+	}
 }
 
 // emitScrollTo sends the scroll the lists in n's viewport asked for.
@@ -1343,8 +1449,8 @@ func (t *Tree) emitScrollTo(n *node) {
 	}
 	sc.issue(true, it.Animated, it.Point)
 	t.commands = append(t.commands, it)
-	if !it.Animated {
-		t.followAnchoredOverlays()
+	if !it.Animated && t.overlayOps != nil {
+		t.overlayOps.followAnchoredOverlays(t)
 	}
 }
 

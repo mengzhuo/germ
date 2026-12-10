@@ -16,12 +16,16 @@
 
 const { Tree } = require('./tree.js')
 const pixels = require('./pixels.js')
+const canvases = require('./canvases.js')
 const signin = require('./signin.js')
+const hostAPIs = require('./host.js')
 const { createSpeaker } = require('./speak.js')
 const goExec = require('./wasm_exec.js')
 const config = require('./config.js')
 const { globalOf, apiOf } = require('./api.js')
 const { updateManager } = require('./updates.js')
+const drawAtlas = require('./atlas.js')
+const random = require('./random.js')
 
 // Where each platform loads WebAssembly from the code package: its own
 // object, as WeChat's WXWebAssembly, then the standard one.
@@ -99,8 +103,11 @@ function mpHost(platform = config.platform || 'wechat') {
   const api = apiOf(platform, globalOf(platform))
   const canvas = api.createOffscreenCanvas({ type: '2d', width: 1, height: 1 })
   const context = canvas.getContext('2d')
+  // network is the last state the host reported; an event sets it before the next snapshot reads it.
+  const network = { state: undefined }
   return {
     api,
+    network,
     instantiate: (path, imports) => instantiate(LOADERS[platform] || LOADERS.wechat, path, imports),
     loadSubpackage: (name) =>
       new Promise((resolve, reject) => {
@@ -122,7 +129,9 @@ function mpHost(platform = config.platform || 'wechat') {
       if (!(asc > 0) || !(desc >= 0)) return null
       return [asc, desc, (small && small.actualBoundingBoxAscent) || 0, (cap && cap.actualBoundingBoxAscent) || 0]
     },
-    device: () => device(api),
+    device: () => device(api, network.state),
+    // The secure random source crypto.getRandomValues is seeded from (random.js), null where the host has none.
+    random: random.hostSource(api, globalCrypto()),
     now: () => Date.now(),
     setTimeout: (f, ms) => setTimeout(f, ms),
     clearTimeout: (t) => clearTimeout(t),
@@ -130,6 +139,12 @@ function mpHost(platform = config.platform || 'wechat') {
       if (typeof api[name] === 'function') api[name](f)
     },
   }
+}
+
+/** The host's own standard crypto object, if its global has one. */
+function globalCrypto() {
+  /* global crypto */
+  return typeof crypto !== 'undefined' ? crypto : undefined
 }
 
 /** The global object name names, as mini programs run no code they
@@ -148,13 +163,17 @@ function loader(name) {
 }
 
 /** Instantiates the module at path, in the code package, with the first
- * of loaders, the names of global objects, that takes it. */
+ * of loaders, the names of global objects, that takes it. When none does,
+ * it rejects with the first loader's error, the platform's own (Douyin's
+ * TTWebAssembly), not the standard WebAssembly's refusal of a path. */
 function instantiate(loaders, path, imports) {
   const found = loaders.map(loader).filter((l) => l && typeof l.instantiate === 'function')
   let i = 0
+  let first = null
   const next = (error) => {
+    if (error !== undefined && first === null) first = error
     if (i >= found.length) {
-      return Promise.reject(error || new Error('nsgo: this mini program loads no WebAssembly (' + loaders.join(', ') + ')'))
+      return Promise.reject(first || new Error('nsgo: this mini program loads no WebAssembly (' + loaders.join(', ') + ')'))
     }
     return Promise.resolve()
       .then(() => found[i++].instantiate(path, imports))
@@ -163,10 +182,43 @@ function instantiate(loaders, path, imports) {
   return next()
 }
 
+/** networkOf maps a host's network status to the environment's: online says the host reports a route, and expensive says the type is metered. undefined leaves the state unknown. Alipay's getNetworkType answers networkAvailable instead of isConnected, and NOTREACHABLE instead of none. */
+function networkOf(e) {
+  if (!e) return undefined
+  let type = String(e.networkType || '').toLowerCase()
+  if (type === 'notreachable') type = 'none'
+  const connected = typeof e.isConnected === 'boolean' ? e.isConnected : typeof e.networkAvailable === 'boolean' ? e.networkAvailable : undefined
+  const known = type !== '' && type !== 'unknown'
+  if (!known && connected === undefined) return undefined
+  const online = connected !== undefined ? connected : type !== 'none'
+  const metered = known && type !== 'none' && type !== 'wifi' && type !== 'ethernet'
+  return { online, expensive: online && metered }
+}
+
+/** Follows the host's network status into host.network.state, from getNetworkType at start and onNetworkStatusChange after, sending 'device' on each report so Go reads the next snapshot; returns the function that stops following. Shared by mini programs and mini games (minigame.js). */
+function followNetwork(host, send) {
+  const network = host.network || (host.network = { state: undefined })
+  let changed = false
+  const apply = (e) => {
+    // Alipay wraps some events in detail, as it does the keyboard's.
+    const state = networkOf(e && e.detail ? e.detail : e)
+    if (state === undefined) return
+    changed = true
+    network.state = state
+    send('device', 0)
+  }
+  host.on('onNetworkStatusChange', apply)
+  // A change that arrives before getNetworkType answers is newer than its answer.
+  if (host.api && typeof host.api.getNetworkType === 'function') host.api.getNetworkType({ success: (e) => { if (!changed) apply(e) } })
+  return () => {
+    if (host.api && typeof host.api.offNetworkStatusChange === 'function') host.api.offNetworkStatusChange(apply)
+  }
+}
+
 /** What Go reads of the page and the device (miniprogram.go's
  * environment): the page's size, the safe area within it, the
  * appearance and the system. */
-function device(api) {
+function device(api, network) {
   const win = api.getWindowInfo ? api.getWindowInfo() : api.getSystemInfoSync()
   const base = api.getAppBaseInfo ? api.getAppBaseInfo() : api.getSystemInfoSync()
   const dev = api.getDeviceInfo ? api.getDeviceInfo() : api.getSystemInfoSync()
@@ -182,13 +234,8 @@ function device(api) {
     top = menu && menu.bottom ? menu.bottom + (menu.top - status) : status
   }
   const os = osOf(dev.platform, dev.system)
-  const brand = typeof dev.brand === 'string' ? dev.brand.trim() : ''
-  const model = typeof dev.model === 'string' ? dev.model.trim() : ''
-  // Some hosts already include the brand in their model. Keep one copy,
-  // and leave the model empty when the platform supplies only a brand.
-  const deviceModel = !model ? '' : !brand || model.toLowerCase().startsWith(brand.toLowerCase())
-    ? model : brand + ' ' + model
-  return {
+  const deviceModel = deviceModelOf(dev)
+  const snapshot = {
     width: win.windowWidth,
     height: win.windowHeight,
     pixelRatio: win.pixelRatio || 2,
@@ -204,6 +251,16 @@ function device(api) {
     safeRight: Math.max(0, win.windowWidth - (safe.right || win.windowWidth)),
     safeBottom: Math.max(0, win.windowHeight + pageTop - (safe.bottom || win.screenHeight)),
   }
+  // A host without the API leaves the state out, so Go keeps its fallback.
+  if (network) snapshot.network = network
+  return snapshot
+}
+
+/** The device's model from getDeviceInfo(), with its brand once: some hosts already include the brand in their model, and a platform that supplies only a brand gives no model. */
+function deviceModelOf(dev) {
+  const brand = typeof dev.brand === 'string' ? dev.brand.trim() : ''
+  const model = typeof dev.model === 'string' ? dev.model.trim() : ''
+  return !model ? '' : !brand || model.toLowerCase().startsWith(brand.toLowerCase()) ? model : brand + ' ' + model
 }
 
 /** NSGo's OS of getDeviceInfo()'s platform (ios, android, ohos, mac,
@@ -218,8 +275,8 @@ function osOf(platform = '', system = '') {
   return 'ios'
 }
 
-/** The global object Go runs in. */
-function goGlobal(host, bridge) {
+/** The global object Go runs in; its crypto is generator, seeded before Go runs. */
+function goGlobal(host, bridge, generator) {
   const started = Date.now()
   const g = {
     Object,
@@ -249,13 +306,9 @@ function goGlobal(host, bridge) {
     setTimeout: (f, ms) => host.setTimeout(f, ms),
     clearTimeout: (t) => host.clearTimeout(t),
     performance: { now: () => Date.now() - started },
-    crypto: {
-      getRandomValues(a) {
-        for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256)
-        return a
-      },
-    },
+    crypto: { getRandomValues: (a) => generator.getRandomValues(a) },
     nsgoMP: bridge,
+    nsgoWasm: { drawAtlas },
   }
   g.globalThis = g
   return g
@@ -295,7 +348,11 @@ function start(page, host = mpHost()) {
     api: host.api,
     canSignIn: signin.available(config.platform, host.api),
     signIn: (options) => signin.signIn(config.platform, host.api, options),
+    // The host APIs package miniprogram reaches (host.js).
+    host: hostAPIs.createHost(config.platform, host.api),
     canSpeak: speaker.available,
+    // Whether crypto.getRandomValues was seeded from the host's secure source (random.js), set before Go runs; Go reports it as core.Env.HasSecureRandom.
+    secureRandom: false,
     speak: (req, complete) => speaker.start(req, complete),
     stopSpeaking: (id) => speaker.stop(id),
     voices: () => speaker.voices(),
@@ -305,6 +362,9 @@ function start(page, host = mpHost()) {
     showPixels: pixels.show,
     releasePixels: pixels.release,
     pixelCanvas: (bytes, width, height) => pixels.offscreen(host.api, bytes, width, height),
+    // Whether canvas views draw on canvas nodes their components hand over (canvases.js) rather than as pictures.
+    canvasNodes: config.platform === 'wechat' && typeof host.api.createSelectorQuery === 'function',
+    canvasNode: (id) => canvases.node(id),
     ready: () => ready(),
     device: () => host.device(),
     measure: (font, text, lang) => host.measure(font, text, lang),
@@ -326,12 +386,23 @@ function start(page, host = mpHost()) {
       }
     },
   }
-  const g = goGlobal(host, bridge)
+  // Go draws a canvas on its node once the node arrives.
+  canvases.listen((id) => {
+    if (!stopped && bridge.event) bridge.event('cvnode', id)
+  })
+  const generator = random.createGenerator()
+  let seeding = null
+  const g = goGlobal(host, bridge, generator)
   goExec(g, TextEncoder, TextDecoder, g.performance, g.crypto, { Instance: Object })
   const go = new g.Go()
-  go.env = Object.assign({}, config.env)
-  return host
-    .loadSubpackage(config.subpackage)
+  go.env = Object.assign({}, config.env, { NSGO_WASM: 'nsgoWasm' })
+  return random
+    .seed(generator, host.random, host)
+    .then((s) => {
+      seeding = s
+      bridge.secureRandom = s.secure
+    })
+    .then(() => host.loadSubpackage(config.subpackage))
     .then(() => host.instantiate(config.wasm, go.importObject))
     .then((result) => {
       go.run(result.instance || result).catch((err) => console.error('nsgo: the app stopped', err))
@@ -345,6 +416,7 @@ function start(page, host = mpHost()) {
       host.on('onWindowResize', () => send('device', 0))
       host.on('onAppShow', () => send('lifecycle', 0, true))
       host.on('onAppHide', () => send('lifecycle', 0, false))
+      const unfollowNetwork = followNetwork(host, send)
       if (config.platform === 'alipay') {
         host.on('onKeyboardHeightChange', (e) => {
           const h = e && (e.height != null ? e.height : e.detail && e.detail.height)
@@ -360,15 +432,25 @@ function start(page, host = mpHost()) {
           if (name === 'scroll') tree.scrolled(id, rest[0], rest[1])
           send(name, id, ...rest)
         },
+        /** The card the page's onShareAppMessage answers. */
+        shareMessage: () => bridge.host.shareMessage(),
         stop() {
           speaker.close()
           if (typeof bridge.closeUpdates === 'function') bridge.closeUpdates()
+          unfollowNetwork()
           stopped = true
+          if (seeding) seeding.stop()
           pixels.clear()
+          canvases.clear()
           if (frameTimer != null) host.clearTimeout(frameTimer)
         },
       }
     })
 }
 
-module.exports = { start, device, osOf, instantiate, utf8Encode, utf8Decode, goGlobal }
+/** Whether the app's page defines onShareAppMessage for package miniprogram's share menu (host.js's pageShares). */
+function pageShares() {
+  return hostAPIs.pageShares(config.platform)
+}
+
+module.exports = { start, pageShares, device, deviceModelOf, networkOf, followNetwork, osOf, instantiate, utf8Encode, utf8Decode, goGlobal, TextEncoder, TextDecoder }

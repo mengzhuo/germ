@@ -14,15 +14,22 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/platform/objcblock"
 )
 
-var loadCapture = sync.OnceFunc(func() {
-	// The current-process ScreenCaptureKit API needs no access to other apps.
-	purego.Dlopen("/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit", purego.RTLD_LAZY|purego.RTLD_LOCAL)
-	if cg, err := purego.Dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", purego.RTLD_LAZY|purego.RTLD_LOCAL); err == nil {
-		if address, err := purego.Dlsym(cg, "CGWindowListCreateImage"); err == nil {
-			purego.RegisterFunc(&captureLegacyWindow, address)
+var loadCaptureOnce sync.Once
+
+func loadCapture() {
+	loadCaptureOnce.Do(func() {
+		// The current-process ScreenCaptureKit API needs no access to other apps.
+		purego.Dlopen("/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit", purego.RTLD_LAZY|purego.RTLD_LOCAL)
+		if cg, err := purego.Dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", purego.RTLD_LAZY|purego.RTLD_LOCAL); err == nil {
+			if address, err := purego.Dlsym(cg, "CGWindowListCreateImage"); err == nil {
+				purego.RegisterFunc(&captureLegacyWindow, address)
+			}
 		}
-	}
-})
+	})
+}
+
+// errExcludedFromCapture answers a capture of a window kept out of captures (desktop.SetWindowExcludedFromCapture).
+var errExcludedFromCapture = errors.New("macos: the window is excluded from capture")
 
 var captureLegacyWindow func(apple.CGRect, uint32, uint32, uint32) uintptr
 
@@ -38,6 +45,11 @@ func (s *surface) capture(id driver.NodeID, count uint32) {
 		w := s.native.Send(sel("window"))
 		if w == 0 {
 			answer(nil, errors.New("macos: capture has no window"))
+			return
+		}
+		if s.excludedFromCapture {
+			// What the system's capture makes of a window without sharing differs by API and macOS version, so none is attempted.
+			answer(nil, errExcludedFromCapture)
 			return
 		}
 		number := objc.Send[int](w, sel("windowNumber"))

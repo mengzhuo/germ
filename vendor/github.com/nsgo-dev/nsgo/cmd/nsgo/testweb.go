@@ -18,6 +18,8 @@ import (
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/nsgo-dev/nsgo/internal/keystroke"
 )
 
 // webTestPage runs the test binary in the page: its arguments and
@@ -32,7 +34,9 @@ const webTestPage = `<!doctype html>
 <script src="wasm_exec.js"></script>
 </head>
 <body>
-<script>
+<script type="module">
+import { wasmHelpers } from "./nsgo.js";
+
 const query = new URLSearchParams(location.search);
 const go = new Go();
 go.argv = ["test"].concat(JSON.parse(query.get("args") || "[]"));
@@ -45,6 +49,7 @@ WebAssembly.instantiateStreaming(fetch("app.wasm"), go.importObject)
       module: r.module,
       exec: new URL("wasm_exec.js", document.baseURI).href,
       worker: new URL("nsgo-worker.js", document.baseURI).href,
+      ...wasmHelpers,
     };
     go.env.NSGO_WASM = "__nsgoWasm";
     go.run(r.instance);
@@ -57,7 +62,7 @@ WebAssembly.instantiateStreaming(fetch("app.wasm"), go.importObject)
 
 // webTestRunner serves the test build on this machine and runs each test
 // in a page of a headless browser, in a browser context of its own.
-func webTestRunner(ctx context.Context, p *project, dir string, opts testOptions) (targetRunner, error) {
+func webTestRunner(ctx context.Context, p *project, dir string) (targetRunner, error) {
 	if err := buildWeb(ctx, p, dir, true); err != nil {
 		return targetRunner{}, err
 	}
@@ -710,9 +715,8 @@ func heldCode(k cdpKey) string {
 
 // parseWebKey returns the key key ("Enter", "mod+a") names, its name without modifiers and the modifiers bitmask of its chord.
 func parseWebKey(key string) (k cdpKey, name string, mods int, err error) {
-	parts := strings.Split(strings.ToLower(key), "+")
-	name = parts[len(parts)-1]
-	for _, m := range parts[:len(parts)-1] {
+	modifiers, name := keystroke.Split(strings.ToLower(key))
+	for _, m := range modifiers {
 		switch m {
 		case "mod":
 			if runtime.GOOS == "darwin" {
@@ -780,16 +784,16 @@ func (p *webPage) sendKeyDown(k cdpKey, location int, name string, mods int, rep
 		down["autoRepeat"] = true
 	}
 	if runtime.GOOS == "darwin" {
-		var prefix string
+		var prefix strings.Builder
 		for _, m := range []struct {
 			bit  int
 			name string
 		}{{2, "ctrl+"}, {1, "alt+"}, {8, "shift+"}, {4, "meta+"}} {
 			if mods&^modifierBit(k.key)&m.bit != 0 {
-				prefix += m.name
+				prefix.WriteString(m.name)
 			}
 		}
-		if c := macCommands[prefix+name]; c != "" {
+		if c := macCommands[prefix.String()+name]; c != "" {
 			down["commands"] = []string{c}
 		}
 	}

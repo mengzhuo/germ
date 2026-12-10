@@ -25,11 +25,13 @@ import (
 // Command+C on Apple platforms and Control+Shift+C elsewhere; paste
 // Command+V, or Control+Shift+V; Ref gives them to the app's menus.
 //
-// Links, programs' hyperlinks (OSC 8) and URLs printed as text, underline
-// faintly under the mouse, fully with a hand with Command held, or Control
-// off Apple platforms, when a click opens URLs with Scope.OpenURL and
-// existing local paths with Scope.OpenFile. Relative paths use the shell's
-// OSC 7 directory, or Options.Dir before a local shell reports one.
+// Links, programs' hyperlinks (OSC 8), URLs printed as text and existing
+// local paths, underline faintly under the mouse, fully with a hand with
+// Command held, or Control off Apple platforms. A modifier-click calls
+// OnOpenLink first when set; if nil or it returns false, URLs open with
+// Scope.OpenURL and existing local paths with Scope.OpenFile. Relative
+// paths use the shell's OSC 7 directory, or Options.Dir before a local
+// shell reports one.
 //
 // On touch screens a bar of the keys software keyboards lack shows over
 // the keyboard while the view has the focus, and the grid keeps to what
@@ -63,8 +65,24 @@ type View struct {
 	Transparent bool
 	// HideIndicator hides the scroll bar; the scrollback still scrolls.
 	HideIndicator bool
+	// NoLinkHighlight disables the hover underline on OSC 8 hyperlinks,
+	// detected URLs, and local paths. Modifier-click link activation remains
+	// independent.
+	NoLinkHighlight bool
+	// OptionAsMeta makes Option-modified character keys send Meta/ESC-prefixed
+	// sequences on Apple platforms instead of typing composed or accented
+	// characters. False preserves the default macOS text-input behavior.
+	OptionAsMeta bool
+	// Cols and Rows, when positive, override the grid size derived from the
+	// view's pixel bounds and apply to the backing PTY. Either axis may be set
+	// independently; zero sizes that axis automatically to fit the view.
+	Cols, Rows int
 	// Keybinds override the terminal's defaults while its input is focused. They use core's key names and Ghostty's actions; later entries win.
 	Keybinds []Keybind
+	// PassKeys lists single shortcuts the terminal leaves to the app. It skips
+	// terminal bindings, including Keybinds, that start with those shortcuts.
+	// Use core's key names; mod is Command on Apple keyboards and Control elsewhere.
+	PassKeys []string
 	// RightClickAction is ContextMenu by default. RightClickIgnore leaves secondary clicks to an enclosing app menu.
 	RightClickAction RightClickAction
 	// CopyOnSelect copies a completed selection without clearing the clipboard for an empty one.
@@ -106,6 +124,10 @@ type View struct {
 	// OnSizeChange receives the size of the screen in cells as the view
 	// sets it.
 	OnSizeChange func(cols, rows int)
+	// OnOpenLink, when set, sees an activated link first. Returning true means
+	// the app handled it; false falls back to Scope.OpenFile for local paths
+	// and Scope.OpenURL for URLs.
+	OnOpenLink func(Link) bool
 	// Ref, when set, is bound to the view as it mounts.
 	Ref *Ref
 
@@ -141,6 +163,7 @@ func (p View) Render(cx *core.Scope) core.Node {
 		selected: core.NewSignal(cx, false), ctrlOn: core.NewSignal(cx, false), altOn: core.NewSignal(cx, false),
 		linkOn:   core.NewSignal(cx, false),
 		fontSize: core.NewSignal(cx, configuredFontSize(p.Font)),
+		gridSize: core.NewSignal(cx, [2]int{clampGridDim(p.Cols), clampGridDim(p.Rows)}),
 		bounds:   core.NewSignal(cx, core.Bounds{}), rootRef: &core.Ref{}}
 	v.cursorBlink()
 	if p.Ref != nil {
@@ -196,7 +219,7 @@ func (p View) Render(cx *core.Scope) core.Node {
 			core.View{StyleFunc: func() core.Style {
 				return core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(v.keyboardOverlap())}
 			}, Children: []core.Node{
-				core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1, MinHeight: core.Pt(0), Position: core.Relative, Overflow: core.Hidden}, Children: []core.Node{
+				core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Position: core.Relative, Overflow: core.Hidden}, Children: []core.Node{
 					core.Canvas{Style: fill, Draw: v.draw},
 					core.Scroll{
 						Ref: v.scrollRef, Style: fill, TestID: v.testID("scroll"), OnScroll: v.scrolled, Behavior: keepKeyboard,
@@ -242,6 +265,7 @@ type view struct {
 	cursor          *core.Signal[vt.Cursor]
 	cursorAlpha     *core.AnimatedValue
 	fontSize        *core.Signal[core.Points]
+	gridSize        *core.Signal[[2]int]
 	// content is the scroll layer's height, caret the sink's place.
 	content            *core.Signal[core.Points]
 	caret              *core.Signal[core.Point]
@@ -255,13 +279,13 @@ type view struct {
 	// link is the link under the mouse, hover the cell of the viewport the
 	// mouse is over while hovered, armed that the key opening links is
 	// held, linkOn that the mouse shows a hand as a press would open link,
-	// and pressedLink the URL a press on a link opens as it ends there.
+	// and pressedLink the link a press opens as it ends there.
 	link                         link
 	hover                        [2]int
 	hovered                      bool
 	armed                        bool
 	linkOn                       *core.Signal[bool]
-	pressedLink                  string
+	pressedLink                  Link
 	promptPress                  gridCell
 	promptPressed, promptDragged bool
 
@@ -320,7 +344,17 @@ func (v *view) theme(dark bool) *Theme {
 	return defaultTheme(false)
 }
 
-// layout sizes the grid for the canvas's size.
+// clampGridDim clamps an explicit grid dimension to libghostty-vt's uint16
+// range, returning 0 for automatic sizing when n <= 0.
+func clampGridDim(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return min(n, 0xFFFF)
+}
+
+// layout sizes the grid for the canvas's size, applying any explicit Cols/Rows
+// override.
 func (v *view) layout(d *core.Drawing, size core.Size) {
 	f := v.font(false, false)
 	m := d.TextMetrics("M", f)
@@ -332,6 +366,14 @@ func (v *view) layout(d *core.Drawing, size core.Size) {
 	}
 	v.cols = max(int((float32(size.Width)-2*v.padX)/v.cellW), 1)
 	v.rows = max(int((float32(size.Height)-2*v.padY)/v.cellH), 1)
+	if explicit := v.gridSize.Get(); explicit != ([2]int{}) {
+		if explicit[0] > 0 {
+			v.cols = explicit[0]
+		}
+		if explicit[1] > 0 {
+			v.rows = explicit[1]
+		}
+	}
 }
 
 // clamp01 keeps f in [0, 1].
@@ -701,7 +743,7 @@ func (f *frame) paint(size core.Size) {
 					ul = st.ul
 				}
 				addDeco(x, x+w, st.underline, ul)
-			} else if linked && x >= linkA && x <= linkB {
+			} else if !v.p.NoLinkHighlight && linked && x >= linkA && x <= linkB {
 				ul := st.fg
 				if !v.armed {
 					ul = ul.Faded(0.5)
@@ -945,10 +987,10 @@ func (v *view) typed(text string) {
 			if latched != "" {
 				// Control or Alt from the key bar: the key with them.
 				_, _, m := parseKey(latched + "a")
-				v.send(vt.KeyEvent{Action: vt.KeyPress, Key: k, Mods: mods | m, Text: text, Unshifted: unshifted})
+				v.send(vt.KeyEvent{Action: vt.KeyPress, Key: k, Mods: mods | m, Text: text, Unshifted: unshifted}, true)
 				return
 			}
-			v.send(vt.KeyEvent{Action: vt.KeyPress, Key: k, Mods: mods, Consumed: mods, Text: text, Unshifted: unshifted})
+			v.send(vt.KeyEvent{Action: vt.KeyPress, Key: k, Mods: mods, Consumed: mods, Text: text, Unshifted: unshifted}, false)
 			return
 		}
 	}
@@ -963,25 +1005,22 @@ func (v *view) typed(text string) {
 	t.redraw()
 }
 
+// optionAsAlt reports whether Alt/Option-modified text keys should encode as
+// Meta/ESC-prefixed sequences.
+func (v *view) optionAsAlt() bool {
+	return !core.Untracked(v.cx, v.cx.Env().AppleKeys) || v.p.OptionAsMeta
+}
+
 // key sends a bound key, as core names it.
 func (v *view) key(name string) {
-	k, r, mods := parseKey(name)
-	var text string
-	if r > ' ' || r == ' ' {
-		text = string(r)
-		if mods&vt.ModShift != 0 {
-			text = strings.ToUpper(text)
-		}
+	if ev, ok := keyEvent(name); ok {
+		v.send(ev, v.optionAsAlt())
 	}
-	// A key that types nothing moves or edits the program's line, which the
-	// sink's copy no longer describes: the next input method commit types
-	// its text afresh instead of rewriting what it sent.
-	v.send(vt.KeyEvent{Action: vt.KeyPress, Key: k, Mods: mods, Text: text, Unshifted: r})
 }
 
 // send encodes a key as the terminal's modes ask and sends it, scrolling
 // to the bottom and clearing the selection as Ghostty does.
-func (v *view) send(k vt.KeyEvent) {
+func (v *view) send(k vt.KeyEvent, optionAsAlt bool) {
 	t := v.t
 	if t == nil {
 		return
@@ -998,7 +1037,7 @@ func (v *view) send(k vt.KeyEvent) {
 			return
 		}
 	}
-	v.keys.Sync(t.term, false)
+	v.keys.Sync(t.term, optionAsAlt)
 	if b := v.keys.Encode(k); len(b) > 0 {
 		t.in.push(append([]byte(nil), b...))
 		t.term.ScrollToBottom()
@@ -1027,8 +1066,24 @@ func (v *view) focusReport(gained bool) {
 // where Option types characters, Alt's; and copy and paste.
 func (v *view) bindKeys(cx *core.Scope) {
 	apple := core.Untracked(cx, cx.Env().AppleKeys)
+	var pass map[string]bool
+	if len(v.p.PassKeys) != 0 {
+		pass = make(map[string]bool, len(v.p.PassKeys))
+		for _, name := range v.p.PassKeys {
+			if key := core.NormalizeShortcut(name, apple); key != "" && !strings.Contains(key, " ") {
+				pass[key] = true
+			}
+		}
+	}
+	opts := core.KeyOptions{When: core.KeyAlways, Repeat: true, FocusWithin: v.sinkRef}
 	bind := func(name string, fn func()) {
-		cx.OnKeyWith(name, core.KeyOptions{When: core.KeyAlways, Repeat: true}, fn)
+		if len(pass) != 0 {
+			key, _, _ := strings.Cut(core.NormalizeShortcut(name, apple), " ")
+			if pass[key] {
+				return
+			}
+		}
+		cx.OnKeyWith(name, opts, fn)
 	}
 	sendKey := func(name string) { bind(name, func() { v.key(name) }) }
 	for _, k := range namedKeys {
@@ -1049,25 +1104,15 @@ func (v *view) bindKeys(cx *core.Scope) {
 	for _, k := range textKeys {
 		sendKey("ctrl+" + k)
 		sendKey("ctrl+shift+" + k)
-		if !apple {
+		if !apple || v.p.OptionAsMeta {
 			sendKey("alt+" + k)
 			sendKey("alt+shift+" + k)
+			sendKey("ctrl+alt+" + k)
+			sendKey("ctrl+alt+shift+" + k)
 		}
 	}
-	scroll := func(name string, rows func() int) {
-		bind(name, func() {
-			if t := v.t; t != nil {
-				t.mu.Lock()
-				if t.term != nil && !t.term.AltScreen() {
-					t.term.ScrollBy(rows())
-				}
-				t.mu.Unlock()
-				t.redraw()
-			}
-		})
-	}
-	scroll("shift+pageup", func() int { return -v.rows })
-	scroll("shift+pagedown", func() int { return v.rows })
+	bind("shift+pageup", func() { v.scrollPages(-1) })
+	bind("shift+pagedown", func() { v.scrollPages(1) })
 	if apple {
 		bind("meta+c", v.copy)
 		bind("meta+a", v.selectAll)
@@ -1077,7 +1122,81 @@ func (v *view) bindKeys(cx *core.Scope) {
 		bind("ctrl+shift+a", v.selectAll)
 		bind("ctrl+shift+v", v.paste)
 	}
-	v.bindActions(cx)
+	v.bindActions(bind)
+}
+
+// scrollToTop, scrollToBottom, scrollLines and scrollPages move the viewport
+// when the primary screen is active, redrawing so follow syncs the scroll view.
+func (v *view) scrollToTop() bool {
+	t := v.t
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	if t.term == nil || t.term.AltScreen() {
+		t.mu.Unlock()
+		return false
+	}
+	t.term.ScrollToTop()
+	t.mu.Unlock()
+	t.redraw()
+	return true
+}
+
+func (v *view) scrollToBottom() bool {
+	t := v.t
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	if t.term == nil || t.term.AltScreen() {
+		t.mu.Unlock()
+		return false
+	}
+	t.term.ScrollToBottom()
+	t.mu.Unlock()
+	t.redraw()
+	return true
+}
+
+func (v *view) scrollLines(lines int) bool {
+	t := v.t
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	if t.term == nil || t.term.AltScreen() {
+		t.mu.Unlock()
+		return false
+	}
+	if lines != 0 {
+		t.term.ScrollBy(lines)
+	}
+	t.mu.Unlock()
+	t.redraw()
+	return true
+}
+
+func (v *view) scrollPages(pages int) bool {
+	t := v.t
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	if t.term == nil || t.term.AltScreen() {
+		t.mu.Unlock()
+		return false
+	}
+	rows := v.rows
+	if rows <= 0 {
+		_, rows = t.term.Size()
+	}
+	if pages != 0 && rows > 0 {
+		t.term.ScrollBy(pages * rows)
+	}
+	t.mu.Unlock()
+	t.redraw()
+	return true
 }
 
 // copy puts the selection on the clipboard.
@@ -1140,7 +1259,7 @@ func (v *view) pressDown(e core.PressEvent) {
 	v.promptPressed, v.promptDragged = false, false
 	if v.opensLinks(e.Modifiers) {
 		if l := t.linkAt(col, row); l.url != "" {
-			v.pressedLink = l.url
+			v.pressedLink = l.target()
 			return
 		}
 	}
@@ -1242,11 +1361,14 @@ func (v *view) opensLinks(held core.Modifiers) bool {
 // t.mu is held and the terminal is running while the mouse hovers.
 func (v *view) findLink() bool {
 	var l link
-	if v.hovered {
+	if v.hovered && (!v.p.NoLinkHighlight || v.armed) {
 		l = v.t.linkAt(v.hover[0], v.hover[1])
 	}
 	if on := l.url != "" && v.armed; on != v.linkOn.GetUntracked() {
 		v.cx.Post(func() { v.linkOn.Set(on) })
+	}
+	if v.p.NoLinkHighlight {
+		l = link{}
 	}
 	if l.same(v.link) {
 		return false
@@ -1286,22 +1408,18 @@ func (v *view) pressUp(e core.PressEvent) {
 		}
 		return
 	}
-	if url := v.pressedLink; url != "" && t != nil {
-		v.pressedLink = ""
+	if pressed := v.pressedLink; pressed.URL != "" && t != nil {
+		v.pressedLink = Link{}
 		col, row, _, _ := v.cellAt(e.Position)
 		t.mu.Lock()
 		var target link
 		if t.term != nil {
 			target = t.linkAt(col, row)
 		}
-		same := target.url == url
+		same := target.target() == pressed
 		t.mu.Unlock()
 		if same {
-			if target.path != "" {
-				v.cx.OpenFile(core.SharedFile{Path: target.path}, nil)
-			} else {
-				v.cx.OpenURL(url, nil)
-			}
+			v.openLink(target.target())
 		}
 		return
 	}
@@ -1326,5 +1444,16 @@ func (v *view) pressUp(e core.PressEvent) {
 	t.redraw()
 	if v.p.CopyOnSelect {
 		v.copy()
+	}
+}
+
+func (v *view) openLink(l Link) {
+	if v.p.OnOpenLink != nil && v.p.OnOpenLink(l) {
+		return
+	}
+	if l.Path != "" {
+		v.cx.OpenFile(core.SharedFile{Path: l.Path}, nil)
+	} else {
+		v.cx.OpenURL(l.URL, nil)
 	}
 }

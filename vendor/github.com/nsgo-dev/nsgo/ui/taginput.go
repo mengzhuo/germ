@@ -82,11 +82,11 @@ func (in TagInput) Render(cx *core.Scope) core.Node {
 				set(slices.DeleteFunc(slices.Clone(core.Untracked(cx, tags)), func(s string) bool { return s == gone }))
 			}, Children: []core.Node{Icon(lucide.X, TypeCaption.FontSize, Inherited)}}
 		return core.View{Style: TypeBody.Merge(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 2, Height: core.Pt(chipSize),
-			Padding: core.Edges{Left: 8, Right: 2}, CornerRadius: RadiusSmall, BorderWidth: 1, MinWidth: core.Pt(0), FlexShrink: 1, Cursor: core.CursorDefault}),
+			Padding: core.Edges{Left: 8, Right: 2}, CornerRadius: RadiusSmall, BorderWidth: 1, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1), Cursor: core.CursorDefault}),
 			StyleFunc: func() core.Style {
 				return core.Style{BorderColor: colors.Border(), Background: colors.Raised(), Color: colors.Text()}
 			},
-			Children: []core.Node{core.Text{ContentFunc: tag, MaxLines: 1, Style: core.Style{FlexShrink: 1}}, remove}}
+			Children: []core.Node{core.Text{ContentFunc: tag, MaxLines: 1, Style: core.Style{FlexShrink: core.Shrink(1)}}, remove}}
 	}
 	field := base.Input{Value: draft.Get, Placeholder: in.Placeholder, Disabled: in.Disabled, Label: in.Label,
 		Style: TypeBody.Merge(core.Style{FlexGrow: 1, FlexBasis: core.Pt(80), MinWidth: core.Pt(80), Height: core.Pt(chipSize),
@@ -118,8 +118,13 @@ func (in TagInput) Render(cx *core.Scope) core.Node {
 			focused.Set(false)
 			draft.Set(add(draft.GetUntracked()))
 		}}
+	least := ButtonHeight
+	if in.Style.Height == (core.Length{}) && in.Style.MaxHeight == (core.Length{}) {
+		// An Input's height, unless the app's style sets a smaller one.
+		least = fieldHeight(cx)
+	}
 	return core.View{TestID: in.TestID, Disabled: in.Disabled,
-		Style: core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, Gap: 4, MinHeight: core.Pt(ButtonHeight),
+		Style: core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, AlignContent: core.AlignCenter, Gap: 4, MinHeight: core.Pt(least),
 			Padding: core.Symmetric(3, 4), CornerRadius: RadiusControl, BorderWidth: 1, Cursor: core.CursorText, Transition: quick},
 		StyleFunc: func() core.Style {
 			return core.Style{BorderColor: colors.FieldBorder(), Background: colors.Field(), Color: colors.Text(),

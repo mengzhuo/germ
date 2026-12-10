@@ -9,9 +9,9 @@ import (
 // Versions of what Germ ships under other licences. A test keeps them equal
 // to go.mod, which vendoring leaves out of the binary's build info.
 const (
-	nsgoVersion = "v0.4.1-0.20261129123930-40d2b3f67a0f"
+	nsgoVersion = "v0.5.1-nightly.20261208"
 	govtVersion = "v0.7.0"
-	mcpVersion  = "v1.8.0"
+	mcpVersion  = "v1.9.0"
 )
 
 // aboutComponent is one row of the About page's open-source table: what it

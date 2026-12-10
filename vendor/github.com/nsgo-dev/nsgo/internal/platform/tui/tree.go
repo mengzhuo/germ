@@ -97,6 +97,7 @@ type tree struct {
 	root                    driver.NodeID
 	focus, pressed, hovered *view
 	keys                    []driver.KeyBinding
+	keyMatcher              driver.KeyMatcher
 	heldKeys                bool
 	send                    func(driver.Event)
 	quit                    func()
@@ -128,7 +129,8 @@ func (t *tree) apply(b *driver.MountBatch) {
 		case driver.ItemCreate:
 			t.views[it.ID] = &view{id: it.ID, kind: it.View, style: driver.DefaultViewStyle}
 		case driver.ItemKeymap:
-			t.keys = slices.Clone(it.Keys)
+			t.keys = slices.Clone(it.Keys())
+			t.keyMatcher.SetKeymap(t.keys)
 			t.heldKeys = it.HeldKeys
 		case driver.ItemTitle:
 			if t.title != nil {
@@ -139,11 +141,15 @@ func (t *tree) apply(b *driver.MountBatch) {
 				t.quit()
 			}
 		case driver.ItemAlert:
-			if it.Alert != nil {
-				t.emit(driver.Event{Kind: driver.EventAlert, Count: it.Alert.ID, Index: -1})
+			if it.Alert() != nil {
+				t.emit(driver.Event{Kind: driver.EventAlert, Count: it.Alert().ID, Index: -1})
 			}
 		case driver.ItemCapture:
 			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoCapture})
+		case driver.ItemWebCommand:
+			if it.WebCommand == driver.WebSnapshotPage {
+				t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoWebSnapshot})
+			}
 		case driver.ItemPickFiles, driver.ItemPickDirectories, driver.ItemSaveFile, driver.ItemShare:
 			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count})
 		case driver.ItemOpenDirectory, driver.ItemReleaseDirectory:
@@ -160,6 +166,14 @@ func (t *tree) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemNotificationPermission, driver.ItemShowNotification:
 			t.emit(driver.NoNotification(&it))
+		case driver.ItemAnimation:
+			// The terminal backend does not apply animated transforms, so
+			// every bound node evaluates to 0 in its layout coordinates.
+			for _, op := range it.Animation() {
+				if op.Kind == driver.AnimRead {
+					t.emit(driver.Event{Kind: driver.EventAnimation, Count: op.ID, Finished: true})
+				}
+			}
 		default:
 			if v == nil {
 				continue
@@ -220,8 +234,8 @@ func (t *tree) apply(b *driver.MountBatch) {
 					v.text = nil
 				}
 			case driver.ItemInput:
-				if it.Input != nil {
-					v.input = *it.Input
+				if it.Input() != nil {
+					v.input = *it.Input()
 				}
 			case driver.ItemInputValue:
 				if it.Count >= v.edits {
@@ -237,8 +251,8 @@ func (t *tree) apply(b *driver.MountBatch) {
 					t.setFocus(nil)
 				}
 			case driver.ItemScrollConfig:
-				if it.Scroll != nil {
-					v.scroll = *it.Scroll
+				if it.Scroll() != nil {
+					v.scroll = *it.Scroll()
 				}
 			case driver.ItemScrollContent:
 				v.content = it.Size
@@ -251,7 +265,7 @@ func (t *tree) apply(b *driver.MountBatch) {
 				v.offset.Y += it.Point.Y
 				t.emit(driver.Event{Kind: driver.EventScroll, ID: v.id, Point: v.offset, Count: v.scrollCount, Value: 1})
 			case driver.ItemStickyCells:
-				v.sticky = slices.Clone(it.Sticky)
+				v.sticky = slices.Clone(it.Sticky())
 			case driver.ItemOverflow:
 				v.overflow, v.transformed = it.Frame, it.Transformed
 			}
@@ -295,6 +309,7 @@ func (t *tree) setFocus(v *view) {
 	if v == t.focus || v != nil && !enabled(v) {
 		return
 	}
+	t.keyMatcher.Reset()
 	if t.focus != nil {
 		t.emit(driver.Event{Kind: driver.EventBlur, ID: t.focus.id})
 	}

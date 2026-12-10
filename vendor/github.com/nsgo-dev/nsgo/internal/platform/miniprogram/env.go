@@ -8,7 +8,9 @@ import (
 
 // deviceInfo is the plain-Go snapshot read from the mini program runtime's device bridge and API surface.
 type deviceInfo struct {
-	SafeArea     driver.Edges
+	SafeArea driver.Edges
+	// MenuButton is the frame of the host's menu and close buttons over a mini game's screen, zero where the runtime reports none (a mini program's, or a host without getMenuButtonBoundingClientRect).
+	MenuButton   driver.Bounds
 	Dark         bool
 	PixelRatio   float32
 	FontScale    float32
@@ -19,6 +21,14 @@ type deviceInfo struct {
 	HasCameraAPI bool
 	CanSpeak     bool
 	DeviceModel  string
+	// SecureRandom says the runtime seeded crypto.getRandomValues from the host's secure source (the bridge's secureRandom, random.js).
+	SecureRandom bool
+	// Pointer is the runtime's pointer precision, "coarse" for a mini game's touchscreen, "" where it says none.
+	Pointer string
+	// Audio says the host plays audio files (a mini game's createInnerAudioContext) and WebAudio that it has a WebAudioContext for sounds, their schedule and their playbacks. A mini program's runtime reports neither: its backend routes no audio.
+	Audio, WebAudio bool
+	// Network is the host's last reported connectivity, nil while it cannot say.
+	Network *driver.Network
 }
 
 // deviceOS sets the OS the runtime reports, the device's, as a mini program has it: Simulated, as none of that OS's native parts are there, so the app's own views stand in for its system header and tab bar and a stack's pages show their Header; and Apple's keys on iOS and macOS, which Simulated alone would turn off.
@@ -31,6 +41,7 @@ func deviceOS(env *driver.Environment, os string) {
 // buildEnvironment updates prev from the mini program runtime's device snapshot.
 func buildEnvironment(env driver.Environment, d deviceInfo) driver.Environment {
 	env.SafeArea = d.SafeArea
+	env.MenuButton = d.MenuButton
 	env.Dark = d.Dark
 	env.PixelRatio = d.PixelRatio
 	env.FontScale = d.FontScale
@@ -38,18 +49,25 @@ func buildEnvironment(env driver.Environment, d deviceInfo) driver.Environment {
 	deviceOS(&env, d.OS)
 	env.OSVersion = osVersion(d.OSVersion)
 	env.DeviceModel = d.DeviceModel
+	env.Network = d.Network
 	env.Idiom = driver.IdiomPhone
 	if d.Tablet {
 		env.Idiom = driver.IdiomTablet
 	}
 	// Mobile mini programs open the camera through chooseMedia / chooseImage (ItemTakePhoto); desktop mini program hosts do not.
 	env.Camera = d.HasCameraAPI && (env.OS == driver.OSIOS || env.OS == driver.OSAndroid)
-	env.Audio = false
+	env.Audio = d.Audio
+	env.AudioSchedule = d.Audio && d.WebAudio
+	env.AudioPlaybackControls = d.Audio && d.WebAudio
 	env.Speak = d.CanSpeak
 	env.Speech = false
 	env.ScanCode = false
 	env.HasWebView = false
 	env.CustomCursor = false
+	env.WeakRandom = !d.SecureRandom
+	if d.Pointer == "coarse" {
+		env.Pointer = driver.PointerCoarse
+	}
 	return env
 }
 

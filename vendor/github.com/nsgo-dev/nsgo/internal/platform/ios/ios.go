@@ -7,6 +7,7 @@
 package ios
 
 import (
+	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -65,8 +66,12 @@ type view struct {
 
 	pressing  atomic.Bool
 	longFired atomic.Bool
-	pressAt   driver.Event  // where the press began, and how
-	overflow  driver.Bounds // where its children reach outside it (ItemOverflow)
+	// pressFrom is where in the window the press began, and pressMoved
+	// that its touch has since moved further than a long press allows.
+	pressFrom  apple.CGPoint
+	pressMoved atomic.Bool
+	pressAt    *driver.Event // where the press began, and how (nil when idle)
+	overflow   driver.Bounds // where its children reach outside it (ItemOverflow)
 
 	// transformedKids is ItemOverflow's Transformed: a child may be drawn transformed, outside overflow.
 	transformedKids bool
@@ -78,7 +83,7 @@ type view struct {
 	input *input       // an input's editor
 	inset driver.Bounds
 
-	image          *apple.ImageView
+	image          imageView
 	modal          driver.ModalConfig // a modal's
 	presented      bool               // whether a modal was inserted yet
 	modalDismissed bool               // whether EventModalDismissed was reported
@@ -97,7 +102,7 @@ type view struct {
 	holderFit  bool
 	web        *apple.Web // a web view's
 	pip        *apple.PictureInPicture
-	video      *apple.Video // a video's
+	video      videoView // a video's
 
 	activation           driver.PanActivation
 	handoff              bool         // its pan hands off from the scroll views inside it
@@ -116,15 +121,18 @@ type view struct {
 	selColor         driver.Color
 	selStart, selEnd int // UTF-16
 	area             bool
+	selActions       []driver.SelectionAction
 	longPress        objc.ID
 	selTap           objc.ID        // an area's tap (selection.go)
 	tsel             *textSelection // a selectable text's own selection (textinput.go)
 
 	// props are the view's last props; the rest what access.go last
-	// gave UIKit.
-	props               driver.ViewProps
-	propsSet, textSet   bool
-	axElement, axCustom bool
+	// gave UIKit. nil style, drawn, or props stand for &driver.DefaultViewStyle / &driver.ZeroViewProps.
+	props                                  *driver.ViewProps
+	propsSet, textSet                      bool
+	axElement, axCustom, axModal, axHidden bool
+	axContainer                            uint8
+	axHint, axValue                        string
 
 	// frame is where the view shows now; style its own style, which its
 	// animated values and a layout animation draw over.
@@ -132,14 +140,14 @@ type view struct {
 	framed      bool
 	layerGeom   apple.TransformGeometry
 	shift       driver.Point // a sticky cell's, from frame
-	style       driver.ViewStyle
+	style       *driver.ViewStyle
 	animated    driver.AnimatedValues
 	bound       uint16
 	transformTr *driver.StyleTransition
 	// drawn is the style its layer was last drawn with, once styled, and
 	// the default style before. born is the batch that created it, whose
 	// style shows at once.
-	drawn  driver.ViewStyle
+	drawn  *driver.ViewStyle
 	styled bool
 	born   uint64
 
@@ -208,7 +216,7 @@ type surface struct {
 	id              string
 	native          objc.ID
 	engine          *engine.Engine
-	audio           *apple.Audio // the engine's sounds and players, made with its first ItemAudio and closed with the surface
+	audio           audioHost // the engine's sounds and players, made with its first ItemAudio and closed with the surface
 	batches         queue.Batches
 	views           []*view // index is NodeID
 	pips            []*view // the views of mobile.PictureInPicture trees, which draw into their sessions' frames
@@ -219,8 +227,10 @@ type surface struct {
 	env             driver.Environment
 	envPin          func(driver.Environment) driver.Environment
 
-	// resizedScrolls are checked after the current batch or animation step.
+	// resizedScrolls are checked after the current batch or animation step;
+	// scrollFollows are scroll views finishing a deferred ItemScrollTo across a shrinking layout motion.
 	resizedScrolls []*view
+	scrollFollows  map[*view]bool
 
 	keyboard driver.Points
 	// keyboardFrame is the last notified frame in the screen's coordinates; layout reprojects it as a scene or an embedded surface moves or resizes.
@@ -232,7 +242,8 @@ type surface struct {
 	// keyboardStart is when the keyboard last started to move, on clock.
 	keyboardStart time.Duration
 
-	keys []driver.KeyBinding // the keymap's bindings
+	keys       []driver.KeyBinding // the keymap's bindings
+	keyMatcher driver.KeyMatcher
 	// keysHeld are the hardware keys whose down was reported, by UIKeyboardHIDUsage: the view the down went to, 0 for none, and the name it reported, which the key's up reports wherever the focus has gone since.
 	keysHeld map[int]heldKey
 	heldKeys bool // ItemKeymap's HeldKeys: report every hardware key going down and up, not only a focused view's
@@ -260,6 +271,12 @@ type surface struct {
 	tops    map[*view]*view
 	slides  map[*view]*slide
 	changes []stackChange
+	// spareBar is a navigation bar laid out ahead of the next screen that
+	// needs one, warmBarTimer delays warming past the current frame commit,
+	// and warmBarGen invalidates queued callbacks on release (nav.go).
+	spareBar     *navBar
+	warmBarTimer *time.Timer
+	warmBarGen   uint64
 	// history is how many entries back goes through (ItemHistory).
 	history int
 	// modals are those shown, oldest first; topmostCaptures are input-capturing Topmost overlays shown, oldest first; focusScope is the active capture overlay or modal (on an Apple TV); focused is the explicitly focused view, or tvOS focus engine's, and focusBack the one to give it back to as a scope goes.
@@ -293,13 +310,15 @@ type surface struct {
 	// frameWanted is set while the app waits for a display frame, by the
 	// engine goroutine; fullRate while the clock ticks at the display's
 	// full rate, which serves it without a hop to the main thread.
-	frameWanted atomic.Bool
-	fullRate    atomic.Bool
-	motions     map[*view]*apple.LayoutMotion
-	transitions map[*view]bool
-	ghosts      []*apple.LayoutGhost
-	components  driver.NativeComponents
-	unknown     map[string]bool
+	frameWanted      atomic.Bool
+	fullRate         atomic.Bool
+	motions          map[*view]*apple.LayoutMotion
+	cachedLayoutHost apple.LayoutHost[*view]
+	layoutHostReady  bool
+	transitions      map[*view]bool
+	ghosts           []*apple.LayoutGhost
+	components       driver.NativeComponents
+	unknown          map[string]bool
 	// accessories are the inputs each InputAccessoryView rides above.
 	accessories map[driver.NodeID]*view
 	// ownTexts are the selectable texts, which select on their own
@@ -387,6 +406,7 @@ func loadUIKit() {
 	common := []objc.MethodDef{
 		{Cmd: sel("hitTest:withEvent:"), Fn: hitTest},
 		{Cmd: sel("touchesBegan:withEvent:"), Fn: touchesBegan},
+		{Cmd: sel("touchesMoved:withEvent:"), Fn: touchesMoved},
 		{Cmd: sel("touchesEnded:withEvent:"), Fn: touchesEnded},
 		{Cmd: sel("touchesCancelled:withEvent:"), Fn: touchesCancelled},
 	}
@@ -454,6 +474,7 @@ func loadUIKit() {
 		{Cmd: sel("preferredFocusEnvironments"), Fn: controllerPreferredFocus},
 		{Cmd: sel("copy:"), Fn: controllerCopy},
 		{Cmd: sel("selectAll:"), Fn: controllerSelectAll},
+		{Cmd: sel("nsgoSelectionAction:"), Fn: controllerSelectionAction},
 		{Cmd: sel("canPerformAction:withSender:"), Fn: controllerCanPerform},
 	}...))
 	// The watcher sees every touch going down in the surface, before its
@@ -579,7 +600,7 @@ func sceneWillConnect(self objc.ID, _ objc.SEL, scene, session, options objc.ID)
 	}
 	s.show(scene)
 	s.watch()
-	s.env = s.environment()
+	s.env = s.environmentLazy()
 	if s != runner {
 		sceneCount++
 		s.scene = sceneCount
@@ -662,7 +683,7 @@ func attachScene(cfg driver.SurfaceConfig) {
 	}
 	bounds := objc.Send[apple.CGRect](s.native, selBounds)
 	size := driver.Size{Width: driver.Points(bounds.Size.Width), Height: driver.Points(bounds.Size.Height)}
-	s.env = s.environment()
+	s.env = s.environmentLazy()
 	s.engine.ResizeWithEnvironment(size, s.geometry(size), s.env)
 	s.observe()
 	s.observeShares()
@@ -679,9 +700,11 @@ func sceneDidDisconnect(self objc.ID, _ objc.SEL, scene objc.ID) {
 }
 
 // discardScene follows the system discarding scene session id, as the user closes one of the app's windows: a further scene's tree ends, and runner's waits, windowless, for the next scene that connects, as the engine's own tree outlives the app's windows.
+//
+// UIKit may also discard the session of the scene that still shows, as iPadOS hands an app it killed the session it kept for it and drops that session as the scene connects: the window is the only one the app has, so letting it go would leave the app drawing nothing for good. That scene keeps its window and its tree, and shows on.
 func discardScene(id string) {
 	s := sceneSurface(id)
-	if s == nil {
+	if s == nil || s.window != 0 {
 		return
 	}
 	s.detach()
@@ -767,6 +790,7 @@ func (s *surface) startEngine(test *testOpen) {
 		Size:           driver.Size{Width: driver.Points(bounds.Size.Width), Height: driver.Points(bounds.Size.Height)},
 		Environment:    s.env,
 		NetworkWatcher: apple.NetworkWatcher{},
+		EnvProbe:       iosEnvProbe{},
 		Thread:         apple.RaiseThread,
 		Appearance:     s.appearance,
 		Host:           s.host,
@@ -784,7 +808,7 @@ func (s *surface) startEngine(test *testOpen) {
 	}
 	// The first commit is laid out with the regions read at the size it starts at, as layoutSubviews reports them.
 	opts.Geometry = s.geometry(opts.Size)
-	imageload.UseDiskCache(opts.CacheDir)
+	iosCacheDir = opts.CacheDir
 	if s.perfOn && test == nil || test != nil && test.options.FPS {
 		s.perf = engine.NewPerfMonitor()
 		opts.Perf = s.perf
@@ -793,7 +817,7 @@ func (s *surface) startEngine(test *testOpen) {
 	}
 	s.engine = engine.Start(s, s.app, opts)
 	e := s.engine
-	apple.SetNotificationPress(func(id string) { e.Dispatch(driver.Event{Kind: driver.EventNotificationPress, Text: id}) })
+	apple.SetNotificationPress(e.Dispatch)
 	apple.SetPurchaseUpdates(e.Dispatch)
 	s.sendLaunchLinks()
 	s.sendLaunchFiles()
@@ -820,8 +844,58 @@ type shownAlert struct {
 	actions []driver.AlertAction
 }
 
-// environment returns what UIKit tells about where the app runs.
+// iosProbed records which deferred capability groups have been probed at least
+// once so subsequent environmentLazy snapshots include their live values.
+var iosProbed atomic.Uint32
+
+type iosEnvProbe struct{}
+
+func (iosEnvProbe) ProbeEnv(_ uint32, group driver.EnvLazy, env *driver.Environment) {
+	apple.WithPool(func() {
+		tv := onTV()
+		if group&driver.EnvLazyGPU != 0 {
+			env.GPU = !tv && apple.GPUSupported()
+			iosProbed.Or(uint32(driver.EnvLazyGPU))
+		}
+		if group&driver.EnvLazyStore != 0 {
+			env.Purchases = apple.PurchasesAvailable()
+			env.CanRequestReview = !tv && apple.ReviewAvailable()
+			env.CanUseGameServices = apple.GameServicesAvailable()
+			iosProbed.Or(uint32(driver.EnvLazyStore))
+		}
+		if group&driver.EnvLazyCloud != 0 {
+			env.CloudStorage = apple.CloudStorageAvailable()
+			iosProbed.Or(uint32(driver.EnvLazyCloud))
+		}
+		if group&driver.EnvLazyNotifications != 0 {
+			ok := !tv && apple.NotificationsAvailable()
+			env.ScheduledNotifications = ok
+			env.NotificationActions = ok
+			env.NotificationReply = ok
+			env.NotificationSound = ok
+			iosProbed.Or(uint32(driver.EnvLazyNotifications))
+		}
+		if group&driver.EnvLazyMedia != 0 {
+			env.HapticPatterns = !tv && hapticPatternsAvailable()
+			iosProbed.Or(uint32(driver.EnvLazyMedia))
+		}
+	})
+}
+
+// environment returns what UIKit tells about where the app runs, resolving all
+// capabilities eagerly.
 func (s *surface) environment() driver.Environment {
+	return s.buildEnvironment(false)
+}
+
+// environmentLazy returns what UIKit tells about where the app runs while
+// deferring expensive framework loads (Metal, StoreKit, GameKit, CoreHaptics,
+// UserNotifications, iCloud) until first read.
+func (s *surface) environmentLazy() driver.Environment {
+	return s.buildEnvironment(true)
+}
+
+func (s *surface) buildEnvironment(lazy bool) driver.Environment {
 	in := objc.Send[edgeInsets](s.native, sel("safeAreaInsets"))
 	traits := s.native.Send(sel("traitCollection"))
 	scale := objc.Send[float64](traits, sel("displayScale"))
@@ -849,6 +923,53 @@ func (s *surface) environment() driver.Environment {
 	deviceName, deviceModel := deviceIdentity()
 	thermal, lowPower := apple.ProcessPower()
 	displays, displayID := s.displaySnapshot()
+	probed := driver.EnvLazy(iosProbed.Load())
+	var lazyMask driver.EnvLazy
+	isTV := idiom == driver.IdiomTV
+
+	var purchasesOK, reviewOK, gameOK bool
+	if lazy && probed&driver.EnvLazyStore == 0 {
+		lazyMask |= driver.EnvLazyStore
+	} else {
+		purchasesOK = apple.PurchasesAvailable()
+		reviewOK = !onTV() && apple.ReviewAvailable()
+		gameOK = apple.GameServicesAvailable()
+	}
+
+	var cloudOK bool
+	if lazy && probed&driver.EnvLazyCloud == 0 {
+		lazyMask |= driver.EnvLazyCloud
+	} else {
+		cloudOK = apple.CloudStorageAvailable()
+	}
+
+	var notifOK bool
+	if !isTV {
+		if lazy && probed&driver.EnvLazyNotifications == 0 {
+			lazyMask |= driver.EnvLazyNotifications
+		} else {
+			notifOK = apple.NotificationsAvailable()
+		}
+	}
+
+	var gpuOK bool
+	if !isTV {
+		if lazy && probed&driver.EnvLazyGPU == 0 {
+			lazyMask |= driver.EnvLazyGPU
+		} else {
+			gpuOK = apple.GPUSupported()
+		}
+	}
+
+	var hapticsOK bool
+	if !isTV {
+		if lazy && probed&driver.EnvLazyMedia == 0 {
+			lazyMask |= driver.EnvLazyMedia
+		} else {
+			hapticsOK = hapticPatternsAvailable()
+		}
+	}
+
 	env := driver.Environment{
 		DeviceName:  deviceName,
 		DeviceModel: deviceModel,
@@ -860,6 +981,7 @@ func (s *surface) environment() driver.Environment {
 		KeyboardDuration:  s.keyboardDuration,
 		Dark:              objc.Send[int](traits, sel("userInterfaceStyle")) == dark,
 		FontScale:         float32(objc.Send[float64](body, sel("pointSize")) / 17),
+		TypeScale:         phoneTypeScale(idiom),
 		ReduceMotion:      uiReduceMotion(),
 		IncreaseContrast:  uiDarkerColors(),
 		ScreenReader:      uiVoiceOver(),
@@ -872,14 +994,16 @@ func (s *surface) environment() driver.Environment {
 		Idiom:             idiom,
 		Gamepads:          true,
 		CanRenderDrawings: true,
-		CanRequestReview:  !onTV() && apple.ReviewAvailable(),
-		CloudStorage:      apple.CloudStorageAvailable(),
+		CanRequestReview:  reviewOK,
+		CloudStorage:      cloudOK,
 		VerticalBarEdge:   verticalBarEdge(traits),
 		Lifecycle:         appLifecycle(),
 		ThermalState:      thermal,
 		LowPowerMode:      lowPower,
+		Battery:           apple.ProcessBattery(),
 		AppClip:           appClip(),
 		OpenedURL:         openedURL,
+		Lazy:              lazyMask,
 	}
 	applyCapabilities(&env, idiom, capabilities{
 		speech:        apple.SpeechAvailable(),
@@ -887,12 +1011,12 @@ func (s *surface) environment() driver.Environment {
 		audio:         apple.AudioAvailable(),
 		camera:        cameraAvailable(),
 		signInApple:   apple.AppleSignInAvailable(),
-		purchases:     apple.PurchasesAvailable(),
-		notifications: apple.NotificationsAvailable(),
-		gpu:           apple.GPUSupported(),
+		purchases:     purchasesOK,
+		notifications: notifOK,
+		gpu:           gpuOK,
 	})
-	env.HapticPatterns = idiom != driver.IdiomTV && hapticPatternsAvailable()
-	env.CanUseGameServices = apple.GameServicesAvailable()
+	env.HapticPatterns = hapticsOK
+	env.CanUseGameServices = gameOK
 	env.HeaderHeight, env.LargeHeaderHeight = s.headers[0], s.headers[1]
 	return env
 }
@@ -940,7 +1064,7 @@ func (s *surface) refresh() {
 	if s == nil || s.engine == nil {
 		return
 	}
-	if env := s.environment(); !env.Equal(s.env) {
+	if env := s.environmentLazy(); !env.Equal(s.env) {
 		s.env = env
 		s.engine.SetEnvironment(env)
 	}
@@ -952,6 +1076,7 @@ func (s *surface) observe() {
 	center := objc.ID(apple.Class("NSNotificationCenter")).Send(sel("defaultCenter"))
 	refresh := func(objc.ID) { s.refresh() }
 	s.stops = append(s.stops, apple.ObserveProcessPower(s.refresh))
+	s.stops = append(s.stops, apple.ObserveBattery(s.refresh))
 	on := func(name objc.ID, fn func(objc.ID)) { s.stops = append(s.stops, apple.Observe(center, name, fn)) }
 	for _, name := range []string{"UIContentSizeCategoryDidChangeNotification",
 		"UIAccessibilityReduceMotionStatusDidChangeNotification", "UIAccessibilityDarkerSystemColorsStatusDidChangeNotification",
@@ -1144,13 +1269,23 @@ func watcherBegan(self objc.ID, cmd objc.SEL, touches, event objc.ID) {
 	self.Send(sel("setState:"), failed)
 }
 
-// Prepare implements core.TextEngine with CoreText.
 // RegisterFont implements driver.FontRegistrar: CoreText registers it for
 // the process.
 func (s *surface) RegisterFont(data []byte) error { return apple.RegisterFont(data) }
 
+// Prepare implements core.TextEngine with CoreText.
 func (s *surface) Prepare(t *driver.AttributedText) driver.PreparedText {
 	return apple.TextEngine{}.Prepare(t)
+}
+
+// WordRange implements driver.WordBreaker using Apple's CFStringTokenizer.
+func (s *surface) WordRange(text string, offset int) (int, int) {
+	return apple.WordRange(text, offset)
+}
+
+// NextWord implements driver.WordBreaker using Apple's CFStringTokenizer.
+func (s *surface) NextWord(text string, offset int, dir int) int {
+	return apple.NextWord(text, offset, dir)
 }
 
 // Mount implements engine.Platform.
@@ -1254,45 +1389,48 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 			continue
 		case driver.ItemAnimation:
-			s.animator.Apply(it.Animation)
+			s.animator.Apply(it.Animation())
 			continue
 		case driver.ItemAlert:
-			s.alert(it.Alert)
+			s.alert(it.Alert())
 			continue
 		case driver.ItemDismissKeyboard:
 			s.native.Send(sel("endEditing:"), true)
 			continue
 		case driver.ItemSensor:
-			s.sensors.Handle(it, s.engine.Dispatch, !onTV(), !onTV())
+			if handle, ok := sensorRuns.Get(); ok {
+				handle(s, it)
+			}
 			continue
 		case driver.ItemDiscovery:
-			s.discovery.Handle(it, s.engine.Dispatch)
+			if handle, ok := discoveries.Get(); ok {
+				handle(s, it)
+			}
 			continue
 		case driver.ItemSpeech:
-			apple.HandleSpeech(it.Count, *it.Speech, s.engine.Dispatch)
+			if handle, ok := speeches.Get(); ok {
+				handle(s, it)
+			}
 			continue
 		case driver.ItemAuthSession:
-			if onTV() {
-				if ev, ok := driver.NoAuthSession(it); ok {
-					s.engine.Dispatch(ev)
-				}
-			} else if it.Auth != nil {
-				apple.HandleAuthSession(it.Count, *it.Auth, s.uiWindow, s.engine.Dispatch)
+			if handle, ok := authSessions.Get(); ok {
+				handle(s, it)
 			}
 			continue
 		case driver.ItemSpeak:
-			apple.HandleSpeak(it.Count, *it.Speak, s.engine.Dispatch)
+			if handle, ok := speaks.Get(); ok {
+				handle(s, it)
+			}
 			continue
 		case driver.ItemWebCookies:
 			if wh := webViews.Load(); wh != nil {
-				wh.cookies(it.Count, *it.Cookies, s.engine.Dispatch)
+				wh.cookies(it.Count, *it.Cookies(), s.engine.Dispatch)
 			}
 			continue
 		case driver.ItemAudio:
-			if s.audio == nil {
-				s.audio = apple.NewAudio(s.engine.Dispatch)
+			if handle, ok := audios.Get(); ok {
+				handle(s, it)
 			}
-			s.audio.Handle(it.Count, it.Audio)
 			continue
 		case driver.ItemSetClipboard:
 			if pasteboard := generalPasteboard(); pasteboard != 0 {
@@ -1303,11 +1441,15 @@ func (s *surface) apply(b *driver.MountBatch) {
 			s.readClipboard(it)
 			continue
 		case driver.ItemDiskSpace:
-			go apple.DiskSpace(it.Value, it.Count, !onTV(), s.engine.Dispatch)
+			if handle, ok := diskSpaces.Get(); ok {
+				handle(s, it)
+			}
 			continue
 		case driver.ItemSetClipboardImage:
-			if data, ok := it.Data.([]byte); ok {
-				setClipboardImage(data)
+			if set, ok := clipboardImages.Get(); ok {
+				if data, ok := it.Data().([]byte); ok {
+					set(data)
+				}
 			}
 			continue
 		case driver.ItemOpenURL:
@@ -1318,41 +1460,57 @@ func (s *surface) apply(b *driver.MountBatch) {
 			continue
 		case driver.ItemSystemGestures:
 			if !s.closed {
-				s.setSystemGestureEdges(it.SystemGestures.IOSEdges)
+				s.setSystemGestureEdges(it.SystemGestures().IOSEdges)
 			}
 			continue
 		case driver.ItemHapticPattern:
-			s.playHapticPattern(it.HapticPattern)
+			s.playHapticPattern(it.HapticPattern())
 			continue
 		case driver.ItemKeepAwake:
-			if it.Awake != nil && !s.closed {
-				s.keepAwake(it.Count, *it.Awake)
+			if it.Awake() != nil && !s.closed {
+				if keep, ok := awakeKeep.Get(); ok {
+					keep(s, it.Count, *it.Awake())
+				}
 			}
 			continue
 		case driver.ItemReleaseAwake:
-			s.releaseAwake(it.Count)
-			continue
-		case driver.ItemReleaseOffscreen:
-			if ch := canvases.Load(); ch != nil {
-				ch.releaseOffscreen(it.OffscreenID)
+			if rel, ok := awakeRelease.Get(); ok {
+				rel(s, it.Count)
 			}
 			continue
-		case driver.ItemNotificationPermission, driver.ItemShowNotification, driver.ItemCloseNotification, driver.ItemBadge, driver.ItemTaskProgress,
-			driver.ItemBiometricAvailability, driver.ItemBiometricAuthenticate:
-			s.notify(it)
+		case driver.ItemReleaseOffscreen:
+			if rel, ok := releaseOffscreens.Get(); ok {
+				rel(it.OffscreenID)
+			}
+			continue
+		case driver.ItemNotificationPermission, driver.ItemShowNotification, driver.ItemCloseNotification, driver.ItemBadge, driver.ItemTaskProgress:
+			if handle, ok := notifications.Get(); ok {
+				handle(s, it)
+			}
+			continue
+		case driver.ItemBiometricAvailability, driver.ItemBiometricAuthenticate:
+			if handle, ok := biometrics.Get(); ok {
+				handle(s, it)
+			}
 			continue
 		case driver.ItemPermission:
-			s.permission(it.Count, *it.Permission)
+			if handle, ok := permissions.Get(); ok {
+				handle(s, it.Count, *it.Permission())
+			}
 			continue
 		case driver.ItemSignInWithApple, driver.ItemAppleCredentialState:
-			apple.HandleAppleSignIn(it, s.native.Send(sel("window")), s.engine.Dispatch)
+			if handle, ok := appleSignIns.Get(); ok {
+				handle(s, it)
+			}
 			continue
 		case driver.ItemPurchase:
-			apple.HandlePurchase(it, s.activeWindowScene(), s.engine.Dispatch)
+			if handle, ok := purchases.Get(); ok {
+				handle(s, it)
+			}
 			continue
 		case driver.ItemRequestReview:
-			if !onTV() {
-				apple.RequestReview(s.activeWindowScene())
+			if req, ok := reviews.Get(); ok {
+				req(s)
 			}
 			continue
 		case driver.ItemAppClipOverlay:
@@ -1361,29 +1519,17 @@ func (s *surface) apply(b *driver.MountBatch) {
 		case driver.ItemCheckForUpdates:
 			s.checkForUpdates(it.Count)
 			continue
-		case driver.ItemPickImages:
-			s.pickImages(*it.Pick, it.Count)
+		case driver.ItemPickImages, driver.ItemPickFiles, driver.ItemPickDirectories,
+			driver.ItemOpenDirectory, driver.ItemReleaseDirectory, driver.ItemOpenFile,
+			driver.ItemShare, driver.ItemSaveFile:
+			if handle, ok := filePickers.Get(); ok {
+				handle(s, it)
+			}
 			continue
-		case driver.ItemTakePhoto:
-			s.takePhoto(*it.Pick, it.Count)
-			continue
-		case driver.ItemScanCode:
-			s.scanCode(*it.Scan, it.Count)
-			continue
-		case driver.ItemPickFiles:
-			s.pickFiles(*it.Files, it.Count)
-			continue
-		case driver.ItemPickDirectories:
-			s.pickDirectories(*it.Directories, it.Count)
-			continue
-		case driver.ItemOpenDirectory:
-			apple.HandleOpenDirectory(it.Value, it.Count, false, s.engine.Dispatch)
-			continue
-		case driver.ItemReleaseDirectory:
-			apple.HandleReleaseDirectory(it.Value, it.Count, s.engine.Dispatch)
-			continue
-		case driver.ItemOpenFile:
-			s.openFile(*it.Open, it.Count)
+		case driver.ItemTakePhoto, driver.ItemScanCode:
+			if handle, ok := cameras.Get(); ok {
+				handle(s, it)
+			}
 			continue
 		case driver.ItemRevealFile, driver.ItemTrashFile:
 			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoFileRevealer})
@@ -1392,20 +1538,16 @@ func (s *surface) apply(b *driver.MountBatch) {
 			s.engine.Dispatch(driver.NoPackageInstaller(it.Count))
 			continue
 		case driver.ItemCapture:
-			s.capture(it.ID, it.Count)
+			if capFn, ok := captures.Get(); ok {
+				capFn(s, it.ID, it.Count)
+			}
 			continue
 		case driver.ItemRenderDrawing:
-			if ch := canvases.Load(); ch != nil {
-				ch.renderDrawing(s, it.Count, it.RenderDrawing)
+			if render, ok := renderDrawings.Get(); ok {
+				render(s, it.Count, it.RenderDrawing())
 			} else {
 				s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDrawingRenderer})
 			}
-			continue
-		case driver.ItemShare:
-			s.share(*it.Share, it.Count)
-			continue
-		case driver.ItemSaveFile:
-			s.saveFile(*it.Save, it.Count)
 			continue
 		case driver.ItemDirection:
 			s.rtl, s.directed = it.RTL, true
@@ -1432,22 +1574,26 @@ func (s *surface) apply(b *driver.MountBatch) {
 			// shows phones no native menus.
 			continue
 		case driver.ItemImageInfo:
-			apple.ImageInfo(it, s.engine.Dispatch)
+			if handle, ok := imageSizes.Get(); ok {
+				handle(s, it)
+			}
 			continue
 		case driver.ItemKeepImage:
 			if !s.closed {
-				if ch := canvases.Load(); ch != nil {
-					ch.keepImage(s, it.Value)
+				if keep, ok := canvasImageKeeps.Get(); ok {
+					keep(s, it.Value)
 				}
 			}
 			continue
 		case driver.ItemReleaseImage:
-			if ch := canvases.Load(); ch != nil {
-				ch.releaseImage(s, it.Value)
+			if rel, ok := canvasImageReleases.Get(); ok {
+				rel(s, it.Value)
 			}
 			continue
 		case driver.ItemImageCacheLimit:
-			apple.SetImageCacheLimit(it.Bytes)
+			if lim, ok := canvasImageLimit.Get(); ok {
+				lim(it.Bytes)
+			}
 			continue
 		case driver.ItemAnnounce:
 			uiAccessibilityPost(announcement, apple.NSString(it.Value))
@@ -1460,27 +1606,30 @@ func (s *surface) apply(b *driver.MountBatch) {
 			s.blockNative(v)
 			continue
 		case driver.ItemKeymap:
-			s.keys, s.heldKeys = it.Keys, it.HeldKeys
+			s.keys, s.heldKeys = it.Keys(), it.HeldKeys
+			s.keyMatcher.SetKeymap(it.Keys())
 			keysChanged = true
 			continue
 		case driver.ItemOrientation:
 			s.setOrientation(driver.Orientation(it.Count))
 			continue
 		case driver.ItemStatusBar:
-			s.setStatusBar(it.StatusBar)
+			s.setStatusBar(it.StatusBar())
 			continue
 		case driver.ItemHistory:
 			s.history = int(it.Count)
 			continue
 		case driver.ItemOpenSurface:
-			if it.Surface.Kind == driver.SurfaceScene {
-				attachScene(*it.Surface)
+			if it.Surface().Kind == driver.SurfaceScene {
+				attachScene(*it.Surface())
 			}
 			continue
 		case driver.ItemWindow:
-			if it.Window.Action == driver.WindowDestroy && s.scene != 0 {
-				// A further scene's tree ended (discardScene): the batch says no more, and surfaceApply lets the surface go.
-				s.ending = true
+			if it.Window().Action == driver.WindowDestroy {
+				// A further scene's tree ended (discardScene): the batch says no more, and surfaceApply lets the surface go. The first scene's ends only as the engine stops after a fault, whose batch has no root to show: return before the root lookup so the fault, not a nil view, is what gets reported.
+				if s.scene != 0 {
+					s.ending = true
+				}
 				return
 			}
 			continue
@@ -1509,7 +1658,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 				v.presented = false
 				s.updateOrientations()
 			}
-			v.native.Send(selRemoveFromSuperview)
+			apple.Msg(v.native, selRemoveFromSuperview)
 		case driver.ItemInsert:
 			if v.kind == driver.KindModal && v.isSheet() {
 				// A sheet holds the modal's view, wherever the core puts it.
@@ -1557,25 +1706,29 @@ func (s *surface) apply(b *driver.MountBatch) {
 				s.sizeHeaderWrap(v)
 			}
 		case driver.ItemScreen:
-			s.configureScreen(v, it.Screen)
+			s.configureScreen(v, it.Screen())
 		case driver.ItemViewStyle:
-			if v.bar != nil && it.ViewStyle.Hidden != v.style.Hidden {
+			prev := v.viewStyle()
+			if v.bar != nil && it.ViewStyle.Hidden != prev.Hidden {
 				s.touchStack(s.stackOf(v))
 			}
-			prev := v.style
-			v.style = *it.ViewStyle
+			v.style = it.ViewStyle
 			v.setBackdrop(it.ViewStyle)
-			v.updateTransformTransition(prev)
+			v.updateTransformTransition(*prev)
 			v.restyleWith(true)
 			if v.layout != nil {
 				// A rounded text's layer takes its exact frame (sizeContent).
 				v.sizeContent()
 			}
-			var hidden uintptr
-			if it.ViewStyle.Hidden {
-				hidden = 1
+			// Navigation screens have their hidden state toggled directly by nav.go;
+			// skip unchanged setHidden: only for ordinary views.
+			if v.bar != nil || it.ViewStyle.Hidden != prev.Hidden {
+				var hidden uintptr
+				if it.ViewStyle.Hidden {
+					hidden = 1
+				}
+				apple.Msg(v.native, selSetHidden, hidden)
 			}
-			apple.Msg(v.native, selSetHidden, hidden)
 			if (v.kind == driver.KindScroll || v.kind == driver.KindVideo) && !v.clipsInHolder(it.ViewStyle) {
 				// A scroll view shows only what it scrolls to, and a video only its frame, unless a holder clips them for their decoration.
 				v.native.Send(sel("setClipsToBounds:"), true)
@@ -1584,20 +1737,22 @@ func (s *surface) apply(b *driver.MountBatch) {
 				v.image.SetStyle(it.ViewStyle)
 			}
 		case driver.ItemImage:
-			v.image.Configure(it.Image)
-			s.images = append(s.images, v)
+			if v.image != nil {
+				v.image.Configure(it.Image())
+				s.images = append(s.images, v)
+			}
 		case driver.ItemModal:
-			v.modal = *it.Modal
+			v.modal = *it.Modal()
 			if v.modal.Orientations != 0 {
 				s.oriented = append(s.oriented, v)
 			}
 		case driver.ItemWeb:
 			if onTV() {
-				v.report(driver.Event{Kind: driver.EventError, Text: "Web views are unavailable on tvOS", Navigation: &driver.WebNavigation{URL: it.Web.Source.Src}})
+				v.report(driver.Event{Kind: driver.EventError, Text: "Web views are unavailable on tvOS", Navigation: &driver.WebNavigation{URL: it.Web().Source.Src}})
 				break
 			}
 			if wh := webViews.Load(); wh != nil {
-				wh.configure(v, it.Web)
+				wh.configure(v, it.Web())
 			}
 		case driver.ItemWebCommand:
 			if wh := webViews.Load(); wh != nil {
@@ -1615,10 +1770,10 @@ func (s *surface) apply(b *driver.MountBatch) {
 					s.native.Send(selLayer).Send(sel("addSublayer:"), layer)
 				}
 			}
-			v.pip.Configure(*it.PictureInPicture)
+			v.pip.Configure(*it.PictureInPicture())
 		case driver.ItemVideo:
 			if vh := videos.Load(); vh != nil {
-				vh.configure(v, it.Video)
+				vh.configure(v, it.Video())
 			}
 		case driver.ItemVideoSeek:
 			if vh := videos.Load(); vh != nil {
@@ -1626,11 +1781,11 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemNative:
 			if nh := natives.Load(); nh != nil {
-				nh.configure(s, v, it.Native)
+				nh.configure(s, v, it.Native())
 			}
 		case driver.ItemNativeCommand:
 			if nh := natives.Load(); nh != nil {
-				nh.command(v, it.Value, it.Data)
+				nh.command(v, it.Value, it.Data())
 			}
 		case driver.ItemCanvas:
 			if ch := canvases.Load(); ch != nil {
@@ -1639,17 +1794,17 @@ func (s *surface) apply(b *driver.MountBatch) {
 				it.Drawing.Release()
 			}
 		case driver.ItemGPU:
-			if v.kind == driver.KindGPU && it.GPU != nil && s.env.GPU {
+			if v.kind == driver.KindGPU && it.GPU() != nil && s.env.GPU {
 				if g := gpus.Load(); g != nil {
-					g.newView(v, *it.GPU)
+					g.newView(v, *it.GPU())
 				}
 			}
 		case driver.ItemShader:
 			if sh := shaders.Load(); sh != nil {
-				if v.kind == driver.KindShader && it.Shader != nil && it.Shader.Role == driver.ShaderFill {
-					sh.setShader(s, v, it.Shader)
+				if v.kind == driver.KindShader && it.Shader() != nil && it.Shader().Role == driver.ShaderFill {
+					sh.setShader(s, v, it.Shader())
 				} else {
-					sh.setEffect(s, v, it.Shader)
+					sh.setEffect(s, v, it.Shader())
 				}
 			}
 		case driver.ItemShaderTransition:
@@ -1666,27 +1821,46 @@ func (s *surface) apply(b *driver.MountBatch) {
 				break
 			}
 			start, end := scrollLimits(v.native)
-			to := apple.CGPoint{
-				X: min(max(float64(it.Point.X), start.X), end.X),
-				Y: min(max(float64(it.Point.Y), start.Y), end.Y),
-			}
+			var to apple.CGPoint
+			flushedPrior := false
 			if v.sc != nil {
-				v.sc.applied++
+				hadFollow := v.sc.follow.active
+				motionActive, curSize, targetSize := s.scrollMotionSizes(v)
+				applyTo, appliedDelta, active := v.sc.follow.scrollTo(
+					it.Point, it.Animated,
+					[2]float64{start.X, start.Y}, [2]float64{end.X, end.Y},
+					motionActive, curSize, targetSize,
+				)
+				to = apple.CGPoint{X: applyTo[0], Y: applyTo[1]}
+				v.sc.applied += appliedDelta
+				s.setScrollFollow(v, active)
+				flushedPrior = hadFollow && !active
+			} else {
+				to = apple.CGPoint{
+					X: min(max(float64(it.Point.X), start.X), end.X),
+					Y: min(max(float64(it.Point.Y), start.Y), end.Y),
+				}
 			}
+			at := objc.Send[apple.CGPoint](v.native, selContentOffset)
 			v.native.Send(sel("setContentOffset:animated:"), to, it.Animated)
+			if flushedPrior && to == at && v.sc != nil {
+				v.scrollEvent(driver.EventScroll)
+			}
 		case driver.ItemScrollBy:
 			if v.sc != nil {
-				v.sc.applied++
+				if !v.sc.follow.scrollBy(it.Point) {
+					v.sc.applied++
+				}
 				v.scrollBy(it.Point)
 			}
 		case driver.ItemStickyCells:
 			if v.sc != nil {
-				v.setSticky(it.Sticky)
+				v.setSticky(it.Sticky())
 			}
 		case driver.ItemViewProps:
 			v.setProps(it.ViewProps)
 			p := it.ViewProps
-			if isTopmostCaptureProps(v.props) {
+			if isTopmostCaptureProps(*v.viewProps()) {
 				if !slices.Contains(s.topmostCaptures, v) {
 					v.focusBefore = s.focused
 					s.topmostCaptures = append(s.topmostCaptures, v)
@@ -1695,6 +1869,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 				s.topmostCaptures = slices.DeleteFunc(s.topmostCaptures, func(o *view) bool { return o == v })
 			}
 			v.activation, v.handoff, v.area, v.selectable = p.PanActivation, p.PanScrollHandoff, p.SelectionArea, p.Selectable
+			v.selActions = p.SelectionActionList()
 			if v.selColor != p.SelectionColor {
 				v.selColor = p.SelectionColor
 				v.redraw()
@@ -1729,8 +1904,8 @@ func (s *surface) apply(b *driver.MountBatch) {
 			v.textChanged(it.Text.Text)
 			v.redraw()
 		case driver.ItemInput:
-			v.configure(it.Input)
-			s.setAccessory(v, it.Input.Accessory)
+			v.configure(it.Input())
+			s.setAccessory(v, it.Input().Accessory)
 		case driver.ItemInputValue:
 			v.input.value(it.Value, it.Count)
 		case driver.ItemSelection:
@@ -1747,16 +1922,17 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemScrollConfig:
 			if v.sc != nil {
-				v.configureScroll(it.Scroll)
+				v.configureScroll(it.Scroll())
 			}
 		case driver.ItemScrollContent:
 			if v.sc != nil {
 				v.setContent(it.Size)
 			}
 		case driver.ItemZoomTo:
-			v.zoomTo(it.Zoom, it.Animated)
+			v.zoomTo(it.Zoom(), it.Animated)
 		case driver.ItemFocus:
 			if v.input != nil {
+				s.clearSelection()
 				v.input.field.Send(selBecomeFirst)
 			} else if v.canTakeTVFocus() {
 				s.focusView(v)
@@ -1822,7 +1998,7 @@ func (s *surface) finish() {
 				shown()
 			} else {
 				h := objc.Send[apple.CGRect](v.native.Send(selSuperview), selBounds).Size.Height
-				apple.AnimateIn(v.native.Send(selLayer), v.modal.Animation, h, s.motionReduced(), shown)
+				apple.AnimateIn(v.native.Send(selLayer), v.modal.Animation, h, s.screenRate(), s.motionReduced(), shown)
 			}
 		}
 	}
@@ -1838,11 +2014,32 @@ func (s *surface) startImages() {
 	}, func(v *view, scale float64) { v.image.Start(scale) })
 }
 
+func (v *view) viewStyle() *driver.ViewStyle {
+	if v.style == nil {
+		return &driver.ZeroViewStyle
+	}
+	return v.style
+}
+
+func (v *view) drawnStyle() *driver.ViewStyle {
+	if v.drawn == nil {
+		return &driver.ZeroViewStyle
+	}
+	return v.drawn
+}
+
+func (v *view) viewProps() *driver.ViewProps {
+	if v.props == nil {
+		return &driver.ZeroViewProps
+	}
+	return v.props
+}
+
 func (s *surface) create(kind driver.ViewKind, id driver.NodeID) *view {
 	// A new view has the default style and no props or events: the core
 	// sends them only when they differ.
-	v := &view{surface: s, id: id, kind: kind, style: driver.DefaultViewStyle,
-		drawn: driver.DefaultViewStyle, born: s.batch}
+	v := &view{surface: s, id: id, kind: kind, style: &driver.DefaultViewStyle,
+		drawn: &driver.DefaultViewStyle, props: &driver.ZeroViewProps, born: s.batch}
 	switch kind {
 	case driver.KindScroll:
 		v.native = objc.ID(classScroll).Send(selNew)
@@ -1861,9 +2058,9 @@ func (s *surface) create(kind driver.ViewKind, id driver.NodeID) *view {
 	case driver.KindText, driver.KindCanvas:
 		v.newContent()
 	case driver.KindImage:
-		v.image = apple.NewImageView(objc.ID(apple.Msg(v.native, selLayer)))
-		v.image.Dispatch = v.report
-		v.image.Changed = s.dirtyPictureInPictures
+		if newImage, ok := images.Get(); ok {
+			v.image = newImage(s, v)
+		}
 	case driver.KindWeb:
 		if wh := webViews.Load(); wh != nil {
 			wh.create(v)
@@ -1929,6 +2126,9 @@ func (s *surface) delete(v *view, kept bool) {
 		if b.system != 0 {
 			b.system.Send(selRelease)
 		}
+		if b.symbols != 0 {
+			b.symbols.Send(selRelease)
+		}
 	}
 	if v.headerWrap != 0 {
 		delete(titleWraps, v.headerWrap)
@@ -1940,6 +2140,7 @@ func (s *surface) delete(v *view, kept bool) {
 	}
 	s.animator.Forget(v.id)
 	delete(s.motions, v)
+	delete(s.scrollFollows, v)
 	delete(s.transitions, v)
 	if v.component != nil {
 		if nh := natives.Load(); nh != nil {
@@ -2000,6 +2201,9 @@ func (v *view) dispatch(kind driver.EventKind) {
 
 // report sends e about v if v listens for its kind.
 func (v *view) report(e driver.Event) {
+	if (e.Kind == driver.EventFocus || e.Kind == driver.EventBlur) && v.surface != nil {
+		v.surface.keyMatcher.Reset()
+	}
 	if v.events.Has(e.Kind) {
 		e.ID = v.id
 		// Values bound to the gesture move before it is reported, so they
@@ -2030,7 +2234,10 @@ func (v *view) pointer(kind driver.EventKind, touch, event objc.ID) driver.Event
 
 // pressed reports kind about the press v follows, with where it began.
 func (v *view) pressed(kind driver.EventKind) {
-	e := v.pressAt
+	if v.pressAt == nil {
+		return
+	}
+	e := *v.pressAt
 	e.Kind = kind
 	v.report(e)
 }
@@ -2046,7 +2253,7 @@ func hitTest(self objc.ID, cmd objc.SEL, p apple.CGPoint, event objc.ID) objc.ID
 	b := objc.Send[apple.CGRect](self, selBounds)
 	frame := driver.Bounds{Size: driver.Size{Width: driver.Points(b.Size.Width), Height: driver.Points(b.Size.Height)}}
 	at := driver.Point{X: driver.Points(p.X - b.Origin.X), Y: driver.Points(p.Y - b.Origin.Y)}
-	own, children := driver.ReachView(frame.Size, &v.props, v.overflow, v.transformedKids, at)
+	own, children := driver.ReachView(frame.Size, v.viewProps(), v.overflow, v.transformedKids, at)
 	if !frame.Contains(at) {
 		if objc.Send[bool](self, sel("isHidden")) || !objc.Send[bool](self, sel("isUserInteractionEnabled")) {
 			return 0
@@ -2162,14 +2369,14 @@ func childTakesTouch(hit, stop objc.ID) bool {
 // within reports whether p, in v's coordinates, is on v of bounds b or
 // in its hit slop, where a press ends as a press.
 func (v *view) within(p apple.CGPoint, b apple.CGRect) bool {
-	s := v.props.HitSlop
+	s := v.viewProps().HitSlop
 	return p.X >= -float64(s.Left) && p.Y >= -float64(s.Top) && p.X < b.Size.Width+float64(s.Right) &&
 		p.Y < b.Size.Height+float64(s.Bottom)
 }
 
 // longPressDelay is how long a touch on v is held to be a long press.
 func (v *view) longPressDelay() time.Duration {
-	if d := v.props.DelayLongPress; d > 0 {
+	if d := v.viewProps().DelayLongPress; d > 0 {
 		return d
 	}
 	return longPressDelay
@@ -2208,9 +2415,15 @@ func touchesBegan(self objc.ID, cmd objc.SEL, touches, event objc.ID) {
 	if v != nil && !iosInputAllowed(v.surface.window, event) {
 		return
 	}
+	if v != nil && v.surface != nil {
+		v.surface.keyMatcher.Reset()
+	}
 	// A secondary click of a pointer opens a context menu.
 	const secondary = 1 << 1
 	if v != nil && v.events.Has(driver.EventContextMenu) && objc.Send[uint](event, sel("buttonMask"))&secondary != 0 {
+		if sl := v.surface.selecting; sl != nil {
+			sl.hideMenu()
+		}
 		v.report(v.pointer(driver.EventContextMenu, touches.Send(selAnyObject), event))
 		return
 	}
@@ -2220,12 +2433,37 @@ func touchesBegan(self objc.ID, cmd objc.SEL, touches, event objc.ID) {
 	}
 	v.pressing.Store(true)
 	v.longFired.Store(false)
+	v.pressMoved.Store(false)
 	touch := touches.Send(selAnyObject)
-	v.pressAt = v.pointer(driver.EventPressDown, touch, event)
-	v.pressAt.Count = uint32(max(objc.Send[int](touch, sel("tapCount")), 1))
+	v.pressFrom = objc.Send[apple.CGPoint](touch, selLocationInView, objc.ID(0))
+	ev := v.pointer(driver.EventPressDown, touch, event)
+	ev.Count = uint32(max(objc.Send[int](touch, sel("tapCount")), 1))
 	// A long press on a text's span is the span's.
-	v.pressAt.Index = v.indexAt(objc.Send[apple.CGPoint](touch, selLocationInView, self))
+	ev.Index = v.indexAt(objc.Send[apple.CGPoint](touch, selLocationInView, self))
+	v.pressAt = &ev
 	v.beginPress()
+}
+
+// longPressSlop is how far a held touch may move and still be a long
+// press, UILongPressGestureRecognizer's allowableMovement.
+const longPressSlop = 10
+
+// touchesMoved ends the wait for a long press once the touch leaves where
+// it landed: a touch a responder or a pan holds is never cancelled, and its
+// drag is no long press of the view under where it began.
+func touchesMoved(self objc.ID, cmd objc.SEL, touches, event objc.ID) {
+	v := views[self]
+	if v == nil || !v.pressable() {
+		apple.Super(self, cmd, touches, event)
+		return
+	}
+	if !v.pressing.Load() || v.pressMoved.Load() {
+		return
+	}
+	p := objc.Send[apple.CGPoint](touches.Send(selAnyObject), selLocationInView, objc.ID(0))
+	if math.Hypot(p.X-v.pressFrom.X, p.Y-v.pressFrom.Y) > longPressSlop {
+		v.pressMoved.Store(true)
+	}
 }
 
 func touchesCancelled(self objc.ID, cmd objc.SEL, touches, event objc.ID) {
@@ -2255,11 +2493,12 @@ func touchesEnded(self objc.ID, cmd objc.SEL, touches, event objc.ID) {
 	b := objc.Send[apple.CGRect](self, selBounds)
 	pressed := v.pressing.Swap(false)
 	v.pressed(driver.EventPressUp)
-	if pressed && !v.longFired.Load() && v.within(p, b) {
-		e := v.pressAt
+	if pressed && !v.longFired.Load() && v.within(p, b) && v.pressAt != nil {
+		e := *v.pressAt
 		e.Kind, e.Index = driver.EventPress, v.indexAt(p)
 		v.report(e)
 	}
+	v.pressAt = nil
 }
 
 // indexAt returns the byte offset of the character at p in a text view,
@@ -2279,6 +2518,7 @@ var keyNames = map[int]string{
 	82: "up", 81: "down", 80: "left", 79: "right", 74: "home", 77: "end", 75: "pageup", 78: "pagedown",
 	58: "f1", 59: "f2", 60: "f3", 61: "f4", 62: "f5", 63: "f6", 64: "f7", 65: "f8", 66: "f9",
 	67: "f10", 68: "f11", 69: "f12",
+	87: "+", // UIKeyboardHIDUsageKeypadPlus
 }
 
 // pressesBegan takes hardware key presses the keymap binds, as EventKey,
@@ -2300,6 +2540,7 @@ func pressesBegan(self objc.ID, cmd objc.SEL, presses, event objc.ID) {
 	}
 	if app != nil && app.engine != nil && app.pressKeys(presses) {
 		// The focused view consumed the key: the keymap and UIKit do not see it.
+		app.keyMatcher.Reset()
 		return
 	}
 	var id uint32
@@ -2323,8 +2564,8 @@ func pressesBegan(self objc.ID, cmd objc.SEL, presses, event objc.ID) {
 				name = remoteArrowName(objc.Send[int](press, sel("type")))
 			}
 			if name != "" {
-				id, consumed = driver.FindKey(app.keys, apple.KeyNames(name, flags),
-					focus, false)
+				id, consumed = app.keyMatcher.Match(apple.KeyNames(name, flags),
+					focus, false, time.Now())
 			}
 		})
 	}
@@ -2343,9 +2584,11 @@ func pressesBegan(self objc.ID, cmd objc.SEL, presses, event objc.ID) {
 		}
 		return
 	}
-	app.engine.Dispatch(driver.Event{Kind: driver.EventKey, Count: id})
-	if i := slices.IndexFunc(app.keys, func(b driver.KeyBinding) bool { return b.ID == id }); i >= 0 && app.keys[i].Repeat {
-		app.repeatKey(id)
+	if id != 0 {
+		app.engine.Dispatch(driver.Event{Kind: driver.EventKey, Count: id})
+		if i := slices.IndexFunc(app.keys, func(b driver.KeyBinding) bool { return b.ID == id }); i >= 0 && app.keys[i].Repeat {
+			app.repeatKey(id)
+		}
 	}
 }
 
@@ -2479,12 +2722,22 @@ func (s *surface) holds(name string) bool {
 
 // releaseKeys reports the up of every hardware key whose down was reported, with no modifiers held, as the app stops being active.
 func (s *surface) releaseKeys() {
+	s.keyMatcher.Reset()
+	s.stopKeyRepeat()
 	if s.engine == nil {
 		return
 	}
 	for code, held := range s.keysHeld {
 		delete(s.keysHeld, code)
 		s.engine.Dispatch(driver.Event{Kind: driver.EventKeyUp, ID: held.id, Text: held.name, KeyCode: driver.USBKeyCode(uint16(code))})
+	}
+}
+
+// stopKeyRepeat stops the timer that repeats a held key's binding.
+func (s *surface) stopKeyRepeat() {
+	if s.heldStop != nil {
+		close(s.heldStop)
+		s.heldStop, s.held = nil, 0
 	}
 }
 
@@ -2524,9 +2777,8 @@ func pressesEnded(self objc.ID, cmd objc.SEL, presses, event objc.ID) {
 	if app != nil && app.engine != nil {
 		app.releasePresses(presses, event)
 	}
-	if app != nil && app.heldStop != nil {
-		close(app.heldStop)
-		app.heldStop, app.held = nil, 0
+	if app != nil {
+		app.stopKeyRepeat()
 	}
 	if app != nil && app.menuHeld && hasPress(presses, pressMenu) {
 		// The Menu press that went back ends here too, or UIKit would
@@ -2583,7 +2835,7 @@ func surfaceLayout(self objc.ID, cmd objc.SEL) {
 		if keyboardChanged {
 			s.keyboard = height
 		}
-		if env := s.environment(); !env.Equal(s.env) {
+		if env := s.environmentLazy(); !env.Equal(s.env) {
 			s.env = env
 			s.engine.ResizeWithEnvironment(size, g, env)
 		} else {
@@ -2634,7 +2886,7 @@ func scrolled(self objc.ID, _ objc.SEL, _ objc.ID) {
 	}
 	apple.FollowBounds(objc.ID(apple.Msg(self, selLayer)))
 	if v.container != 0 {
-		clip := v.drawn
+		clip := *v.drawnStyle()
 		clip.Clip = v.clipHeld
 		v.fitHolder(&clip)
 	}
@@ -2666,3 +2918,11 @@ func scrolled(self objc.ID, _ objc.SEL, _ objc.ID) {
 
 // motionReduced uses a test's pinned preference for the renderer too; the system's environment is kept intact for future preference changes.
 func (s *surface) motionReduced() bool { return driver.Pinned(s.env, s.envPin).ReduceMotion }
+
+// phoneTypeScale is an iPhone's body text, 17 points, over the components' 13-point body, so a phone app reads at the size of the system's own; an iPad, a Mac and a TV keep the components' size.
+func phoneTypeScale(idiom driver.Idiom) float32 {
+	if idiom == driver.IdiomPhone {
+		return 17.0 / 13
+	}
+	return 1
+}

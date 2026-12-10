@@ -8,6 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nsgo-dev/nsgo/base/locales"
 	"github.com/nsgo-dev/nsgo/core"
 )
 
@@ -36,6 +37,9 @@ const (
 	listLit = 32
 	// listInView is the percent of a row that shows when it is in view.
 	listInView = 99.5
+	// listAnnounceDelay is how long typing pauses before screen readers
+	// hear how many items match.
+	listAnnounceDelay = 500 * time.Millisecond
 )
 
 // SelectItem is an item of a Select or a Combobox.
@@ -332,6 +336,10 @@ type listbox struct {
 	ahead       typeahead
 	// a11y is the item whose row takes the screen reader's focus.
 	a11y *core.Signal[int]
+	// announce has screen readers hear how many items match as the query
+	// changes, and announced counts the changes.
+	announce  bool
+	announced int
 }
 
 func newListbox(cx *core.Scope, items func() []SelectItem, searchable func() bool, query listQuery) *listbox {
@@ -379,6 +387,7 @@ func newListbox(cx *core.Scope, items func() []SelectItem, searchable func() boo
 			last = now
 			if !same && now != nil && lb.open {
 				cx.Untrack(lb.highlightFirst)
+				cx.Untrack(lb.announceMatches)
 			}
 		})
 	}
@@ -477,6 +486,22 @@ func (lb *listbox) edited(query string) {
 	}
 	lb.own.Set(query)
 	lb.highlightFirst()
+	lb.announceMatches()
+}
+
+// announceMatches has screen readers hear how many items match the query,
+// once typing pauses.
+func (lb *listbox) announceMatches() {
+	if !lb.announce || !core.Untracked(lb.cx, lb.cx.Env().ScreenReader) {
+		return
+	}
+	lb.announced++
+	at := lb.announced
+	lb.cx.AfterFunc(listAnnounceDelay, func() {
+		if at == lb.announced && lb.open {
+			lb.cx.Announce(locales.ListResults(lb.cx, len(lb.shown.GetUntracked().items)))
+		}
+	})
 }
 
 func (lb *listbox) highlightFirst() {
@@ -635,8 +660,9 @@ type listParts struct {
 	renderGroup func(SelectGroup) core.Node
 	empty       core.Node
 	// listLabel names the rows' list for screen readers, and keyboardTaps is what a tap on them does to the software keyboard.
-	listLabel    string
-	keyboardTaps core.KeyboardTaps
+	listLabel     string
+	listLabelFunc func() string
+	keyboardTaps  core.KeyboardTaps
 }
 
 // listHooks are what the list asks of its component.
@@ -683,8 +709,8 @@ func (lb *listbox) content(onSheet bool, p listParts, h listHooks) []core.Node {
 		Row:                   func(cx *core.Scope, r core.ListRow) core.Node { return lb.row(cx, r, p, h) },
 		ViewabilityConfig:     core.ViewabilityConfig{ItemVisiblePercentThreshold: listInView},
 		OnViewableItemsChange: lb.viewable}
-	listStyle := core.Style{FlexShrink: 1, MinHeight: core.Pt(0)}.Merge(p.list.Style)
-	nodes = append(nodes, core.Scroll{Role: core.RoleListbox, Label: p.listLabel, Behavior: core.ScrollBehavior{KeyboardShouldPersistTaps: p.keyboardTaps},
+	listStyle := core.Style{FlexShrink: core.Shrink(1), MinHeight: core.Pt(0)}.Merge(p.list.Style)
+	nodes = append(nodes, core.Scroll{Role: core.RoleListbox, Label: p.listLabel, LabelFunc: p.listLabelFunc, Behavior: core.ScrollBehavior{KeyboardShouldPersistTaps: p.keyboardTaps},
 		Class: p.list.Class, Style: listStyle, StyleFunc: p.list.Fn, Children: []core.Node{rows}})
 	if p.empty != nil {
 		nodes = append(nodes, core.Show{When: func() bool { return len(lb.shown.Get().rows) == 0 },

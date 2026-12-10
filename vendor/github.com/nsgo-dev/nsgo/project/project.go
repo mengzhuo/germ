@@ -6,17 +6,17 @@ package project
 import (
 	"bytes"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/targets"
-	"github.com/nsgo-dev/nsgo/tsx/pkg"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -53,7 +53,7 @@ type Config struct {
 	// Appearance starts the app light or dark whatever the system's, its launch
 	// screen and window included; empty follows the system.
 	Appearance string `yaml:"appearance"`
-	// LaunchScreen gives standalone iOS and Android apps their launch artwork.
+	// LaunchScreen gives standalone iOS and Android apps their launch artwork, and the web its loading page.
 	LaunchScreen *LaunchScreen `yaml:"launch_screen"`
 	// Window is no longer nsgo.yaml's: Go code sizes windows.
 	Window any `yaml:"window"`
@@ -62,22 +62,17 @@ type Config struct {
 	// Icon names the app's icons; Load fills in the defaults under assets.
 	Icon Icons     `yaml:"icon"`
 	Dev  DevConfig `yaml:"dev"`
-	// Theme is a TSX app's theme file, relative to nsgo.yaml: a theme
-	// core.ParseTheme reads, NSGo's or a shadcn/ui one, which the compiler gives
-	// the app before it mounts.
-	Theme string `yaml:"theme"`
-	// Tailwind extends Tailwind's default theme for a TSX app's classes, as
-	// core.ParseTailwind reads it; the compiler checks it.
-	Tailwind yaml.Node `yaml:"tailwind"`
-	// Capabilities are what a TSX app's code may reach once signed into a
-	// package (nsgo publish), and under nsgo dev -limits.
-	Capabilities yaml.Node `yaml:"capabilities"`
+	// Capabilities, Theme, Tailwind and StatusBar are no longer nsgo.yaml's:
+	// nsgo-tsx's plugin settings hold them.
+	Capabilities any `yaml:"capabilities"`
+	Theme        any `yaml:"theme"`
+	Tailwind     any `yaml:"tailwind"`
+	StatusBar    any `yaml:"status_bar"`
 	// Registries maps @name prefixes to custom registry YAML URLs or paths
 	// relative to nsgo.yaml.
 	Registries yaml.Node `yaml:"registries"`
-	// StatusBar is a TSX app's default status bar on iOS and Android, under its
-	// pages' and dialogs': foreground (auto, light or dark) and hidden.
-	StatusBar yaml.Node `yaml:"status_bar"`
+	// Plugins enables tool plugins, the Go tools go.mod declares that nsgo runs at points of build, dev, check and test, by package path, each with the settings it reads (ParsePlugins).
+	Plugins map[string]yaml.Node `yaml:"plugins"`
 	// I18n is the app's catalogs: Dir, relative to nsgo.yaml, holds a YAML file
 	// per language, Source's with every message. Their languages are the ones the
 	// app shows.
@@ -89,6 +84,8 @@ type Config struct {
 	Web WebConfig `yaml:"web"`
 	// MiniProgram is the mini program targets' configuration.
 	MiniProgram MiniProgramConfig `yaml:"miniprogram"`
+	// MiniGame is the mini game targets' configuration.
+	MiniGame MiniGameConfig `yaml:"minigame"`
 	// Apple is the macOS and iOS targets' configuration.
 	Apple AppleConfig `yaml:"apple"`
 	// Cloud configures cloud storage entitlements, such as Apple iCloud key-value
@@ -171,16 +168,17 @@ type LicensePolicy struct {
 	Allow    []string `yaml:"allow"`
 }
 
-// LaunchScreen configures standalone iOS and Android launch screen artwork.
+// LaunchScreen configures standalone iOS and Android launch screen artwork and the web's loading page.
 type LaunchScreen struct {
 	LaunchAppearance `yaml:",inline"`
 	Dark             LaunchAppearance `yaml:"dark"`
 }
 
-// LaunchAppearance is one appearance's launch screen background color and image.
+// LaunchAppearance is one appearance's launch screen background color and image, and the color of the web loading page's progress bar.
 type LaunchAppearance struct {
 	Background string `yaml:"background"`
 	Image      string `yaml:"image"`
+	Progress   string `yaml:"progress"`
 }
 
 // Color returns Background as an opaque ARGB uint32 (0xFFRRGGBB), or 0 when
@@ -241,11 +239,26 @@ type DevConfig struct {
 	Target string `yaml:"target"`
 	// Icon replaces Icon in nsgo dev's builds, field by field.
 	Icon Icons `yaml:"icon"`
-	// HotReload rebuilds and restarts the app when a watched file changes; it
-	// defaults to true.
+	// HotReload rebuilds and restarts the app when a watched file changes; it defaults to true.
 	HotReload *bool `yaml:"hot_reload"`
 	// FPS is no longer nsgo.yaml's: apps take --nsgo-fps.
 	FPS any `yaml:"fps"`
+	// Services are the processes nsgo dev starts on this machine, in order, before it builds the app, such as a database and the app's own server, and stops when it ends.
+	Services []DevService `yaml:"services"`
+	// Env is added to the environment of the apps nsgo dev starts on this machine, such as the address of a server Services start; -services=false drops it with them.
+	Env map[string]string `yaml:"env"`
+}
+
+// DevService is one of nsgo.yaml's dev.services.
+type DevService struct {
+	// Name prefixes the service's output and names it in nsgo dev's messages.
+	Name string `yaml:"name"`
+	// Run is the command line, run by sh -c, or cmd /C on Windows, in the project's directory.
+	Run string `yaml:"run"`
+	// Ready is what answers once the service is up: a host:port that accepts TCP connections, an http or https URL that answers below 400, or a command line, told apart by its spaces and run as Run is, that exits 0. Without it the next service starts at once.
+	Ready string `yaml:"ready"`
+	// Watch are files or directories, relative to the project, whose Go and YAML files restart the service when they change.
+	Watch []string `yaml:"watch"`
 }
 
 // I18nConfig is nsgo.yaml's i18n section.
@@ -278,11 +291,64 @@ type MiniProgramConfig struct {
 	WeChatSpeechPlugin string            `yaml:"wechat_speech_plugin"`
 }
 
+// MiniGameConfig is nsgo.yaml's minigame section.
+type MiniGameConfig struct {
+	// AppID is each platform's mini game AppID (wechat, douyin), which differs from its mini program's; a platform it leaves out keeps the AppID its developer tool wrote, else takes miniprogram.appid's with a warning.
+	AppID map[string]string `yaml:"appid"`
+	// Orientation is the screen's: portrait (the default) or landscape.
+	Orientation string `yaml:"orientation"`
+	// IOSHighPerformance runs a WeChat mini game in WeChat's high-performance mode on iOS, which gives WebAssembly a JIT but holds the game to a lower memory ceiling; the AppID must have the mode enabled on the WeChat MP platform first.
+	IOSHighPerformance bool `yaml:"ios_high_performance"`
+	// WebGL decides whether the game's screen draws through WebGL 2 with the shader compilers built in. Unset, the build decides from the packages the game links: package gpu, or a package outside NSGo's that calls one of core's shader compilers. False keeps the 2D screen and builds with nsgo_noshader whatever the game links; true takes WebGL 2 where the host has it even for a game that compiles no shader.
+	WebGL *bool `yaml:"webgl"`
+	// Subpackages move resources out of the main package, which the platforms hold to 4 MB, into subpackages of their own, each loaded before the game starts or the first time something reads one of its files.
+	Subpackages []MiniGameSubpackage `yaml:"subpackages"`
+	// FriendRanking declares the open data context NSGo's friend ranking draws in (game.json's openDataContext), which package miniprogram's ShowRanking needs. The platforms then forbid toDataURL and toTempFilePath on the game's own canvases, so it is off unless a game shows a ranking.
+	FriendRanking bool `yaml:"friend_ranking"`
+}
+
+// MiniGameSubpackage is one of nsgo.yaml's minigame.subpackages.
+type MiniGameSubpackage struct {
+	// Name names the subpackage in game.json and its folder, subpackages/<name>/: letters, digits, _ and -, starting with a letter or digit, at most 64 characters.
+	Name string `yaml:"name"`
+	// Resources are the files it holds, as paths under resources/: a file, a folder and everything in it, or a path.Match pattern, which also takes everything in a folder it matches.
+	Resources []string `yaml:"resources"`
+	// Preload loads the subpackage before the game's Go code starts, as the module's own subpackage loads; otherwise it loads the first time something reads one of its files.
+	Preload bool `yaml:"preload"`
+}
+
+// Matches reports whether rel, a slash-separated path under resources/, is one of s's resources.
+func (s MiniGameSubpackage) Matches(rel string) bool {
+	for _, pattern := range s.Resources {
+		if MatchMiniGameResource(pattern, rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchMiniGameResource reports whether rel, a slash-separated path under resources/, is pattern or lies in a folder pattern names or matches.
+func MatchMiniGameResource(pattern, rel string) bool {
+	pattern = strings.TrimSuffix(pattern, "/")
+	for p := rel; ; {
+		if ok, _ := path.Match(pattern, p); ok {
+			return true
+		}
+		i := strings.LastIndexByte(p, '/')
+		if i < 0 {
+			return false
+		}
+		p = p[:i]
+	}
+}
+
 // AppleConfig is nsgo.yaml's apple section.
 type AppleConfig struct {
 	Info map[string]any `yaml:"info"`
 	// ShareTypes are the UTIs the iOS share extension accepts.
 	ShareTypes []string `yaml:"share_types"`
+	// ShareOpenApp has the share extension open the app through its first URL scheme, <scheme>://nsgo-share, once a share is saved, rather than say to open it; this calls UIApplication from the extension, outside Apple's extension APIs.
+	ShareOpenApp bool `yaml:"share_open_app"`
 	// RequiresFullScreen is the iOS package's UIRequiresFullScreen, true unless
 	// set; false lets an iPad run the app in Split View, Slide Over and Stage Manager.
 	RequiresFullScreen *bool `yaml:"requires_full_screen"`
@@ -401,7 +467,9 @@ type AndroidConfig struct {
 	ShareTypes          []string `yaml:"share_types"`
 	BackgroundDownloads bool     `yaml:"background_downloads"`
 	// DataSync declares the runtime's generic dataSync foreground service (mobile.StartDataSync) and its permissions.
-	DataSync             bool `yaml:"data_sync"`
+	DataSync bool `yaml:"data_sync"`
+	// MediaPlayback declares the runtime's mediaPlayback foreground service (MediaPlaybackService) for Now Playing and background media playback.
+	MediaPlayback        bool `yaml:"media_playback"`
 	LoopbackCleartext    bool `yaml:"loopback_cleartext"`
 	UsesCleartextTraffic bool `yaml:"uses_cleartext_traffic"`
 }
@@ -501,7 +569,12 @@ type UpdatesConfig struct {
 	Automatic          *bool  `yaml:"automatic"`
 	AutomaticDownloads bool   `yaml:"automatic_downloads"`
 	Channel            string `yaml:"channel"`
+	// Interval is how long automatic checks leave between them, a Go duration such as 6h of at least MinUpdatesInterval; "" for a day.
+	Interval string `yaml:"interval"`
 }
+
+// MinUpdatesInterval is the shortest updates.interval, as Sparkle and WinSparkle check at most hourly.
+const MinUpdatesInterval = time.Hour
 
 // SteamConfig is nsgo.yaml's steam section.
 type SteamConfig struct {
@@ -570,6 +643,10 @@ type BuildConfig struct {
 	SkipInstallers   []string `yaml:"skip_installers"`
 	Jobs             int      `yaml:"jobs"`
 	HarmonyosBundles string   `yaml:"harmonyos_bundles"`
+
+	// AllowResources lists exact project-relative files and dot-directories
+	// to include despite the default resource packaging checks.
+	AllowResources []string `yaml:"allow_resources"`
 }
 
 // Load reads dir's nsgo.yaml strictly, refuses what nsgo build refuses with
@@ -599,6 +676,21 @@ func Load(dir string) (*Config, error) {
 	return c, nil
 }
 
+// LoadPlugins reads only the plugins of dir's nsgo.yaml, ignoring fields this version does not know, as a newer NSGo's template writes, and checking nothing else.
+func LoadPlugins(dir string) (*Config, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "nsgo.yaml"))
+	if err != nil {
+		return nil, err
+	}
+	var file struct {
+		Plugins map[string]yaml.Node `yaml:"plugins"`
+	}
+	if err := yaml.Unmarshal(data, &file); err != nil {
+		return nil, fmt.Errorf("nsgo.yaml: %w", err)
+	}
+	return &Config{Dir: dir, Plugins: file.Plugins}, nil
+}
+
 // Validate checks c against nsgo.yaml's rules and fills defaults and resolved
 // paths without making network or Git calls.
 func (c *Config) Validate() error {
@@ -617,10 +709,18 @@ func (c *Config) Validate() error {
 	if strings.Contains(c.Name, "'") && strings.Contains(c.Name, `"`) {
 		return fmt.Errorf("nsgo.yaml: name %q has both a single and a double quote, which go build cannot pass to the app; use one kind", c.Name)
 	}
-	if _, err := c.ParseCapabilities(); err != nil {
-		return err
+	for _, moved := range []struct {
+		key   string
+		value any
+	}{{"capabilities", c.Capabilities}, {"theme", c.Theme}, {"tailwind", c.Tailwind}, {"status_bar", c.StatusBar}} {
+		if moved.value != nil {
+			return fmt.Errorf("nsgo.yaml: %s is nsgo-tsx's plugin setting now: move it under plugins' github.com/nsgo-dev/nsgo-tsx/cmd/nsgo-tsx", moved.key)
+		}
 	}
 	if _, err := c.ParseRegistries(); err != nil {
+		return err
+	}
+	if _, err := c.ParsePlugins(); err != nil {
 		return err
 	}
 	if err := c.validateLicenses(); err != nil {
@@ -662,6 +762,17 @@ func (c *Config) Validate() error {
 	}
 	if err := ValidateSkipInstallers(c.Build.SkipInstallers); err != nil {
 		return fmt.Errorf("nsgo.yaml: build.skip_installers: %w", err)
+	}
+	if err := validateAllowResources(c.Build.AllowResources); err != nil {
+		return err
+	}
+	switch c.MiniGame.Orientation {
+	case "", "portrait", "landscape":
+	default:
+		return fmt.Errorf("nsgo.yaml: minigame.orientation %q must be portrait or landscape", c.MiniGame.Orientation)
+	}
+	if err := validateMiniGameSubpackages(c.MiniGame.Subpackages); err != nil {
+		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
 	if c.MiniProgram.WeChatSpeechPlugin != "" {
 		v := strings.TrimSpace(c.MiniProgram.WeChatSpeechPlugin)
@@ -722,6 +833,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
 	if err := c.validateCommands(); err != nil {
+		return fmt.Errorf("nsgo.yaml: %w", err)
+	}
+	if err := c.validateDevServices(); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
 	if err := c.validateAndroidShareTypes(); err != nil {
@@ -806,6 +920,41 @@ func (c *Config) BundleVersion() string {
 	return c.Version
 }
 
+// VersionCode numbers the build as Android's versionCode does: BuildNumber, else VersionCode of Version.
+func (c *Config) VersionCode() int {
+	if c.BuildNumber > 0 {
+		return c.BuildNumber
+	}
+	return VersionCode(c.Version)
+}
+
+// VersionCode turns a version like 1.2.3 into Android's integer code, 10203. A
+// version that is not dotted numbers codes as 1.
+func VersionCode(version string) int {
+	parts := strings.Split(version, ".")
+	if len(parts) > 3 {
+		parts = parts[:3]
+	}
+	code := 0
+	for _, part := range parts {
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return 1
+		}
+		code = code*100 + n
+	}
+	for i := len(parts); i < 3; i++ {
+		code *= 100
+	}
+	if code > 2100000000 {
+		return 2100000000
+	}
+	if code < 1 {
+		return 1
+	}
+	return code
+}
+
 // Resolve makes a path from nsgo.yaml absolute against Dir.
 func (c *Config) Resolve(path string) string {
 	if filepath.IsAbs(path) {
@@ -831,6 +980,14 @@ func (c *Config) HotReload() bool { return c.Dev.HotReload == nil || *c.Dev.HotR
 // UpdatesAutomatic reports whether the app checks for updates on its own (true by default).
 func (c *Config) UpdatesAutomatic() bool {
 	return c.Updates.Automatic == nil || *c.Updates.Automatic
+}
+
+// UpdatesInterval is how long automatic update checks leave between them: updates.interval, else a day.
+func (c *Config) UpdatesInterval() time.Duration {
+	if d, err := time.ParseDuration(c.Updates.Interval); err == nil && c.Updates.Interval != "" {
+		return d
+	}
+	return 24 * time.Hour
 }
 
 // TagPrefix is what a release's tag adds before the version, "v" by default.
@@ -893,27 +1050,6 @@ func (c *Config) PackageSlug() string {
 	return "app"
 }
 
-// ParseCapabilities reads nsgo.yaml's capabilities strictly, returning nil when
-// it has none. YAML's keys are snake_case, the package's camelCase.
-func (c *Config) ParseCapabilities() (*pkg.Capabilities, error) {
-	if c.Capabilities.IsZero() {
-		return nil, nil
-	}
-	var v any
-	if err := c.Capabilities.Decode(&v); err != nil {
-		return nil, fmt.Errorf("nsgo.yaml: capabilities: %w", err)
-	}
-	data, err := json.Marshal(camelKeys(v))
-	if err != nil {
-		return nil, fmt.Errorf("nsgo.yaml: capabilities: %w", err)
-	}
-	caps, _, err := pkg.ParseCapabilities(data, true)
-	if err != nil {
-		return nil, fmt.Errorf("nsgo.yaml: %w", err)
-	}
-	return &caps, nil
-}
-
 // ParseRegistries reads and validates nsgo.yaml's registries mapping strictly,
 // returning entries sorted by Name, or nil when none are configured.
 func (c *Config) ParseRegistries() ([]Registry, error) {
@@ -958,26 +1094,4 @@ func goArchName(arch string) string {
 		return "x64"
 	}
 	return arch
-}
-
-func camelKeys(v any) any {
-	switch v := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(v))
-		for k, x := range v {
-			parts := strings.Split(k, "_")
-			for i := 1; i < len(parts); i++ {
-				if parts[i] != "" {
-					parts[i] = strings.ToUpper(parts[i][:1]) + parts[i][1:]
-				}
-			}
-			out[strings.Join(parts, "")] = camelKeys(x)
-		}
-		return out
-	case []any:
-		for i, x := range v {
-			v[i] = camelKeys(x)
-		}
-	}
-	return v
 }

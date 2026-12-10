@@ -86,7 +86,15 @@ func buildAndroidAPK(ctx context.Context, p *project, dir, goarch string) (strin
 
 // buildAndroidAAB writes one signed Android App Bundle for the selected ABIs.
 func buildAndroidAAB(ctx context.Context, p *project, dir string, goarches ...string) (string, error) {
-	packs, err := p.storeAssetPacks()
+	if len(p.Mobile.AssetPacks) == 0 {
+		return buildAndroidPackage(ctx, p, dir, ".aab", apk.WriteBundle, goarches...)
+	}
+	stageDir, err := os.MkdirTemp("", "nsgo-asset-packs-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(stageDir)
+	packs, err := p.storeAssetPacks(stageDir)
 	if err != nil {
 		return "", err
 	}
@@ -118,23 +126,78 @@ func buildAndroidPackage(ctx context.Context, p *project, dir, ext string,
 		return "", err
 	}
 	defer os.RemoveAll(tmp)
-	var libraries []string
-	for _, goarch := range goarches {
+	type archResult struct {
+		app      []byte
+		abi      string
+		ghostty  apk.File
+		required []string
+		notices  string
+		err      error
+	}
+	results := make([]archResult, len(goarches))
+	if len(goarches) > 1 {
+		archCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		perArchWorkers := compileWorkers(len(goarches))
+		if p.buildParallel > 0 {
+			perArchWorkers = max(1, p.buildParallel/len(goarches))
+		}
+		var wg sync.WaitGroup
+		for i, goarch := range goarches {
+			q := *p
+			q.buildParallel = perArchWorkers
+			wg.Go(func() {
+				app, abi, err := buildAndroidBinary(archCtx, &q, tmp, goarch)
+				if err != nil {
+					results[i].err = err
+					cancel()
+					return
+				}
+				ghostty, err := androidGhosttyLibrary(archCtx, &q, goarch, abi)
+				if err != nil {
+					results[i].err = err
+					cancel()
+					return
+				}
+				required, err := androidLibraries(archCtx, &q, goarch, app)
+				if err != nil {
+					results[i].err = err
+					cancel()
+					return
+				}
+				results[i] = archResult{app: app, abi: abi, ghostty: ghostty, required: required, notices: q.thirdPartyNotices}
+			})
+		}
+		wg.Wait()
+	} else if len(goarches) == 1 {
+		goarch := goarches[0]
 		app, abi, err := buildAndroidBinary(ctx, p, tmp, goarch)
 		if err != nil {
 			return "", err
 		}
-		files = append(files, apk.File{Name: "lib/" + abi + "/libnsgo.so", Data: app})
-		if ghostty, err := androidGhosttyLibrary(ctx, p, goarch, abi); err != nil {
+		ghostty, err := androidGhosttyLibrary(ctx, p, goarch, abi)
+		if err != nil {
 			return "", err
-		} else if ghostty.Data != nil {
-			files = append(files, ghostty)
 		}
 		required, err := androidLibraries(ctx, p, goarch, app)
 		if err != nil {
 			return "", err
 		}
-		for _, library := range required {
+		results[0] = archResult{app: app, abi: abi, ghostty: ghostty, required: required, notices: p.thirdPartyNotices}
+	}
+	var libraries []string
+	for _, r := range results {
+		if r.err != nil {
+			return "", r.err
+		}
+		if r.notices != "" && p.thirdPartyNotices == "" {
+			p.thirdPartyNotices = r.notices
+		}
+		files = append(files, apk.File{Name: "lib/" + r.abi + "/libnsgo.so", Data: r.app})
+		if r.ghostty.Data != nil {
+			files = append(files, r.ghostty)
+		}
+		for _, library := range r.required {
 			if !slices.Contains(libraries, library) {
 				libraries = append(libraries, library)
 			}
@@ -221,7 +284,7 @@ func writeAndroidPackage(ctx context.Context, p *project, dir, ext string, files
 		URLSchemes:          p.URLSchemes,
 		AppLinks:            p.AppLinks,
 		ShareTypes:          p.Android.ShareTypes,
-		VersionCode:         p.versionCode(),
+		VersionCode:         p.VersionCode(),
 		Icon:                icon,
 		Adaptive:            adaptive,
 		Theme:               androidThemes[p.Appearance],
@@ -241,6 +304,7 @@ func writeAndroidPackage(ctx context.Context, p *project, dir, ext string, files
 		Gamepad:             p.Gamepad,
 		BackgroundDownloads: p.Android.BackgroundDownloads,
 		DataSync:            p.Android.DataSync,
+		MediaPlayback:       p.Android.MediaPlayback,
 	}, files, key)
 	if err != nil {
 		return "", err
@@ -338,7 +402,7 @@ func selectsGeometry(ctx context.Context, p *project, env []string) (bool, error
 	}
 	names := map[string]string{}
 	var pkgs [][]string
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		fields := strings.Split(line, "\t")
 		if len(fields) < 3 {
 			continue
@@ -403,14 +467,6 @@ func fileSelectsGeometry(f *ast.File, names map[string]string) bool {
 var androidThemes = map[string]string{
 	"light": "@android:style/Theme.DeviceDefault.Light.NoActionBar",
 	"dark":  "@android:style/Theme.DeviceDefault.NoActionBar",
-}
-
-// versionCode is Android's integer version: BuildNumber, else Version's.
-func (p *project) versionCode() int {
-	if p.BuildNumber > 0 {
-		return p.BuildNumber
-	}
-	return apk.VersionCode(p.Version)
 }
 
 // debugKey returns the key the project's builds are signed with, making
@@ -515,8 +571,9 @@ func androidReverseSpec(port int) string {
 func androidSession(opts devOptions) session {
 	return session{
 		build: func(ctx context.Context, p *project) error {
-			// The app connects to the device's loopback, regardless of the host's bind address.
+			// The app connects to the device's loopback, regardless of the host's bind address, and so do dev.env's addresses on this machine's, which start reverses too.
 			p.devURL, p.devToken = opts.server.urlAt("127.0.0.1"), opts.server.token
+			p.devEnv = devEnvQuery(opts.server.appEnvironment(), "")
 			d, err := adbDevice(ctx, opts.device)
 			if err != nil {
 				return err
@@ -548,9 +605,23 @@ func androidSession(opts devOptions) session {
 			if err := d.run(ctx, "reverse", port, destination); err != nil {
 				return app{}, err
 			}
+			reversed := []string{port}
 			removeReverse := func() {
-				// Only this run's rule: another app's dev server may use another port.
-				d.run(context.Background(), "reverse", "--remove", port)
+				// Only this run's rules: another app's dev server may use another port.
+				for _, spec := range reversed {
+					d.run(context.Background(), "reverse", "--remove", spec)
+				}
+			}
+			for _, envPort := range devEnvLoopbackPorts(opts.server.appEnvironment()) {
+				spec := androidReverseSpec(envPort)
+				if spec == port {
+					continue
+				}
+				if err := d.run(ctx, "reverse", spec, spec); err != nil {
+					removeReverse()
+					return app{}, err
+				}
+				reversed = append(reversed, spec)
 			}
 			path := filepath.Join(p.cache("dev", "android"), p.Name+".apk")
 			event("install on %s", d.serial)
@@ -723,8 +794,8 @@ func findNDK() (string, error) {
 			}
 		}
 		slices.SortFunc(versions, compareVersions)
-		for i := len(versions) - 1; i >= 0; i-- {
-			dir := filepath.Join(root, "ndk", versions[i])
+		for _, version := range slices.Backward(versions) {
+			dir := filepath.Join(root, "ndk", version)
 			if isNDK(dir) {
 				return dir, nil
 			}

@@ -109,7 +109,8 @@ func (cx *Scope) Voices(lang string, done func([]VoiceInfo)) {
 		done(nil)
 		return
 	}
-	t.request(cx, driver.MountItem{Kind: driver.ItemSpeak, Speak: &driver.SpeakRequest{Command: driver.SpeakVoices}}, func(ev driver.Event) {
+	enableService(t, driver.SpeakEnabler.EnableSpeak)
+	t.request(cx, driver.MountItem{Kind: driver.ItemSpeak, Payload: &driver.SpeakRequest{Command: driver.SpeakVoices}}, func(ev driver.Event) {
 		var voices []VoiceInfo
 		if report, ok := ev.Data.(*driver.SpeakEvent); ok {
 			for _, v := range report.Voices {
@@ -141,7 +142,8 @@ func speakLevel(v float32) float32 {
 }
 
 func (u *utterance) send(r driver.SpeakRequest) {
-	u.tree.commands = append(u.tree.commands, driver.MountItem{Kind: driver.ItemSpeak, Count: u.id, Speak: &r})
+	enableService(u.tree, driver.SpeakEnabler.EnableSpeak)
+	u.tree.commands = append(u.tree.commands, driver.MountItem{Kind: driver.ItemSpeak, Count: u.id, Payload: &r})
 	u.tree.changed = true
 }
 
@@ -167,7 +169,7 @@ func (u *utterance) end(stopped bool, err error) {
 		return
 	}
 	owner := u.owner
-	if owner.disposed {
+	if owner.Disposed() {
 		owner = u.tree.root
 	}
 	u.tree.within(owner, func() { u.done(stopped, err) })

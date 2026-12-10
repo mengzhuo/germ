@@ -34,7 +34,7 @@ func (w *window) areaAt(p driver.Point) *view {
 		case v.kind == driver.KindInput || v.kind == driver.KindWeb || v.kind == driver.KindNative:
 			return textselect.Keeps
 		case v.events.Has(driver.EventPress) || v.events.Has(driver.EventLongPress) ||
-			v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPan):
+			v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPan) || v.dragsFiles():
 			return textselect.Keeps
 		case v.props.SelectionArea:
 			return textselect.Area
@@ -128,6 +128,7 @@ func (w *window) selectPress(p driver.Point, clicks int, shift bool) bool {
 	w.listSelection()
 	w.textSelection.Model.Press(w.textSelection, p, clicks, shift)
 	w.textSelection.Dragging = true
+	w.selectionAutoScroll = &selectionAutoScroll{source: pick(w.view(w.root), p), point: p}
 	w.showSelection()
 	setCapture.Call(w.hwnd)
 	return true
@@ -142,6 +143,7 @@ func (w *window) selectDrag(p driver.Point) bool {
 	w.listSelection()
 	sl.Model.Drag(sl, p)
 	w.showSelection()
+	w.autoScrollSelection(p)
 	return true
 }
 
@@ -151,6 +153,7 @@ func (w *window) selectUp() bool {
 		return false
 	}
 	w.textSelection.Dragging = false
+	w.selectionAutoScroll = nil
 	releaseCapture.Call()
 	return true
 }
@@ -226,6 +229,7 @@ func (w *window) clearSelection() {
 	}
 	w.tellSelection(w.textSelection, true)
 	w.textSelection = nil
+	w.selectionAutoScroll = nil
 	w.showSelection()
 }
 

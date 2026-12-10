@@ -1,8 +1,6 @@
 package i18n
 
 import (
-	"math"
-	"strconv"
 	"strings"
 	"time"
 
@@ -36,153 +34,14 @@ func Cardinal(lang string, n float64) Category { return cardinalCategory(lang, n
 // other in English (1st, 2nd, 3rd, 4th).
 func Ordinal(lang string, n float64) Category { return ordinalCategory(lang, n) }
 
-type numberSymbols struct {
-	decimal     string
-	group       string
-	minGroup    int // minimum integer digits before inserting grouping (4 means group at >= 1000, 5 at >= 10000)
-	indianGroup bool
-	percentPre  string
-	percentPost string
-}
-
-func symbolsFor(lang string) numberSymbols {
-	t, ok := cldr.ParseTag(lang)
-	base, region := "", ""
-	if ok {
-		base, region = t.Lang, t.Region
-	} else {
-		base = langBase(lang)
-	}
-	// Defaults match root / en.
-	s := numberSymbols{decimal: ".", group: ",", minGroup: 4, percentPost: "%"}
-	switch base {
-	case "de":
-		if region == "CH" || region == "LI" {
-			s.decimal, s.group, s.percentPost = ".", "\u2019", "\u00a0%"
-		} else {
-			s.decimal, s.group, s.percentPost = ",", ".", "\u00a0%"
-		}
-	case "fr":
-		s.decimal, s.group, s.percentPost = ",", "\u00a0", "\u00a0%"
-	case "es":
-		if region == "MX" || region == "US" || region == "PR" || region == "DO" || region == "GT" || region == "HN" || region == "NI" || region == "PA" || region == "SV" || region == "PE" {
-			s.decimal, s.group, s.percentPost = ".", ",", "\u00a0%"
-		} else {
-			s.decimal, s.group, s.minGroup, s.percentPost = ",", ".", 5, "\u00a0%"
-		}
-	case "it":
-		if region == "CH" {
-			s.decimal, s.group, s.percentPost = ".", "\u2019", "%"
-		} else {
-			s.decimal, s.group, s.percentPost = ",", ".", "%"
-		}
-	case "nl", "pt", "da", "el", "ro", "id", "vi", "ca", "gl", "eu", "is", "hr", "sr", "bs", "sl", "mk":
-		s.decimal, s.group = ",", "."
-		if base == "da" || base == "el" || base == "sl" || base == "hr" {
-			s.percentPost = "\u00a0%"
-		}
-	case "tr":
-		s.decimal, s.group, s.percentPre, s.percentPost = ",", ".", "%", ""
-	case "pl", "cs", "sk", "fi", "sv", "nb", "nn", "no", "ru", "uk", "be", "bg", "hu", "lt", "lv", "et", "kk", "ky", "uz", "az", "ka", "hy", "sq":
-		s.decimal, s.group = ",", "\u00a0"
-		if base == "pl" || base == "bg" || base == "et" {
-			s.minGroup = 5
-		}
-		if base == "cs" || base == "sk" || base == "fi" || base == "sv" || base == "nb" || base == "nn" || base == "no" || base == "lt" || base == "ka" {
-			s.percentPost = "\u00a0%"
-		}
-	case "hi", "bn", "gu", "kn", "ml", "mr", "or", "pa", "ta", "te", "as":
-		s.indianGroup = true
-	case "en":
-		if region == "IN" {
-			s.indianGroup = true
-		}
-	}
-	return s
-}
-
 func formatDecimal(lang string, n float64, minFrac, maxFrac int, group, percent bool) string {
-	if math.IsNaN(n) {
-		return "NaN"
-	}
-	if math.IsInf(n, 1) {
-		return "∞"
-	}
-	if math.IsInf(n, -1) {
-		return "-∞"
-	}
-	sym := symbolsFor(lang)
-	if percent {
-		n *= 100
-	}
-	neg := math.Signbit(n)
-	abs := math.Abs(n)
-	raw := strconv.FormatFloat(abs, 'f', maxFrac, 64)
-	whole, frac, hasFrac := strings.Cut(raw, ".")
-	if hasFrac {
-		for len(frac) > minFrac && frac[len(frac)-1] == '0' {
-			frac = frac[:len(frac)-1]
-		}
-	}
-	if whole == "0" && frac == "" {
-		neg = false
-	}
-	if group && len(whole) >= sym.minGroup {
-		whole = insertGrouping(whole, sym.group, sym.indianGroup)
-	}
-	var b strings.Builder
-	if neg {
-		b.WriteByte('-')
-	}
-	if percent && sym.percentPre != "" {
-		b.WriteString(sym.percentPre)
-	}
-	b.WriteString(whole)
-	if len(frac) > 0 {
-		b.WriteString(sym.decimal)
-		b.WriteString(frac)
-	}
-	if percent && sym.percentPost != "" {
-		b.WriteString(sym.percentPost)
-	}
-	return b.String()
-}
-
-func insertGrouping(whole, sep string, indian bool) string {
-	n := len(whole)
-	if n <= 3 {
-		return whole
-	}
-	var parts []string
-	end := n
-	first := 3
-	step := 3
-	if indian {
-		step = 2
-	}
-	if end > first {
-		parts = append(parts, whole[end-first:end])
-		end -= first
-		for end > step {
-			parts = append(parts, whole[end-step:end])
-			end -= step
-		}
-	}
-	if end > 0 {
-		parts = append(parts, whole[:end])
-	}
-	var b strings.Builder
-	for i := len(parts) - 1; i >= 0; i-- {
-		if i < len(parts)-1 {
-			b.WriteString(sep)
-		}
-		b.WriteString(parts[i])
-	}
-	return b.String()
+	return cldr.FormatNumber(lang, n, cldr.NumberOptions{MinFraction: minFrac, MaxFraction: maxFrac, NoGroup: !group, Percent: percent})
 }
 
 // FormatNumber writes n in lang's way, with up to three fraction digits
-// and grouped: 1,234.5 in English, 1.234,5 in German.
+// and grouped, in the digits, symbols and grouping of its default
+// numbering system by CLDR: 1,234.5 in English, 1.234,5 in German,
+// ١٬٢٣٤٫٥ in Egyptian Arabic, −2 in Swedish.
 func FormatNumber(lang string, n float64) string { return formatDecimal(lang, n, 0, 3, true, false) }
 
 // FormatInteger writes n rounded to an integer in lang's way.
@@ -200,7 +59,7 @@ func FormatNumberSkeleton(lang string, n float64, skeleton string) string {
 	group := true
 	minFrac, maxFrac := 0, 3
 	setFrac := false
-	for _, stem := range strings.Fields(skeleton) {
+	for stem := range strings.FieldsSeq(skeleton) {
 		switch {
 		case stem == "percent":
 			percent = true
@@ -246,11 +105,103 @@ type DateOptions = cldr.DateOptions
 // Time zones are written as offsets from GMT.
 func FormatDate(lang string, t time.Time, o DateOptions) string { return cldr.FormatDate(lang, t, o) }
 
+// DatePattern returns the CLDR pattern FormatDate writes for lang and o,
+// as "M/d/y" or "MMM d, y, h:mm a", for a date input's fields and their
+// order. Text in apostrophes is literal: "d 'de' MMMM 'de' y".
+func DatePattern(lang string, o DateOptions) string { return cldr.Pattern(lang, o) }
+
+// DateField is what a part of a written date is: a field, or the text
+// between fields. String returns Intl's name for it, as "dayPeriod".
+type DateField = cldr.DateField
+
+const (
+	LiteralField   = cldr.LiteralField
+	EraField       = cldr.EraField
+	YearField      = cldr.YearField
+	MonthField     = cldr.MonthField
+	DayField       = cldr.DayField
+	WeekdayField   = cldr.WeekdayField
+	DayPeriodField = cldr.DayPeriodField
+	HourField      = cldr.HourField
+	MinuteField    = cldr.MinuteField
+	SecondField    = cldr.SecondField
+	FractionField  = cldr.FractionField
+	ZoneField      = cldr.ZoneField
+)
+
+// DatePart is a piece of a written date: a field's value, or the text
+// between fields.
+type DatePart = cldr.DatePart
+
+// FormatDateToParts writes t as FormatDate does, in pieces, as Intl's
+// formatToParts: {MonthField "Jan"} {LiteralField " "} {DayField "5"}
+// ... Joined, their values are FormatDate's text.
+func FormatDateToParts(lang string, t time.Time, o DateOptions) []DatePart {
+	return cldr.FormatDateToParts(lang, t, o)
+}
+
+// NameWidth is how long a name of a month, a weekday or a day period is.
+type NameWidth = cldr.NameWidth
+
+const (
+	// WideName is a name in full: "January", "Monday".
+	WideName = cldr.WideName
+	// AbbreviatedName is "Jan", "Mon".
+	AbbreviatedName = cldr.AbbreviatedName
+	// NarrowName is a letter or so: "J", "M".
+	NarrowName = cldr.NarrowName
+	// ShortName is between abbreviated and narrow, for weekdays: "Mo";
+	// months and day periods take their abbreviated names.
+	ShortName = cldr.ShortName
+)
+
+// NameContext is where a name stands: in a date, or alone, as a
+// calendar's heading.
+type NameContext = cldr.NameContext
+
+const (
+	// FormatContext is a name in a date: Russian "5 ноября".
+	FormatContext = cldr.FormatContext
+	// StandAloneContext is a name alone: Russian "ноябрь".
+	StandAloneContext = cldr.StandAloneContext
+)
+
+// MonthNames returns lang's names of the twelve months, January first,
+// in the Gregorian calendar.
+func MonthNames(lang string, w NameWidth, c NameContext) []string {
+	return cldr.MonthNames(lang, w, c)
+}
+
+// WeekdayNames returns lang's names of the seven weekdays, Sunday first,
+// indexed by time.Weekday. RegionalOf(lang).FirstDayOfWeek says which
+// starts a week.
+func WeekdayNames(lang string, w NameWidth, c NameContext) []string {
+	return cldr.WeekdayNames(lang, w, c)
+}
+
+// DayPeriod is a part of the day as a language names it: AM and PM, and
+// the flexible periods its times may write, such as 中午 and 晚上 in
+// Chinese. From and Before are minutes after midnight; a period of an
+// instant, midnight or noon, has them equal, and one past midnight has
+// Before less than From.
+type DayPeriod = cldr.DayPeriod
+
+// DayPeriods returns lang's day periods, for reading typed times: AM and
+// PM, then the flexible periods of its language that it names, by when
+// they start.
+func DayPeriods(lang string, w NameWidth) []DayPeriod { return cldr.DayPeriods(lang, w) }
+
 // RegionalSettings are how weeks, times and measures read, in Intl's
 // names: FirstDayOfWeek 1 for Monday to 7 for Sunday, HourCycle "h11",
 // "h12", "h23" or "h24", MeasurementSystem "metric", "us" or "uk",
 // TemperatureUnit "celsius" or "fahrenheit".
 type RegionalSettings = cldr.Regional
+
+// RegionalOf returns how lang's region reads weeks, times and measures,
+// by CLDR's data: what its Unicode extension sets (-u-fw-, -u-hc-,
+// -u-ms-, -u-mu-), else its region's, given or likely ("zh" is China's),
+// else its language's hours. Regional reads the user's settings too.
+func RegionalOf(lang string) RegionalSettings { return cldr.RegionalOf(lang) }
 
 // Regional returns how the user reads weeks, times and measures under
 // cx: what they set on the platform (core.Env.LocaleSettings), else what

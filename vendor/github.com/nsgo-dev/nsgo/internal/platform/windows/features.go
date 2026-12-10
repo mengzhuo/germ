@@ -3,6 +3,7 @@
 package windows
 
 import (
+	"errors"
 	"sync/atomic"
 	"time"
 
@@ -21,15 +22,9 @@ type shaderOps struct {
 }
 
 type canvasOps struct {
-	changedCanvases  func(*window)
-	draw             func(*painter, *view, float32, float32)
-	drawOffscreen    func(*painter, *view, *imageSlot, rectF)
-	keepImage        func(*window, string)
-	releaseImage     func(*window, string)
-	releaseOffscreen func(*window, uint64)
-	renderDrawing    func(*window, uint32, *driver.RenderDrawingRequest)
-	releaseView      func(*view)
-	closeWindow      func(*window)
+	changedCanvases func(*window)
+	draw            func(*painter, *view, float32, float32)
+	releaseView     func(*view)
 }
 
 type videoOps struct {
@@ -150,17 +145,11 @@ func (*window) EnableCanvas() {
 		return
 	}
 	canvases.Store(&canvasOps{
-		changedCanvases:  (*window).changedCanvases,
-		draw:             (*painter).canvas,
-		drawOffscreen:    (*painter).drawOffscreenImage,
-		keepImage:        (*window).keepCanvasImage,
-		releaseImage:     (*window).releaseCanvasImage,
-		releaseOffscreen: (*window).releaseOffscreen,
-		renderDrawing:    (*window).renderDrawing,
+		changedCanvases: (*window).changedCanvases,
+		draw:            (*painter).canvas,
 		releaseView: func(v *view) {
 			v.canvasCache.release()
 		},
-		closeWindow: (*window).closeCanvasImages,
 	})
 }
 
@@ -254,8 +243,17 @@ func (*window) EnableWebView() {
 			v.web.configure(c)
 		},
 		command: func(v *view, it *driver.MountItem) {
+			data := it.Data()
+			if it.WebCommand == driver.WebSnapshotPage {
+				opts, _ := it.Data().(*driver.WebSnapshot)
+				if v.web == nil || opts == nil {
+					v.window.engine.Dispatch(driver.CaptureResult(it.Count, nil, errors.New("windows: the view shows no web page")))
+					return
+				}
+				data = &webSnapshotRequest{count: it.Count, opts: *opts}
+			}
 			if v.web != nil {
-				v.web.command(it.WebCommand, it.Value, it.Data)
+				v.web.command(it.WebCommand, it.Value, data)
 			}
 		},
 		restyle: func(v *view) {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/webstyle"
@@ -37,7 +38,8 @@ type mounter struct {
 	droppedNative map[string]bool
 	// keys is the surface's keyboard shortcut table, which the page's
 	// physical key events are matched against here.
-	keys []driver.KeyBinding
+	keys       []driver.KeyBinding
+	keyMatcher driver.KeyMatcher
 	// focused is the view with the keyboard focus, for a shortcut that
 	// must not fire while an input edits text; reportedFocus is the last
 	// focus reported to the engine so focus changes always pair blur and
@@ -112,8 +114,8 @@ type view struct {
 // imagePixels sends an image view the pixel copy it shows, as its width, height and premultiplied RGBA in base64, when the copy changed; a view that stops showing pixels gets an empty one, so the host lets its PixelMap go.
 func (m *mounter) imagePixels(it *driver.MountItem) {
 	var px *image.RGBA
-	if it.Image != nil {
-		px = it.Image.Source.Pixels
+	if it.Image() != nil {
+		px = it.Image().Source.Pixels
 	}
 	v := m.views[it.ID]
 	if v == nil || v.pixels == px {
@@ -397,7 +399,7 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		}
 	case driver.ItemAnimation:
 		if m.anim != nil {
-			m.anim.Apply(it.Animation)
+			m.anim.Apply(it.Animation())
 		}
 	case driver.ItemFrame:
 		if v := m.views[it.ID]; v != nil {
@@ -419,7 +421,7 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		}
 		m.text(it.ID, it.Text)
 	case driver.ItemInput:
-		m.input(it.ID, it.Input)
+		m.input(it.ID, it.Input())
 	case driver.ItemCanvas:
 		if v := m.views[it.ID]; v != nil {
 			v.drawing = it.Drawing
@@ -435,13 +437,13 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		m.o.op("cv", it.ID).str(encodeCanvas(it.Drawing, ops, m.packedAtlas))
 	case driver.ItemImage:
 		src, fit, data, nearest := "", "cover", "", false
-		if it.Image != nil {
-			nearest = it.Image.Sampling == driver.ImageSamplingNearest
-			src = it.Image.Source.URI
-			if len(it.Image.Source.Data) > 0 {
-				data = base64.StdEncoding.EncodeToString(it.Image.Source.Data)
+		if it.Image() != nil {
+			nearest = it.Image().Sampling == driver.ImageSamplingNearest
+			src = it.Image().Source.URI
+			if len(it.Image().Source.Data) > 0 {
+				data = base64.StdEncoding.EncodeToString(it.Image().Source.Data)
 			}
-			switch it.Image.ResizeMode {
+			switch it.Image().ResizeMode {
 			case driver.Contain:
 				fit = "contain"
 			case driver.ScaleDown:
@@ -469,12 +471,12 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		horizontal, hide, refreshable, refreshing := false, false, false, false
 		var threshold float64
 		zmin, zmax, zoom, pinch := float64(1), float64(1), float64(1), true
-		if it.Scroll != nil {
-			horizontal, hide = it.Scroll.Horizontal, it.Scroll.HideIndicator
-			refreshable, refreshing = it.Scroll.Refreshable, it.Scroll.Refreshing
-			threshold = float64(it.Scroll.Behavior.RefreshThreshold())
-			zmin, zmax, zoom = float64(it.Scroll.MinZoomScale), float64(it.Scroll.MaxZoomScale), float64(it.Scroll.ZoomScale)
-			pinch = !it.Scroll.NoPinchZoom
+		if it.Scroll() != nil {
+			horizontal, hide = it.Scroll().Horizontal, it.Scroll().HideIndicator
+			refreshable, refreshing = it.Scroll().Refreshable, it.Scroll().Refreshing
+			threshold = float64(it.Scroll().Behavior.RefreshThreshold())
+			zmin, zmax, zoom = float64(it.Scroll().MinZoomScale), float64(it.Scroll().MaxZoomScale), float64(it.Scroll().ZoomScale)
+			pinch = !it.Scroll().NoPinchZoom
 			if zmin <= 0 {
 				zmin = 1
 			}
@@ -482,19 +484,19 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 				zmax = zmin
 			}
 			if v := m.views[it.ID]; v != nil {
-				v.scroll = it.Scroll
+				v.scroll = it.Scroll()
 			}
 		}
 		m.o.op("sc", it.ID).boolean(horizontal).boolean(hide).
 			boolean(refreshable).boolean(refreshing).num(threshold).
 			num(zmin).num(zmax).num(zoom).boolean(pinch)
 	case driver.ItemZoomTo:
-		if it.Zoom != nil {
+		if it.Zoom() != nil {
 			cx, cy := float64(0), float64(0)
-			if it.Zoom.Center != nil {
-				cx, cy = float64(it.Zoom.Center.X), float64(it.Zoom.Center.Y)
+			if it.Zoom().Center != nil {
+				cx, cy = float64(it.Zoom().Center.X), float64(it.Zoom().Center.Y)
 			}
-			m.o.op("zoom", it.ID).num(float64(it.Zoom.Scale)).num(cx).num(cy).boolean(it.Animated)
+			m.o.op("zoom", it.ID).num(float64(it.Zoom().Scale)).num(cx).num(cy).boolean(it.Animated)
 		}
 	case driver.ItemScrollContent:
 		if v := m.views[it.ID]; v != nil {
@@ -517,8 +519,8 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 			Start driver.Points `json:"s"`
 			End   driver.Points `json:"e"`
 		}
-		cells := make([]cell, 0, len(it.Sticky))
-		for _, c := range it.Sticky {
+		cells := make([]cell, 0, len(it.Sticky()))
+		for _, c := range it.Sticky() {
 			cells = append(cells, cell{Cell: c.Cell, Start: c.Start, End: c.End})
 		}
 		if data, err := json.Marshal(cells); err == nil {
@@ -534,16 +536,16 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		m.scrollTo(it.ID, to, false)
 	case driver.ItemModal:
 		anim, noSwipe, noBackdrop := driver.ModalFade, false, false
-		if it.Modal != nil {
+		if it.Modal() != nil {
 			if v := m.views[it.ID]; v != nil {
-				v.modal = it.Modal
+				v.modal = it.Modal()
 			}
-			anim, noSwipe, noBackdrop = it.Modal.Animation, it.Modal.NoCloseOnSwipe, it.Modal.NoCloseOnBackdropPress
+			anim, noSwipe, noBackdrop = it.Modal().Animation, it.Modal().NoCloseOnSwipe, it.Modal().NoCloseOnBackdropPress
 		}
 		m.o.op("mo", it.ID).num(float64(anim)).boolean(noSwipe).boolean(noBackdrop)
 	case driver.ItemAlert:
-		if it.Alert != nil {
-			m.alert(it.Alert)
+		if it.Alert() != nil {
+			m.alert(it.Alert())
 		}
 	case driver.ItemDiskSpace:
 		m.s.engine.Dispatch(driver.Event{Kind: driver.EventDiskSpace, Count: it.Count, Data: driver.DiskSpaceResult{Err: driver.ErrDiskSpaceUnavailable}})
@@ -553,7 +555,7 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		m.clipboard = it.Value
 		m.s.bridge.Call("clipset", it.Value)
 	case driver.ItemSetClipboardImage:
-		if data, ok := it.Data.([]byte); ok && len(data) > 0 {
+		if data, ok := it.Data().([]byte); ok && len(data) > 0 {
 			m.clipboard = ""
 			m.s.bridge.Call("clipimage", base64.StdEncoding.EncodeToString(data))
 		}
@@ -561,30 +563,30 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		m.s.bridge.Call("openurl", int(it.Count), it.Value)
 	case driver.ItemPickImages:
 		limit := 1
-		if it.Pick != nil && it.Pick.Limit > 0 {
-			limit = it.Pick.Limit
+		if it.Pick() != nil && it.Pick().Limit > 0 {
+			limit = it.Pick().Limit
 		}
 		m.s.bridge.Call("pickimages", int(it.Count), limit)
 	case driver.ItemPickFiles:
 		limit := 1
-		if it.Files != nil && it.Files.Limit > 0 {
-			limit = it.Files.Limit
+		if it.Files() != nil && it.Files().Limit > 0 {
+			limit = it.Files().Limit
 		}
 		m.s.bridge.Call("pickfiles", int(it.Count), limit)
 	case driver.ItemPickDirectories:
 		limit := 1
-		if it.Directories != nil && it.Directories.Limit > 0 {
-			limit = it.Directories.Limit
+		if it.Directories() != nil && it.Directories().Limit > 0 {
+			limit = it.Directories().Limit
 		}
 		m.s.bridge.Call("pickdirectories", int(it.Count), limit)
 	case driver.ItemOpenDirectory, driver.ItemReleaseDirectory:
 		m.s.dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDirectoryPersistence})
 	case driver.ItemSaveFile:
-		m.saveFile(it.Save, it.Count)
+		m.saveFile(it.Save(), it.Count)
 	case driver.ItemVideo:
-		if it.Video != nil {
+		if it.Video() != nil {
 			fit := "contain"
-			switch it.Video.ResizeMode {
+			switch it.Video().ResizeMode {
 			case driver.Cover:
 				fit = "cover"
 			case driver.Stretch:
@@ -594,13 +596,20 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 			case driver.ScaleDown:
 				fit = "scale-down"
 			}
-			m.o.op("video", it.ID).str(it.Video.Source).boolean(it.Video.Paused).boolean(it.Video.Muted).
-				boolean(it.Video.Repeat).boolean(it.Video.Controls).str(fit)
+			m.o.op("video", it.ID).str(it.Video().Source).boolean(it.Video().Paused).boolean(it.Video().Muted).
+				boolean(it.Video().Repeat).boolean(it.Video().Controls).str(fit)
 		}
 	case driver.ItemVideoSeek:
 		m.o.op("vseek", it.ID).num(it.Time.Seconds())
 	case driver.ItemWeb:
-		if c := it.Web; c != nil {
+		if c := it.Web(); c != nil {
+			if c.Subresources != nil {
+				// ArkWeb's onInterceptRequest is not bridged yet: a view with a policy loads nothing rather than everything.
+				held := *c
+				held.Subresources, held.Source = nil, driver.WebSource{Src: "about:blank"}
+				c = &held
+				m.s.dispatch(driver.Event{Kind: driver.EventError, ID: it.ID, Text: "nsgo: HarmonyOS cannot restrict a web view's subresources yet, so the view loads nothing"})
+			}
 			if v := m.views[it.ID]; v != nil {
 				v.web = cloneWebConfig(c)
 			}
@@ -615,26 +624,28 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		case driver.WebPostMessage:
 			m.o.op("wcmd", it.ID).num(float64(it.WebCommand)).str(driver.WebMessageScript(it.Value))
 		case driver.WebLoad:
-			src, _ := it.Data.(*driver.WebSource)
+			src, _ := it.Data().(*driver.WebSource)
 			if data, err := encodeWebLoad(src); err == nil {
 				m.o.op("wcmd", it.ID).num(float64(it.WebCommand)).str(data)
 			}
 		case driver.WebSendInput:
 			// Env.CanSendInput is false on HarmonyOS.
+		case driver.WebSnapshotPage:
+			m.s.dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoWebSnapshot})
 		default:
 			m.o.op("wcmd", it.ID).num(float64(it.WebCommand)).str(it.Value)
 		}
 	case driver.ItemNative:
-		if it.Native == nil {
+		if it.Native() == nil {
 			break
 		}
-		if it.Native.Component != driver.TabBarComponent {
+		if it.Native().Component != driver.TabBarComponent {
 			if m.droppedNative == nil {
 				m.droppedNative = map[string]bool{}
 			}
-			if !m.droppedNative[it.Native.Component] {
-				m.droppedNative[it.Native.Component] = true
-				log.Printf("nsgo harmony: native component %q has no renderer", it.Native.Component)
+			if !m.droppedNative[it.Native().Component] {
+				m.droppedNative[it.Native().Component] = true
+				log.Printf("nsgo harmony: native component %q has no renderer", it.Native().Component)
 			}
 			break
 		}
@@ -645,13 +656,13 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 			if m.s != nil {
 				v.tabBar.spec.Dark = m.s.env.Dark
 			}
-			v.tabBar.applyProps(it.Native.Props, func(d *driver.Drawing) string {
+			v.tabBar.applyProps(it.Native().Props, func(d *driver.Drawing) string {
 				return canvasJSON(d, d.Ops, false)
 			})
 			m.emitTabBar(v)
 		}
 	case driver.ItemScreen:
-		if c := it.Screen; c != nil {
+		if c := it.Screen(); c != nil {
 			if v := m.views[it.ID]; v != nil {
 				cp := *c
 				v.screen = &cp
@@ -668,13 +679,14 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		// it to its own over the batch's layout animation.
 		m.o.op("match", it.ID).num(float64(it.Before))
 	case driver.ItemKeymap:
-		m.keys = append([]driver.KeyBinding(nil), it.Keys...)
+		m.keys = append([]driver.KeyBinding(nil), it.Keys()...)
+		m.keyMatcher.SetKeymap(m.keys)
 		m.heldKeys = it.HeldKeys
 	case driver.ItemAppearance:
 		m.o.op("app", 0).num(float64(it.Appearance))
 	case driver.ItemStatusBar:
-		if it.StatusBar != nil {
-			m.o.op("sb", 0).num(float64(it.StatusBar.Style)).boolean(it.StatusBar.Hidden).boolean(it.StatusBar.Immersive)
+		if it.StatusBar() != nil {
+			m.o.op("sb", 0).num(float64(it.StatusBar().Style)).boolean(it.StatusBar().Hidden).boolean(it.StatusBar().Immersive)
 		}
 	case driver.ItemOrientation:
 		m.o.op("or", 0).num(float64(it.Count))
@@ -696,10 +708,10 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 				str(a.label).str(a.desc).boolean(a.disabled).str(a.level).boolean(a.group)
 		}
 	case driver.ItemImageInfo:
-		if it.Image != nil {
-			uri, data := it.Image.Source.URI, ""
-			if len(it.Image.Source.Data) > 0 {
-				data = base64.StdEncoding.EncodeToString(it.Image.Source.Data)
+		if it.Image() != nil {
+			uri, data := it.Image().Source.URI, ""
+			if len(it.Image().Source.Data) > 0 {
+				data = base64.StdEncoding.EncodeToString(it.Image().Source.Data)
 			}
 			m.s.bridge.Call("imageinfo", int(it.Count), uri, data)
 		}
@@ -730,8 +742,8 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 	case driver.ItemTakePhoto:
 		m.s.bridge.Call("takephoto", int(it.Count))
 	case driver.ItemOpenFile:
-		if it.Open != nil {
-			m.s.bridge.Call("openfile", int(it.Count), it.Open.Path, it.Open.MIME)
+		if it.Open() != nil {
+			m.s.bridge.Call("openfile", int(it.Count), it.Open().Path, it.Open().MIME)
 		}
 	case driver.ItemBackUnhandled:
 		// The engine found nothing to take the back gesture, so the host
@@ -760,8 +772,8 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 	case driver.ItemKeepAwake:
 		// ArkUI's own power assertion: the page holds the screen on for
 		// as long as one hold is open.
-		if it.Awake != nil {
-			m.s.bridge.Call("keepawake", int(it.Count), it.Awake.Display)
+		if it.Awake() != nil {
+			m.s.bridge.Call("keepawake", int(it.Count), it.Awake().Display)
 		}
 	case driver.ItemReleaseAwake:
 		m.s.bridge.Call("releaseawake", int(it.Count))
@@ -770,16 +782,16 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 	case driver.ItemBiometricAuthenticate:
 		m.s.bridge.Call("bioauth", int(it.Count), it.Value)
 	case driver.ItemPermission:
-		if it.Permission != nil {
-			name := it.Permission.Name
+		if it.Permission() != nil {
+			name := it.Permission().Name
 			if name == driver.PermissionMicrophone || name == driver.PermissionCamera {
 				// The two the phone's system keeps, and the two the SDK
 				// asks the user for: the page tells their status and asks.
-				m.s.bridge.Call("permission", int(it.Count), int(it.Permission.Command), name)
+				m.s.bridge.Call("permission", int(it.Count), int(it.Permission().Command), name)
 			} else {
 				// Nothing here keeps a Mac's permissions: a check, a
 				// request and a guide hear so at once, and a stop nothing.
-				driver.AnswerPermission(it.Count, *it.Permission,
+				driver.AnswerPermission(it.Count, *it.Permission(),
 					func(string) int { return driver.PermissionUnavailable }, m.s.dispatch)
 			}
 		}
@@ -1046,6 +1058,7 @@ func (m *mounter) reportFocus(id driver.NodeID) {
 	}
 	m.focused = id
 	m.nativeFocused = id
+	m.keyMatcher.Reset()
 	if m.reportedFocus == id {
 		return
 	}
@@ -1061,6 +1074,7 @@ func (m *mounter) reportBlur(id driver.NodeID) {
 	if m.nativeFocused == id {
 		m.nativeFocused = 0
 	}
+	m.keyMatcher.Reset()
 	if m.reportedFocus != id {
 		return
 	}
@@ -1172,6 +1186,9 @@ func (m *mounter) scrollTarget(p driver.Point) driver.NodeID {
 
 // press reports a press on id at page.
 func (m *mounter) press(id driver.NodeID, kind driver.EventKind, page driver.Point, mods driver.Modifiers) {
+	if kind == driver.EventPressDown {
+		m.keyMatcher.Reset()
+	}
 	m.s.dispatch(driver.Event{Kind: kind, ID: id, Point: page, Page: page, Modifiers: mods})
 }
 
@@ -1230,7 +1247,7 @@ func (m *mounter) matchKey(name string, mods int, repeat, editing bool) bool {
 	if editing {
 		focus = driver.KeyUseText
 	}
-	id, consumed := driver.FindKey(m.keys, names, focus, repeat)
+	id, consumed := m.keyMatcher.Match(names, focus, repeat, time.Now())
 	if id != 0 {
 		m.s.dispatch(driver.Event{Kind: driver.EventKey, Count: id})
 	}
@@ -1319,11 +1336,11 @@ func (m *mounter) webCookies(it *driver.MountItem) {
 	if !m.s.canDispatch() {
 		return
 	}
-	if it.Cookies == nil {
+	if it.Cookies() == nil {
 		m.s.dispatch(driver.Event{Kind: driver.EventWebCookies, Count: it.Count, Text: "harmonyos: empty web cookies request"})
 		return
 	}
-	if it.Cookies.Op == driver.WebCookiesSet && len(it.Cookies.Cookies) == 0 {
+	if it.Cookies().Op == driver.WebCookiesSet && len(it.Cookies().Cookies) == 0 {
 		m.s.dispatch(driver.Event{Kind: driver.EventWebCookies, Count: it.Count})
 		return
 	}
@@ -1331,16 +1348,16 @@ func (m *mounter) webCookies(it *driver.MountItem) {
 		m.s.dispatch(driver.NoWebCookies(it))
 		return
 	}
-	raw, err := encodeWebCookiesRequest(it.Cookies)
+	raw, err := encodeWebCookiesRequest(it.Cookies())
 	if err != nil {
 		m.s.dispatch(driver.Event{Kind: driver.EventWebCookies, Count: it.Count, Text: err.Error()})
 		return
 	}
-	if it.Cookies.Op == driver.WebCookiesList {
+	if it.Cookies().Op == driver.WebCookiesList {
 		if m.cookieFilters == nil {
 			m.cookieFilters = map[uint32]driver.WebCookieFilter{}
 		}
-		m.cookieFilters[it.Count] = it.Cookies.Filter
+		m.cookieFilters[it.Count] = it.Cookies().Filter
 	}
 	m.s.bridge.Call("webcookies", int(it.Count), raw)
 }

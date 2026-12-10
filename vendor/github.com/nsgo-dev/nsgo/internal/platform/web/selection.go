@@ -3,7 +3,6 @@
 package web
 
 import (
-	"encoding/json"
 	"slices"
 	"strings"
 	"syscall/js"
@@ -56,9 +55,7 @@ func (s *surface) selectionStyle() {
 		return
 	}
 	s.selectionCSS = true
-	el := s.doc.Call("createElement", "style")
-	el.Set("textContent", selectionCSS)
-	s.doc.Get("head").Call("appendChild", el)
+	pageStyle(s.doc, "nsgo-selection", selectionCSS)
 }
 
 // selectKey selects the whole area or text the selection is in on Cmd or
@@ -99,6 +96,7 @@ func (s *surface) selectionChanged() {
 	var box driver.Bounds
 	var text string
 	var ranges []driver.SelectedRange
+	var focus driver.SelectedCaret
 	if sel := js.Global().Call("getSelection"); sel.Truthy() && sel.Get("rangeCount").Int() > 0 && !sel.Get("isCollapsed").Bool() {
 		r := sel.Call("getRangeAt", 0)
 		el := r.Get("commonAncestorContainer")
@@ -118,17 +116,45 @@ func (s *surface) selectionChanged() {
 			}
 			text = sel.Call("toString").String()
 			ranges = s.selectionRanges(area, r)
+			focus = s.selectionFocus(area, sel, r)
 		}
 	}
 	if s.selectedArea != nil && s.selectedArea != area {
 		s.send(s.selectedArea, driver.Event{Kind: driver.EventSelectionChange})
-		s.selectedBox, s.selectedText, s.selectedRanges = driver.Bounds{}, "", nil
+		s.selectedBox, s.selectedText, s.selectedRanges, s.selectedFocus = driver.Bounds{}, "", nil, driver.SelectedCaret{}
 	}
 	s.selectedArea = area
-	if area != nil && (box != s.selectedBox || text != s.selectedText || !slices.Equal(ranges, s.selectedRanges)) {
-		s.selectedBox, s.selectedText, s.selectedRanges = box, text, ranges
-		s.send(area, driver.Event{Kind: driver.EventSelectionChange, Point: box.Origin, Size: box.Size, Text: text, Ranges: ranges})
+	if area != nil && (box != s.selectedBox || text != s.selectedText || focus != s.selectedFocus || !slices.Equal(ranges, s.selectedRanges)) {
+		s.selectedBox, s.selectedText, s.selectedRanges, s.selectedFocus = box, text, ranges, focus
+		s.send(area, driver.Event{Kind: driver.EventSelectionChange, Point: box.Origin, Size: box.Size, Text: text, Ranges: ranges, SelectionFocus: focus})
 	}
+}
+
+func (s *surface) selectionFocus(area *view, sel, r js.Value) driver.SelectedCaret {
+	node, offset := sel.Get("focusNode"), sel.Get("focusOffset")
+	el := node
+	if node.Get("nodeType").Int() != 1 {
+		el = node.Get("parentElement")
+	}
+	if !el.Truthy() {
+		return driver.SelectedCaret{}
+	}
+	el = el.Call("closest", ".nsgo-text")
+	if !el.Truthy() || !area.el.Call("contains", el).Bool() {
+		return driver.SelectedCaret{}
+	}
+	v := s.viewOf(el.Get("parentElement"))
+	if v == nil || v.kind != driver.KindText {
+		return driver.SelectedCaret{}
+	}
+	pre := s.doc.Call("createRange")
+	pre.Call("setStart", el, 0)
+	pre.Call("setEnd", node, offset)
+	affinity := driver.Downstream
+	if node.Equal(r.Get("endContainer")) && offset.Int() == r.Get("endOffset").Int() {
+		affinity = driver.Upstream
+	}
+	return driver.SelectedCaret{ID: v.id, Caret: driver.Caret{Offset: jsTextLen(pre.Call("cloneContents").Get("textContent")), Affinity: affinity}}
 }
 
 // selectionRanges returns what each text of area has selected in DOM range r, as UTF-16 offsets of its content, in document order.
@@ -300,17 +326,36 @@ func encodeWebCopyItem(item *driver.ClipboardItem) string {
 	if len(reps) == 0 {
 		return ""
 	}
-	b, err := json.Marshal(reps)
-	if err != nil {
-		return ""
+	arr := js.Global().Get("Array").New(len(reps))
+	for i, r := range reps {
+		obj := js.Global().Get("Object").New()
+		obj.Set("t", r.T)
+		obj.Set("v", r.V)
+		arr.SetIndex(i, obj)
 	}
-	return string(b)
+	return js.Global().Get("JSON").Call("stringify", arr).String()
 }
 
 func decodeWebCopyItem(raw string) []webCopyRep {
-	var reps []webCopyRep
-	if err := json.Unmarshal([]byte(raw), &reps); err != nil {
+	v, ok := jsParseJSON(raw)
+	if !ok || !js.Global().Get("Array").Call("isArray", v).Bool() {
 		return nil
+	}
+	n := v.Length()
+	reps := make([]webCopyRep, 0, n)
+	for i := range n {
+		item := v.Index(i)
+		if item.Type() != js.TypeObject || item.IsNull() {
+			continue
+		}
+		var rep webCopyRep
+		if t := item.Get("t"); t.Type() == js.TypeString {
+			rep.T = t.String()
+		}
+		if val := item.Get("v"); val.Type() == js.TypeString {
+			rep.V = val.String()
+		}
+		reps = append(reps, rep)
 	}
 	return reps
 }

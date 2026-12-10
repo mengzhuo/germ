@@ -72,6 +72,7 @@ type observed struct {
 	clipboard *driver.MemoryClipboard
 	takePhoto func(driver.PickRequest, func(*driver.PickedFile, error))
 	scanCode  func(driver.ScanRequest, func(*driver.ScannedCode, error))
+	answer    func(uint32, *driver.MountItem, func(driver.Event)) bool
 	dispatch  func(driver.Event)
 }
 
@@ -115,13 +116,25 @@ func platformGeometrySource(p Platform) driver.GeometrySource {
 }
 
 func (o observed) Mount(b *driver.MountBatch) {
+	// The test takes what it answers before it sees the batch, which it answers as it applies it.
+	var answered []int
+	if o.answer != nil {
+		for i := range b.Items {
+			if answerable(b.Items[i].Kind) && o.answer(o.surface, &b.Items[i], o.dispatch) {
+				answered = append(answered, i)
+			}
+		}
+	}
 	o.observe(o.surface, b)
-	if o.clipboard != nil || o.takePhoto != nil || o.scanCode != nil || o.diskSpace != nil {
+	if o.clipboard != nil || o.takePhoto != nil || o.scanCode != nil || o.diskSpace != nil || answered != nil {
 		var kept []driver.MountItem
 		for i := range b.Items {
-			if o.takePhoto != nil && b.Items[i].Kind == driver.ItemTakePhoto && b.Items[i].Pick != nil {
+			if slices.Contains(answered, i) {
+				continue
+			}
+			if o.takePhoto != nil && b.Items[i].Kind == driver.ItemTakePhoto && b.Items[i].Pick() != nil {
 				item := b.Items[i]
-				o.takePhoto(*item.Pick, func(photo *driver.PickedFile, err error) {
+				o.takePhoto(*item.Pick(), func(photo *driver.PickedFile, err error) {
 					ev := driver.Event{Kind: driver.EventPick, Count: item.Count}
 					switch {
 					case err != nil:
@@ -164,9 +177,14 @@ func (o observed) Mount(b *driver.MountBatch) {
 	o.Platform.Mount(b)
 }
 
+// answerable reports whether a test host may answer an item of kind in the platform's place (Options.Answer): a permission request or a notification to show.
+func answerable(kind driver.ItemKind) bool {
+	return kind == driver.ItemPermission || kind == driver.ItemNotificationPermission || kind == driver.ItemShowNotification
+}
+
 // answerScan answers it, a code to scan, from o's scanCode instead of the platform's camera.
 func (o observed) answerScan(it driver.MountItem) {
-	o.scanCode(*it.Scan, func(code *driver.ScannedCode, err error) {
+	o.scanCode(*it.Scan(), func(code *driver.ScannedCode, err error) {
 		ev := driver.Event{Kind: driver.EventPick, Count: it.Count}
 		switch {
 		case err != nil:
@@ -193,6 +211,8 @@ type Options struct {
 	Environment driver.Environment
 	// NetworkWatcher reads and follows the system route on the app's first network read.
 	NetworkWatcher driver.NetworkWatcher
+	// EnvProbe resolves deferred environment groups (driver.EnvLazy) on first read.
+	EnvProbe driver.EnvProbe
 	// Updater is known before the app runs, without a network request.
 	Updater driver.UpdaterState
 	// Clock runs the app's timers; the system's when nil.
@@ -249,6 +269,8 @@ type Options struct {
 	TakePhoto func(driver.PickRequest, func(*driver.PickedFile, error))
 	// ScanCode, with Observe, answers code scans in a test instead of handing them to the platform.
 	ScanCode func(driver.ScanRequest, func(*driver.ScannedCode, error))
+	// Answer, with Observe, takes the permission requests and notifications a test answers instead of the platform (testhost.Options.Answer).
+	Answer func(surface uint32, it *driver.MountItem, dispatch func(driver.Event)) bool
 	// LogPerf logs Perf's readings once a second while the engine runs.
 	LogPerf bool
 }
@@ -437,8 +459,8 @@ func Start(p Platform, app App, opts Options) *Engine {
 	}
 	e.raw = opts.Environment
 	opts.Environment = e.effective(opts.Environment)
-	if observe := opts.Observe; observe != nil {
-		p = observed{Platform: p, surface: 0, observe: observe, clipboard: opts.Clipboard, takePhoto: opts.TakePhoto, scanCode: opts.ScanCode, diskSpace: opts.DiskSpace, dispatch: e.Dispatch}.platform()
+	if observe := opts.Observe; driver.DevToolsAvailable && observe != nil {
+		p = observed{Platform: p, surface: 0, observe: observe, clipboard: opts.Clipboard, takePhoto: opts.TakePhoto, scanCode: opts.ScanCode, diskSpace: opts.DiskSpace, answer: opts.Answer, dispatch: e.Dispatch}.platform()
 	}
 	go e.run(p, app, opts, tokens)
 	if opts.LogPerf && opts.Perf != nil {
@@ -485,7 +507,7 @@ type surface struct {
 // tree is gone.
 func destroyed() *driver.MountBatch {
 	return &driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemWindow,
-		Window: &driver.WindowCommand{Action: driver.WindowDestroy}}}}
+		Payload: &driver.WindowCommand{Action: driver.WindowDestroy}}}}
 }
 
 func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
@@ -581,8 +603,10 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 		Tray:         opts.Tray,
 		Updater: core.UpdaterState{Managed: core.UpdaterManaged(opts.Updater.Managed), Store: opts.Updater.Store,
 			NativePreferences: opts.Updater.NativePreferences, AutomaticChecks: opts.Updater.AutomaticChecks,
-			AutomaticDownloads: opts.Updater.AutomaticDownloads, Available: opts.Updater.Available, Notes: opts.Updater.Notes, LastCheck: opts.Updater.LastCheck},
+			AutomaticDownloads: opts.Updater.AutomaticDownloads, Channel: opts.Updater.Channel, Available: opts.Updater.Available, Notes: opts.Updater.Notes,
+			LastCheck: opts.Updater.LastCheck, CheckInterval: opts.Updater.CheckInterval},
 		NetworkWatcher: opts.NetworkWatcher,
+		EnvProbe:       e.wrapEnvProbe(opts.EnvProbe),
 	})
 	tree := core.NewTree(root, p)
 	e.tree = tree
@@ -600,8 +624,10 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 	attach := func(t *core.Tree, p Platform) *surface {
 		s := &surface{id: t.ID(), tree: t, p: p, commit: t.Commit}
 		t.SetPlatform(p)
-		if source := platformGeometrySource(p); source != nil {
-			t.SetDevGeometrySource(source.ObserveGeometry)
+		if driver.DevToolsAvailable {
+			if source := platformGeometrySource(p); source != nil {
+				t.SetDevGeometrySource(source.ObserveGeometry)
+			}
 		}
 		if _, ok := p.(SharedMounter); ok && opts.Observe == nil {
 			s.commit = t.CommitShared
@@ -652,10 +678,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 			return
 		}
 		if b != nil {
-			app := time.Since(start) - core
-			if app < 0 {
-				app = 0
-			}
+			app := max(time.Since(start)-core, 0)
 			b.Sent = time.Now()
 			perf.RecordCommit(CommitTiming{App: app, Core: core, Items: len(b.Items)})
 			mount(s, b)
@@ -762,9 +785,9 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 					continue
 				}
 				opened := m.attach
-				if opts.Observe != nil {
+				if driver.DevToolsAvailable && opts.Observe != nil {
 					// A test host follows the windows the app opens too, and their clipboard commands use the test's clipboard.
-					opened = observed{Platform: opened, surface: m.surface, observe: opts.Observe, clipboard: opts.Clipboard, takePhoto: opts.TakePhoto, scanCode: opts.ScanCode, diskSpace: opts.DiskSpace, dispatch: (&Engine{runner: e.runner, surface: m.surface}).Dispatch}.platform()
+					opened = observed{Platform: opened, surface: m.surface, observe: opts.Observe, clipboard: opts.Clipboard, takePhoto: opts.TakePhoto, scanCode: opts.ScanCode, diskSpace: opts.DiskSpace, answer: opts.Answer, dispatch: (&Engine{runner: e.runner, surface: m.surface}).Dispatch}.platform()
 				}
 				attached := attach(tree.Surfaces()[surfaceIndex], opened)
 				taken[i].attach = nil
@@ -1246,6 +1269,30 @@ func (e *Engine) SetHostEnvironment(h HostEnvironment) {
 	e.host = h
 	e.mu.Unlock()
 	e.Repin()
+}
+
+func (e *Engine) wrapEnvProbe(probe driver.EnvProbe) driver.EnvProbe {
+	if probe == nil {
+		return nil
+	}
+	return engineEnvProbe{e: e, inner: probe}
+}
+
+type engineEnvProbe struct {
+	e     *Engine
+	inner driver.EnvProbe
+}
+
+func (p engineEnvProbe) ProbeEnv(surface uint32, group driver.EnvLazy, env *driver.Environment) {
+	p.inner.ProbeEnv(surface, group, env)
+	if surface == 0 {
+		p.e.mu.Lock()
+		p.e.raw.MergeLazy(group, *env)
+		p.e.mu.Unlock()
+	}
+	if p.e.pin != nil {
+		*env = p.e.pin(*env)
+	}
 }
 
 // SetTokens gives the app an embedding host's tokens (core.Tokens).

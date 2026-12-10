@@ -32,7 +32,8 @@ func (cx *Scope) ShowAlert(a AlertConfig, done func(index int)) {
 		t.alerts = map[uint32]alertWait{}
 	}
 	t.alerts[a.ID] = alertWait{cx.current(), done}
-	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemAlert, Alert: &a})
+	enableService(t, driver.AlertEnabler.EnableAlerts)
+	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemAlert, Payload: &a})
 	t.changed = true
 }
 
@@ -48,7 +49,7 @@ func (t *Tree) answerAlert(id uint32, index int) {
 	}
 	delete(t.alerts, id)
 	owner := w.owner
-	if owner.disposed {
+	if owner.Disposed() {
 		owner = t.root
 	}
 	if w.done != nil {
@@ -68,12 +69,17 @@ type wait struct {
 // answers it, under the current owner, or the root's when that owner is
 // gone by then.
 func (t *Tree) request(cx *Scope, item driver.MountItem, done func(driver.Event)) uint32 {
+	return t.requestFor(cx.current(), item, done)
+}
+
+// requestFor is request under owner.
+func (t *Tree) requestFor(owner *Scope, item driver.MountItem, done func(driver.Event)) uint32 {
 	t.alertID++
 	item.Count = t.alertID
 	if t.waits == nil {
 		t.waits = map[uint32]wait{}
 	}
-	t.waits[item.Count] = wait{owner: cx.current(), done: done}
+	t.waits[item.Count] = wait{owner: owner, done: done}
 	t.commands = append(t.commands, item)
 	t.changed = true
 	return item.Count
@@ -97,7 +103,7 @@ func (t *Tree) answerSavePreflight(ev driver.Event) {
 	w.saveAttempt = attempt
 	t.waits[ev.Count] = w
 	owner := w.owner
-	if owner.disposed {
+	if owner.Disposed() {
 		owner = t.root
 	}
 	t.within(owner, func() { check(ev.Text, attempt) })
@@ -111,7 +117,7 @@ func (t *Tree) answer(ev driver.Event) {
 	}
 	delete(t.waits, ev.Count)
 	owner := w.owner
-	if owner.disposed {
+	if owner.Disposed() {
 		owner = t.root
 	}
 	t.within(owner, func() { w.done(ev) })
@@ -139,7 +145,8 @@ func (cx *Scope) SetClipboard(text string) {
 // ReadClipboardImage gives them or an ImageSource holds them.
 func (cx *Scope) SetClipboardImage(data []byte) {
 	if t := cx.tree(); t != nil && len(data) > 0 && !cx.denied(serviceClipboard, "") {
-		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemSetClipboardImage, Data: data})
+		enableService(t, driver.ClipboardImageEnabler.EnableClipboardImages)
+		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemSetClipboardImage, Payload: data})
 		t.changed = true
 	}
 }
@@ -167,6 +174,9 @@ func (cx *Scope) HasClipboardText(done func(bool)) {
 // over MaxClipboardImage bytes (CodeQuotaExceeded), fails. On iOS,
 // reading it may show the system's paste notice.
 func (cx *Scope) ReadClipboardImage(done func(img ClipboardImage, ok bool, err error)) {
+	if t := cx.tree(); t != nil {
+		enableService(t, driver.ClipboardImageEnabler.EnableClipboardImages)
+	}
 	cx.readClipboard(driver.ClipboardReadImage, func(ev driver.Event) {
 		img, _ := ev.Data.(*driver.ClipboardImage)
 		switch {
@@ -267,7 +277,7 @@ func (t *Tree) FontsChanged() {
 			n.input.lineH = 0
 			t.markLayout(n)
 		case n.canvas != nil && n.canvas.effect != nil:
-			if n.icon != nil && !n.icon.svg.GetUntracked().HasText() {
+			if n.icon != nil && !n.icon.currentSVGUntracked().HasText() {
 				continue
 			}
 			// Draw can measure text without recording any text operations, so run it again rather than replay its recording: both its geometry and its glyphs take the new fonts.
@@ -303,7 +313,7 @@ func (cx *Scope) OpenURL(u string, done func(opened bool)) {
 	o := cx.current()
 	platform := func() {
 		t := cx.tree()
-		if t == nil || o.disposed {
+		if t == nil || o.Disposed() {
 			answer(false)
 			return
 		}
@@ -338,6 +348,7 @@ func (cx *Scope) LookUp(text string, in *Ref, at Bounds) bool {
 	if !t.confinedMay(cx.current(), refusedPresent, askedToPresent) {
 		return false
 	}
+	enableService(t, driver.QuickLookEnabler.EnableQuickLook)
 	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemLookUp, Value: text, Frame: at})
 	t.changed = true
 	return true
@@ -360,8 +371,9 @@ func (cx *Scope) QuickLook(paths []string, index int) bool {
 	if !t.confinedMay(cx.current(), refusedPresent, askedToPresent) {
 		return false
 	}
+	enableService(t, driver.QuickLookEnabler.EnableQuickLook)
 	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemQuickLook,
-		QuickLook: &driver.QuickLookRequest{Paths: resolved, Index: min(max(index, 0), len(resolved)-1)}})
+		Payload: &driver.QuickLookRequest{Paths: resolved, Index: min(max(index, 0), len(resolved)-1)}})
 	t.changed = true
 	return true
 }
@@ -377,6 +389,7 @@ func (cx *Scope) RequestReview() {
 	if !t.confinedMay(cx.current(), refusedPresent, askedToPresent) {
 		return
 	}
+	enableService(t, driver.ReviewEnabler.EnableReview)
 	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemRequestReview})
 	t.changed = true
 }
@@ -428,7 +441,8 @@ func (cx *Scope) PickImages(o PickOptions, done func(files []PickedFile)) {
 		return
 	}
 	r := o.request()
-	t.request(cx, driver.MountItem{Kind: driver.ItemPickImages, Pick: &r}, func(ev driver.Event) {
+	enableService(t, driver.FilePickerEnabler.EnableFilePickers)
+	t.request(cx, driver.MountItem{Kind: driver.ItemPickImages, Payload: &r}, func(ev driver.Event) {
 		files, _ := ev.Data.([]driver.PickedFile)
 		if done != nil {
 			done(driver.FinishPick(r, files, nil))
@@ -467,7 +481,8 @@ func (cx *Scope) TakePhoto(o PhotoOptions, done func(photo *PickedFile, err erro
 		return
 	}
 	r := driver.PickRequest{Limit: 1, MaxDimension: max(o.MaxDimension, 0), Quality: min(max(o.Quality, 0), 1)}
-	t.request(cx, driver.MountItem{Kind: driver.ItemTakePhoto, Pick: &r}, func(ev driver.Event) {
+	enableService(t, driver.CameraEnabler.EnableCamera)
+	t.request(cx, driver.MountItem{Kind: driver.ItemTakePhoto, Payload: &r}, func(ev driver.Event) {
 		if done == nil {
 			return
 		}
@@ -535,7 +550,8 @@ func (cx *Scope) PickFiles(o PickFilesOptions, done func(files []File, err error
 		return
 	}
 	r := o.request()
-	t.request(cx, driver.MountItem{Kind: driver.ItemPickFiles, Files: &r}, func(ev driver.Event) {
+	enableService(t, driver.FilePickerEnabler.EnableFilePickers)
+	t.request(cx, driver.MountItem{Kind: driver.ItemPickFiles, Payload: &r}, func(ev driver.Event) {
 		if done == nil {
 			return
 		}
@@ -557,6 +573,7 @@ func (cx *Scope) PickScreenColor(done func(c Color, ok bool)) {
 		done(0, false)
 		return
 	}
+	enableService(t, driver.FilePickerEnabler.EnableFilePickers)
 	t.request(cx, driver.MountItem{Kind: driver.ItemPickScreenColor}, func(ev driver.Event) {
 		c, ok := ev.Data.(Color)
 		done(c, ok && ev.Finished)
@@ -604,7 +621,8 @@ func (cx *Scope) PickDirectories(o PickDirectoriesOptions, done func(dirs []Dire
 		return
 	}
 	r := driver.DirectoriesRequest{Limit: pickLimit(o.Multiple, o.Limit), Title: o.Title, Button: o.Button, Start: o.Start, Persist: o.Persist}
-	t.request(cx, driver.MountItem{Kind: driver.ItemPickDirectories, Directories: &r}, func(ev driver.Event) {
+	enableService(t, driver.FilePickerEnabler.EnableFilePickers)
+	t.request(cx, driver.MountItem{Kind: driver.ItemPickDirectories, Payload: &r}, func(ev driver.Event) {
 		if done == nil {
 			return
 		}
@@ -635,6 +653,7 @@ func (cx *Scope) OpenDirectory(token string, done func(dir Directory, err error)
 		}
 		return
 	}
+	enableService(t, driver.FilePickerEnabler.EnableFilePickers)
 	t.request(cx, driver.MountItem{Kind: driver.ItemOpenDirectory, Value: token}, func(ev driver.Event) {
 		if done == nil {
 			return
@@ -672,6 +691,7 @@ func (cx *Scope) ReleaseDirectory(token string, done func(err error)) {
 		}
 		return
 	}
+	enableService(t, driver.FilePickerEnabler.EnableFilePickers)
 	t.request(cx, driver.MountItem{Kind: driver.ItemReleaseDirectory, Value: token}, func(ev driver.Event) {
 		if done == nil {
 			return
@@ -723,6 +743,25 @@ type SaveOptions struct {
 // picker where the browser has one, else a download, which counts as
 // saved. An iOS or HarmonyOS save requiring preflight reports an error.
 func (cx *Scope) SaveFile(o SaveOptions, done func(saved bool, path string, err error)) {
+	cx.saveFile(o, done, false)
+}
+
+// PhotoSaveOptions implements mobile.PhotoSaveOptions.
+// Path supplies a file; otherwise Data supplies its encoded bytes.
+type PhotoSaveOptions struct {
+	Name, MIME, Path string
+	Data             []byte
+}
+
+// SavePhoto implements mobile.SavePhoto for Photos on iOS and MediaStore on Android.
+// iOS needs NSPhotoLibraryAddUsageDescription. Android 28 needs the
+// WRITE_EXTERNAL_STORAGE manifest permission; later Android needs none.
+// The callback runs on the engine goroutine after the library finishes.
+func (cx *Scope) SavePhoto(o PhotoSaveOptions, done func(saved bool, path string, err error)) {
+	cx.saveFile(SaveOptions{Name: o.Name, MIME: o.MIME, Path: o.Path, Data: o.Data}, done, true)
+}
+
+func (cx *Scope) saveFile(o SaveOptions, done func(saved bool, path string, err error), photo bool) {
 	answer := func(saved bool, path string, err error) {
 		if done != nil {
 			done(saved, path, err)
@@ -732,7 +771,19 @@ func (cx *Scope) SaveFile(o SaveOptions, done func(saved bool, path string, err 
 	if t == nil || cx.denied(servicePicker, "") {
 		return
 	}
-	r := driver.SaveRequest{Name: o.Name, MIME: o.MIME, Path: o.Path, Data: o.Data, Preflight: o.Preflight || o.Accept != nil}
+	if photo {
+		host := cx.Env().hostUntracked()
+		idiom := cx.Env().idiom.GetUntracked()
+		if (host != OSIOS && host != OSAndroid) || idiom == IdiomWatch || idiom == IdiomTV {
+			answer(false, "", errors.New("photo library saving is available on iOS and Android"))
+			return
+		}
+		if o.Path == "" && len(o.Data) == 0 {
+			answer(false, "", errors.New("the photo has no image data"))
+			return
+		}
+	}
+	r := driver.SaveRequest{Photo: photo, Name: o.Name, MIME: o.MIME, Path: o.Path, Data: o.Data, Preflight: o.Preflight || o.Accept != nil}
 	if filepath.IsAbs(o.Start) {
 		r.Start = o.Start
 	}
@@ -745,18 +796,27 @@ func (cx *Scope) SaveFile(o SaveOptions, done func(saved bool, path string, err 
 	if i := strings.LastIndexAny(r.Name, `/\`); i >= 0 {
 		r.Name = r.Name[i+1:]
 	}
-	if r.Name == "" && r.Path != "" {
+	if (r.Name == "" || r.Name == "." || r.Name == "..") && r.Path != "" {
 		r.Name = filepath.Base(r.Path)
 	}
-	if r.Name == "" {
+	if r.Name == "" || r.Name == "." || r.Name == ".." {
 		r.Name = "file"
 	}
 	if r.MIME == "" {
 		r.MIME = driver.MIMEForFile(r.Name)
 	}
+	if photo {
+		mime, _, _ := strings.Cut(r.MIME, ";")
+		r.MIME = strings.ToLower(strings.TrimSpace(mime))
+		if !strings.HasPrefix(r.MIME, "image/") {
+			answer(false, "", errors.New("the photo must have an image media type"))
+			return
+		}
+	}
 	var denied error
 	var deniedPath string
-	id := t.request(cx, driver.MountItem{Kind: driver.ItemSaveFile, Save: &r}, func(ev driver.Event) {
+	enableService(t, driver.FilePickerEnabler.EnableFilePickers)
+	id := t.request(cx, driver.MountItem{Kind: driver.ItemSaveFile, Payload: &r}, func(ev driver.Event) {
 		path, _ := ev.Data.(string)
 		if denied != nil && !ev.Finished && path == deniedPath && ev.Text == denied.Error() {
 			answer(false, path, denied)
@@ -776,7 +836,7 @@ func (cx *Scope) SaveFile(o SaveOptions, done func(saved bool, path string, err 
 			defer func() {
 				response := driver.MountItem{Kind: driver.ItemSavePreflightAnswer, Count: id, On: denied == nil}
 				if attempt != 0 {
-					response.Data = attempt
+					response.Payload = attempt
 				}
 				if denied != nil {
 					response.Value = denied.Error()
@@ -901,7 +961,8 @@ func (cx *Scope) OpenFile(f SharedFile, done func(opened bool, err error)) {
 		answer(false, err)
 		return
 	}
-	t.request(cx, driver.MountItem{Kind: driver.ItemOpenFile, Open: &r}, func(ev driver.Event) {
+	enableService(t, driver.FilePickerEnabler.EnableFilePickers)
+	t.request(cx, driver.MountItem{Kind: driver.ItemOpenFile, Payload: &r}, func(ev driver.Event) {
 		if ev.Text != "" {
 			answer(false, errors.New(ev.Text))
 			return
@@ -929,7 +990,8 @@ func (cx *Scope) RevealFile(path string, done func(error)) {
 		answer(err)
 		return
 	}
-	t.request(cx, driver.MountItem{Kind: driver.ItemRevealFile, Open: &f}, func(ev driver.Event) {
+	enableService(t, driver.FilePickerEnabler.EnableFilePickers)
+	t.request(cx, driver.MountItem{Kind: driver.ItemRevealFile, Payload: &f}, func(ev driver.Event) {
 		if ev.Text != "" {
 			answer(errors.New(ev.Text))
 			return
@@ -958,7 +1020,8 @@ func (cx *Scope) TrashFile(path string, done func(trashedAt string, err error)) 
 		answer("", err)
 		return
 	}
-	t.request(cx, driver.MountItem{Kind: driver.ItemTrashFile, Open: &f}, func(ev driver.Event) {
+	enableService(t, driver.FilePickerEnabler.EnableFilePickers)
+	t.request(cx, driver.MountItem{Kind: driver.ItemTrashFile, Payload: &f}, func(ev driver.Event) {
 		if ev.Text != "" {
 			if ev.Text == driver.NoTrash {
 				answer("", ErrNoTrash)
@@ -1047,7 +1110,8 @@ func (cx *Scope) Share(o ShareOptions, done func(shown bool, err error)) {
 	if o.Anchor != nil {
 		r.From, _ = o.Anchor.Bounds()
 	}
-	t.request(cx, driver.MountItem{Kind: driver.ItemShare, Share: &r}, func(ev driver.Event) {
+	enableService(t, driver.FilePickerEnabler.EnableFilePickers)
+	t.request(cx, driver.MountItem{Kind: driver.ItemShare, Payload: &r}, func(ev driver.Event) {
 		if ev.Text == driver.NoShareSheet {
 			answer(false, Unavailable(ev.Text))
 			return
@@ -1091,7 +1155,7 @@ func (cx *Scope) installPackage(f SharedFile, done func(bool, error)) {
 		}
 		return
 	}
-	t.request(cx, driver.MountItem{Kind: driver.ItemInstallPackage, Open: &r}, func(ev driver.Event) {
+	t.request(cx, driver.MountItem{Kind: driver.ItemInstallPackage, Payload: &r}, func(ev driver.Event) {
 		if done == nil {
 			return
 		}
@@ -1175,17 +1239,28 @@ func (t *Tree) SetAppearance(a Appearance) {
 // not quit themselves, and the web leaves the page open.
 func (cx *Scope) Quit() { cx.rt.quit(false) }
 
-// restarting records that an app asked to restart, for nsgo.Run, which
-// starts the program again once the app has quit.
-var restarting atomic.Bool
+// restarting holds what starts the program again once an app that asked to restart has quit, for nsgo.Run: driver.AppRestarter's method, which only Restart takes, so an app that never restarts links none of it.
+var restarting atomic.Pointer[func(args []string) error]
 
 // Restart is the core's part of desktop.Restart, which apps use: the app
 // quits as Quit ends it, and nsgo.Run starts it again.
 func (cx *Scope) Restart() {
-	restarting.Store(true)
+	start := func([]string) error { return errors.New("core: this platform cannot restart the app") }
+	if r, ok := driver.AppRestarter.(driver.Restarter); ok {
+		start = r.RestartApp
+	}
+	restarting.Store(&start)
 	cx.rt.quit(true)
 }
 
 // Restarting reports whether the app asked to restart before it quit, for
 // nsgo.Run.
-func Restarting() bool { return restarting.Load() }
+func Restarting() bool { return restarting.Load() != nil }
+
+// StartAgain starts the program again with args, for nsgo.Run once an app that asked to restart has quit (Restarting).
+func StartAgain(args []string) error {
+	if start := restarting.Load(); start != nil {
+		return (*start)(args)
+	}
+	return errors.New("core: the app did not ask to restart")
+}

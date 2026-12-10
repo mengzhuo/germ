@@ -23,9 +23,6 @@ type Combobox[T comparable] struct {
 	// Empty shows while none matches.
 	Empty    string
 	Disabled func() bool
-	// Presentation is base's: a popup at the field by default, or a
-	// sheet, which ui chooses on no device of its own.
-	Presentation base.Presentation
 	// Label names the field for assistive technology.
 	Label string
 	// TestID names the box around the field.
@@ -35,10 +32,18 @@ type Combobox[T comparable] struct {
 }
 
 // Render implements core.Node.
-func (c Combobox[T]) Render(cx *core.Scope) core.Node {
-	row, look := listRowStyle(cx, c.Presentation)
+func (c Combobox[T]) Render(cx *core.Scope) core.Node { return compactForms(cx, c.render) }
+
+// render is the combobox in a small window's forms (Adapt.Compact) or not.
+func (c Combobox[T]) render(cx *core.Scope, compact bool) core.Node {
+	present := presentation(compact)
+	row, look := listRowStyle(cx, present)
 	group, groupLook := listGroupStyle(cx)
-	popup, backdrop := pickerSurface(cx, c.Presentation)
+	popup, backdrop := pickerSurface(cx, present)
+	var end core.Style
+	if present != base.PresentSheet {
+		end = popupFaded
+	}
 	indexes := core.NewMemoFunc(cx, func() []string {
 		var out []string
 		if c.Value != nil {
@@ -54,7 +59,7 @@ func (c Combobox[T]) Render(cx *core.Scope) core.Node {
 	if empty == "" {
 		empty = locales.ListNothingFound(cx)
 	}
-	return base.Combobox{Items: optionItems(c.Options), Multiple: c.Multiple, Value: indexes.Get, Disabled: c.Disabled, Presentation: c.Presentation, Placeholder: c.Placeholder,
+	return base.Combobox{Items: optionItems(c.Options), Multiple: c.Multiple, Value: indexes.Get, Disabled: c.Disabled, Presentation: present, Placeholder: c.Placeholder,
 		OnChange: func(v []string) {
 			if c.OnChange == nil {
 				return
@@ -69,15 +74,15 @@ func (c Combobox[T]) Render(cx *core.Scope) core.Node {
 		},
 		Offset: 4, Margin: 8, Label: c.Label, TestID: c.TestID, Style: core.Style{Position: core.Relative, AlignItems: core.AlignCenter}.Merge(c.Style),
 		Field: func(in core.Input) core.Node {
-			in.Style = in.Style.Merge(core.Style{FlexGrow: 1, FlexShrink: 1, Padding: core.Edges{Left: 10, Right: 28}})
+			in.Style = in.Style.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), Padding: core.Edges{Left: 10, Right: 28}})
 			return Input(in)
 		},
 		TriggerButton: Icon(lucide.ChevronDown, iconSize-2, ColorsOf(cx).Muted),
 		TriggerButtonStyle: core.Style{Position: core.Absolute, Top: core.Pt(0), Bottom: core.Pt(0), Right: core.Pt(0), Width: core.Pt(28),
 			AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
-		PopupStyleFunc: popup, BackdropStyle: backdrop, ListStyle: core.Style{MaxHeight: core.Pt(320)}, Empty: emptyList(cx, empty),
+		PopupStyleFunc: popup, BackdropStyle: backdrop, EndingStyle: end, ListStyle: core.Style{MaxHeight: core.Pt(320)}, Empty: emptyList(cx, empty),
 		ItemStyle: row, ItemStyleFunc: look, GroupStyle: group, GroupStyleFunc: groupLook,
 		RenderItem: func(e base.SelectEntry) core.Node {
-			return optionRow(cx, c.Options[e.Index], "")
+			return optionRow(cx, c.Options[e.Index], c.Options[e.Index].TestID)
 		}}
 }

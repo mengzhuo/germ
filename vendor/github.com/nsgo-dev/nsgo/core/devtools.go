@@ -185,7 +185,7 @@ func (d *devState) memo(c *computation, value func() string) {
 // computation records c, made by the caller of its constructor. A binding is made by the tree once the component that built its element returned, so it takes that component's site when read (siteOf).
 func (d *devState) computation(c *computation) {
 	dc := &devComp{site: callerSite(3)}
-	// A binding the tree made has only NSGo's code above it: it takes its component's site. A TSX app's bindings are made as its JS runs, which names their line.
+	// A binding the tree made has only NSGo's code above it: it takes its component's site. A script's bindings are made as it runs, which names their line (RegisterScriptSite).
 	if c.kind == renderEffect && !isPath(dc.site) {
 		dc.site = ""
 	}
@@ -271,7 +271,7 @@ func (d *devState) forget(s *Scope) {
 func callerSite(skip int) string {
 	var pcs [causeDepth]uintptr
 	n := goruntime.Callers(skip+1, pcs[:])
-	return appFrame(pcs[:n], pathSite)
+	return appFrame(pcs[:n], pathSite, pathSite)
 }
 
 // funcSite is the line f's code starts at.
@@ -324,6 +324,13 @@ func (s *devSurface) Graph() int {
 func (s *devSurface) Post(fn func())             { s.t.root.Post(fn) }
 func (s *devSurface) Highlight(on bool)          { s.highlights(func(h *highlights) { h.updates = on }) }
 func (s *devSurface) Follow(f devtools.Follower) { s.t.follower = f }
+
+func (s *devSurface) Locale() string {
+	if l := s.t.reportedLocale.Load(); l != nil {
+		return *l
+	}
+	return ""
+}
 
 func (s *devSurface) highlights(fn func(*highlights)) {
 	if h := s.t.highlights; h != nil {
@@ -434,10 +441,34 @@ func compKindName(k compKind) string {
 	return "effect"
 }
 
-var kindNames = map[driver.ViewKind]string{
-	driver.KindView: "View", driver.KindText: "Text", driver.KindInput: "Input", driver.KindScroll: "Scroll",
-	driver.KindImage: "Image", driver.KindModal: "Modal", driver.KindCanvas: "Canvas", driver.KindWeb: "WebView",
-	driver.KindVideo: "Video", driver.KindNative: "Native", driver.KindShader: "Shader", driver.KindGPU: "GPU",
+func viewKindName(k driver.ViewKind) string {
+	switch k {
+	case driver.KindView:
+		return "View"
+	case driver.KindText:
+		return "Text"
+	case driver.KindInput:
+		return "Input"
+	case driver.KindScroll:
+		return "Scroll"
+	case driver.KindImage:
+		return "Image"
+	case driver.KindModal:
+		return "Modal"
+	case driver.KindCanvas:
+		return "Canvas"
+	case driver.KindWeb:
+		return "WebView"
+	case driver.KindVideo:
+		return "Video"
+	case driver.KindNative:
+		return "Native"
+	case driver.KindShader:
+		return "Shader"
+	case driver.KindGPU:
+		return "GPU"
+	}
+	return "View"
 }
 
 // Elements returns the tree's views from its root, leaving out DevTools' own.
@@ -472,7 +503,7 @@ func (t *Tree) devBox(n *node, geometry map[NodeID]Bounds) (Bounds, devtools.Box
 }
 
 func devBoxEdges(n *node) devtools.Box {
-	l := &n.lstate.Rounded
+	l := n.roundedLayout()
 	return devtools.Box{Margin: fourSides(l.Margin.Top, l.Margin.Right, l.Margin.Bottom, l.Margin.Left),
 		Border: fourSides(l.Border.Top, l.Border.Right, l.Border.Bottom, l.Border.Left), Padding: fourSides(l.Padding.Top, l.Padding.Right, l.Padding.Bottom, l.Padding.Left)}
 }
@@ -480,12 +511,9 @@ func devBoxEdges(n *node) devtools.Box {
 func (s *devSurface) element(n *node, walk func(*node) []devtools.Node, geometry map[NodeID]Bounds) devtools.Node {
 	t := s.t
 	b, box := t.devBox(n, geometry)
-	e := devtools.Node{ID: uint32(n.id), Kind: kindNames[n.kind], TestID: n.props.TestID, Role: driver.RoleName(n.props.Role),
+	e := devtools.Node{ID: uint32(n.id), Kind: viewKindName(n.kind), TestID: n.props.TestID, Role: driver.RoleName(n.props.Role),
 		Label: n.props.Label, Bounds: [4]float32{float32(b.Origin.X), float32(b.Origin.Y), float32(b.Size.Width), float32(b.Size.Height)},
 		Hidden: n.hidden || n.style.Display == DisplayNone, Style: styleProps(*n.style), Selector: selectorFor(n), Box: box}
-	if e.Kind == "" {
-		e.Kind = "View"
-	}
 	if n.cls != nil && n.cls.list != nil {
 		e.Classes = strings.TrimSpace(n.cls.list.class)
 	}

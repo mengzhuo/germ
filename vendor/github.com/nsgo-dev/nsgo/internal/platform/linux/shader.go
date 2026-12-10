@@ -7,6 +7,7 @@ import (
 	"log"
 	"slices"
 	"strconv"
+	"sync"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -63,7 +64,7 @@ type glTexture struct {
 
 // The GL functions shaders call, from libepoxy's dispatch table.
 var (
-	glOnce               bool
+	glOnce               sync.Once
 	glOK                 bool
 	glCreateShader       func(kind uint32) uint32
 	glShaderSource       func(shader uint32, count int32, src **byte, length *int32)
@@ -139,79 +140,96 @@ const (
 // loadGL binds the GL functions through libepoxy and GTK's GL area,
 // once; it reports whether they are there.
 func loadGL() bool {
-	if glOnce {
-		return glOK
-	}
-	glOnce = true
-	epoxy, err := purego.Dlopen("libepoxy.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
-	if err != nil {
-		log.Printf("nsgo: shader: %v", err)
-		return false
-	}
-	ok := true
-	// Each of libepoxy's functions is a pointer variable it resolves on
-	// the first call.
-	fn := func(out any, name string) {
-		addr, err := purego.Dlsym(epoxy, "epoxy_"+name)
-		if err != nil {
-			ok = false
+	glOnce.Do(func() {
+		if !loadGLFuncs() {
 			return
 		}
-		purego.RegisterFunc(out, *(*uintptr)(cPointer(addr)))
-	}
-	fn(&glCreateShader, "glCreateShader")
-	fn(&glShaderSource, "glShaderSource")
-	fn(&glCompileShader, "glCompileShader")
-	fn(&glGetShaderiv, "glGetShaderiv")
-	fn(&glGetShaderInfoLog, "glGetShaderInfoLog")
-	fn(&glDeleteShader, "glDeleteShader")
-	fn(&glCreateProgram, "glCreateProgram")
-	fn(&glAttachShader, "glAttachShader")
-	fn(&glLinkProgram, "glLinkProgram")
-	fn(&glGetProgramiv, "glGetProgramiv")
-	fn(&glGetProgramInfoLog, "glGetProgramInfoLog")
-	fn(&glDeleteProgram, "glDeleteProgram")
-	fn(&glUseProgram, "glUseProgram")
-	fn(&glGetUniformLocation, "glGetUniformLocation")
-	fn(&glUniform1f, "glUniform1f")
-	fn(&glUniform1i, "glUniform1i")
-	fn(&glGetUniformBlockIdx, "glGetUniformBlockIndex")
-	fn(&glUniformBlockBind, "glUniformBlockBinding")
-	fn(&glGenBuffers, "glGenBuffers")
-	fn(&glDeleteBuffers, "glDeleteBuffers")
-	fn(&glBindBuffer, "glBindBuffer")
-	fn(&glBufferData, "glBufferData")
-	fn(&glBufferSubData, "glBufferSubData")
-	fn(&glBindBufferBase, "glBindBufferBase")
-	fn(&glGenVertexArrays, "glGenVertexArrays")
-	fn(&glDeleteVertexArrays, "glDeleteVertexArrays")
-	fn(&glBindVertexArray, "glBindVertexArray")
-	fn(&glViewport, "glViewport")
-	fn(&glClearColor, "glClearColor")
-	fn(&glClear, "glClear")
-	fn(&glDrawArrays, "glDrawArrays")
-	fn(&glGenTextures, "glGenTextures")
-	fn(&glDeleteTextures, "glDeleteTextures")
-	fn(&glBindTexture, "glBindTexture")
-	fn(&glActiveTexture, "glActiveTexture")
-	fn(&glTexImage2D, "glTexImage2D")
-	fn(&glTexSubImage2D, "glTexSubImage2D")
-	fn(&glTexParameteri, "glTexParameteri")
-	if !ok {
-		log.Printf("nsgo: shader: libepoxy lacks GL functions")
-		return false
-	}
-	purego.RegisterLibFunc(&gtkGLAreaNew, gtkLib, "gtk_gl_area_new")
-	purego.RegisterLibFunc(&gtkGLAreaQueueRender, gtkLib, "gtk_gl_area_queue_render")
-	purego.RegisterLibFunc(&gtkGLAreaMakeCurrent, gtkLib, "gtk_gl_area_make_current")
-	purego.RegisterLibFunc(&gtkGLAreaGetError, gtkLib, "gtk_gl_area_get_error")
-	if _, err := purego.Dlsym(gtkLib, "gtk_gl_area_set_allowed_apis"); err == nil {
-		purego.RegisterLibFunc(&gtkGLAreaSetAllowedAPIs, gtkLib, "gtk_gl_area_set_allowed_apis")
-	}
-	purego.RegisterLibFunc(&gdkGLContextGetUseES, gtkLib, "gdk_gl_context_get_use_es")
-	purego.RegisterLibFunc(&gtkWidgetGetScaleFactorG, gtkLib, "gtk_widget_get_scale_factor")
-	glOK = true
-	return true
+		purego.RegisterLibFunc(&gtkGLAreaNew, gtkLib, "gtk_gl_area_new")
+		purego.RegisterLibFunc(&gtkGLAreaQueueRender, gtkLib, "gtk_gl_area_queue_render")
+		purego.RegisterLibFunc(&gtkGLAreaMakeCurrent, gtkLib, "gtk_gl_area_make_current")
+		purego.RegisterLibFunc(&gtkGLAreaGetError, gtkLib, "gtk_gl_area_get_error")
+		if _, err := purego.Dlsym(gtkLib, "gtk_gl_area_set_allowed_apis"); err == nil {
+			purego.RegisterLibFunc(&gtkGLAreaSetAllowedAPIs, gtkLib, "gtk_gl_area_set_allowed_apis")
+		}
+		purego.RegisterLibFunc(&gdkGLContextGetUseES, gtkLib, "gdk_gl_context_get_use_es")
+		purego.RegisterLibFunc(&gtkWidgetGetScaleFactorG, gtkLib, "gtk_widget_get_scale_factor")
+		glOK = true
+	})
+	return glOK
+}
+
+// loadGLFuncs binds the GL functions through libepoxy, once, from any
+// goroutine, without GTK: a headless GPU device needs them alone.
+var (
+	loadGLFuncsOnce sync.Once
+	loadGLFuncsVal  bool
+)
+
+func loadGLFuncs() bool {
+	loadGLFuncsOnce.Do(func() {
+		loadGLFuncsVal = func() bool {
+			epoxy, err := purego.Dlopen("libepoxy.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+			if err != nil {
+				log.Printf("nsgo: shader: %v", err)
+				return false
+			}
+			ok := true
+			// Each of libepoxy's functions is a pointer variable it resolves on
+			// the first call.
+			fn := func(out any, name string) {
+				addr, err := purego.Dlsym(epoxy, "epoxy_"+name)
+				if err != nil {
+					ok = false
+					return
+				}
+				purego.RegisterFunc(out, *(*uintptr)(cPointer(addr)))
+			}
+			fn(&glCreateShader, "glCreateShader")
+			fn(&glShaderSource, "glShaderSource")
+			fn(&glCompileShader, "glCompileShader")
+			fn(&glGetShaderiv, "glGetShaderiv")
+			fn(&glGetShaderInfoLog, "glGetShaderInfoLog")
+			fn(&glDeleteShader, "glDeleteShader")
+			fn(&glCreateProgram, "glCreateProgram")
+			fn(&glAttachShader, "glAttachShader")
+			fn(&glLinkProgram, "glLinkProgram")
+			fn(&glGetProgramiv, "glGetProgramiv")
+			fn(&glGetProgramInfoLog, "glGetProgramInfoLog")
+			fn(&glDeleteProgram, "glDeleteProgram")
+			fn(&glUseProgram, "glUseProgram")
+			fn(&glGetUniformLocation, "glGetUniformLocation")
+			fn(&glUniform1f, "glUniform1f")
+			fn(&glUniform1i, "glUniform1i")
+			fn(&glGetUniformBlockIdx, "glGetUniformBlockIndex")
+			fn(&glUniformBlockBind, "glUniformBlockBinding")
+			fn(&glGenBuffers, "glGenBuffers")
+			fn(&glDeleteBuffers, "glDeleteBuffers")
+			fn(&glBindBuffer, "glBindBuffer")
+			fn(&glBufferData, "glBufferData")
+			fn(&glBufferSubData, "glBufferSubData")
+			fn(&glBindBufferBase, "glBindBufferBase")
+			fn(&glGenVertexArrays, "glGenVertexArrays")
+			fn(&glDeleteVertexArrays, "glDeleteVertexArrays")
+			fn(&glBindVertexArray, "glBindVertexArray")
+			fn(&glViewport, "glViewport")
+			fn(&glClearColor, "glClearColor")
+			fn(&glClear, "glClear")
+			fn(&glDrawArrays, "glDrawArrays")
+			fn(&glGenTextures, "glGenTextures")
+			fn(&glDeleteTextures, "glDeleteTextures")
+			fn(&glBindTexture, "glBindTexture")
+			fn(&glActiveTexture, "glActiveTexture")
+			fn(&glTexImage2D, "glTexImage2D")
+			fn(&glTexSubImage2D, "glTexSubImage2D")
+			fn(&glTexParameteri, "glTexParameteri")
+			if !ok {
+				log.Printf("nsgo: shader: libepoxy lacks GL functions")
+				return false
+			}
+			return true
+		}()
+	})
+	return loadGLFuncsVal
 }
 
 // glVertexSource is a triangle covering the area.
@@ -355,15 +373,16 @@ func (w *window) drawGL(g *glShaderView, id driver.NodeID, context uintptr) {
 	for i := range g.count {
 		glActiveTexture(glTexture0 + uint32(i))
 		var t glTexture
-		switch {
-		case g.shader.Program.WGSL:
-			if pic := g.pictures[i]; pic != nil {
+		if slot := g.shader.PictureSlot(i); slot >= 0 {
+			if pic := g.pictures[slot]; pic != nil {
 				t = pic.texture()
 			}
-		case i < len(g.shader.Images) && g.shader.Images[i].Pixels != nil:
-			t = g.pixelTexture(i, g.shader.Images[i].Pixels)
-		case i < len(g.shader.Images):
-			t = w.shaderTexture(w.view(id), g.shader.Images[i])
+		} else if i < len(g.shader.Images) && !g.shader.Images[i].Empty() {
+			if g.shader.Images[i].Pixels != nil {
+				t = g.pixelTexture(i, g.shader.Images[i].Pixels)
+			} else {
+				t = w.shaderTexture(g, w.view(id), g.shader.Images[i])
+			}
 		}
 		if p := &g.pixels[i]; p.id != 0 && p.id != t.id {
 			// The image is no longer pixels.
@@ -441,11 +460,10 @@ func (g *glShaderView) trimTextures(w *window, setLimit bool, maxBytes int64) {
 	}
 }
 
-// shaderTexture returns image src's texture in v's context, loading the
+// shaderTexture returns image src's texture in g's context, loading the
 // image the first time; a zero texture, which reads transparent, until
 // it loads and the area draws again.
-func (w *window) shaderTexture(v *view, src driver.ImageSource) glTexture {
-	g := v.shader
+func (w *window) shaderTexture(g *glShaderView, v *view, src driver.ImageSource) glTexture {
 	g.initTextures(w)
 	key := src.Key()
 	g.bound = append(g.bound, key)

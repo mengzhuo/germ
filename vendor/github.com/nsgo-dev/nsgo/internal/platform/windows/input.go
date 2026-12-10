@@ -21,7 +21,7 @@ package windows
 // gets it back when the modal goes; Tab moves the focus between the fields
 // within the newest modal. Return submits; the IME takes the keys it uses
 // while it composes (they come as VK_PROCESSKEY), so a return that commits
-// a composition submits nothing. Escape blurs the field.
+// a composition submits nothing. Escape goes back, then blurs the field.
 
 import (
 	"math"
@@ -67,6 +67,7 @@ const (
 	gcsCompAttr       = 0x0010
 	gcsCursorPos      = 0x0080
 	gcsResultStr      = 0x0800
+	iscShowUIAll      = 0xC000000F // ISC_SHOWUIALL
 	iscShowUIComposit = 0x80000000 // ISC_SHOWUICOMPOSITIONWINDOW
 	niCompositionStr  = 0x0015
 	cpsComplete       = 0x0001
@@ -238,7 +239,8 @@ func (in *textInput) ensureRichEdit() *richEditHost {
 	s, e := in.model.selection()
 	re.setSel(driver.UTF16Units(in.model.text, s), driver.UTF16Units(in.model.text, e))
 	if in.focused && !in.w.inactive {
-		re.sendMessage(wmSetFocus, 0, 0)
+		in.w.updateIME()
+		re.focusGain(in.w.imeState.enabled)
 	}
 	return re
 }
@@ -304,6 +306,10 @@ func (in *textInput) onRichEditSelChange() {
 
 // onRichEditScroll handles RichEdit's EN_VSCROLL / EN_HSCROLL notifications.
 func (in *textInput) onRichEditScroll() {
+	in.afterRichEditScroll(true)
+}
+
+func (in *textInput) afterRichEditScroll(showBar bool) {
 	if in == nil || in.w == nil {
 		return
 	}
@@ -313,8 +319,11 @@ func (in *textInput) onRichEditScroll() {
 			in.scroll = pos
 			in.contentHeight = ch
 		}
-		if in.scroll != old && in.v != nil {
+		if showBar && in.scroll != old && !in.config.HideIndicator && in.v != nil {
 			in.w.showBar(in.v)
+		}
+		if in.v != nil {
+			in.reportScroll(false)
 		}
 	}
 	in.caretMoved()
@@ -562,7 +571,7 @@ func (in *textInput) bar() scrollbar.Bar {
 // wheelScroll scrolls a multiline editor vertically by notches and reports
 // whether its offset changed.
 func (in *textInput) wheelScroll(notches driver.Points) bool {
-	return in.scrollDelta(-notches * wheelStep)
+	return in.scrollDelta(-notches * wheelStep(false))
 }
 
 // scrollDelta scrolls a multiline editor vertically by dy points (positive down) and reports whether its offset changed.
@@ -571,31 +580,38 @@ func (in *textInput) scrollDelta(dy driver.Points) bool {
 		return false
 	}
 	if in.re != nil {
+		if pos, _, ok := in.re.vScrollMetrics(); ok {
+			in.scroll = pos
+		}
+	}
+	return in.setScroll(in.scroll+float32(dy), true)
+}
+
+// setScroll moves the editor without acknowledging an app scroll command:
+// wheel and scrollbar drags use the same native offset as ScrollTo, while
+// showBar is true only for user-driven scrolls.
+func (in *textInput) setScroll(y float32, showBar bool) bool {
+	if !in.multiline() {
+		return false
+	}
+	if in.re != nil {
 		if pos, ch, ok := in.re.vScrollMetrics(); ok {
 			in.scroll = pos
 			in.contentHeight = ch
 		}
-		maxScroll := max(in.contentHeight-in.height, 0)
-		if maxScroll <= 0 {
+		to := min(max(y, 0), max(in.contentHeight-in.height, 0))
+		if to == in.scroll {
 			return false
 		}
-		to := min(max(in.scroll+float32(dy), 0), maxScroll)
-		if to == in.scroll || !in.re.setVScroll(to) {
+		old := in.scroll
+		in.re.suppressNotify++
+		moved := in.re.setVScroll(to)
+		in.re.suppressNotify--
+		if !moved {
 			return false
 		}
-		if pos, ch, ok := in.re.vScrollMetrics(); ok {
-			in.scroll = pos
-			in.contentHeight = ch
-		} else {
-			in.scroll = to
-		}
-		if in.w != nil && in.v != nil {
-			in.w.showBar(in.v)
-			in.w.redrawView(in.v)
-		}
-		if in.w != nil {
-			in.caretMoved()
-		}
+		in.scroll = old
+		in.afterRichEditScroll(showBar)
 		return true
 	}
 	if in.contentHeight == 0 && in.w != nil {
@@ -603,17 +619,13 @@ func (in *textInput) scrollDelta(dy driver.Points) bool {
 			in.contentHeight = layoutMetrics(l).height
 		}
 	}
-	maxScroll := max(in.contentHeight-in.height, 0)
-	if maxScroll <= 0 {
-		return false
-	}
-	to := min(max(in.scroll+float32(dy), 0), maxScroll)
+	to := min(max(y, 0), max(in.contentHeight-in.height, 0))
 	if to == in.scroll {
 		return false
 	}
 	in.scroll = to
 	if in.w != nil && in.v != nil {
-		if !in.config.HideIndicator {
+		if showBar && !in.config.HideIndicator {
 			in.w.showBar(in.v)
 		}
 		in.w.redrawView(in.v)
@@ -764,6 +776,11 @@ func (in *textInput) maxScroll() float32 {
 	if !in.multiline() || in.model.text == "" && !in.model.composing() {
 		return 0
 	}
+	if in.re != nil {
+		if _, height, ok := in.re.vScrollMetrics(); ok {
+			return max(height-in.height, 0)
+		}
+	}
 	layout := in.textLayout()
 	if layout == nil {
 		return 0
@@ -773,7 +790,7 @@ func (in *textInput) maxScroll() float32 {
 
 // reportScroll reports a multiline field's scroll offset and scrollable size.
 func (in *textInput) reportScroll(force bool) {
-	if !in.multiline() || in.v.deleted || in.w.engine == nil {
+	if !in.multiline() || in.v == nil || in.v.deleted || in.w == nil || in.w.engine == nil {
 		return
 	}
 	maxY := in.maxScroll()
@@ -804,13 +821,10 @@ func (in *textInput) scrollTo(p driver.Point) {
 	}
 	in.scrollApplied++
 	in.setSize(float32(in.config.Content.Size.Width), float32(in.config.Content.Size.Height))
-	maxY := in.maxScroll()
-	next := min(max(float32(p.Y), 0), maxY)
-	if next != in.scroll {
-		in.scroll = next
-		in.w.redrawView(in.v)
+	in.setScroll(float32(p.Y), false)
+	if in.lastScrollApplied != in.scrollApplied {
+		in.reportScroll(true)
 	}
-	in.reportScroll(true)
 }
 
 // wakeCaret shows the caret for a whole blink: typing and moving never
@@ -944,7 +958,7 @@ func (in *textInput) draw(p *painter, world matrix) {
 }
 
 func (in *textInput) drawScrollBar(p *painter) {
-	if in.v == nil || in.v.barAlpha <= 0 {
+	if in.config.HideIndicator || in.v == nil || in.v.barAlpha <= 0 {
 		return
 	}
 	if thumb, _, ok := in.bar().Indicator(); ok {
@@ -998,6 +1012,9 @@ func (w *window) focusedField() *textInput {
 	if in == nil || !in.v.deleted {
 		return in
 	}
+	if in.re != nil {
+		in.re.focusLose()
+	}
 	in.focused = false
 	w.focus = nil
 	w.updateIME()
@@ -1018,9 +1035,11 @@ func (w *window) setFocus(in *textInput) {
 		// Losing the focus commits what the IME composes, as Windows' own edit controls do. ImmNotifyIME delivers the result while old still has the focus, so its change and the composition's end precede the blur.
 		w.notifyComposition(cpsComplete)
 		if old.re != nil {
-			old.re.composing = false
-			old.re.sendMessage(wmKillFocus, 0, 0)
-			old.syncFromRichEdit()
+			old.re.focusLose()
+			if changed, _ := old.syncFromRichEdit(); changed {
+				old.fs.Edited(old.model.text)
+				w.uiaValueChanged(old)
+			}
 		}
 		old.focused = false
 		old.drag = dragNone
@@ -1028,18 +1047,27 @@ func (w *window) setFocus(in *textInput) {
 		old.relayout()
 		old.compose()
 		w.focus = nil
+		w.keyMatcher.Reset()
 		if w.selecting == old {
 			w.selecting = nil
 		}
 		w.report(old.v, driver.Event{Kind: driver.EventBlur, ID: old.v.id})
 	}
 	if in != nil {
+		// Ensure RichEdit exists before updateIME so a synchronous
+		// WM_IME_SETCONTEXT from ImmAssociateContextEx cannot create and
+		// focus it before ImmAssociateContextEx returns.
+		re := in.ensureRichEdit()
 		w.focus = in
+		w.keyMatcher.Reset()
 		in.focused = true
 		in.active = !w.inactive
-		if re := in.ensureRichEdit(); re != nil {
+		// Associate the window's IME context before focusing RichEdit so
+		// ImmAssociateContextEx never steals TSF focus from the new field (#3411).
+		w.updateIME()
+		if re != nil {
 			if !w.inactive {
-				re.sendMessage(wmSetFocus, 0, 0)
+				re.focusGain(w.imeState.enabled)
 			}
 			in.syncFromRichEdit()
 		}
@@ -1049,8 +1077,9 @@ func (w *window) setFocus(in *textInput) {
 		w.uiaFocusChanged(in.v)
 		// The scroll views around bring the field into view.
 		w.revealView(in.v)
+	} else {
+		w.updateIME()
 	}
-	w.updateIME()
 	w.updateBlink()
 	w.placeIME()
 	w.invalidate()
@@ -1236,21 +1265,23 @@ func (w *window) windowFocus(focused bool) {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventWindowHidden})
 		}
 	}
+	if focused {
+		w.updateIME()
+	}
 	if in := w.focusedField(); in != nil {
 		in.active = focused
 		in.drag = dragNone
 		in.caretOn = true
 		if in.re != nil {
 			if focused {
-				in.re.sendMessage(wmSetFocus, 0, 0)
+				in.re.focusGain(w.imeState.enabled)
 			} else {
-				in.re.sendMessage(wmKillFocus, 0, 0)
+				in.re.focusLose()
 			}
 		}
 		w.invalidate()
 	}
 	if focused {
-		w.updateIME()
 		w.placeIME()
 	}
 	w.updateBlink()
@@ -1298,18 +1329,26 @@ func (w *window) blink() {
 // --- The IME -----------------------------------------------------------------
 
 // updateIME enables the IME while an editable, unmasked field has the
-// focus.
-func (w *window) updateIME() {
+// focus, skipping redundant ImmAssociateContextEx calls whose CUAS side
+// effect would steal TSF focus from a windowless RichEdit (#3411).
+// It reports whether the HWND's IME association changed.
+func (w *window) updateIME() bool {
 	if w.hwnd == 0 {
-		return
+		return false
+	}
+	in := w.focus
+	want := in != nil && (in.v == nil || !in.v.deleted) && in.editable() && !in.masked()
+	if !w.imeState.sync(want) {
+		return false
 	}
 	var flags uintptr
-	if in := w.focus; in != nil && in.editable() && !in.masked() {
+	if want {
 		flags = iaceDefault
 	}
 	// A null context without flags detaches the IME; IACE_DEFAULT
 	// restores the window's own.
 	immAssociateContextEx.Call(w.hwnd, 0, flags)
+	return true
 }
 
 // withContext runs fn with the window's input context.
@@ -1360,7 +1399,7 @@ func (w *window) placeIME() {
 	})
 }
 
-// followCaretIME places the IME's windows after RichEdit moves the caret,
+// followCaretIME places the IME's windows after a caret or layout change,
 // when imeFollowsCaret says to.
 func (w *window) followCaretIME() {
 	if in := w.focusedField(); in != nil && !imeFollowsCaret(in.re != nil, in.re != nil && in.re.composing) {
@@ -1369,7 +1408,7 @@ func (w *window) followCaretIME() {
 	w.placeIME()
 }
 
-// compositionUnits returns a composition string of the context
+// compositionBytes returns a composition string of the context
 // (GCS_COMPSTR, GCS_RESULTSTR, GCS_COMPATTR) as bytes.
 func compositionBytes(himc, which uintptr) []byte {
 	n, _, _ := immGetCompositionStringW.Call(himc, which, 0, 0)
@@ -1430,7 +1469,10 @@ func (w *window) ime(message uint32, wParam, lParam uintptr) (uintptr, bool) {
 		switch message {
 		case wmImeSetContext:
 			// RichEdit draws the inline composition itself through Direct2D.
-			re.sendMessage(wmImeSetContext, wParam, lParam&^iscShowUIComposit)
+			if re.focused || wParam == 0 {
+				re.sendMessage(wmImeSetContext, wParam, lParam&^iscShowUIComposit)
+				re.imeActive = wParam != 0
+			}
 			r, _, _ := defWindowProcW.Call(w.hwnd, uintptr(message), wParam, lParam&^iscShowUIComposit)
 			return r, true
 		case wmImeStartComposition:
@@ -1571,7 +1613,7 @@ func (in *textInput) afterEdit(changed bool) {
 	in.wakeCaret()
 	in.reveal()
 	w.invalidate()
-	w.placeIME()
+	w.followCaretIME()
 }
 
 // reportSelection reports the selection in UTF-16 units, if it moved.
@@ -1623,7 +1665,7 @@ func (in *textInput) selectRange(r driver.TextRange) {
 		if in.focused {
 			in.wakeCaret()
 			in.reveal()
-			in.w.placeIME()
+			in.w.followCaretIME()
 		}
 		in.w.invalidate()
 		return
@@ -1709,7 +1751,12 @@ func (in *textInput) configure(c *driver.InputConfig) {
 		if c.Disabled {
 			in.w.setFocus(nil)
 		} else if old.Readonly != c.Readonly || old.Masked != c.Masked {
-			in.w.updateIME()
+			if in.w.updateIME() && in.re != nil && !in.w.inactive {
+				// ImmAssociateContextEx changed the window's IME association;
+				// re-assert focus on RichEdit so TSF tracks this control again.
+				in.re.focusLose()
+				in.re.focusGain(in.w.imeState.enabled)
+			}
 		}
 	}
 }

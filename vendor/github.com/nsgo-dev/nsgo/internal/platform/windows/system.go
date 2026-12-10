@@ -111,13 +111,15 @@ func (w *window) readClipboard(it *driver.MountItem) {
 		if it.Clipboard == driver.ClipboardReadImage {
 			ev.URIs = nil
 			if len(files) > 0 {
-				// Converting a large bitmap takes a while: off the thread.
-				data := files[0].Data
-				go func() {
-					ev.Data = pngOf(data)
-					w.engine.Dispatch(ev)
-				}()
-				return
+				if toPNG, ok := winClipboardReadImages.Get(); ok {
+					// Converting a large bitmap takes a while: off the thread.
+					data := files[0].Data
+					go func() {
+						ev.Data = toPNG(data)
+						w.engine.Dispatch(ev)
+					}()
+					return
+				}
 			}
 		}
 	}
@@ -1231,7 +1233,7 @@ func (w *window) setAppearance(a driver.Appearance) {
 	dark := w.shownDark()
 	w.appearance = a
 	next := w.shownDark()
-	w.darkTitleBar(next)
+	w.applyCaption()
 	if next != dark {
 		w.refreshMaterial()
 	}
@@ -1573,7 +1575,7 @@ func (w *window) orderFront() {
 	if isIconicWindow(w.hwnd) {
 		showWindow.Call(w.hwnd, swRestore)
 	} else {
-		showWindow.Call(w.hwnd, swShow)
+		showWindow.Call(w.hwnd, w.firstShowCommand(swShow))
 	}
 	w.raiseTopmost()
 	bringWindowToTop.Call(w.hwnd)

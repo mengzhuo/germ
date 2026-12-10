@@ -354,7 +354,7 @@ func spoken(lang string) []string {
 		m.RoleSpinButton(), m.RoleHeadingLevel("{level}"), m.StateLevel("{level}"),
 		m.RoleListBox(), m.RoleOption(), m.RoleComboBox(), m.RoleGroup(), m.RoleRegion(), m.RoleNavigation(),
 		m.RoleTree(), m.RoleTreeItem(), m.RoleToolbar(),
-		m.StatePressed(), m.StateBusy(),
+		m.StatePressed(), m.StateBusy(), m.RoleTreeGrid(), m.RoleRowHeader(),
 	}
 }
 
@@ -559,10 +559,7 @@ func (r *reader) bytes() []byte {
 }
 
 func (r *reader) str() string {
-	n := int(r.u32())
-	if n > len(r.buf) {
-		n = len(r.buf)
-	}
+	n := min(int(r.u32()), len(r.buf))
 	s := string(r.buf[:n])
 	r.buf = r.buf[n:]
 	return s
@@ -623,6 +620,28 @@ const capVideoPiP = 4
 // capCapture is the fourth capability byte's bit for a runtime that reads ItemCapture and answers it with msgCaptureReply (Protocol.CAP_CAPTURE): mount items carry no length, so one built before SurfaceCapture.java would misread the rest of the batch, and Go answers its captures unavailable instead.
 const capCapture = 8
 
+// capWebSnapshot is the fifth capability byte's bit for a runtime that reads a WebSnapshot web command, its count and its flags, and answers it with msgCaptureReply (Protocol.CAP_WEB_SNAPSHOT): one built before it reads the command as one with a value it ignores and never answers, so Go answers its snapshots unavailable instead.
+const capWebSnapshot = 1
+
+// capWebSubresources is the fifth capability byte's bit for a runtime that reads WebConfig.Subresources after a web view's headers and refuses the requests it does not allow (Protocol.CAP_WEB_SUBRESOURCES): one built before it would misread the rest of the batch, so Go sends it no policy and the view no page (filterWebSubresources).
+const capWebSubresources = 2
+
+// capNowPlaying is the fifth capability byte's bit for a runtime that reads extNowPlaying and publishes through a MediaSession (Protocol.CAP_NOW_PLAYING): one built before it leaves the bit clear and reports Env.CanShowNowPlaying false.
+const capNowPlaying = 4
+
+// nowPlayingSupported reports whether a runtime with these third and fifth capability bytes publishes Now Playing: it reads extNowPlaying, an extended message, only when it also reads extended messages.
+func nowPlayingSupported(third, fifth byte) bool {
+	return fifth&capNowPlaying != 0 && third&capExtendedMessages != 0
+}
+
+// readFifthCapabilities reads the fifth capability byte, which ends the environment after the fourth, whose bits are all taken; a runtime built before it, which ends at the fourth, reads as having none of its bits. Its bits: capWebSnapshot, capWebSubresources and capNowPlaying.
+func readFifthCapabilities(r *reader) byte {
+	if len(r.buf) > 0 {
+		return r.byte()
+	}
+	return 0
+}
+
 // capFolderHandles is the fourth capability byte's bit for a runtime that keeps opened document descriptors across folder reads (Protocol.CAP_FOLDER_HANDLES): an older runtime treats every folder op other than folderList as a stateless folderRead, so Go opens handles only when this bit is set.
 const capFolderHandles = 16
 
@@ -650,7 +669,12 @@ func readEnvironmentCapabilities(r *reader) (driver.Environment, byte, byte) {
 
 		// The runtime's alarms show them, its receiver setting them again after a reboot.
 		ScheduledNotifications: true,
-		Gamepads:               true,
+		// Its notifications' actions, a reply's text through RemoteInput.
+		NotificationActions: true,
+		NotificationReply:   true,
+		// A notification channel of each sound file's.
+		NotificationSound: true,
+		Gamepads:          true,
 	}
 	flags := r.byte()
 	env.Dark = flags&1 != 0
@@ -841,11 +865,49 @@ func readEvent(r *reader) (uint32, driver.Event, string) {
 		// A web view's platform failure carries its domain in data and its code in index.
 		ev.Data, ev.Index, data = &driver.WebFailure{Domain: data, Code: ev.Index}, 0, ""
 	}
+	if ev.Kind == driver.EventNotificationPress && data != "" {
+		// The choice of one of the notification's actions carries the action and the reply typed in data.
+		if action, text, ok := parseNotificationPressJSON(data); ok && action != "" {
+			ev.Data = &driver.NotificationResponse{ActionID: action, Text: text}
+		}
+		data = ""
+	}
 	if ev.Kind == driver.EventAccessibilityAction && data != "" {
 		// A canvas node action carries its node ID in data and optional progress flag in finished.
 		ev.CanvasNode, ev.HasValue, ev.Finished, data = data, ev.Finished, false, ""
 	}
 	return from, ev, data
+}
+
+// notificationActionsJSON is a notification's actions as Notifications.show reads and a scheduled one keeps them, "" for none.
+func notificationActionsJSON(actions []driver.NotificationAction) string {
+	if len(actions) == 0 {
+		return ""
+	}
+	var b []byte
+	b = append(b, '[')
+	for i, a := range actions {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = append(b, `{"id":`...)
+		b = appendWireJSONString(b, a.ID)
+		b = append(b, `,"title":`...)
+		b = appendWireJSONString(b, a.Title)
+		if a.Destructive {
+			b = append(b, `,"destructive":true`...)
+		}
+		if a.Reply {
+			b = append(b, `,"reply":true`...)
+		}
+		if a.ReplyPlaceholder != "" {
+			b = append(b, `,"placeholder":`...)
+			b = appendWireJSONString(b, a.ReplyPlaceholder)
+		}
+		b = append(b, '}')
+	}
+	b = append(b, ']')
+	return string(b)
 }
 
 // decodeWheelEvent unpacks EventWheel's Android wire layout: Delta travels in
@@ -968,7 +1030,7 @@ func writeScrollConfig(w *writer, c *driver.ScrollConfig) {
 // readPaste reads the paste an EventPaste carries in its data: lines of "html\t" and UTF-8 HTML in base64, "uri\t" and a file: URL, or "file\t", a MIME type, a tab and the bytes in base64.
 func readPaste(text, data string) *driver.PasteEvent {
 	p := &driver.PasteEvent{Text: text}
-	for _, line := range strings.Split(data, "\n") {
+	for line := range strings.SplitSeq(data, "\n") {
 		kind, rest, _ := strings.Cut(line, "\t")
 		switch kind {
 		case "html":
@@ -998,7 +1060,7 @@ func writeWebConfig(w *writer, c *driver.WebConfig) {
 	w.str(c.UserAgent)
 	w.str(c.UserAgentSuffix)
 	// Android has no back and forward swipes.
-	w.flags(c.NoScroll, c.NoJavaScript, c.Restricted, c.Incognito, c.Media&driver.WebMicrophone != 0, c.Media&driver.WebCamera != 0, c.PinchZoom)
+	w.flags(c.NoScroll, c.NoJavaScript, c.Restricted, c.Incognito, c.Media&driver.WebMicrophone != 0, c.Media&driver.WebCamera != 0, c.PinchZoom, c.Subresources != nil)
 	w.str(c.Hosts)
 	w.str(c.Schemes)
 	w.str(c.DownloadDir)
@@ -1006,6 +1068,11 @@ func writeWebConfig(w *writer, c *driver.WebConfig) {
 	for name, value := range c.Headers {
 		w.str(name)
 		w.str(value)
+	}
+	// Only a runtime that sets capWebSubresources reads the policy, which the flags' eighth bit says follows (filterWebSubresources).
+	if p := c.Subresources; p != nil {
+		w.str(strings.Join(p.Hosts, " "))
+		w.str(strings.Join(p.Schemes, " "))
 	}
 }
 

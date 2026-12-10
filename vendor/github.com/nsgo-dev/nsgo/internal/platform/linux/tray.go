@@ -85,14 +85,16 @@ type linuxTray struct {
 	owner  uint32
 	itemID uint32
 	menuID uint32
-	// pixmap is the icon as the item's ARGB32 pixels, pixW by pixH, nil without a PNG.
-	pixmap     []byte
-	pixW, pixH int
-	menu       dbusMenu
-	popupID    uint32
+	// pixmap is the PNG icon as the item's ARGB32 pixels, nil without one; drawn are the pixmaps the tray's view last drew (traydraw.go), which win over it.
+	pixmap  *trayPixmap
+	drawn   []trayPixmap
+	menu    dbusMenu
+	popupID uint32
 	// asked are the hosts' AboutToShow calls for the menu, which wait for the app's menu (ItemTrayMenu) or until waitID's timeout.
 	asked  []uintptr
 	waitID uint32
+	// unseen is whether the app was told the icon cannot be seen, as no StatusNotifierWatcher took it.
+	unseen bool
 }
 
 var (
@@ -131,18 +133,22 @@ var (
 	cbTraySetProperty uintptr
 	cbTrayAcquired    uintptr
 	cbTrayMenuWait    uintptr
+	trayCBOnce        sync.Once
 )
 
-func init() {
-	cbTrayMethod = newCallback(trayMethodCall)
-	cbTrayGetProperty = newCallback(trayGetProperty)
-	cbTraySetProperty = newCallback(traySetProperty)
-	cbTrayAcquired = newCallback(trayNameAcquired)
-	cbTrayMenuWait = newCallback(trayMenuWaitCallback)
-	trayVTable = gDBusInterfaceVTable{MethodCall: cbTrayMethod, GetProperty: cbTrayGetProperty, SetProperty: cbTraySetProperty}
+func ensureTrayCallbacks() {
+	trayCBOnce.Do(func() {
+		cbTrayMethod = newCallback(trayMethodCall)
+		cbTrayGetProperty = newCallback(trayGetProperty)
+		cbTraySetProperty = newCallback(traySetProperty)
+		cbTrayAcquired = newCallback(trayNameAcquired)
+		cbTrayMenuWait = newCallback(trayMenuWaitCallback)
+		trayVTable = gDBusInterfaceVTable{MethodCall: cbTrayMethod, GetProperty: cbTrayGetProperty, SetProperty: cbTraySetProperty}
+	})
 }
 
 func (w *window) applyTray(cfg driver.TrayConfig) {
+	ensureTrayCallbacks()
 	trayBind()
 	tr := w.trays[cfg.ID]
 	if cfg.Removed {
@@ -151,6 +157,8 @@ func (w *window) applyTray(cfg driver.TrayConfig) {
 		}
 		return
 	}
+	// The view's surface opens after the tray: a tray that comes after its first batch has it drawn now.
+	defer w.surfaceWindow(cfg.View).queueTrayDraw()
 	if tr != nil {
 		was := tr.cfg
 		tr.setConfig(cfg)
@@ -238,7 +246,10 @@ func closeTrayConnection(bus uintptr) {
 // setConfig takes cfg and its icon's pixels.
 func (tr *linuxTray) setConfig(cfg driver.TrayConfig) {
 	if tr.pixmap == nil || !bytes.Equal(tr.cfg.Icon, cfg.Icon) {
-		tr.pixmap, tr.pixW, tr.pixH = trayIcon(cfg.Icon)
+		tr.pixmap = nil
+		if pix, w, h := trayIcon(cfg.Icon); pix != nil {
+			tr.pixmap = &trayPixmap{w: w, h: h, pix: pix}
+		}
 	}
 	tr.cfg = cfg
 }
@@ -310,15 +321,23 @@ func trayMenuWaitCallback(data uintptr) int32 {
 
 func trayNameAcquired(bus, name, data uintptr) {
 	w := windowOf(data)
-	if w == nil || w.closing || w.trayOn(bus) == nil {
+	if w == nil || w.closing {
 		return
 	}
-	// The watcher finds the item at /StatusNotifierItem of the service it names. A missing watcher is normal on GNOME without its AppIndicator extension.
+	tr := w.trayOn(bus)
+	if tr == nil {
+		return
+	}
+	// The watcher finds the item at /StatusNotifierItem of the service it names. A missing watcher is normal on GNOME without its AppIndicator extension, where no host shows the item, so the app hears it cannot be seen.
 	service := goString(name)
-	if reply := dbusCall(bus, trayWatcher, trayWatcherPath, trayWatcherIface, "RegisterStatusNotifierItem", gVariantNewString(cstr(service))); reply != 0 {
-		gVariantUnref(reply)
-	} else {
-		gVariantUnrefNonZero(dbusCall(bus, trayWatcherAlt, trayWatcherPath, trayWatcherAlt, "RegisterStatusNotifierItem", gVariantNewString(cstr(service))))
+	reply := dbusCall(bus, trayWatcher, trayWatcherPath, trayWatcherIface, "RegisterStatusNotifierItem", gVariantNewString(cstr(service)))
+	if reply == 0 {
+		reply = dbusCall(bus, trayWatcherAlt, trayWatcherPath, trayWatcherAlt, "RegisterStatusNotifierItem", gVariantNewString(cstr(service)))
+	}
+	gVariantUnrefNonZero(reply)
+	if unseen := reply == 0; unseen != tr.unseen && w.engine != nil {
+		tr.unseen = unseen
+		w.engine.Dispatch(driver.Event{Kind: driver.EventTrayVisible, Count: tr.cfg.ID, Finished: !unseen})
 	}
 }
 
@@ -392,7 +411,7 @@ func trayProperty(tr *linuxTray, appID string, property string) uintptr {
 	cfg := tr.cfg
 	// A host shows a named icon from the theme ahead of the pixmap, so an icon the app gives leaves the name out; the app's own installed icon shows without one.
 	iconName := appID
-	if tr.pixmap != nil {
+	if len(tr.pixmaps()) > 0 {
 		iconName = ""
 	}
 	switch property {
@@ -536,15 +555,32 @@ func trayIcon(data []byte) (pix []byte, w, h int) {
 	return pix, w, h
 }
 
-// pixmapVariant is the tray's a(iiay) pixmap; an empty array lets a host use IconName.
-func (tr *linuxTray) pixmapVariant() uintptr {
-	if tr.pixmap == nil {
-		return menuArray("(iiay)", nil)
+// trayPixmap is one of a StatusNotifierItem's icon pixmaps: w by h network-order ARGB32 pixels with straight alpha.
+type trayPixmap struct {
+	w, h int
+	pix  []byte
+}
+
+// pixmaps are the icons the tray publishes: what its view drew, else its PNG's, else none.
+func (tr *linuxTray) pixmaps() []trayPixmap {
+	if len(tr.drawn) > 0 {
+		return tr.drawn
 	}
+	if tr.pixmap != nil {
+		return []trayPixmap{*tr.pixmap}
+	}
+	return nil
+}
+
+// pixmapVariant is the tray's a(iiay) pixmaps; an empty array lets a host use IconName.
+func (tr *linuxTray) pixmapVariant() uintptr {
+	var items []uintptr
 	byteType := gVariantTypeNew(cstr("y"))
-	bytesValue := gVariantNewFixedArray(byteType, unsafe.Pointer(&tr.pixmap[0]), uintptr(len(tr.pixmap)), 1)
+	for _, p := range tr.pixmaps() {
+		bytesValue := gVariantNewFixedArray(byteType, unsafe.Pointer(&p.pix[0]), uintptr(len(p.pix)), 1)
+		children := []uintptr{gVariantNewInt32(int32(p.w)), gVariantNewInt32(int32(p.h)), bytesValue}
+		items = append(items, gVariantNewTuple(&children[0], uintptr(len(children))))
+	}
 	gVariantTypeFree(byteType)
-	children := []uintptr{gVariantNewInt32(int32(tr.pixW)), gVariantNewInt32(int32(tr.pixH)), bytesValue}
-	item := gVariantNewTuple(&children[0], uintptr(len(children)))
-	return menuArray("(iiay)", []uintptr{item})
+	return menuArray("(iiay)", items)
 }

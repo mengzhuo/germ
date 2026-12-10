@@ -136,7 +136,7 @@ func ParseWith(markdown string, o Options, extensions ...Extension) Document {
 		slugs:      slugs{},
 	}
 	lines := splitLines(markdown)
-	rawBlocks := p.parseBlockLines(lines, true)
+	rawBlocks := p.parseBlockLines(lines)
 
 	var doc Document
 	doc.Blocks = p.renderBlocks(rawBlocks)
@@ -145,7 +145,7 @@ func ParseWith(markdown string, o Options, extensions ...Extension) Document {
 	for i := 0; i < len(p.fnOrder); i++ {
 		label := p.fnOrder[i]
 		fnLines := p.fnDefs[label]
-		fnBlocks := p.parseBlockLines(fnLines, false)
+		fnBlocks := p.parseBlockLines(fnLines)
 		doc.Footnotes = append(doc.Footnotes, Footnote{
 			Label:    label,
 			Index:    i + 1,
@@ -304,7 +304,7 @@ func isBlankLine(line string) bool {
 
 // --- Block parser ---
 
-func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
+func (p *mdParser) parseBlockLines(lines []string) []mdBlock {
 	var out []mdBlock
 	i := 0
 	for i < len(lines) {
@@ -344,9 +344,8 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 			var inner []string
 			depth := 0
 			for i < len(lines) {
-				if _, _, subColons, subOK := parseContainerOpen(lines[i], p.containers); subOK {
+				if _, _, _, subOK := parseContainerOpen(lines[i], p.containers); subOK {
 					depth++
-					_ = subColons
 					inner = append(inner, lines[i])
 					i++
 					continue
@@ -367,7 +366,7 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 				kind:     mdKindContainer,
 				name:     name,
 				attrs:    attrs,
-				children: p.parseBlockLines(inner, false),
+				children: p.parseBlockLines(inner),
 			})
 			continue
 		}
@@ -500,7 +499,7 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 				}
 				break
 			}
-			out = append(out, mdBlock{kind: mdKindBlockquote, children: p.parseBlockLines(qLines, false)})
+			out = append(out, mdBlock{kind: mdKindBlockquote, children: p.parseBlockLines(qLines)})
 			continue
 		}
 
@@ -513,7 +512,7 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 		}
 
 		// HTML block (types 1–7).
-		if htmlType := htmlBlockStart(line[off:], true); htmlType > 0 {
+		if htmlType := htmlBlockStart(line[off:], true, p.opts.MDX); htmlType > 0 {
 			var hLines []string
 			for i < len(lines) {
 				hLines = append(hLines, lines[i])
@@ -595,7 +594,6 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 			out = append(out, mdBlock{kind: mdKindParagraph, lines: para})
 		}
 	}
-	_ = topLevel
 	return out
 }
 
@@ -634,7 +632,7 @@ func (p *mdParser) startsBlock(lines []string, i int, interrupting bool) bool {
 	if _, ok := parseListMarker(line, interrupting); ok {
 		return true
 	}
-	if htmlBlockStart(rest, !interrupting) > 0 {
+	if htmlBlockStart(rest, !interrupting, p.opts.MDX) > 0 {
 		return true
 	}
 	if _, _, ok := parseFootnoteDef(rest); ok {
@@ -891,7 +889,7 @@ func (p *mdParser) parseList(lines []string, i int, first listMarker) (mdBlock, 
 			}
 			break
 		}
-		children := p.parseBlockLines(itemLines, false)
+		children := p.parseBlockLines(itemLines)
 		if itemHadBlank && len(children) > 1 {
 			blk.loose = true
 		}
@@ -1005,7 +1003,7 @@ func isEscapedAt(s string, pos int) bool {
 
 // --- HTML block helpers (CommonMark §4.6 types 1–7) ---
 
-func htmlBlockStart(s string, allowType7 bool) int {
+func htmlBlockStart(s string, allowType7, jsx bool) int {
 	if !strings.HasPrefix(s, "<") {
 		return 0
 	}
@@ -1050,7 +1048,7 @@ func htmlBlockStart(s string, allowType7 bool) int {
 	}
 	// Type 7: complete open or close tag alone on a line (for custom/MDX tags).
 	if allowType7 {
-		if endTag, ok := scanInlineHTMLTag(s, 0); ok && strings.TrimSpace(s[endTag:]) == "" {
+		if endTag, ok := scanInlineHTMLTag(s, 0, jsx); ok && strings.TrimSpace(s[endTag:]) == "" {
 			return 7
 		}
 	}
@@ -1477,7 +1475,7 @@ func (p *mdParser) tokenizeInlines(src string) []inlineToken {
 				bufStart = i
 				continue
 			}
-			if end, ok := scanInlineHTMLTag(src, i); ok {
+			if end, ok := scanInlineHTMLTag(src, i, p.opts.MDX); ok {
 				flush(i)
 				toks = append(toks, inlineToken{kind: tokRawHTML, text: src[i:end], start: i, end: end})
 				i = end
@@ -1581,15 +1579,15 @@ func (p *mdParser) resolveDelimiters(toks []inlineToken) {
 	// Use a simple stack pass over tokDelim tokens matching CommonMark's process_emphasis.
 	type delimEntry struct{ idx int }
 	var stack []delimEntry
-	for i := 0; i < len(toks); i++ {
+	for i := range toks {
 		if toks[i].kind != tokDelim {
 			continue
 		}
 		if toks[i].canClose {
 			for toks[i].count > 0 {
 				matched := -1
-				for s := len(stack) - 1; s >= 0; s-- {
-					oi := stack[s].idx
+				for s, entry := range slices.Backward(stack) {
+					oi := entry.idx
 					o := &toks[oi]
 					if o.count == 0 || !o.canOpen || o.ch != toks[i].ch {
 						continue
@@ -2088,7 +2086,16 @@ func parseBareAutolink(src string, pos int) (url, label string, end int, ok bool
 	return u, raw, pos + len(raw), true
 }
 
-func scanInlineHTMLTag(src string, pos int) (int, bool) {
+// isTagNameByte reports whether c may continue a tag name: CommonMark's
+// letters, digits and hyphens, and with jsx also MDX's member (Foo.Bar)
+// and namespace (svg:rect) separators.
+func isTagNameByte(c byte, jsx bool) bool {
+	return isASCIILetter(c) || isDigit(c) || c == '-' || jsx && (c == '.' || c == ':')
+}
+
+// scanInlineHTMLTag scans the raw HTML at pos, returning where it ends.
+// jsx lets tag names hold MDX's . and :.
+func scanInlineHTMLTag(src string, pos int, jsx bool) (int, bool) {
 	if pos+2 >= len(src) || src[pos] != '<' {
 		return 0, false
 	}
@@ -2127,7 +2134,7 @@ func scanInlineHTMLTag(src string, pos int) (int, bool) {
 		if j >= len(s) || !isASCIILetter(s[j]) {
 			return 0, false
 		}
-		for j < len(s) && (isASCIILetter(s[j]) || isDigit(s[j]) || s[j] == '-' || s[j] == ':' || s[j] == '.') {
+		for j < len(s) && isTagNameByte(s[j], jsx) {
 			j++
 		}
 		for j < len(s) && isSpaceOrNewline(s[j]) {
@@ -2143,8 +2150,23 @@ func scanInlineHTMLTag(src string, pos int) (int, bool) {
 		return 0, false
 	}
 	j := 2
-	for j < len(s) && (isASCIILetter(s[j]) || isDigit(s[j]) || s[j] == '-' || s[j] == ':' || s[j] == '.') {
+	for j < len(s) && isTagNameByte(s[j], jsx) {
 		j++
+	}
+	if j >= len(s) {
+		return 0, false
+	}
+	if s[j] == '>' {
+		return pos + j + 1, true
+	}
+	if s[j] == '/' {
+		if j+1 < len(s) && s[j+1] == '>' {
+			return pos + j + 2, true
+		}
+		return 0, false
+	}
+	if !isSpaceOrNewline(s[j]) {
+		return 0, false
 	}
 	inSingle, inDouble := false, false
 	for j < len(s) {

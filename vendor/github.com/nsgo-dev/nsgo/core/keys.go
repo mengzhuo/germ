@@ -22,7 +22,7 @@ type KeyEvent struct {
 	Repeat bool
 }
 
-// KeyCodesDown returns the physical positions held on cx's window, sorted. It tracks changes as KeysDown does and omits keys with unknown positions.
+// KeyCodesDown returns the physical positions held on cx's window, sorted. It omits unknown positions and updates in the same batch as KeysDown.
 func KeyCodesDown(cx *Scope) []string {
 	if t := cx.tree(); t != nil {
 		return slices.Clone(t.codesHeld().Get())
@@ -93,7 +93,8 @@ func KeyHeld(cx *Scope, key string) bool {
 		return false
 	}
 	held := t.keysHeld().Get()
-	for _, name := range strings.Split(driver.NormalizeKey(key), "+") {
+	mods, name := driver.SplitKeyStroke(driver.NormalizeKey(key))
+	isHeld := func(name string) bool {
 		switch name {
 		case "mod":
 			name = "ctrl"
@@ -107,11 +108,14 @@ func KeyHeld(cx *Scope, key string) bool {
 		case "cmd", "command", "super", "win":
 			name = "meta"
 		}
-		if !slices.Contains(held, name) {
+		return slices.Contains(held, name)
+	}
+	for _, m := range mods {
+		if !isHeld(m) {
 			return false
 		}
 	}
-	return true
+	return isHeld(name)
 }
 
 // keysHeld is the signal KeysDown reads, made by the first read, which asks the platform for every key going down and up (driver.MountItem.HeldKeys) with the next keymap.
@@ -138,10 +142,12 @@ func (t *Tree) followKeys() {
 	}
 }
 
-// holdKey counts a logical key and its position as they go down or come up.
+// holdKey publishes the logical key and physical position for one press or release together.
 func (t *Tree) holdKey(name, code string, delta int) {
-	countHeld(&t.held, t.heldRead, name, delta)
-	countHeld(&t.heldCodes, t.codeRead, code, delta)
+	t.root.Batch(func() {
+		countHeld(&t.held, t.heldRead, name, delta)
+		countHeld(&t.heldCodes, t.codeRead, code, delta)
+	})
 }
 
 func countHeld(held *map[string]int, read *Signal[[]string], name string, delta int) {
@@ -187,6 +193,8 @@ type keyBinding struct {
 	owner *Scope
 	// within is the scope Confine confined it to, nil for none.
 	within *Scope
+	// focusWithin is KeyOptions.FocusWithin.
+	focusWithin *Ref
 	// overModals is KeyOptions.OverModals.
 	overModals bool
 	// yieldsToMenu is KeyOptions.YieldsToMenu.
@@ -222,13 +230,17 @@ func (g *globalKey) bind(t *Tree, own bool) {
 	g.bindings[t] = b
 }
 
+// KeySequenceTimeout is how long a pending multi-stroke keyboard shortcut
+// prefix waits for the next stroke before expiring.
+const KeySequenceTimeout = driver.KeySequenceTimeout
+
 // KeyWhen says when a binding fires.
 type KeyWhen uint8
 
 const (
 	// KeyAuto fires it unless the view with the keyboard focus uses the key itself: a text input or a web view the keys EditsText reports, a view that takes presses (a button, a menu row, a switch) Return and Space, a slider or spin button the arrows, Page Up, Page Down, Home and End, and a tab bar, radio group, list, menu or tree, or one of their items, the same keys to move in it. Modified keys, such as Shift+Space, are none of these but a text input's.
 	KeyAuto KeyWhen = iota
-	// KeyAlways fires it wherever the keyboard focus is.
+	// KeyAlways does not yield to the focused control, including a text input.
 	KeyAlways
 	// KeyNotEditing fires it only while no text input or web view has the keyboard focus, and takes its key from any other focused view: a control binds its own keys with it while it has the focus, as a select does Return while its trigger keeps the focus, where KeyAuto would leave them to the control.
 	KeyNotEditing
@@ -237,6 +249,12 @@ const (
 // KeyOptions are how a binding fires.
 type KeyOptions struct {
 	When KeyWhen
+	// FocusWithin binds the key only while the referenced view or one of its
+	// descendants has keyboard focus in this surface. Eligible bindings with
+	// FocusWithin win over those without it; otherwise the usual order applies.
+	// It does not override When, visibility, confinement or modal rules, and
+	// takes precedence over AllSurfaces.
+	FocusWithin *Ref
 	// Repeat fires it again on the auto-repeats of a held key.
 	Repeat bool
 	// OverModals keeps it firing while a modal its owner's views are not in covers them, for an app-wide shortcut such as a menu's.
@@ -252,25 +270,71 @@ type KeyOptions struct {
 	Group func() string
 }
 
-// OnKey runs fn when key is pressed, while the current owner lives and the user can see what it shows. key names modifiers and a key joined by "+": "mod+s" (Command on Apple platforms, Control elsewhere), "ctrl+shift+z", "alt+left", "escape", "enter", "f5", "a". Of the bindings of a key that fire where the focus is, the newest wins, and only it runs. It fires once while the key is held, and not while the view with the keyboard focus uses the key itself, a text input its editing keys, a button Return and Space, a slider or a tab bar its arrows (KeyAuto); OnKeyWith says else. A control that binds its own keys while it has the focus binds them with KeyNotEditing, or the focus it holds would keep them from it.
+// OnKey runs fn when key is pressed, while the current owner lives and the user can see what it shows. key names modifiers and a key joined by "+": "mod+s" (Command on Apple platforms, Control elsewhere), "ctrl+shift+z", "alt+left", "escape", "enter", "f5", "a". Multiple strokes separated by spaces bind an ordered sequence such as "ctrl+k ctrl+c" or "g g".
+//
+// Of the eligible bindings matching the strokes entered so far, those with KeyOptions.FocusWithin take precedence, then the most recently bound wins. A complete binding runs once and clears any pending sequence, while a longer sequence consumes the stroke and waits up to KeySequenceTimeout for the next stroke. Pressing Escape (unless a pending sequence expects it), pressing an unmatched key, moving focus to an incompatible view, losing window focus, clicking, or removing/hiding the binding's owner clears the pending sequence without dispatching it.
+//
+// A single-stroke binding fires once while the key is held, and not while the view with the keyboard focus uses the key itself, a text input its editing keys, a button Return and Space, a slider or a tab bar its arrows (KeyAuto); for a sequence, KeyWhen applies to its first stroke. OnKeyWith says else. A control that binds its own keys while it has the focus binds them with KeyNotEditing, or the focus it holds would keep them from it.
 //
 // What the owner shows are the views of the nearest owner at or above it that has any. The binding rests while none of them shows: in a Holder's content no place shows, under a DisplayNone view such as a navigation stack's screen below the top, in a dismissed modal. While a modal is shown it rests too if any of them is outside the topmost modal, as the page under a dialog is, unless KeyOptions.OverModals. It fires again once they show, without binding it again.
 func (cx *Scope) OnKey(key string, fn func()) { cx.OnKeyWith(key, KeyOptions{}, fn) }
 
 // OnKeyWith is OnKey firing as opts say.
 func (cx *Scope) OnKeyWith(key string, opts KeyOptions, fn func()) {
-	t := cx.tree()
-	if t == nil {
-		return
+	_ = cx.bindKey(driver.NormalizeKeySequence(key), opts, fn)
+}
+
+// OnKeySequence runs fn when the ordered sequence of key strokes in keys is
+// pressed (for example []string{"ctrl+k", "ctrl+c"}), following OnKey's owner,
+// visibility, modal, focus and conflict rules. It returns an idempotent
+// function that removes the binding before the current owner is disposed.
+func (cx *Scope) OnKeySequence(keys []string, fn func()) func() {
+	return cx.OnKeySequenceWith(keys, KeyOptions{}, fn)
+}
+
+// OnKeySequenceWith is OnKeySequence firing as opts say.
+func (cx *Scope) OnKeySequenceWith(keys []string, opts KeyOptions, fn func()) func() {
+	return cx.bindKey(driver.NormalizeKeyStrokes(keys), opts, fn)
+}
+
+// NormalizeShortcut returns a shortcut in OnKey's normalized form, resolving
+// mod to meta if apple is true and ctrl otherwise. Invalid shortcuts give "".
+// Use it to compare shortcut spellings, not to label them (see KeyLabel).
+func NormalizeShortcut(key string, apple bool) string {
+	command := "ctrl+"
+	if apple {
+		command = "meta+"
 	}
-	k := driver.NormalizeKey(key)
-	inText := opts.When == KeyAlways || opts.When == KeyAuto && !EditsText(k)
+	strokes := driver.NormalizeKeySequence(key)
+	for i, stroke := range strokes {
+		if rest, ok := strings.CutPrefix(stroke, "mod+"); ok {
+			strokes[i] = driver.NormalizeKey(command + rest)
+		}
+	}
+	return strings.Join(strokes, " ")
+}
+
+func (cx *Scope) bindKey(strokes []string, opts KeyOptions, fn func()) func() {
+	t := cx.tree()
+	if t == nil || len(strokes) == 0 {
+		return func() {}
+	}
+	first := strokes[0]
+	k := strings.Join(strokes, " ")
+	multi := len(strokes) > 1
+	if multi {
+		// Multi-stroke sequences fire once per completed sequence and are not
+		// exposed as single-stroke UIKeyCommands.
+		opts.Repeat = false
+	}
+	inText := opts.When == KeyAlways || opts.When == KeyAuto && !EditsText(first)
 	var yields driver.KeyUse
 	if opts.When == KeyAuto {
-		yields = driver.KeyUsedBy(k)
+		yields = driver.KeyUsedBy(first)
 	}
 	owner := cx.current()
-	if opts.AllSurfaces {
+	removed := false
+	if opts.AllSurfaces && opts.FocusWithin == nil {
 		rt := cx.rt
 		g := &globalKey{owner: owner, key: k, inText: inText, yields: yields, opts: opts, fn: fn, home: t, bindings: map[*Tree]*keyBinding{}}
 		rt.globalKeys = append(rt.globalKeys, g)
@@ -280,23 +344,48 @@ func (cx *Scope) OnKeyWith(key string, opts KeyOptions, fn func()) {
 				g.bind(s, s == t)
 			}
 		}
-		cx.observeKeyTitle(opts, func(title, group string) {
-			g.title, g.group = title, group
-			for tree, b := range g.bindings {
-				tree.setKeyTitle(b, title, group)
+		if !multi {
+			cx.observeKeyTitle(opts, func(title, group string) {
+				if removed {
+					return
+				}
+				g.title, g.group = title, group
+				for tree, b := range g.bindings {
+					tree.setKeyTitle(b, title, group)
+				}
+			})
+		}
+		remove := func() {
+			if removed {
+				return
 			}
-		})
-		owner.addCleanup(func() {
+			removed = true
 			rt.globalKeys = slices.DeleteFunc(rt.globalKeys, func(o *globalKey) bool { return o == g })
 			for tree, b := range g.bindings {
 				tree.removeKeyBinding(b)
 			}
-		})
-		return
+		}
+		owner.addCleanup(remove)
+		return remove
 	}
 	b := t.addKeyBinding(owner, k, inText, yields, opts, fn, nil)
-	cx.observeKeyTitle(opts, func(title, group string) { t.setKeyTitle(b, title, group) })
-	owner.addCleanup(func() { t.removeKeyBinding(b) })
+	if !multi {
+		cx.observeKeyTitle(opts, func(title, group string) {
+			if removed {
+				return
+			}
+			t.setKeyTitle(b, title, group)
+		})
+	}
+	remove := func() {
+		if removed {
+			return
+		}
+		removed = true
+		t.removeKeyBinding(b)
+	}
+	owner.addCleanup(remove)
+	return remove
 }
 
 func (cx *Scope) observeKeyTitle(opts KeyOptions, update func(title, group string)) {
@@ -330,8 +419,8 @@ func (t *Tree) addKeyBinding(owner *Scope, key string, inText bool, yields drive
 		t.keyID++
 	}
 	b := &keyBinding{
-		KeyBinding: driver.KeyBinding{Key: key, InText: inText, Repeat: opts.Repeat, Yields: yields, ID: t.keyID, Priority: opts.Title != nil && opts.When != KeyAuto},
-		owner:      owner, within: confinement(owner), overModals: opts.OverModals, yieldsToMenu: opts.YieldsToMenu, home: home, fn: fn,
+		Key: key, InText: inText, Repeat: opts.Repeat, Yields: yields, ID: t.keyID, Priority: !driver.IsMultiStrokeKey(key) && opts.Title != nil && opts.When != KeyAuto,
+		owner: owner, within: confinement(owner), focusWithin: opts.FocusWithin, overModals: opts.OverModals, yieldsToMenu: opts.YieldsToMenu, home: home, fn: fn,
 	}
 	if home != nil {
 		t.keys = slices.Insert(t.keys, 0, b)
@@ -361,7 +450,7 @@ type backHandler struct {
 // confineKey is where Confine marks an owner.
 type confineKey struct{}
 
-// Confine holds what the current owner shows, whoever makes it, to its place in the window, as a browser holds a cross-origin frame. Its key bindings (OnKey) and back handlers (OnBackPress) fire only while the keyboard focus is on a view it owns, itself or through the owners below it: never while the focus is elsewhere or nowhere, so what it shows cannot take the keys or back presses of the views around it; a press they leave goes on to the others, as if they were not there. Its views draw and take input only within its frame, the nearest view around them it does not own, which clips them: its overlays and Fixed views are hosted, sized and placed there rather than in the root view or a modal, and its overlays take back only under the focus rule above. Give it a view of its own, as tsx's sandbox does, or the views beside it in that frame stay within its reach. What a frame cannot hold, and the focus, wait for the user: a Ref's Focus and SetAccessibilityFocus, an input's AutoFocus, DismissKeyboard, a Modal, ShowAlert, PopupMenu, LookUp and Announce act only while the focus is already in its views or the user's input just landed on one (confinedMay), else they are refused, and the first refusal of each kind logs; a modal so shown stays and hears back wherever the focus is, and back takes it away whether or not it removes the modal. Its navigation stacks pop on back only under the focus rule above. Confine it before it renders. tsx's sandbox confines a bundle's scope.
+// Confine holds what the current owner shows, whoever makes it, to its place in the window, as a browser holds a cross-origin frame. Its key bindings (OnKey) and back handlers (OnBackPress) fire only while the keyboard focus is on a view it owns, itself or through the owners below it: never while the focus is elsewhere or nowhere, so what it shows cannot take the keys or back presses of the views around it; a press they leave goes on to the others, as if they were not there. Its views draw and take input only within its frame, the nearest view around them it does not own, which clips them: its overlays and Fixed views are hosted, sized and placed there rather than in the root view or a modal, and its overlays take back only under the focus rule above. Give it a view of its own, as a sandbox host does, or the views beside it in that frame stay within its reach. What a frame cannot hold, and the focus, wait for the user: a Ref's Focus and SetAccessibilityFocus, an input's AutoFocus, DismissKeyboard, a Modal, ShowAlert, PopupMenu, LookUp and Announce act only while the focus is already in its views or the user's input just landed on one (confinedMay), else they are refused, and the first refusal of each kind logs; a modal so shown stays and hears back wherever the focus is, and back takes it away whether or not it removes the modal. Its navigation stacks pop on back only under the focus rule above. Confine it before it renders, as a sandbox host confines the scope of the code it runs.
 func (cx *Scope) Confine() {
 	o := cx.current()
 	if o.values == nil {
@@ -432,9 +521,11 @@ func (t *Tree) confinedMay(o *Scope, kind confinedRefusal, what string) bool {
 	return false
 }
 
-// focusKeys reports whether a binding's part in the keymap follows the focus: one confined to its owner's views or yielding to a menu item that may leave its shortcut to text.
+// focusKeys reports whether a binding's part in the keymap follows the focus.
 func (t *Tree) focusKeys() bool {
-	return slices.ContainsFunc(t.keys, func(b *keyBinding) bool { return b.within != nil || b.yieldsToMenu })
+	return slices.ContainsFunc(t.keys, func(b *keyBinding) bool {
+		return b.within != nil || b.focusWithin != nil || b.yieldsToMenu
+	})
 }
 
 // OnBackPress runs fn when back is pressed (Escape, the back button or gesture, the browser's back) while the current owner lives and the user can see what it shows, as for OnKey: after the overlays and modals, which take it first, and before the navigation stacks, the newest handler first. fn returns true to take it; when none does, the top stack pops, else the platform goes back itself.
@@ -492,24 +583,38 @@ func (cx *Scope) ExitApp() {
 	}
 }
 
-// keymap returns the bindings that may fire where the focus is and as the views show, oldest first: the newest of a key wins.
+// keymap sends ordinary bindings first, then focus-local ones, oldest first
+// within each group. Platforms match from the end as usual.
 func (t *Tree) keymap() []driver.KeyBinding {
 	out := make([]driver.KeyBinding, 0, len(t.keys))
 	if len(t.keys) == 0 {
 		return out
 	}
 	places := t.keyPlaces()
-	for _, b := range t.keys {
-		if t.keyActive(b, places) {
+	firstLocal := len(t.keys)
+	for i, b := range t.keys {
+		if b.focusWithin != nil {
+			firstLocal = min(firstLocal, i)
+		} else if t.keyActive(b, places) {
+			out = append(out, b.KeyBinding)
+		}
+	}
+	for _, b := range t.keys[firstLocal:] {
+		if b.focusWithin != nil && t.keyActive(b, places) {
 			out = append(out, b.KeyBinding)
 		}
 	}
 	return out
 }
 
-// keyActive reports whether binding b may fire: its owner lives and shows (keyPlaces.shows), above any modal unless it is OverModals, the focus is within what it is confined to, and if it is YieldsToMenu, no enabled item of the application menu takes its key where the focus is (menuHasKey). A foreign binding's owner shows in its home surface, not in this one: it rests while its owner is hidden there, whatever modal covers it there, and while a modal shows in this surface unless it is OverModals (#712).
+// keyActive checks owner visibility, modal coverage, focus requirements and
+// menu yielding. A foreign binding follows its owner's visibility at home,
+// but only the modals of the surface it is matched in (#712).
 func (t *Tree) keyActive(b *keyBinding, places *keyPlaces) bool {
-	if b.owner.disposed {
+	if b.owner.Disposed() {
+		return false
+	}
+	if r := b.focusWithin; r != nil && (r.t != t || !r.placed() || !r.HoldsFocus() || t.focus.deleted || t.focus.hidden) {
 		return false
 	}
 	if b.home != nil {
@@ -519,7 +624,7 @@ func (t *Tree) keyActive(b *keyBinding, places *keyPlaces) bool {
 	} else if !places.shows(b.owner, b.overModals) {
 		return false
 	}
-	return t.focusWithin(b.within) && !(b.yieldsToMenu && t.menuHasKey(b.Key))
+	return t.focusWithin(b.within) && !(b.yieldsToMenu && t.menuHasKey(driver.KeyFirstStroke(b.Key)))
 }
 
 // followHome has the other surfaces send their keymaps again as the owner of an app-wide binding made in t comes to show in t or stops showing there, which their copies of the binding follow (keyActive). t sends its own keymap then, as what shows in it changed. A surface the platform commits before t takes it in the next pass, which a post asks for.
@@ -527,7 +632,7 @@ func (t *Tree) followHome() {
 	var places *keyPlaces
 	moved := false
 	for _, g := range t.rt.globalKeys {
-		if g.home != t || g.owner.disposed {
+		if g.home != t || g.owner.Disposed() {
 			continue
 		}
 		if places == nil {
@@ -573,8 +678,7 @@ func (t *Tree) menuHasKey(key string) bool {
 	if env.appleKeys.GetUntracked() {
 		command = "meta"
 	}
-	parts := strings.Split(key, "+")
-	mods, name := parts[:len(parts)-1], parts[len(parts)-1]
+	mods, name := driver.SplitKeyStroke(key)
 	names := []string{key}
 	for _, s := range [][2]string{{"mod", command}, {command, "mod"}} {
 		if i := slices.Index(mods, s[0]); i >= 0 {
@@ -584,6 +688,7 @@ func (t *Tree) menuHasKey(key string) bool {
 		}
 	}
 	editing := t.focus != nil && (t.focus.kind == driver.KindInput || t.focus.kind == driver.KindWeb)
+	env.resolve(driver.EnvLazySpeech)
 	_, ok := driver.MenuShortcut(menu, names, os, editing, env.speak.GetUntracked())
 	return ok
 }
@@ -670,29 +775,49 @@ func (t *Tree) pressKey(id uint32) {
 	}
 }
 
-// EditsText reports whether a text input with the keyboard focus uses
-// the normalized key itself: keys that type, move the caret or delete,
-// and select all, cut, copy, paste, undo and redo. A binding of it fires
-// in text inputs only with KeyAlways.
+// EditsText reports whether a text input with the keyboard focus uses the normalized key itself: keys that type, move the caret or delete, and select all, cut, copy, paste, undo, redo and paste and match style. Other command chords with shift or alt, such as mod+shift+a, are the app's. For a multi-stroke shortcut it inspects the first stroke. A binding of it fires in text inputs only with KeyAlways.
 func EditsText(key string) bool {
-	parts := strings.Split(key, "+")
-	name, mods := parts[len(parts)-1], parts[:len(parts)-1]
+	mods, name := driver.SplitKeyStroke(driver.KeyFirstStroke(key))
 	command := slices.Contains(mods, "mod") || slices.Contains(mods, "ctrl") || slices.Contains(mods, "meta")
 	switch {
 	case len(name) > 1 && name[0] == 'f' && name[1] >= '1' && name[1] <= '9':
 		return false
 	case len(name) == 1:
-		return !command || strings.Contains("acvxyz", name)
+		if !command {
+			return true
+		}
+		// Shifted command chords are the app's, except redo (mod+shift+z) and paste and match style (mod+shift+v, mod+alt+shift+v).
+		shift, alt := slices.Contains(mods, "shift"), slices.Contains(mods, "alt")
+		switch {
+		case shift && alt:
+			return name == "v"
+		case shift:
+			return name == "z" || name == "v"
+		case alt:
+			return false
+		}
+		return strings.Contains("acvxyz", name)
 	}
 	return true
 }
 
 // KeyLabel is key as menus and hints show it: ⌃⌥⇧⌘K where "mod" is
 // Command (apple), else Ctrl+Alt+Shift+K, with "meta" as Win on Windows,
-// Meta on the web and Super elsewhere.
+// Meta on the web and Super elsewhere. Multi-stroke sequences format each
+// stroke separated by a space (⌃K ⌃C, Ctrl+K Ctrl+C).
 func KeyLabel(key string, os OS, apple bool) string {
-	parts := strings.Split(driver.NormalizeKey(key), "+")
-	name, mods := parts[len(parts)-1], parts[:len(parts)-1]
+	if strokes := driver.NormalizeKeySequence(key); len(strokes) > 1 {
+		labels := make([]string, len(strokes))
+		for i, s := range strokes {
+			labels[i] = keyStrokeLabel(s, os, apple)
+		}
+		return strings.Join(labels, " ")
+	}
+	return keyStrokeLabel(driver.NormalizeKey(key), os, apple)
+}
+
+func keyStrokeLabel(norm string, os OS, apple bool) string {
+	mods, name := driver.SplitKeyStroke(norm)
 	has := func(m string) bool { return slices.Contains(mods, m) }
 	ctrl, cmd := has("ctrl"), has("meta")
 	if has("mod") {

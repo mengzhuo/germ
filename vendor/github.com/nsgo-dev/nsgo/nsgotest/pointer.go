@@ -751,6 +751,7 @@ func (a *App) mouseButton(selector string, local *driver.Point, button driver.Mo
 				prev.tree.Dispatch(driver.Event{Kind: driver.EventMouseUp, ID: prev.id, Page: at, Modifiers: mods, Button: button})
 			}
 		}
+		a.keyMatcher.Reset()
 		target := a.viewAt(at, func(v *View) bool { return v.Events.Has(driver.EventMouseDown) })
 		var targetID driver.NodeID
 		if target != nil {
@@ -827,6 +828,7 @@ func (a *App) BlurWindow() {
 		a.done()
 		return
 	}
+	a.keyMatcher.Reset()
 	for identity, h := range a.held {
 		delete(a.held, identity)
 		if h.reported && h.tree != nil {
@@ -1010,7 +1012,7 @@ func (a *App) SelectTextRange(selector, from string, start int, to string, end i
 	} else if a.selectedArea == v.ID {
 		a.selectedArea, a.selectedText, a.selectedItem = 0, "", nil
 	}
-	a.send(v, driver.Event{Kind: driver.EventSelectionChange, Point: b.Origin, Size: b.Size, Text: text, Ranges: ranges})
+	a.send(v, driver.Event{Kind: driver.EventSelectionChange, Point: b.Origin, Size: b.Size, Text: text, Ranges: ranges, SelectionFocus: m.Focus(texts)})
 	a.done()
 }
 
@@ -1166,8 +1168,8 @@ func (a *App) setHovered(next []*View, at driver.Point) {
 			a.send(h, ev)
 		}
 	}
-	for i := len(next) - 1; i >= 0; i-- {
-		if h := next[i]; !containsView(a.hovered, h) {
+	for _, h := range slices.Backward(next) {
+		if !containsView(a.hovered, h) {
 			h.Hovered = true
 			ev := a.pressEvent(h, at)
 			ev.Kind, ev.Count = driver.EventMouseEnter, 0

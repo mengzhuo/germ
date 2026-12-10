@@ -5,6 +5,7 @@ import (
 	"debug/macho"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +20,15 @@ const shareExecutable = "NSGoShare"
 const shareGroupKey = "NSGoShareAppGroup"
 const shareTypesKey = "NSGoShareTypes"
 const shareNotificationKey = "NSGoShareNotification"
+const shareOpenURLKey = "NSGoShareOpenURL"
+
+// shareOpenLink is the link that opens the containing app from the share extension with apple.share_open_app, or "": its first URL scheme with the host nsgo-share, by which the app's OnOpenLinks can tell it from its own links.
+func (p *project) shareOpenLink() string {
+	if !p.Apple.ShareOpenApp || len(p.URLSchemes) == 0 {
+		return ""
+	}
+	return p.URLSchemes[0] + "://nsgo-share"
+}
 
 func (p *project) iosShares() bool { return len(p.Apple.ShareTypes) > 0 && p.clipParent == "" }
 func (p *project) sharePlist() string {
@@ -61,9 +71,10 @@ func shareInfo(p *project, platform map[string]any) map[string]any {
 		shareTypesKey:        types,
 		shareNotificationKey: p.ID + ".nsgo-shared",
 	}
-	for k, v := range platform {
-		out[k] = v
+	if link := p.shareOpenLink(); link != "" {
+		out[shareOpenURLKey] = link
 	}
+	maps.Copy(out, platform)
 	return out
 }
 
@@ -212,8 +223,8 @@ func iosSigningExtensions(p *project, sys *appleOS) []iosSigningExtension {
 
 // envValue returns the fields of the last name=value entry in env, as a compiler variable's command and flags.
 func envValue(env []string, name string) []string {
-	for i := len(env) - 1; i >= 0; i-- {
-		if value, ok := strings.CutPrefix(env[i], name+"="); ok {
+	for _, e := range slices.Backward(env) {
+		if value, ok := strings.CutPrefix(e, name+"="); ok {
 			return strings.Fields(value)
 		}
 	}

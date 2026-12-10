@@ -20,6 +20,8 @@ package layout
 //   - Track vector indexes, which index lines and tracks: even indexes are
 //     lines (gutters), odd ones tracks.
 
+import "slices"
+
 // ozLine is a grid line in origin-zero coordinates.
 type ozLine int16
 
@@ -396,8 +398,7 @@ func (t *trackIntervals) paint(start, end int16, state cellState) {
 // collisionExtent returns the last occupied cell of the last interval
 // overlapping start..end.
 func (t *trackIntervals) collisionExtent(start, end int16) (int16, bool) {
-	for i := len(t.intervals) - 1; i >= 0; i-- {
-		iv := t.intervals[i]
+	for _, iv := range slices.Backward(t.intervals) {
 		if iv.end <= start {
 			break
 		}
@@ -413,6 +414,40 @@ func (t *trackIntervals) collisionExtent(start, end int16) (int16, bool) {
 type cellOccupancyMatrix struct {
 	columns, rows                 trackCounts
 	rowIntervals, columnIntervals []trackIntervals
+}
+
+func acquireCellOccupancyMatrix(columns, rows trackCounts) *cellOccupancyMatrix {
+	m := gridMatrixPool.Get().(*cellOccupancyMatrix)
+	m.columns = columns
+	m.rows = rows
+	rlen, clen := rows.len(), columns.len()
+	if cap(m.rowIntervals) < rlen {
+		m.rowIntervals = make([]trackIntervals, rlen)
+	} else {
+		m.rowIntervals = m.rowIntervals[:rlen]
+	}
+	if cap(m.columnIntervals) < clen {
+		m.columnIntervals = make([]trackIntervals, clen)
+	} else {
+		m.columnIntervals = m.columnIntervals[:clen]
+	}
+	return m
+}
+
+func releaseCellOccupancyMatrix(m *cellOccupancyMatrix) {
+	for i := range m.rowIntervals {
+		t := &m.rowIntervals[i]
+		t.intervals = t.intervals[:0]
+		t.cursor = 0
+		t.hasCursor = false
+	}
+	for i := range m.columnIntervals {
+		t := &m.columnIntervals[i]
+		t.intervals = t.intervals[:0]
+		t.cursor = 0
+		t.hasCursor = false
+	}
+	gridMatrixPool.Put(m)
 }
 
 func newCellOccupancyMatrix(columns, rows trackCounts) *cellOccupancyMatrix {

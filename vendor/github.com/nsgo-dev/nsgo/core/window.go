@@ -68,6 +68,13 @@ type WindowOptions struct {
 	NoShadow bool
 	// SkipTaskbar keeps the window off the Windows taskbar and Alt+Tab, off the task list on X11, and out of macOS's Window menu and Cmd+`; the Dock is the app's (desktop.SetDockVisible), and Wayland has no such hint (desktop.CanSkipTaskbar).
 	SkipTaskbar bool
+	// ExcludeFromCapture keeps the window out of screenshots, screen recordings and screen sharing from its first frame, as a recorder's controls or a password prompt needs, where desktop.CanExcludeWindowsFromCapture says the platform can: macOS and Windows 10 version 2004 and later. desktop.SetWindowExcludedFromCapture changes it later.
+	ExcludeFromCapture bool
+	// Maximized opens the window maximized, zoomed on macOS, rather than showing it at Width and Height first: desktop.Maximized reads true in it from its first frame, and restoring it gives back Width and Height, or Frame. Constraints with NoMaximize, or NoResize, leave it at its size. desktop.SetMaximized changes it later.
+	Maximized bool
+	// TitleBar and TitleBarHeight open the window with its title bar so, as desktop.SetTitleBar sets it later: with TitleBarHidden the content fills the window up to its top edge from its first frame, and the system's title bar never shows first. TitleBarHeight is the app's bar's height, 0 to 200 points, in which the platform centers its window controls; 0 is the platform's. desktop.TitleBar reads TitleBarHeight on top as the content mounts, and the area the platform's controls keep from the first frame the window shows.
+	TitleBar       TitleBarStyle
+	TitleBarHeight Points
 }
 
 // PanelDock is the core's part of desktop.PanelDock, which apps use to keep a panel centered along a display's usable edge. Its zero value is undocked.
@@ -87,7 +94,7 @@ type PanelOptions struct {
 	Width, Height Points
 	// FitContent sizes the panel to its content, as an overlay sizes, up to Width and Height: before it first shows, and again as the content grows or shrinks, keeping the edge it is placed by, the side of what ShowAt placed it beside, the top under a tray icon or elsewhere.
 	FitContent bool
-	// Transparent has the panel draw nothing of its own: no background, no system frame and no shadow, so only what the content draws shows, its own corners and BoxShadow inside the panel's bounds. Env.WindowTransparent, read in the panel, reports whether the platform could; where it could not, as Linux without a compositor, the panel keeps its background.
+	// Transparent has the panel draw nothing of its own: no background, no system frame and no shadow, so only what the content draws shows, its own corners and BoxShadow inside the panel's bounds. On macOS, a view's backdrop blur with an IOS.BackdropMaterial frosts the desktop behind the panel within the view's corners. Env.WindowTransparent, read in the panel, reports whether the platform could; where it could not, as Linux without a compositor, the panel keeps its background.
 	Transparent bool
 	// HideOnBlur hides the panel as it loses the focus, as a tray icon's
 	// panel or a launcher does.
@@ -100,12 +107,13 @@ type PanelOptions struct {
 	Material WindowMaterial
 	// PointerEvents is where the panel takes the pointer (SetWindowPointerEvents), from its first frame.
 	PointerEvents WindowPointerEvents
+	// ExcludeFromCapture keeps the panel out of screenshots, screen recordings and screen sharing from its first frame, as WindowOptions.ExcludeFromCapture does a window.
+	ExcludeFromCapture bool
 }
 
-// Window is a window or a panel the app opened: the core's part of
-// desktop.Window, which apps use. Its methods do nothing on a nil
-// Window, which OpenWindow returns where the platform opens no windows,
-// or once it closed.
+// Window is a window or panel, including the main window the platform
+// opens for a root view. Its methods do nothing on a nil Window, which
+// OpenWindow returns where the platform opens no windows, or once it closed.
 type Window struct {
 	t          *Tree
 	scope      *Scope
@@ -115,6 +123,9 @@ type Window struct {
 	visible    *Signal[bool]
 	parent     *Window
 	children   []*Window
+	// contentOpen keeps the first window's view mounted independently of
+	// app-level work the root function owns.
+	contentOpen *Signal[bool]
 	// anchorBounds and placement are where ShowAt or MoveTo last asked a panel to go, placement WindowPlaceDefault for none: every later show, focus and toggle keeps them.
 	anchorBounds    Bounds
 	placement       driver.WindowPlacement
@@ -154,7 +165,7 @@ func (cx *Scope) OpenWindow(opts WindowOptions, content func(cx *Scope) Node) *W
 // openWindow is OpenWindow, opening the main window when main is set.
 func (cx *Scope) openWindow(opts WindowOptions, content func(cx *Scope) Node, main bool) *Window {
 	rt := cx.rt
-	if rt.windows == nil || cx.disposed {
+	if rt.windows == nil || cx.Disposed() {
 		return nil
 	}
 	if opts.Key != "" {
@@ -180,7 +191,8 @@ func (cx *Scope) openWindow(opts WindowOptions, content func(cx *Scope) Node, ma
 	w := rt.openSurface(cx, parent, driver.SurfaceConfig{Kind: driver.SurfaceWindow, Title: opts.Title,
 		Width: size.Width, Height: size.Height, Frame: opts.Frame, Hidden: opts.Hidden, Material: opts.Material, Constraints: limits,
 		Workspaces: opts.Workspaces, PointerEvents: cx.windowPointer(opts.PointerEvents),
-		Transparent: opts.Transparent, NoShadow: opts.NoShadow, SkipTaskbar: opts.SkipTaskbar, Main: main}, content)
+		Transparent: opts.Transparent, NoShadow: opts.NoShadow, SkipTaskbar: opts.SkipTaskbar, ExcludeFromCapture: opts.ExcludeFromCapture, Maximized: opts.Maximized && !limits.NoMaximize,
+		TitleBar: opts.TitleBar, TitleBarHeight: titleBarHeight(opts.TitleBarHeight), Main: main}, content)
 	if opts.Key != "" {
 		w.key = opts.Key
 		if rt.keyed == nil {
@@ -196,7 +208,7 @@ func (cx *Scope) openWindow(opts WindowOptions, content func(cx *Scope) Node, ma
 // to show. It belongs to cx, as OpenWindow does. It returns nil where the platform opens no windows or once cx is disposed.
 func (cx *Scope) OpenPanel(opts PanelOptions, content func(cx *Scope) Node) *Window {
 	rt := cx.rt
-	if rt.windows == nil || cx.disposed {
+	if rt.windows == nil || cx.Disposed() {
 		return nil
 	}
 	if opts.Width <= 0 || opts.Height <= 0 {
@@ -204,7 +216,7 @@ func (cx *Scope) OpenPanel(opts PanelOptions, content func(cx *Scope) Node) *Win
 	}
 	cfg := driver.SurfaceConfig{Kind: driver.SurfacePanel, Width: opts.Width, Height: opts.Height, Hidden: true,
 		HideOnBlur: opts.HideOnBlur, NoActivate: opts.NoActivate, Material: opts.Material,
-		PointerEvents: cx.windowPointer(opts.PointerEvents), Transparent: opts.Transparent}
+		PointerEvents: cx.windowPointer(opts.PointerEvents), Transparent: opts.Transparent, ExcludeFromCapture: opts.ExcludeFromCapture}
 	if opts.Dock.Edge >= PlaceBottom && opts.Dock.Edge <= PlaceRight {
 		margin := opts.Dock.Margin
 		if math.IsNaN(float64(margin)) || math.IsInf(float64(margin), 0) {
@@ -231,19 +243,25 @@ func (rt *runtime) openSurface(owner *Scope, parent *Window, cfg driver.SurfaceC
 	cfg.ID = t.id
 	w := &Window{t: t, scope: s, kind: cfg.Kind, edgeDocked: cfg.Dock.Edge != driver.WindowPlaceDefault, visible: NewSignal(s, !cfg.Hidden), parent: parent}
 	if parent != nil {
-		cfg.Parent = parent.t.id
+		cfg.Parent, cfg.ParentMain = parent.t.id, parent.t.id == 0
 		parent.children = append(parent.children, w)
 	}
 	t.window = w
 	rt.surfaces = append(rt.surfaces, t)
-	// It starts in the app's environment until its platform reports its own.
+	// It starts in the app's environment until its platform reports its own, maximized as it opens (WindowOptions.Maximized), so its content never mounts reading otherwise.
 	env := app.reported
-	env.TitleBar, env.Maximized, env.FullScreen, env.WindowFrame, env.WindowMaterial = Edges{}, false, false, WindowFrame{}, cfg.Material
+	env.TitleBar, env.Maximized, env.FullScreen, env.WindowFrame, env.WindowMaterial = Edges{}, cfg.Maximized, false, WindowFrame{}, cfg.Material
+	// A window opened with a hidden title bar starts with the bar's height on top, so its content never mounts under the controls; the platform's report adds the widths its controls keep and its own height for 0. A transparent window has no title bar to keep clear of, as the platforms report.
+	if cfg.Kind == driver.SurfaceWindow && cfg.TitleBar == driver.TitleBarHidden && !cfg.Transparent {
+		env.TitleBar = Edges{Top: cfg.TitleBarHeight}
+	}
+	// It has no native window until its platform reports the one it created.
+	env.NativeWindow = NativeHandle{}
 	// A window or a panel opened transparent starts so (WindowOptions.Transparent, PanelOptions.Transparent).
 	env.WindowTransparent = cfg.Transparent
 	t.SetEnvironment(env)
 	t.Resize(Size{Width: cfg.Width, Height: cfg.Height}, Geometry{})
-	app.commands = append(app.commands, driver.MountItem{Kind: driver.ItemOpenSurface, Surface: &cfg})
+	app.commands = append(app.commands, driver.MountItem{Kind: driver.ItemOpenSurface, Payload: &cfg})
 	app.changed = true
 	s.annotateSurfaceCleanup(s.addCleanup(w.gone), cfg.Kind)
 	if content != nil {
@@ -261,11 +279,31 @@ func (rt *runtime) openScene(scene uint32) {
 	if rt.mainView != nil {
 		content = rt.showMainView
 	}
-	rt.openSurface(rt.root, nil, driver.SurfaceConfig{Kind: driver.SurfaceScene, Scene: scene}, content)
+	rt.openSurface(rt.mainOwner(), nil, driver.SurfaceConfig{Kind: driver.SurfaceScene, Scene: scene}, content)
 }
 
-// gone ends the window as its scope goes: the engine sends its platform
-// WindowDestroy, and the app may end with it.
+// platformRoot mounts the root view's contents separately from the root
+// function's own scope, which also owns app-level work and other windows.
+func (w *Window) platformRoot(app func(*Scope) Node) func(*Scope) Node {
+	return func(cx *Scope) Node {
+		n := app(cx)
+		if w.closed || n == nil {
+			return nil
+		}
+		open := NewSignal(cx, true)
+		w.contentOpen = open
+		return Dynamic(func(*Scope) Node {
+			view := n
+			n = nil // mount the root view once, without retaining its description
+			if open.Get() {
+				return view
+			}
+			return nil
+		})
+	}
+}
+
+// gone closes the window and ends the app if the shutdown mode calls for it.
 func (w *Window) gone() {
 	if w.closed {
 		return
@@ -282,13 +320,20 @@ func (w *Window) gone() {
 		child.Close()
 	}
 	t := w.t
-	t.closed = true
-	t.menuClosed()
+	if t.id == 0 {
+		// Only the window ends; the first tree is still the app's surface.
+		t.window = nil
+		w.visible.Set(false)
+		w.command(driver.WindowCommand{Action: driver.WindowRetireMain})
+	} else {
+		t.closed = true
+		t.menuClosed()
+	}
 	rt := t.rt
 	if w.key != "" && rt.keyed[w.key] == w {
 		delete(rt.keyed, w.key)
 	}
-	if w.kind != driver.SurfaceWindow || rt.root.disposed {
+	if w.kind != driver.SurfaceWindow || rt.root.Disposed() {
 		return
 	}
 	main := rt.main == w
@@ -297,6 +342,9 @@ func (w *Window) gone() {
 	}
 	if w.endsApp(main) {
 		rt.quit(false)
+	} else if w.contentOpen != nil {
+		w.contentOpen.Set(false)
+		w.contentOpen = nil
 	}
 }
 
@@ -308,10 +356,24 @@ func (w *Window) endsApp(main bool) bool {
 	rt := w.t.rt
 	switch rt.shutdown {
 	case ShutdownOnLastWindowClose:
+		if primary := rt.tree.window; primary != nil && primary != w {
+			return false
+		}
 		for _, o := range rt.surfaces {
-			if o.window != w && o.window.kind == driver.SurfaceWindow && !o.closed {
-				return false
+			if o.window == w || o.window.kind != driver.SurfaceWindow || o.closed {
+				continue
 			}
+			if w.t.id == 0 {
+				// Retiring the platform main closes its native children too.
+				p := o.window.parent
+				for p != nil && p != w {
+					p = p.parent
+				}
+				if p == w {
+					continue
+				}
+			}
+			return false
 		}
 		return true
 	case ShutdownOnMainWindowClose:
@@ -323,7 +385,7 @@ func (w *Window) endsApp(main bool) bool {
 // command sends c to the window's platform.
 func (w *Window) command(c driver.WindowCommand) {
 	t := w.t
-	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemWindow, Window: &c})
+	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemWindow, Payload: &c})
 	t.changed = true
 }
 
@@ -445,6 +507,10 @@ func (w *Window) Close() {
 	if w == nil || w.closed {
 		return
 	}
+	if w.t.id == 0 {
+		w.scope.Batch(w.gone)
+		return
+	}
 	w.scope.Dispose()
 }
 
@@ -453,6 +519,14 @@ func (w *Window) Visible() bool { return w != nil && !w.closed && w.visible.Get(
 
 // Closed reports whether the window is closed.
 func (w *Window) Closed() bool { return w == nil || w.closed }
+
+// NativeHandle returns the window's identity on its platform, tracked, for system APIs NSGo does not wrap, such as capture filters and portal dialogs' parent: the NSWindow's windowNumber (a CGWindowID) and the NSWindow on macOS, the top-level HWND on Windows, the XID on X11. Its platform reports it once it created the window, on Linux as the window first shows, and it holds while the window is open. It returns false on a nil or closed window, before the platform reported it, and where the platform has none: Wayland, phones, the web and nsgotest's headless model. Env.NativeWindow is the same for the window a scope is in, the main window the platform opens for a root view included.
+func (w *Window) NativeHandle() (NativeHandle, bool) {
+	if w == nil || w.closed {
+		return NativeHandle{}, false
+	}
+	return w.t.root.Env().NativeWindow()
+}
 
 // OnClosing runs fn when the user asks to close the window, newest first,
 // while the current owner of cx lives; fn may cancel the close.
@@ -469,8 +543,10 @@ func (w *Window) OnClosing(cx *Scope, fn func(*WindowClosing)) {
 // this user close would end a desktop app. A refusal keeps the window open.
 func (w *Window) requestClose() {
 	c := &WindowClosing{}
-	for i := len(w.closing) - 1; i >= 0; i-- {
-		h := w.closing[i]
+	for _, h := range slices.Backward(slices.Clone(w.closing)) {
+		if h.owner.disposed.Load() || w.closed {
+			continue
+		}
 		w.t.within(h.owner, func() { h.fn(c) })
 	}
 	if c.canceled || w.closed {
@@ -493,10 +569,10 @@ func (w *Window) requestClose() {
 }
 
 // CurrentWindow is the core's part of desktop.CurrentWindow, which apps
-// use: the window cx is in, nil in the app's own scope or where the
-// platform opens no windows.
+// use: the window cx is in, nil in a windowless app scope or on a platform
+// with no windows.
 func (cx *Scope) CurrentWindow() *Window {
-	if t := cx.surf; t != nil && t.window != nil && !t.window.closed {
+	if t := cx.tree(); t != nil && t.window != nil && !t.window.closed {
 		return t.window
 	}
 	return nil
@@ -519,6 +595,17 @@ func (cx *Scope) MainWindow() *Window {
 	return nil
 }
 
+// mainOwner returns the scope that owns surfaces opened for the app itself,
+// such as the main window SetMainView opens and further iPadOS scenes:
+// the AppRoot scope when present so they inherit context values provided on
+// the app scope, else the graph's root.
+func (rt *runtime) mainOwner() *Scope {
+	if rt.appScope != nil {
+		return rt.appScope
+	}
+	return rt.root
+}
+
 // SetMainView is the core's part of nsgo.SetMainView, which apps use: it
 // shows view in the main window, which it opens where the platform opens
 // windows, or in the app's one surface elsewhere. A later call replaces
@@ -529,9 +616,16 @@ func (cx *Scope) SetMainView(view func(cx *Scope) Node) {
 	if rt.windows == nil || rt.platformMain || view == nil || rt.ownMain != nil && !rt.ownMain.closed {
 		return
 	}
-	rt.ownMain = rt.root.openWindow(*rt.windows, rt.showMainView, true)
+	opts := *rt.windows
+	if f := rt.mainFrame; f.Width > 0 && f.Height > 0 {
+		opts.Width, opts.Height, opts.Frame = f.Width, f.Height, f
+	}
+	rt.ownMain = rt.mainOwner().openWindow(opts, rt.showMainView, true)
 	rt.main = rt.ownMain
 }
+
+// SetMainWindowFrame is the core's part of desktop.SetMainWindowFrame, which apps use: the main window SetMainView opens from then on opens at f, as at nsgo.WindowFrame's, and a frame without a size gives Run's back.
+func (cx *Scope) SetMainWindowFrame(f WindowFrame) { cx.rt.mainFrame = f }
 
 func (rt *runtime) mainViewSignal() *Signal[func(cx *Scope) Node] {
 	if rt.mainView == nil {
@@ -555,6 +649,7 @@ func (rt *runtime) showMainView(*Scope) Node {
 // the platform opens windows, where it stays empty.
 func AppRoot(app func(cx *Scope)) func(cx *Scope) Node {
 	return func(cx *Scope) Node {
+		cx.rt.appScope = cx
 		app(cx)
 		if cx.rt.windows != nil {
 			return nil
@@ -597,8 +692,8 @@ func (cx *Scope) OnReopen(fn func()) {
 
 func (rt *runtime) reopen() {
 	if len(rt.reopens) == 0 {
-		if rt.windows == nil {
-			// Where the platform opens no windows of the app's (Windows and Linux hand a second launch here), the app's one surface is its main window: bring its window to the front, restored if minimized.
+		if rt.windows == nil && !rt.platformMain {
+			// Some hosts supply a first surface but do not expose desktop windows.
 			rt.root.OrderFront()
 			return
 		}
@@ -617,8 +712,7 @@ type TrayOptions struct {
 	// colors on macOS, as its own icons are.
 	Icon     []byte
 	Template bool
-	// View draws the icon instead, Width points wide (22 by default) and
-	// as tall as the menu bar, so it can change and move: on macOS. Windows rasterizes the view at the notification area's icon size.
+	// View draws the icon instead, Width points wide (22 by default) and as tall as the menu bar, so it can change and move: on macOS. Windows rasterizes the view at the notification area's icon size, and Linux at the StatusNotifierItem icon sizes its hosts pick from.
 	View  func(cx *Scope) Node
 	Width Points
 	// Title is text beside the icon, on macOS; Tooltip shows on hover.
@@ -643,18 +737,24 @@ type Tray struct {
 	cfg     driver.TrayConfig
 	view    *Window
 	bounds  Bounds // the rectangle reported by the latest native click
+	visible *Signal[bool]
 	removed bool
+	// click is clicked, which NewTray sets, so an app without a tray icon links none of its menus' and panels' handling.
+	click func(*Tray, driver.Event)
 }
 
 // NewTray is the core's part of desktop.NewTray, which apps use: it adds a tray icon, the macOS menu bar's or the Windows notification area's, which cx keeps. It returns nil once cx is disposed.
 func (cx *Scope) NewTray(opts TrayOptions) *Tray {
 	rt := cx.rt
-	if (rt.windows == nil && !rt.tray) || cx.disposed {
+	if (rt.windows == nil && !rt.tray) || cx.Disposed() {
 		return nil
+	}
+	if rt.tree != nil {
+		enableService(rt.tree, driver.TrayEnabler.EnableTrays)
 	}
 	owner := cx
 	rt.trayID++
-	tr := &Tray{rt: rt, owner: owner, opts: opts, cfg: driver.TrayConfig{ID: rt.trayID, Icon: opts.Icon,
+	tr := &Tray{rt: rt, owner: owner, opts: opts, visible: NewSignal(owner, true), click: (*Tray).clicked, cfg: driver.TrayConfig{ID: rt.trayID, Icon: opts.Icon,
 		Template: opts.Template, Title: opts.Title, Tooltip: opts.Tooltip}}
 	if opts.View != nil {
 		// The view's surface is the next opened.
@@ -679,7 +779,7 @@ func (cx *Scope) NewTray(opts TrayOptions) *Tray {
 
 func (tr *Tray) send() {
 	cfg := tr.cfg
-	tr.rt.app(driver.MountItem{Kind: driver.ItemTray, Tray: &cfg})
+	tr.rt.app(driver.MountItem{Kind: driver.ItemTray, Payload: &cfg})
 }
 
 // SetIcon shows png as the icon, in the menu bar's colors when template.
@@ -721,14 +821,20 @@ func (tr *Tray) ClickBounds() (Bounds, bool) {
 	return tr.bounds, true
 }
 
+// Visible is the core's part of desktop.Tray.Visible, which apps use: whether the user can see the icon, tracked, so a view or an effect that reads it follows it. On macOS it is false while the menu bar has no room for the icon, such as when it is behind a MacBook's notch or pushed off by other icons, and while the menu bar itself is out of sight, as under another app's full screen or while a menu bar set to hide automatically is hidden. On Linux it is false while no StatusNotifierWatcher took the icon, as on GNOME without its AppIndicator extension, and on Windows while the shell has no notification area to add it to, before Explorer starts; otherwise it is true there, as those platforms say nothing of an icon a host or the overflow hides. It is false on a nil Tray and after Remove.
+func (tr *Tray) Visible() bool {
+	return tr != nil && !tr.removed && tr.visible.Get()
+}
+
 // Remove takes the icon away, as its owner going does.
 func (tr *Tray) Remove() {
 	if tr == nil || tr.removed {
 		return
 	}
 	tr.removed = true
+	tr.visible.Set(false)
 	delete(tr.rt.trays, tr.cfg.ID)
-	if !tr.rt.root.disposed {
+	if !tr.rt.root.Disposed() {
 		tr.cfg.Removed = true
 		tr.send()
 	}
@@ -763,8 +869,8 @@ func (tr *Tray) showMenu() {
 	t.alertID++
 	t.popup = popupMenu{id: t.alertID, actions: map[uint32]menuAction{}, owner: tr.owner}
 	entries := t.menuEntries(items, tr.owner, t.popup.actions)
-	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemTrayMenu, Menu: entries, Count: t.popup.id,
-		Tray: &driver.TrayConfig{ID: tr.cfg.ID}})
+	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemTrayMenu, Count: t.popup.id,
+		Payload: &driver.TrayMenu{Tray: &driver.TrayConfig{ID: tr.cfg.ID}, Menu: entries}})
 	t.changed = true
 }
 
@@ -809,13 +915,13 @@ func (cx *Scope) RegisterHotKey(key string, fn func()) *HotKey {
 		return &HotKey{state: NewSignal(cx, HotKeyUnsupported)}
 	}
 	rt.hotKeyID++
-	h := &hotKey{KeyBinding: driver.KeyBinding{Key: driver.NormalizeKey(key), ID: rt.hotKeyID}, owner: cx.current(), fn: fn,
+	h := &hotKey{Key: driver.NormalizeKey(key), ID: rt.hotKeyID, owner: cx.current(), fn: fn,
 		state: NewSignal(cx, HotKeyPending)}
 	rt.hotKeys = append(rt.hotKeys, h)
 	rt.sendHotKeys()
 	h.owner.addCleanup(func() {
 		rt.hotKeys = slices.DeleteFunc(rt.hotKeys, func(o *hotKey) bool { return o == h })
-		if !rt.root.disposed {
+		if !rt.root.Disposed() {
 			rt.sendHotKeys()
 		}
 	})
@@ -828,7 +934,7 @@ func (rt *runtime) sendHotKeys() {
 		h.state.Set(HotKeyPending)
 		keys[i] = h.KeyBinding
 	}
-	rt.app(driver.MountItem{Kind: driver.ItemHotKeys, Keys: keys})
+	rt.app(driver.MountItem{Kind: driver.ItemHotKeys, Payload: keys})
 }
 
 func (rt *runtime) hotKeyState(id uint32, state HotKeyState) {
@@ -1000,7 +1106,11 @@ func (t *Tree) surfaceEvent(ev driver.Event) bool {
 		}
 	case driver.EventTray:
 		if tr := rt.trays[ev.Count]; tr != nil {
-			t.within(tr.owner, func() { tr.clicked(ev) })
+			t.within(tr.owner, func() { tr.click(tr, ev) })
+		}
+	case driver.EventTrayVisible:
+		if tr := rt.trays[ev.Count]; tr != nil {
+			t.within(tr.owner, func() { tr.visible.Set(ev.Finished) })
 		}
 	case driver.EventHotKey:
 		rt.hotKey(ev.Count)
@@ -1009,16 +1119,26 @@ func (t *Tree) surfaceEvent(ev driver.Event) bool {
 		if state <= driver.HotKeyUnsupported {
 			rt.hotKeyState(ev.Count, state)
 		}
-	case driver.EventMiniProgramSignIn, driver.EventCursorPoint, driver.EventLaunchAtLogin, driver.EventNotification, driver.EventBiometric, driver.EventPermission, driver.EventOverlayPermission, driver.EventSignInWithApple, driver.EventPurchase:
+	case driver.EventMiniProgramSignIn, driver.EventCursorPoint, driver.EventIdleTime, driver.EventLaunchAtLogin, driver.EventNotification, driver.EventBiometric, driver.EventPermission, driver.EventOverlayPermission, driver.EventSignInWithApple, driver.EventPurchase:
 		t.answer(ev)
 	case driver.EventPurchaseUpdate:
 		if tr, ok := ev.Data.(*driver.Transaction); ok && tr != nil {
 			t.within(t.root, func() { rt.purchaseUpdated(*tr) })
 		}
 	case driver.EventNotificationPress:
-		t.within(t.root, func() { rt.notificationPressed(ev.Text) })
+		if r, ok := ev.Data.(*driver.NotificationResponse); ok && r.ActionID != "" {
+			t.within(t.root, func() {
+				rt.notificationActed(NotificationResponse{NotificationID: ev.Text, ActionID: r.ActionID, Text: r.Text})
+			})
+		} else {
+			t.within(t.root, func() { rt.notificationPressed(ev.Text) })
+		}
 	case driver.EventQuitRequest:
 		t.within(t.root, func() { rt.quitRequest(ev.Count, ev.Forced) })
+	case driver.EventOverlayArea:
+		t.setOverlayRoom(ev)
+	case driver.EventOverlayPlaced:
+		t.overlayPlaced(ev)
 	default:
 		return false
 	}
@@ -1038,7 +1158,7 @@ func (t *Tree) Surfaces() []*Tree { return t.rt.surfaces }
 // its window, and the engine forgets it.
 func (t *Tree) Closed() bool { return t.closed }
 
-// Window returns the window, panel or tray view an opened surface's tree shows, nil for the first tree: what a host compares with Scope.MainWindow to find the main window's tree.
+// Window returns the window, panel or tray view a tree shows, nil for a windowless or retired first tree: what a host compares with Scope.MainWindow to find the main window's tree.
 func (t *Tree) Window() *Window { return t.window }
 
 // Forget drops a closed surface's tree.

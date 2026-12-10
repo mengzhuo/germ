@@ -187,6 +187,10 @@ type View struct {
 	Selectable bool
 	// OnTextSelection, with Selectable, receives the selection as the user moves it: its plain text, Markdown, HTML and the box of the texts it touches, in the view; empty strings and no Size when it clears. Its Ranges, where the platform reports them, hold what each text has selected: a text's Ref and the UTF-16 offsets of its content, for telling texts of the same content apart.
 	OnTextSelection func(TextSelection)
+	// SelectionActions and SelectionActionsFunc, with Selectable, add custom actions to the native selection menu, on iOS, iPadOS and macOS only: after Copy and Select All in the edit menu, and at the end of the secondary-click menu. OnSelectionAction receives the chosen action's Name, while OnTextSelection's last report holds what is selected.
+	SelectionActions     []SelectionAction
+	SelectionActionsFunc func() []SelectionAction
+	OnSelectionAction    func(name string)
 	// SelectionBlock and SelectionBlockFunc describe this view's semantic block role for serializing a TextSelection to Markdown and HTML; base/textview sets them on container blocks.
 	SelectionBlock     *SelectionBlock
 	SelectionBlockFunc func() *SelectionBlock
@@ -225,6 +229,11 @@ type View struct {
 	// AccessibilityLevel is the element's level for assistive technology,
 	// from 1: a heading's among the page's, a tree item's depth.
 	AccessibilityLevel func() int
+	// AccessibilityPosition is where the element is among the rows or
+	// items around it, as a virtualized list's rows say what is not
+	// rendered: a row's index and its table's row count, an item's place
+	// among its siblings and their number.
+	AccessibilityPosition func() AccessibilityPosition
 	// Label is what assistive technology reads.
 	Label     string
 	LabelFunc func() string
@@ -232,6 +241,8 @@ type View struct {
 	LabelFor *Ref
 	// LabelledBy names the view from these visible elements, in order, ahead of Label. Without it or Label, LabelFor labels name a control in tree order. Missing, hidden, repeated and cyclic references are ignored. LabelledBy alone does not forward presses.
 	LabelledBy []*Ref
+	// DescribedBy describes the view by the text of these visible elements, in order, over AccessibilityDescription, as LabelledBy names it.
+	DescribedBy []*Ref
 	// Hint says what activating the element does, read after its label.
 	Hint     string
 	HintFunc func() string
@@ -269,8 +280,9 @@ type View struct {
 	// until the focus leaves or Escape is pressed; a press that focuses
 	// it leaves it to the pointer. Touch screens show none otherwise. A
 	// HintTooltip (base.Tooltip) decides itself when and where it shows.
-	Tooltip Node
-	TestID  string
+	Tooltip    Node
+	TestID     string
+	TestIDFunc func() string
 }
 
 // A HintTooltip is a View's Tooltip that decides itself when it shows,
@@ -374,6 +386,7 @@ type Text struct {
 	// LiveRegion has screen readers announce the text as it changes; a RoleStatus text is a polite one when 0.
 	LiveRegion LiveRegion
 	TestID     string
+	TestIDFunc func() string
 }
 
 // Render implements Node.
@@ -496,7 +509,9 @@ type Input struct {
 	// and files are never inserted, nor the text naming pasted files.
 	OnPaste func(PasteEvent)
 	// OnEditAction receives Cut, Copy or Select All chosen from the edit menu Ref.OpenEditMenu opened on the input; Paste runs OnPaste.
-	OnEditAction  func(EditAction)
+	OnEditAction func(EditAction)
+	// OnTextCommand, set, takes the editing commands the platform's key bindings give the input, so the field no longer runs them on its own text: an editor that draws its own text, behind a hidden sink, runs them on its document instead. macOS and iOS report them, named by Cocoa's NSResponder selectors ("moveToBeginningOfParagraph:", "deleteToEndOfParagraph:", "yank:"): macOS from Control and Emacs keys and ~/Library/KeyBindings alike, iOS from a hardware keyboard's standard Control and Emacs keys; neither while an input method composes.
+	OnTextCommand func(command string)
 	PasteBehavior PasteBehavior
 	// OnScroll receives a multiline field's scroll offset as its text scrolls.
 	OnScroll  func(ScrollEvent)
@@ -533,7 +548,7 @@ func (i Input) Render(*Scope) Node { return i }
 
 func (i Input) mountIn(t *Tree, cx *Scope, parent *node) { t.mountInput(cx, parent, i) }
 
-// Scroll scrolls its children, laid out as a column (or a row when Horizontal) as long as they need. Like React Native's ScrollView, it shrinks to fit its parent (FlexShrink 1) unless its style says else; NoShrink keeps it at its requested size when its parent is short.
+// Scroll scrolls its children, laid out as a column (or a row when Horizontal) as long as they need. Along its scroll axis, it and auto-sized wrappers around it shrink to fit their container unless their style sets FlexShrink: NoShrink; NoShrink is a shorthand for that on Scroll.
 type Scroll struct {
 	// Class is Tailwind CSS classes, as View's.
 	Class      string
@@ -550,6 +565,8 @@ type Scroll struct {
 	BehaviorFunc func() ScrollBehavior
 	// ContentOffset is where it starts.
 	ContentOffset Point
+	// AnchorContent keeps what shows at the start of the viewport in place as content before it is added, removed or resized, as browsers' scroll anchoring does: after each layout it scrolls by as much as the first view showing moved, unless the app scrolled it to an offset or revealed a view in it (Ref.Reveal) in the same commit. It does not look inside a List or another scroll view, nor zoom.
+	AnchorContent bool
 	// EdgeEffects set the bars over its sides (View.EdgeBar) apart from
 	// the content scrolling under them (EdgeEffect).
 	EdgeEffects EdgeEffects
@@ -692,7 +709,7 @@ func (n *node) layoutContentBox() Bounds {
 	if n.hidden {
 		return Bounds{}
 	}
-	l := &n.lstate.Rounded
+	l := n.roundedLayout()
 	s := l.ContentBoxSize()
 	return Bounds{
 		Origin: Point{X: Points(l.Border.Left + l.Padding.Left), Y: Points(l.Border.Top + l.Padding.Top)},
@@ -772,6 +789,7 @@ func (r *Ref) ScrollTo(at Point, animated bool) {
 	if !r.placed() {
 		return
 	}
+	r.dropScrollBy()
 	if ln := r.n.list; ln != nil {
 		r.t.listCommand(ln, listCommand{to: at, animated: animated})
 		return
@@ -785,12 +803,58 @@ func (r *Ref) ScrollTo(at Point, animated bool) {
 	}
 }
 
+// ScrollBy moves the offset of the element, a Scroll or List, by delta
+// without clamping it or animating, carrying a drag, glide or snap in
+// flight along rather than stopping it, so an app can make up for
+// content that changed size above what it shows. Calls in one turn add
+// up, and a ScrollTo after them replaces them. A List scrolled by the
+// view around it moves that view.
+func (r *Ref) ScrollBy(delta Point) {
+	if !r.placed() || delta == (Point{}) {
+		return
+	}
+	n := r.scroller()
+	if n == nil {
+		return
+	}
+	n.scroll.by.X += delta.X
+	n.scroll.by.Y += delta.Y
+	r.t.mark(n)
+	if ln := n.list; ln != nil {
+		// Its window follows now, as it does the anchoring scroll.
+		ln.st.offset += n.scroll.main(delta)
+		r.t.relayout(n)
+	}
+}
+
+// scroller is the scroll view r's element scrolls with: its own, or the
+// view around a List scrolled by its parent's viewport.
+func (r *Ref) scroller() *node {
+	n := r.n
+	if ln := n.list; ln != nil && ln.st.parent {
+		n, _ = ln.findOuter()
+	}
+	if n == nil || n.scroll == nil {
+		return nil
+	}
+	return n
+}
+
+// dropScrollBy drops the ScrollBy deltas not sent yet, which a scroll to
+// an offset replaces.
+func (r *Ref) dropScrollBy() {
+	if n := r.scroller(); n != nil {
+		n.scroll.by = Point{}
+	}
+}
+
 // ScrollToEnd scrolls the element, a Scroll, List or multiline Input, to the end of its content. A list keeps following the end as the rows there are
 // measured, until the user scrolls away.
 func (r *Ref) ScrollToEnd(animated bool) {
 	if !r.placed() {
 		return
 	}
+	r.dropScrollBy()
 	if ln := r.n.list; ln != nil {
 		r.t.listCommand(ln, listCommand{pin: &listPin{end: true}, animated: animated})
 		return
@@ -823,7 +887,7 @@ func (r *Ref) ZoomTo(scale float32, center *Point, animated bool) {
 		c := *center
 		z.Center = &c
 	}
-	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemZoomTo, ID: r.n.id, Zoom: z, Animated: animated})
+	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemZoomTo, ID: r.n.id, Payload: z, Animated: animated})
 	r.t.changed = true
 }
 
@@ -842,6 +906,7 @@ func (r *Ref) ScrollToIndexAt(index int, viewPosition float32, viewOffset Points
 	if !r.placed() || r.n.list == nil {
 		return
 	}
+	r.dropScrollBy()
 	r.t.listCommand(r.n.list, listCommand{pin: &listPin{index: max(index, 0), viewPosition: viewPosition, viewOffset: viewOffset},
 		animated: animated})
 }
@@ -866,6 +931,10 @@ type Image struct {
 	Sampling     ImageSampling
 	BlurRadius   Points
 	FadeDuration time.Duration // 0 is the platform's
+	// MaxPixels caps the longer side an image decodes at, in pixels; 0
+	// leaves it to the view's size. Only Apple targets apply it so far,
+	// and not to nearest sampling, Pixels or SVG sources.
+	MaxPixels int
 	// HitTestAlpha is the minimum picture opacity, from 0 to 1, at which
 	// a painted window takes the pointer on macOS and Windows. Zero
 	// counts the whole image view.
@@ -889,6 +958,7 @@ type Image struct {
 	// control that says it for it.
 	ElementsHidden bool
 	TestID         string
+	TestIDFunc     func() string
 }
 
 // Render implements Node.
@@ -901,7 +971,14 @@ func Src(uri string) ImageSource { return ImageSource{URI: uri} }
 
 // Overlay floats its children above everything in the nearest Modal or the surface, or a confined owner's in its frame when that is nearer (Scope.Confine), outside the flow: placed beside Anchor on Placement, or by its style's Top, Right, Bottom and Left without one. It never closes itself; the app removes it.
 type Overlay struct {
+	// Anchor's animated translations (Style.Animated.TranslateX and TranslateY,
+	// not static Transform translations or scales) and those of its ancestors
+	// are sampled when the overlay opens and on later relayouts. It does not
+	// subscribe to animation frames.
 	Anchor *Ref
+	// AnchorFunc, when set, is the anchor, again when what it returns
+	// changes: one popup shared by several triggers.
+	AnchorFunc func() *Ref
 	// AnchorContent places it against the box around what Anchor holds
 	// rather than Anchor's own: a popup's trigger, a view its column
 	// stretches around the app's element.
@@ -910,12 +987,16 @@ type Overlay struct {
 	// the bounds it returns in the surface, again when they change: an
 	// input's caret (CaretEvent.PageBounds), or a point.
 	AnchorBounds func() Bounds
-	Placement    Placement
+	// Centered centers an overlay with no anchor in its host along each
+	// axis its insets leave open, as a dialog that leaves the page usable.
+	Centered  bool
+	Placement Placement
 	// Align places the overlay along the anchor's side; centered when 0.
 	Align Align
 	// Offset is the gap to the anchor; Margin keeps the overlay off the
-	// edges of its host.
-	Offset, Margin Points
+	// edges of its host. AlignOffset moves it along the anchor's side
+	// from where Align puts it, toward the end.
+	Offset, Margin, AlignOffset Points
 	// Cover, while CoverShown holds, names a view inside the overlay to
 	// lay over the anchor, a select's selected row over its trigger: the
 	// overlay starts where the anchor does, the view centered on it, then
@@ -943,6 +1024,11 @@ type Overlay struct {
 	OnCancel func()
 	// OnMouseEnter and OnMouseLeave are View's.
 	OnMouseEnter, OnMouseLeave func(MouseEvent)
+	// Focusable, OnFocus, OnBlur, OnFocusIn, OnFocusOut and OnKeyDown are View's, for a popup that takes the focus itself.
+	Focusable             func() bool
+	OnFocus, OnBlur       func()
+	OnFocusIn, OnFocusOut func()
+	OnKeyDown             func(KeyEvent) bool
 	// OnPosition reports where an anchored overlay went, again when it
 	// moves or its room changes.
 	OnPosition func(OverlayPosition)
@@ -960,7 +1046,12 @@ type Overlay struct {
 	Role      Role
 	Label     string
 	LabelFunc func() string
-	TestID    string
+	// DescribedBy, AccessibilityDescription and AccessibilityElementsHidden are View's.
+	DescribedBy                  []*Ref
+	AccessibilityDescription     string
+	AccessibilityDescriptionFunc func() string
+	AccessibilityElementsHidden  func() bool
+	TestID                       string
 }
 
 // Render implements Node.
@@ -975,6 +1066,10 @@ type OverlayPosition struct {
 	Placement Placement
 	Bounds    Bounds
 	Available Size
+	// Anchor is the anchor's box in the host, and AnchorHidden reports an
+	// anchor gone, out of its host or scrolled out of sight.
+	Anchor       Bounds
+	AnchorHidden bool
 }
 
 // Placement is the side of its anchor an overlay goes on.
@@ -1072,11 +1167,13 @@ type Screen struct {
 	HeaderLargeTitle bool
 	// HeaderBackHidden hides the back button.
 	HeaderBackHidden bool
-	// HeaderBackTitle labels the back button leading back to this screen;
-	// its title by default.
-	HeaderBackTitle string
-	HeaderStyle     Style
-	HeaderStyleFunc func() Style
+	// HeaderBackTitle labels the system back button leading back to this
+	// screen; an empty label uses the screen's title. HeaderBackTitleFunc
+	// replaces the static label and follows the state it reads.
+	HeaderBackTitle     string
+	HeaderBackTitleFunc func() string
+	HeaderStyle         Style
+	HeaderStyleFunc     func() Style
 	// HeaderTitleStyle and HeaderLargeTitleStyle set the system header's compact and expanded title fonts: FontFamily, FontSize, FontWeight and FontStyle. Unset fields keep the platform's defaults. The Func forms merge over their static styles as the graph changes.
 	HeaderTitleStyle, HeaderLargeTitleStyle         Style
 	HeaderTitleStyleFunc, HeaderLargeTitleStyleFunc func() Style

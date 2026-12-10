@@ -53,7 +53,7 @@ func (t *Tree) emitPageHead() {
 	values := driver.PageHead{}
 	places := t.keyPlaces()
 	for _, l := range h.layers {
-		if l.owner.disposed || !places.shows(l.owner, true) {
+		if l.owner.Disposed() || !places.shows(l.owner, true) {
 			continue
 		}
 		if l.values.HasTitle {
@@ -67,5 +67,5 @@ func (t *Tree) emitPageHead() {
 		return
 	}
 	h.shown, h.started = values, true
-	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemPageHead, Head: &values})
+	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemPageHead, Payload: &values})
 }

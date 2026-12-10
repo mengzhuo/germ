@@ -70,6 +70,7 @@ const (
 
 	// D3D11_RESOURCE_MISC_FLAG (d3d11.h).
 	d3d11MiscTextureCube         uint32 = 0x4
+	d3d11MiscDrawIndirectArgs    uint32 = 0x10
 	d3d11MiscBufferAllowRawViews uint32 = 0x20
 	d3d11MiscSharedKeyedMutex    uint32 = 0x100
 	d3d11MiscSharedNTHandle      uint32 = 0x800
@@ -429,10 +430,7 @@ func d3dAlignConstantBufferSize(size uint64) uint32 {
 	if size < d3d11ConstantBufferAlign {
 		return uint32(d3d11ConstantBufferAlign)
 	}
-	aligned := (size + (d3d11ConstantBufferAlign - 1)) &^ (d3d11ConstantBufferAlign - 1)
-	if aligned > d3d11MaxConstantBufferSize {
-		aligned = d3d11MaxConstantBufferSize
-	}
+	aligned := min((size+(d3d11ConstantBufferAlign-1))&^(d3d11ConstantBufferAlign-1), d3d11MaxConstantBufferSize)
 	return uint32(aligned)
 }
 
@@ -460,6 +458,10 @@ func d3dBufferDescriptor(desc driver.GPUBufferDesc) (mainDesc d3d11BufferDesc, h
 		misc |= d3d11MiscBufferAllowRawViews
 		size = (size + 3) &^ 3
 	}
+	if desc.Usage&driver.GPUBufferIndirect != 0 {
+		misc |= d3d11MiscDrawIndirectArgs
+		size = (size + 3) &^ 3
+	}
 	isUniform := desc.Usage&driver.GPUBufferUniform != 0
 	if isUniform {
 		cbDesc = d3d11BufferDesc{
@@ -467,10 +469,10 @@ func d3dBufferDescriptor(desc driver.GPUBufferDesc) (mainDesc d3d11BufferDesc, h
 			usage:     d3d11UsageDefault,
 			bindFlags: d3d11BindConstantBuffer,
 		}
-		if nonCBBind == 0 {
+		if nonCBBind == 0 && misc == 0 {
 			return cbDesc, true, cbDesc
 		}
-		// Combined Uniform + other bind flags: create both main and shadow CB.
+		// Combined Uniform + other bind or misc flags: create both main and shadow CB.
 		mainDesc = d3d11BufferDesc{
 			byteWidth: uint32(size),
 			usage:     d3d11UsageDefault,
@@ -479,8 +481,8 @@ func d3dBufferDescriptor(desc driver.GPUBufferDesc) (mainDesc d3d11BufferDesc, h
 		}
 		return mainDesc, true, cbDesc
 	}
-	// Copy-only buffers still need a valid bind flag or staging usage in D3D11; vertex buffer is accepted universally for D3D11_USAGE_DEFAULT copy buffers.
-	if nonCBBind == 0 {
+	// Copy-only buffers still need a valid bind flag or staging usage in D3D11; vertex buffer is accepted universally for D3D11_USAGE_DEFAULT copy buffers. Indirect-argument buffers explicitly allow BindFlags == 0.
+	if nonCBBind == 0 && misc&d3d11MiscDrawIndirectArgs == 0 {
 		nonCBBind = d3d11BindVertexBuffer
 	}
 	mainDesc = d3d11BufferDesc{
@@ -1041,10 +1043,10 @@ func d3dCalcSubresource(mipSlice, arraySlice, mipLevels uint32) uint32 {
 // d3dSwizzleBGRAtoRGBA copies a width x height region from a BGRA8Unorm buffer with row pitch srcPitch into a tightly packed RGBA8Unorm buffer dst.
 func d3dSwizzleBGRAtoRGBA(dst, src []byte, width, height, srcPitch uint32) {
 	rowBytes := int(width) * 4
-	for y := uint32(0); y < height; y++ {
+	for y := range height {
 		sOff := int(y * srcPitch)
 		dOff := int(y) * rowBytes
-		for x := uint32(0); x < width; x++ {
+		for x := range width {
 			si := sOff + int(x)*4
 			di := dOff + int(x)*4
 			dst[di+0] = src[si+2] // R <- B-offset+2
@@ -1058,7 +1060,7 @@ func d3dSwizzleBGRAtoRGBA(dst, src []byte, width, height, srcPitch uint32) {
 // d3dCopyPitchedRows copies a width x height region with bpp bytes per pixel from src (stride srcPitch) into tightly packed dst.
 func d3dCopyPitchedRows(dst, src []byte, width, height, bpp, srcPitch uint32) {
 	rowBytes := int(width * bpp)
-	for y := uint32(0); y < height; y++ {
+	for y := range height {
 		sOff := int(y * srcPitch)
 		dOff := int(y) * rowBytes
 		copy(dst[dOff:dOff+rowBytes], src[sOff:sOff+rowBytes])
@@ -1505,8 +1507,8 @@ func (c *d3dGPUController) Submit(frame driver.GPUFrame) (drewSwap bool) {
 	held := c.acquireExternal(frame)
 	defer func() { c.releaseExternal(held) }()
 
-	// Phase 2: copies.
-	for _, cp := range frame.Copies {
+	// Phase 2: copies and render passes interleaved in recorded encoder order.
+	runCopy := func(cp driver.GPUCopyOp) bool {
 		hr, err := c.ops.ExecuteCopy(cp, lookup)
 		if err != nil {
 			if c.checkDeviceLost(hr, err.Error()) {
@@ -1515,10 +1517,15 @@ func (c *d3dGPUController) Submit(frame driver.GPUFrame) (drewSwap bool) {
 			}
 			c.emitError(driver.GPUErrorFailed, err.Error())
 		}
+		return true
 	}
-
-	// Phase 3: render passes.
-	for _, pass := range frame.Passes {
+	copyIdx := 0
+	for passIdx, pass := range frame.Passes {
+		for ; copyIdx < len(frame.Copies) && frame.Copies[copyIdx].PassIndex <= passIdx; copyIdx++ {
+			if !runCopy(frame.Copies[copyIdx]) {
+				return false
+			}
+		}
 		sw, hr, err := c.ops.ExecutePass(pass, c.swap, c.pw, c.ph, lookup)
 		if sw {
 			drewSwap = true
@@ -1529,6 +1536,11 @@ func (c *d3dGPUController) Submit(frame driver.GPUFrame) (drewSwap bool) {
 				return false
 			}
 			c.emitError(driver.GPUErrorFailed, err.Error())
+		}
+	}
+	for ; copyIdx < len(frame.Copies); copyIdx++ {
+		if !runCopy(frame.Copies[copyIdx]) {
+			return false
 		}
 	}
 

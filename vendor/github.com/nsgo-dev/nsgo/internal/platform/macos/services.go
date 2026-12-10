@@ -69,18 +69,7 @@ func (s *surface) readClipboard(it *driver.MountItem) {
 	case driver.ClipboardReadHasText:
 		ev.Finished = availableType(pb, []string{pasteboardText}) != ""
 	case driver.ClipboardReadImage:
-		if len(fileURLs(pb)) > 0 {
-			break // a file's icon is no image of the user's
-		}
-		if t := availableType(pb, imageTypes); t != "" {
-			data := apple.Bytes(pb.Send(sel("dataForType:"), apple.NSString(t)))
-			// Converting is slow for photos: off the main thread.
-			id := it.Count
-			go func() {
-				ev := driver.Event{Kind: driver.EventClipboard, Count: id}
-				ev.Data = driver.ReadClipboardImage(apple.PNG(data))
-				s.engine.Dispatch(ev)
-			}()
+		if read, ok := clipboardReadImages.Get(); ok && read(s, pb, it.Count) {
 			return
 		}
 	case driver.ClipboardReadHasImage:
@@ -108,7 +97,7 @@ func (s *surface) notify(it *driver.MountItem) {
 			e.Dispatch(driver.Event{Kind: driver.EventNotification, Count: id, Index: p})
 		})
 	case driver.ItemShowNotification:
-		apple.ShowNotification(*it.Notification, func(shown bool) {
+		apple.ShowNotification(*it.Notification(), func(shown bool) {
 			e.Dispatch(driver.Event{Kind: driver.EventNotification, Count: id, Finished: shown})
 		})
 	case driver.ItemCloseNotification:
@@ -120,10 +109,26 @@ func (s *surface) notify(it *driver.MountItem) {
 		}
 		objc.ID(apple.Class("NSApplication")).Send(sel("sharedApplication")).Send(sel("dockTile")).Send(sel("setBadgeLabel:"), label)
 	case driver.ItemTaskProgress:
-		setDockProgress(*it.Progress)
-	case driver.ItemBiometricAvailability, driver.ItemBiometricAuthenticate:
-		apple.HandleBiometric(it, s.engine.Dispatch)
+		setDockProgress(*it.Progress())
 	}
+}
+
+func (s *surface) readClipboardImage(pb objc.ID, id uint32) bool {
+	if len(fileURLs(pb)) > 0 {
+		return false // a file's icon is no image of the user's
+	}
+	t := availableType(pb, imageTypes)
+	if t == "" {
+		return false
+	}
+	data := apple.Bytes(pb.Send(sel("dataForType:"), apple.NSString(t)))
+	// Converting is slow for photos: off the main thread.
+	go func() {
+		ev := driver.Event{Kind: driver.EventClipboard, Count: id}
+		ev.Data = driver.ReadClipboardImage(apple.PNG(data))
+		s.engine.Dispatch(ev)
+	}()
+	return true
 }
 
 // authSession carries out an auth session's request: ASWebAuthenticationSession for a callback scheme, else the default browser and a loopback redirect.
@@ -571,7 +576,7 @@ func displaySnapshot(current objc.ID) ([]driver.DisplayInfo, string) {
 	out := make([]driver.DisplayInfo, 0, count)
 	currentID := ""
 	currentNumber := screenNumber(current)
-	for i := uint(0); i < count; i++ {
+	for i := range count {
 		screen := screens.Send(sel("objectAtIndex:"), i)
 		frame := objc.Send[apple.CGRect](screen, sel("frame"))
 		visible := objc.Send[apple.CGRect](screen, sel("visibleFrame"))
@@ -690,7 +695,7 @@ func (s *surface) setWorkspaces(ws driver.WindowWorkspaces) {
 	s.applySpaces()
 }
 
-// applySpaces sets the window's collection behavior from its level, workspaces and constraints together, so that none undoes another. The desktop's level keeps it on every space, out of Mission Control and Cmd-`, as desktop widgets are. Every workspace puts a window at any other level on every space and over other apps' full screen spaces as an auxiliary window, out of Cmd-`. NoMaximize keeps any other window from full screen, which an auxiliary one never enters.
+// applySpaces sets the window's collection behavior from its level, workspaces and constraints together, so that none undoes another. The desktop's level keeps it on every space, out of Mission Control and Cmd-`, as desktop widgets are. Every workspace puts a window at any other level on every space and over other apps' full screen spaces as an auxiliary window, out of Cmd-`. NoMaximize keeps any other window from full screen, which an auxiliary one never enters. Any other window of the app's own is marked fullScreenPrimary so it can enter full screen whether or not the app shows in the Dock.
 func (s *surface) applySpaces() {
 	w := s.window
 	if w == 0 {
@@ -712,8 +717,14 @@ func (s *surface) applySpaces() {
 		behavior |= fullScreenNone
 	}
 	if s.childAttached {
-		const fullScreenPrimary = 1 << 7
-		behavior = behavior&^(fullScreenPrimary|fullScreenNone) | fullScreenAuxiliary
+		behavior = behavior&^fullScreenNone | fullScreenAuxiliary
+	}
+	switch {
+	case behavior&(joinAllSpaces|fullScreenAuxiliary|fullScreenNone) != 0:
+		behavior &^= fullScreenPrimary
+	case s.ownWindow():
+		// AppKit only lets an accessory app's window enter full screen as an explicit primary; setting it on every eligible window keeps full screen working after HideDock or a runtime setDock(false).
+		behavior |= fullScreenPrimary
 	}
 	if s.skipTaskbar {
 		// SkipTaskbar keeps the window out of Cmd-` cycling too.

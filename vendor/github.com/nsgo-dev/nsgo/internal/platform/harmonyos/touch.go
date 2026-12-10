@@ -1,5 +1,7 @@
 package harmonyos
 
+import "slices"
+
 import "github.com/nsgo-dev/nsgo/internal/driver"
 
 // touchNode tracks the geometry, transforms, scroll state, pointer events and touch listeners of one HarmonyOS view in Go so EventTouch snapshots follow bound and animated presentation transforms without changing Index.ets.
@@ -64,7 +66,7 @@ func (s *touchScene) applyBatch(b *driver.MountBatch) {
 		it := &b.Items[i]
 		if it.Kind == driver.ItemAnimation {
 			if s.anim != nil {
-				s.anim.Apply(it.Animation)
+				s.anim.Apply(it.Animation())
 			}
 			continue
 		}
@@ -145,9 +147,9 @@ func (s *touchScene) applyItem(root driver.NodeID, it *driver.MountItem) {
 			n.overflow, n.transformedKids = it.Frame, it.Transformed
 		}
 	case driver.ItemScrollConfig:
-		if n := s.nodes[it.ID]; n != nil && it.Scroll != nil {
-			n.horizontal = it.Scroll.Horizontal
-			zmin, zmax := it.Scroll.MinZoomScale, it.Scroll.MaxZoomScale
+		if n := s.nodes[it.ID]; n != nil && it.Scroll() != nil {
+			n.horizontal = it.Scroll().Horizontal
+			zmin, zmax := it.Scroll().MinZoomScale, it.Scroll().MaxZoomScale
 			if zmin <= 0 {
 				zmin = 1
 			}
@@ -156,7 +158,7 @@ func (s *touchScene) applyItem(root driver.NodeID, it *driver.MountItem) {
 			}
 			n.zoomMin, n.zoomMax = zmin, zmax
 			if !n.zoomSet {
-				z := it.Scroll.ZoomScale
+				z := it.Scroll().ZoomScale
 				if z <= 0 {
 					z = 1
 				}
@@ -167,8 +169,8 @@ func (s *touchScene) applyItem(root driver.NodeID, it *driver.MountItem) {
 			s.stick(n)
 		}
 	case driver.ItemZoomTo:
-		if it.Zoom != nil {
-			s.setZoom(it.ID, it.Zoom.Scale, nil)
+		if it.Zoom() != nil {
+			s.setZoom(it.ID, it.Zoom().Scale, nil)
 		}
 	case driver.ItemStickyCells:
 		if n := s.nodes[it.ID]; n != nil {
@@ -177,7 +179,7 @@ func (s *touchScene) applyItem(root driver.NodeID, it *driver.MountItem) {
 					cell.shift = driver.Point{}
 				}
 			}
-			n.sticky = it.Sticky
+			n.sticky = it.Sticky()
 			s.stick(n)
 		}
 	case driver.ItemScrollTo:
@@ -324,8 +326,8 @@ func (s *touchScene) hit(n *touchNode, p driver.Point) *touchNode {
 				childPoint.Y /= driver.Points(n.zoom)
 			}
 		}
-		for i := len(n.children) - 1; i >= 0; i-- {
-			if h := s.hit(n.children[i], childPoint); h != nil {
+		for _, v := range slices.Backward(n.children) {
+			if h := s.hit(v, childPoint); h != nil {
 				return h
 			}
 		}

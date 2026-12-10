@@ -20,6 +20,15 @@ type Popover struct {
 	// OnPosition reports where the popup went: the other side of Placement
 	// when only that one had room, its frame and the room on that side.
 	OnPosition func(core.OverlayPosition)
+	// Disabled stops the trigger's presses and is reported to assistive
+	// technology, as a Button's; its Tooltip still shows, and the app can
+	// still open it.
+	Disabled func() bool
+	// OnPress, when set, hears a press on the trigger that would open the
+	// popover, before it opens, and keeps it closed by returning false: a
+	// trigger that runs its action at once in some states and asks first
+	// in others.
+	OnPress func() bool
 
 	Placement             core.Placement
 	Align                 core.Align
@@ -63,8 +72,13 @@ func (p Popover) Render(cx *core.Scope) core.Node {
 	around := popupBar(cx)
 	return core.Group{
 		barTrigger(cx, around, core.View{Ref: anchor, Class: p.Class, Style: p.Style, StyleFunc: p.StyleFunc, Label: p.Label, LabelFunc: p.LabelFunc, TestID: p.TestID, OnLayout: p.OnLayout, Tooltip: p.Tooltip, Role: core.RoleButton,
-			Expanded: st.open, ShowsExpanded: true,
-			OnPress:  func(core.PressEvent) { st.set(!st.open(), ReasonTriggerPress) },
+			Expanded: st.open, ShowsExpanded: true, Disabled: p.Disabled,
+			OnPress: func(core.PressEvent) {
+				if p.OnPress != nil && !core.Untracked(cx, st.open) && !p.OnPress() {
+					return
+				}
+				st.set(!st.open(), ReasonTriggerPress)
+			},
 			Children: []core.Node{p.Trigger}}),
 		core.Show{When: m.shown.Get, Then: func(cx *core.Scope) core.Node {
 			popup := m.overlay(core.Overlay{

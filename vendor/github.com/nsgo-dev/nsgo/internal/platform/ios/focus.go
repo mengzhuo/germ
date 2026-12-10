@@ -18,10 +18,20 @@ import (
 
 // onTV reports whether the app runs on an Apple TV, whose UIKit lacks
 // what only touchscreens have and moves a focus instead.
-var onTV = sync.OnceValue(func() bool {
-	const idiomTV = 2 // UIUserInterfaceIdiomTV
-	return objc.Send[int](objc.ID(apple.Class("UIDevice")).Send(sel("currentDevice")), sel("userInterfaceIdiom")) == idiomTV
-})
+var (
+	onTVOnce sync.Once
+	onTVVal  bool
+)
+
+func onTV() bool {
+	onTVOnce.Do(func() {
+		onTVVal = func() bool {
+			const idiomTV = 2 // UIUserInterfaceIdiomTV
+			return objc.Send[int](objc.ID(apple.Class("UIDevice")).Send(sel("currentDevice")), sel("userInterfaceIdiom")) == idiomTV
+		}()
+	})
+	return onTVVal
+}
 
 // focusMethods are what every view answers the focus engine with.
 func focusMethods() []objc.MethodDef {
@@ -64,8 +74,9 @@ func pressMethods() []objc.MethodDef {
 			}
 			v.pressing.Store(true)
 			v.longFired.Store(false)
+			v.pressMoved.Store(false)
 			// A press from the remote is at the view's origin, with no keys, as one from a screen reader.
-			v.pressAt = driver.Event{Index: -1, Count: 1}
+			v.pressAt = &driver.Event{Index: -1, Count: 1}
 			v.beginPress()
 		}},
 		{Cmd: sel("pressesEnded:withEvent:"), Fn: func(self objc.ID, cmd objc.SEL, presses, event objc.ID) {
@@ -157,7 +168,7 @@ func (s *surface) focusKeyUse() driver.KeyUse {
 		return driver.KeyUseText
 	}
 	if v := s.focused; v != nil && s.views[v.id] == v {
-		return driver.FocusKeyUse(v.kind, v.props.Role, v.pressable())
+		return driver.FocusKeyUse(v.kind, v.viewProps().Role, v.pressable())
 	}
 	return 0
 }
@@ -174,11 +185,11 @@ func hasPress(presses objc.ID, kind int) bool {
 // beginPress reports v pressed down, and long pressed once it is held.
 func (v *view) beginPress() {
 	v.pressed(driver.EventPressDown)
-	if v.events.Has(driver.EventLongPress) {
-		e, long := v.surface.engine, v.pressAt
+	if v.events.Has(driver.EventLongPress) && v.pressAt != nil {
+		e, long := v.surface.engine, *v.pressAt
 		long.Kind, long.ID = driver.EventLongPress, v.id
 		time.AfterFunc(v.longPressDelay(), func() {
-			if v.pressing.Load() && v.longFired.CompareAndSwap(false, true) {
+			if v.pressing.Load() && !v.pressMoved.Load() && v.longFired.CompareAndSwap(false, true) {
 				e.Dispatch(long)
 			}
 		})
@@ -187,7 +198,7 @@ func (v *view) beginPress() {
 
 // focusable reports whether v may take the focus.
 func (v *view) focusable() bool {
-	if v.native == 0 || !v.props.FocusStop(v.events) ||
+	if v.native == 0 || !v.viewProps().FocusStop(v.events) ||
 		v.kind == driver.KindInput || v.native.Send(sel("window")) == 0 || hiddenWithin(v.native) {
 		return false
 	}
@@ -201,7 +212,7 @@ func (v *view) focusable() bool {
 // inTopmostOverlay reports whether v lies inside a Topmost overlay.
 func (v *view) inTopmostOverlay() bool {
 	for n := v.native; n != 0 && n != v.surface.native; n = n.Send(selSuperview) {
-		if o := views[n]; o != nil && o.props.Topmost {
+		if o := views[n]; o != nil && o.viewProps().Topmost {
 			return true
 		}
 	}
@@ -234,8 +245,8 @@ func hiddenWithin(view objc.ID) bool {
 // topModal is the newest modal shown in the surface, not a sheet, which
 // UIKit presents and focuses apart.
 func (s *surface) topModal() *view {
-	for i := len(s.modals) - 1; i >= 0; i-- {
-		if v := s.modals[i]; s.views[v.id] == v && v.native.Send(sel("window")) != 0 {
+	for _, v := range slices.Backward(s.modals) {
+		if s.views[v.id] == v && v.native.Send(sel("window")) != 0 {
 			return v
 		}
 	}
@@ -244,9 +255,9 @@ func (s *surface) topModal() *view {
 
 // topmostCapture is the newest visible input-capturing Topmost overlay shown in the surface, such as the layout audit's ruler.
 func (s *surface) topmostCapture() *view {
-	for i := len(s.topmostCaptures) - 1; i >= 0; i-- {
-		if v := s.topmostCaptures[i]; s.views[v.id] == v && v.native.Send(sel("window")) != 0 &&
-			!hiddenWithin(v.native) && isTopmostCaptureProps(v.props) {
+	for _, v := range slices.Backward(s.topmostCaptures) {
+		if s.views[v.id] == v && v.native.Send(sel("window")) != 0 &&
+			!hiddenWithin(v.native) && isTopmostCaptureProps(*v.viewProps()) {
 			return v
 		}
 	}
@@ -273,7 +284,7 @@ func (s *surface) updateModals() {
 		return s.views[v.id] != v || v.native.Send(sel("window")) == 0
 	})
 	s.topmostCaptures = slices.DeleteFunc(s.topmostCaptures, func(v *view) bool {
-		return s.views[v.id] != v || !isTopmostCaptureProps(v.props)
+		return s.views[v.id] != v || !isTopmostCaptureProps(*v.viewProps())
 	})
 	for _, v := range s.presenting {
 		if s.views[v.id] == v && v.sheet == nil && !slices.Contains(s.modals, v) {

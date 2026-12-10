@@ -50,7 +50,7 @@ type Scope struct {
 	surf *Tree
 	// park, set on a list cell's scope, holds back what runs under it while the cell is spare.
 	park     *parking
-	disposed bool
+	disposed atomic.Bool
 }
 
 // parking holds back the computations under a list cell's scope while the cell is spare, as its index may name a row that is gone or another row's, and runs them when the cell shows a row again: its effects, and its memos read from outside it, for their readers. guard, the list's computation that frees and binds its cells, is brought up to date before anything under the scope runs, so a row's binding never runs with an index its list has not settled.
@@ -58,6 +58,8 @@ type parking struct {
 	guard    *computation
 	parked   bool
 	deferred []*computation
+	// spare is parked for readers outside the cell (Scope.Spare).
+	spare *Signal[bool]
 }
 
 // park holds back what runs under p's scope.
@@ -75,7 +77,7 @@ func (rt *runtime) unpark(p *parking) {
 		rt.parked--
 	}
 	for _, c := range p.deferred {
-		if !c.disposed && c.state != clean {
+		if !c.Disposed() && c.state != clean {
 			rt.enqueue(c)
 		}
 	}
@@ -108,6 +110,10 @@ type RootOptions struct {
 	NetworkWatcher interface {
 		WatchNetwork(changed func(Network)) (initial Network, stop func())
 	}
+	// EnvProbe resolves deferred environment capability groups on first read.
+	EnvProbe interface {
+		ProbeEnv(surface uint32, group uint32, env *Environment)
+	}
 	// ReadAsset reads a slash-separated resource path on a worker goroutine; nil where the host cannot read bundled files.
 	ReadAsset func(context.Context, string) ([]byte, error)
 	// Updater is the initial state of package updater, supplied by the platform.
@@ -125,12 +131,11 @@ type RootOptions struct {
 	// it until its root is disposed.
 	Host *Host
 	// Windows, set where the platform opens windows, are the main
-	// window's options (SetMainView): the first tree is then the app's
-	// own surface, which shows no view.
+	// window's options (SetMainView). Unless PlatformMain is set, the
+	// first tree is then the app's own surface, which shows no view.
 	Windows *WindowOptions
-	// PlatformMain says the platform shows the main view in a window of its
-	// own, so core opens none: OpenWindow and OpenPanel open further
-	// windows beside it.
+	// PlatformMain says the first tree already has a visible window. It
+	// is the main window, and OpenWindow and OpenPanel open others beside it.
 	PlatformMain bool
 	// HotKeys, set where the platform registers global shortcuts but opens no windows, sends RegisterHotKey's shortcuts to the first tree, as a platform that opens windows has them sent to the app's own surface. The platform answers each with EventHotKeyState; elsewhere RegisterHotKey's handles are unsupported at once.
 	HotKeys bool
@@ -146,7 +151,7 @@ func NewRoot(opts RootOptions) *Scope {
 	}
 	rt := &runtime{graphOwner: newGraphOwner(opts.CheckCommits), post: opts.Post, clock: opts.Clock, report: opts.Report, checkCommits: opts.CheckCommits,
 		store: opts.Storage, secrets: opts.Secrets, readAsset: opts.ReadAsset, gameServices: opts.GameServices, cloud: opts.Cloud, dataDir: opts.DataDir, cacheDir: opts.CacheDir, logsDir: opts.LogsDir, userDir: opts.UserDir,
-		requestFrame: opts.RequestFrame, requestSurfaceFrame: opts.RequestSurfaceFrame, setFrameRate: opts.SetFrameRate, windows: opts.Windows, platformMain: opts.PlatformMain, takesHotKeys: opts.HotKeys, tray: opts.Tray, networkWatcher: opts.NetworkWatcher}
+		requestFrame: opts.RequestFrame, requestSurfaceFrame: opts.RequestSurfaceFrame, setFrameRate: opts.SetFrameRate, windows: opts.Windows, platformMain: opts.PlatformMain, takesHotKeys: opts.HotKeys, tray: opts.Tray, networkWatcher: opts.NetworkWatcher, envProbe: opts.EnvProbe}
 	rt.root = &Scope{rt: rt}
 	if devtools.Enabled {
 		rt.dev = newDevState()
@@ -175,14 +180,16 @@ type runtime struct {
 	layoutStyles   layoutStyleIntern
 	viewStyles     parseCache[driver.ViewStyle, *driver.ViewStyle]
 	textFieldCache parseCache[textFields, *textFields]
+	iconDrawings   parseCache[iconDrawingKey, *driver.Drawing]
 	tokenSets      uint64 // the host token sets given so far, which number them
 
-	owner    *Scope       // the owner of what running code creates
-	observer *computation // the computation reads subscribe
-	batch    int
-	flushing bool
-	render   []*computation
-	user     []*computation
+	owner      *Scope       // the owner of what running code creates
+	observer   *computation // the computation reads subscribe
+	batch      int
+	flushing   bool
+	committing bool
+	render     []*computation
+	user       []*computation
 	// renderAt and userAt are the next in each queue flush runs.
 	renderAt, userAt int
 	runs             int
@@ -202,6 +209,7 @@ type runtime struct {
 	env                 *Env
 	tree                *Tree
 	root                *Scope
+	appScope            *Scope // the scope AppRoot ran in, which owns the main window and further scenes
 	store               *Store
 	storage             *storageWatch
 	secrets             driver.SecretStore
@@ -214,10 +222,13 @@ type runtime struct {
 	userDir             func(StandardDir) string
 	host                *hostApp
 	networkWatcher      driver.NetworkWatcher
+	envProbe            driver.EnvProbe
 	updater             *Signal[UpdaterState]
 	// restricted says an owner was given an Access (ProvideAccess), so
-	// requests look for one.
+	// requests look for one, and access hooks check services and sources against it.
 	restricted bool
+	gate       func(cx *Scope, kind service, resource string) error
+	access     *accessHooks
 	// storageScoped says an owner was given a partition (ProvideStorage), and secretsScoped one of the secrets (ProvideSecrets).
 	storageScoped bool
 	secretsScoped bool
@@ -252,6 +263,9 @@ type runtime struct {
 	// keeps those pressed before any did.
 	notificationPresses []*notificationPressHandler
 	pressesPending      []string
+	// notificationActions hear notifications' actions chosen, and actionsPending keeps those chosen before any did.
+	notificationActions []*notificationActionHandler
+	actionsPending      []NotificationResponse
 	// purchaseUpdates hear transactions the store updates, and updatesPending keeps those updated before any did.
 	purchaseUpdates []*purchaseUpdateHandler
 	updatesPending  []Transaction
@@ -277,10 +291,10 @@ type runtime struct {
 	menuOrder uint64
 	// overlay is the overlay over other apps opened last (OpenOverlay).
 	overlay *Window
-	// shutdown says when the app ends; main is its main window, ownMain
-	// the one SetMainView opened to show mainView.
+	// shutdown says when the app ends; main is its main window, ownMain the one SetMainView opened to show mainView, and mainFrame the frame SetMainWindowFrame gave it.
 	shutdown      ShutdownMode
 	main, ownMain *Window
+	mainFrame     WindowFrame
 	mainView      *Signal[func(cx *Scope) Node]
 	// rootView is what the first tree mounted, which a platform's further scenes show when the app set no main view (openScene).
 	rootView func(cx *Scope) Node
@@ -332,8 +346,8 @@ func (cx *Scope) adopt(child *Scope) {
 	if child.surf == nil {
 		child.surf = cx.surf
 	}
-	if cx.disposed {
-		child.disposed = true
+	if cx.Disposed() {
+		child.disposed.Store(true)
 		return
 	}
 	child.prev = cx.last
@@ -356,7 +370,7 @@ func (cx *Scope) Child() *Scope {
 // cancels its Context.
 func (cx *Scope) Dispose() {
 	cx.rt.check()
-	if cx.disposed {
+	if cx.Disposed() {
 		return
 	}
 	rt := cx.rt
@@ -370,8 +384,8 @@ func (cx *Scope) Dispose() {
 	disp := rt.beginExplicitDisposal(cx)
 	cx.disposeOwned()
 	rt.endDisposal(disp)
-	cx.disposed = true
-	if rt.dev != nil {
+	cx.disposed.Store(true)
+	if devtools.Available && rt.dev != nil {
 		rt.dev.forget(cx)
 	}
 	if cx == rt.root {
@@ -379,7 +393,11 @@ func (cx *Scope) Dispose() {
 	}
 	if cx.comp != nil {
 		cx.comp.unlink()
+		cx.comp.clearOnDispose()
 	}
+	cx.catch = nil
+	cx.work = nil
+	cx.park = nil
 	if p := cx.parent; p != nil {
 		if cx.prev != nil {
 			cx.prev.next = cx.next
@@ -407,8 +425,10 @@ func (cx *Scope) Abort() {
 	cx.Dispose()
 }
 
-// Disposed reports whether the scope has been disposed.
-func (cx *Scope) Disposed() bool { return cx.disposed }
+// Disposed reports whether the scope has been disposed. It is safe to
+// call from any goroutine. Use Post to run graph work only if the scope
+// is still live when the work runs.
+func (cx *Scope) Disposed() bool { return cx.disposed.Load() }
 
 // HasTree reports whether the scope belongs to a view tree.
 func (cx *Scope) HasTree() bool { return cx.tree() != nil }
@@ -424,8 +444,7 @@ func (cx *Scope) disposeOwned() {
 	cx.first, cx.last = nil, nil
 	// Cleanups registered while these run join cx.cleanups past the end and are dropped with it, as they always were; a removal compacts into a new array, so this one stays as it is.
 	cs := cx.cleanups
-	for i := len(cs) - 1; i >= 0; i-- {
-		c := cs[i]
+	for _, c := range slices.Backward(cs) {
 		if c == nil || c.fn == nil {
 			continue
 		}
@@ -449,12 +468,25 @@ func (cx *Scope) disposeDetached() {
 	disp := cx.rt.beginCascadeDisposal(cx)
 	cx.disposeOwned()
 	cx.rt.endDisposal(disp)
-	cx.disposed = true
-	if cx.rt != nil && cx.rt.dev != nil {
+	cx.disposed.Store(true)
+	if devtools.Available && cx.rt != nil && cx.rt.dev != nil {
 		cx.rt.dev.forget(cx)
 	}
 	if cx.comp != nil {
 		cx.comp.unlink()
+		cx.comp.clearOnDispose()
+	}
+	cx.catch = nil
+	cx.work = nil
+	cx.park = nil
+}
+
+func (c *computation) clearOnDispose() {
+	c.effect = nil
+	c.fn = nil
+	c.sources = nil
+	if c.subs != nil && len(c.subs.list) == 0 {
+		c.subs.list = nil
 	}
 }
 
@@ -466,7 +498,7 @@ func (cx *Scope) Cleanup(fn func()) {
 
 // addCleanup registers fn on o, or runs it at once if o is disposed, in which case it returns nil.
 func (o *Scope) addCleanup(fn func()) *cleanup {
-	if o.disposed {
+	if o.Disposed() {
 		o.rt.guard(o, fn)
 		return nil
 	}
@@ -532,7 +564,7 @@ func (o *Scope) context() context.Context {
 			parent = o.parent.context()
 		}
 		o.ctx, o.cancel = context.WithCancel(parent)
-		if o.disposed {
+		if o.Disposed() {
 			o.cancel()
 		}
 	}
@@ -548,7 +580,7 @@ func (cx *Scope) Post(fn func()) {
 		panic("core: Post needs a host: start the scope's graph with an engine or a test driver")
 	}
 	rt.post(func() {
-		if !o.disposed {
+		if !o.Disposed() {
 			rt.run(o, fn)
 		}
 	})
@@ -621,7 +653,7 @@ func (o *Scope) stopTimers() {
 func (cx *Scope) AfterFunc(d time.Duration, fn func()) (stop func() bool) {
 	o := cx.current()
 	t := &afterTimer{owner: o, fn: fn}
-	if o.disposed {
+	if o.Disposed() {
 		// As a cleanup registered on a disposed owner runs at once, the timer is stopped before it starts.
 		t.done.Store(true)
 		t.fn = nil
@@ -646,8 +678,8 @@ func (cx *Scope) Untrack(fn func()) {
 
 // PauseTracking stops subscribing the running computation to what is
 // read until resume is called: for code that runs within a computation
-// without belonging to it, as a promise's continuation the tsx package's
-// VM runs as a JS call returns.
+// without belonging to it, as a promise's continuation a script runtime
+// runs as a call into it returns.
 func (cx *Scope) PauseTracking() (resume func()) {
 	cx.rt.check()
 	rt := cx.rt
@@ -757,7 +789,7 @@ func (rt *runtime) fail(o *Scope, r any) {
 // raise sends err to the nearest Catch above o, or to the host's Report without one.
 func (rt *runtime) raise(o *Scope, err error) {
 	for s := o; s != nil; s = s.parent {
-		if s.catch != nil && !s.disposed {
+		if s.catch != nil && !s.Disposed() {
 			s.catch(err)
 			return
 		}
@@ -788,7 +820,13 @@ func (k *Key[T]) Provide(cx *Scope, v T) {
 	o.values[k] = v
 }
 
-// Use returns the value the nearest owner provides, or the default.
+// Use looks up the nearest provided value starting at the running owner in
+// cx's graph, or at cx if no owner is running. It returns the default if
+// neither that owner nor an ancestor provides the key.
+//
+// To look up from cx even under another owner, call Use inside [Scope.Run]
+// on cx. Run is untracked; if the key holds a signal, read the signal after
+// Run returns to track it in the caller.
 func (k *Key[T]) Use(cx *Scope) T {
 	for s := cx.current(); s != nil; s = s.parent {
 		if v, ok := s.values[k]; ok {
@@ -840,7 +878,7 @@ func newComputation(owner *Scope, kind compKind, fn func() bool) *computation {
 	c := &computation{fn: fn, kind: kind}
 	c.comp = c
 	owner.adopt(&c.Scope)
-	if c.rt.dev != nil {
+	if devtools.Available && c.rt.dev != nil {
 		c.rt.dev.computation(c)
 	}
 	c.rt.noteNewComputation(c)
@@ -856,7 +894,7 @@ func (c *computation) unlink() {
 }
 
 func (c *computation) mark(s compState) {
-	if c.disposed {
+	if c.Disposed() {
 		return
 	}
 	c.rt.noteMarked(c)
@@ -879,7 +917,7 @@ func (c *computation) mark(s compState) {
 
 // update recomputes c if a source really changed.
 func (c *computation) update() {
-	if c.disposed {
+	if c.Disposed() {
 		return
 	}
 	if c.state == check {
@@ -907,6 +945,23 @@ func (c *computation) update() {
 	c.clearPendingCause()
 }
 
+// Spare reports whether the scope is in a List's spare cell, which shows
+// no row since its row left the list or its window and waits to show
+// another. What runs in the cell waits meanwhile, and its Cleanups do not
+// run, so what the content registered outside it, such as an item of a
+// group around the list, stays; that group reads Spare to leave the item
+// out until the cell shows a row again. Content in the cell never sees
+// true, as it runs only once the cell shows a row. Tracked.
+func (cx *Scope) Spare() bool {
+	spare := false
+	for s := cx; s != nil; s = s.parent {
+		if s.park != nil && s.park.spare != nil && s.park.spare.Get() {
+			spare = true
+		}
+	}
+	return spare
+}
+
 // heldBack returns the parking of s or the nearest owner above it that is parked, or nil.
 func (s *Scope) heldBack() *parking {
 	for ; s != nil; s = s.parent {
@@ -928,7 +983,7 @@ func (c *computation) run() {
 		c.rt.noteRun(c.kind)
 	}
 	var began time.Time
-	if c.rt.dev != nil {
+	if devtools.Available && c.rt.dev != nil {
 		began = time.Now()
 	}
 	rt := c.rt
@@ -963,7 +1018,7 @@ func (c *computation) run() {
 		end = nil
 	}
 	// Its own time: what its writes run next, in maybeFlush, is theirs.
-	if rt.dev != nil {
+	if devtools.Available && rt.dev != nil {
 		rt.dev.ran(c, time.Since(began))
 	}
 	rt.endCompRun(c, runTok)
@@ -1052,14 +1107,13 @@ func (c *computation) runTop() {
 			path = append(path, s)
 		}
 	}
-	for i := len(path) - 1; i >= 0; i-- {
-		s := path[i]
+	for _, s := range slices.Backward(path) {
 		if p := s.park; p != nil {
 			if p.guard != nil && p.guard.state != clean {
 				p.guard.update()
 			}
 			if p.parked {
-				if !c.disposed && c.state != clean {
+				if !c.Disposed() && c.state != clean {
 					p.deferred = append(p.deferred, c)
 				}
 				return
@@ -1108,7 +1162,7 @@ func (s *subscribers) remove(i int) {
 func (rt *runtime) track(src source, subs *subscribers) {
 	c := rt.observer
 	// A disposed computation never runs again, so nothing would take out a link it made (#997).
-	if c == nil || c.disposed {
+	if c == nil || c.Disposed() {
 		return
 	}
 	for _, s := range c.sources {
@@ -1134,7 +1188,7 @@ type Signal[T any] struct {
 func NewSignal[T comparable](cx *Scope, v T) *Signal[T] {
 	cx.rt.check()
 	s := &Signal[T]{rt: cx.rt, value: v, equal: func(a, b T) bool { return a == b }}
-	if cx.rt.dev != nil {
+	if devtools.Available && cx.rt.dev != nil {
 		devSignal(cx.devOwner(), s)
 	}
 	return s
@@ -1145,7 +1199,7 @@ func NewSignal[T comparable](cx *Scope, v T) *Signal[T] {
 func NewSignalFunc[T any](cx *Scope, v T, equal func(a, b T) bool) *Signal[T] {
 	cx.rt.check()
 	s := &Signal[T]{rt: cx.rt, value: v, equal: equal}
-	if cx.rt.dev != nil {
+	if devtools.Available && cx.rt.dev != nil {
 		devSignal(cx.devOwner(), s)
 	}
 	return s
@@ -1160,9 +1214,17 @@ func (s *Signal[T]) Get() T {
 // GetUntracked returns the value without subscribing.
 func (s *Signal[T]) GetUntracked() T { return s.value }
 
+// seed sets the initial value before the signal has any subscribers, without
+// recording a reactive write or scheduling a flush.
+func (s *Signal[T]) seed(v T) { s.value = v }
+
 // Set stores v and schedules the computations that read the signal.
 func (s *Signal[T]) Set(v T) {
 	s.rt.check()
+	s.set(v)
+}
+
+func (s *Signal[T]) set(v T) {
 	if s.equal != nil && s.equal(s.value, v) {
 		return
 	}
@@ -1182,7 +1244,7 @@ func (s *Signal[T]) Set(v T) {
 }
 
 // Update sets the value fn returns for the current one.
-func (s *Signal[T]) Update(fn func(T) T) { s.rt.check(); s.Set(fn(s.value)) }
+func (s *Signal[T]) Update(fn func(T) T) { s.rt.check(); s.set(fn(s.value)) }
 
 func (s *Signal[T]) readers() *subscribers { return &s.subs }
 func (s *Signal[T]) refresh()              {}
@@ -1220,8 +1282,10 @@ func newMemo[T any](cx *Scope, fn func() T, equal func(a, b T) bool) *Memo[T] {
 		return true
 	})
 	m.c.subs = &subscribers{}
-	if d := m.c.rt.dev; d != nil {
-		d.memo(m.c, func() string { return fmt.Sprint(any(m.value)) })
+	if devtools.Available {
+		if d := m.c.rt.dev; d != nil {
+			d.memo(m.c, func() string { return fmt.Sprint(any(m.value)) })
+		}
 	}
 	m.c.run()
 	return m

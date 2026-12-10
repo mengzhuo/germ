@@ -83,7 +83,7 @@ func activates(event objc.ID) bool {
 
 // focusable reports whether v may take the keyboard focus.
 func (v *view) focusable() bool {
-	return v.kind != driver.KindInput && v.props.FocusStop(v.events) && v.inFocusScope()
+	return v.kind != driver.KindInput && v.viewProps().FocusStop(v.events) && v.inFocusScope()
 }
 
 func (v *view) inFocusScope() bool {
@@ -122,7 +122,7 @@ func (v *view) focus() {
 		return
 	}
 	if v.input != nil {
-		if !v.props.Disabled && !v.input.fs.Config.Disabled {
+		if !v.viewProps().Disabled && !v.input.fs.Config.Disabled {
 			v.input.focus()
 		}
 		return
@@ -131,12 +131,20 @@ func (v *view) focus() {
 		return
 	}
 	w := v.native.Send(selWindow)
-	if w.Send(sel("firstResponder")) == v.native {
+	s := v.surface
+	if w.Send(sel("firstResponder")) == v.native && w == s.focusWindow() {
+		return
+	}
+	if len(overlayPanels) != 0 && s.owns(w) {
+		// In an overlay's panel or back from one.
+		s.focusRequest = true
+		defer func() { s.focusRequest = false }()
+		s.makeFirstResponder(v.native)
 		return
 	}
 	w.Send(selMakeFirstResponer, objc.ID(0))
-	v.surface.focusRequest = true
-	defer func() { v.surface.focusRequest = false }()
+	s.focusRequest = true
+	defer func() { s.focusRequest = false }()
 	w.Send(selMakeFirstResponer, v.native)
 }
 
@@ -146,6 +154,10 @@ func (v *view) blur() {
 		v.input.unfocus()
 	} else if w := v.native.Send(selWindow); w != 0 && w.Send(sel("firstResponder")) == v.native {
 		w.Send(selMakeFirstResponer, objc.ID(0))
+		if p := overlayPanelOfWindow(w); p != nil && p.focused {
+			// The keyboard focus goes back to the window.
+			p.focused = false
+		}
 	}
 }
 
@@ -166,11 +178,11 @@ func (s *surface) focusKeyUse() driver.KeyUse {
 	if s.editing() {
 		return driver.KeyUseText
 	}
-	v := views[s.window.Send(sel("firstResponder"))]
+	v := views[s.firstResponder()]
 	if v == nil || v.surface != s {
 		return 0
 	}
-	return driver.FocusKeyUse(v.kind, v.props.Role, v.pressable())
+	return driver.FocusKeyUse(v.kind, v.viewProps().Role, v.pressable())
 }
 
 // observeWebFocus follows NSWindow's KVO-compliant firstResponder, including WebKit's descendants and windows belonging to an embedding host.
@@ -196,7 +208,7 @@ func (s *surface) observeWebFocus() {
 
 func (s *surface) reportWebFocus() {
 	var focused *view
-	for n := s.window.Send(sel("firstResponder")); n != 0 && objc.Send[bool](n, sel("isKindOfClass:"), apple.Class("NSView")); n = n.Send(selSuperview) {
+	for n := s.firstResponder(); n != 0 && objc.Send[bool](n, sel("isKindOfClass:"), apple.Class("NSView")); n = n.Send(selSuperview) {
 		if v := views[n]; v != nil && v.surface == s && v.kind == driver.KindWeb {
 			focused = v
 			break
@@ -218,7 +230,7 @@ func (s *surface) reportWebFocus() {
 // modalCame remembers what had the focus as modal v came: a field's
 // NSTextField rather than the shared field editor it edits in.
 func (s *surface) modalCame(v *view) {
-	first := s.window.Send(sel("firstResponder"))
+	first := s.firstResponder()
 	if objc.Send[bool](first, sel("isKindOfClass:"), apple.Class("NSTextView")) &&
 		objc.Send[bool](first, sel("isFieldEditor")) {
 		first = first.Send(sel("delegate"))
@@ -252,14 +264,14 @@ func (s *surface) modalGone(v *view) {
 			return
 		}
 	}
-	first := s.window.Send(sel("firstResponder"))
-	if first != 0 && first != s.window && first != s.native {
+	first := s.firstResponder()
+	if first != 0 && first != s.window && first != s.native && first != s.focusWindow() {
 		return
 	}
 	if back.Send(selWindow) != s.window || !objc.Send[bool](back, sel("acceptsFirstResponder")) {
 		return
 	}
-	s.window.Send(sel("makeFirstResponder:"), back)
+	s.makeFirstResponder(back)
 	// A field comes back with the caret at the end, its text unselected.
 	if !objc.Send[bool](back, sel("respondsToSelector:"), sel("currentEditor")) {
 		return

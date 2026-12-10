@@ -16,9 +16,23 @@ import (
 )
 
 var (
-	lineCaps  = map[driver.LineCap]string{driver.CapButt: "butt", driver.CapRound: "round", driver.CapSquare: "square"}
-	lineJoins = map[driver.LineJoin]string{driver.JoinMiter: "miter", driver.JoinRound: "round", driver.JoinBevel: "bevel"}
+	lineCaps         = map[driver.LineCap]string{driver.CapButt: "butt", driver.CapRound: "round", driver.CapSquare: "square"}
+	lineJoins        = map[driver.LineJoin]string{driver.JoinMiter: "miter", driver.JoinRound: "round", driver.JoinBevel: "bevel"}
+	canvasImageOp    driver.Service[func(*Player, *driver.DrawOp)]
+	canvasAtlasOp    driver.Service[func(*Player, *driver.DrawOp)]
+	canvasVerticesOp driver.Service[func(*Player, *driver.DrawOp)]
 )
+
+// EnableImages links DrawImage and DrawAtlas canvas image playback.
+func EnableImages() {
+	canvasImageOp.Enable((*Player).image)
+	canvasAtlasOp.Enable((*Player).atlas)
+}
+
+// EnableVertices links DrawVertices triangle-mesh rasterization (canvasmesh).
+func EnableVertices() {
+	canvasVerticesOp.Enable((*Player).vertices)
+}
 
 // Player plays a drawing into a 2D context, which draws as NSGo's: the
 // context already does what the ops say, so most map one to one.
@@ -188,15 +202,21 @@ func (p *Player) Play(op *driver.DrawOp) {
 		ctx.Call("clearRect", f(op.X), f(op.Y), f(op.W), f(op.H))
 	case driver.DrawImage:
 		if !p.shaded(op) {
-			p.image(op)
+			if draw, ok := canvasImageOp.Get(); ok {
+				draw(p, op)
+			}
 		}
 	case driver.DrawVertices:
 		if !p.shaded(op) {
-			p.vertices(op)
+			if draw, ok := canvasVerticesOp.Get(); ok {
+				draw(p, op)
+			}
 		}
 	case driver.DrawAtlas:
 		if !p.shaded(op) {
-			p.atlas(op)
+			if draw, ok := canvasAtlasOp.Get(); ok {
+				draw(p, op)
+			}
 		}
 	case driver.DrawShader:
 		p.shaded(op)
@@ -375,7 +395,7 @@ func (p *Player) tintedImage(img js.Value, w, h int, tint driver.Color) (canvas 
 	}
 	ctx.Call("drawImage", img, 0, 0, w, h)
 	data := ctx.Call("getImageData", 0, 0, w, h)
-	buf := data.Get("data")
+	buf := pixelBytes(data.Get("data"))
 	pixels := make([]byte, buf.Length())
 	js.CopyBytesToGo(pixels, buf)
 	driver.TintImagePixels(pixels, pixels, tint, false, false)
@@ -397,6 +417,10 @@ func hasTabularNums(f driver.Font) bool {
 }
 
 func drawText(ctx js.Value, method string, op *driver.DrawOp, x, y float64) {
+	if op.TextRendering == driver.TextRenderingGeometricPrecision {
+		ctx.Set("textRendering", "geometricPrecision")
+		defer ctx.Set("textRendering", "auto")
+	}
 	if !hasTabularNums(op.Font) || !strings.ContainsAny(op.Text, "0123456789") {
 		ctx.Call(method, op.Text, x, y)
 		return

@@ -53,6 +53,23 @@ func (a *App) AccessibilityAction(selector, name string) {
 	}
 }
 
+// SelectionAction performs the custom selection menu action named name on the
+// selectable view selector matches, as choosing it from the native selection menu would.
+func (a *App) SelectionAction(selector, name string) {
+	a.t.Helper()
+	v := a.Find(selector)
+	if !v.Props.SelectionArea {
+		a.t.Fatalf("nsgotest: %q is not a selectable view", selector)
+	}
+	if a.selectedArea != v.ID || a.selectedText == "" {
+		a.t.Fatalf("nsgotest: %q has no active text selection", selector)
+	}
+	if !v.Props.HasSelectionAction(name) {
+		a.t.Fatalf("nsgotest: %q offers no selection action %q", selector, name)
+	}
+	a.dispatch(driver.Event{Kind: driver.EventSelectionAction, ID: v.ID, Text: name})
+}
+
 // Report sends ev as the platform reports it and settles: an event the
 // steps here do not make. Platforms report most kinds only to views whose
 // Events ask for them, which the test checks.
@@ -266,6 +283,71 @@ func (a *App) ChooseDockMenu(path ...string) {
 	}
 }
 
+// Tray records a live tray icon's state as the app last mounted it.
+type Tray struct {
+	// ID identifies the tray icon, matching SurfaceConfig.Tray and WindowRequest.Anchor.
+	ID uint32
+	// Title is text beside the icon on macOS; Tooltip shows on hover.
+	Title, Tooltip string
+	// Icon is a copy of the icon PNG bytes last mounted, or nil when none was set.
+	Icon     []byte
+	Template bool
+	// HasView reports whether the tray icon was opened with TrayOptions.View.
+	HasView bool
+	// Visible reports whether the tray icon is currently visible.
+	Visible bool
+	// Surface is the tray icon's open view surface when HasView is true, nil otherwise.
+	Surface *Surface
+}
+
+// Trays returns the live tray icons in the order they were opened. Removed icons are omitted.
+func (a *App) Trays() []Tray {
+	a.t.Helper()
+	a.Settle()
+	var out []Tray
+	for _, id := range a.trayOrder {
+		rec, exists := a.trays[id]
+		if !exists || rec.removed {
+			continue
+		}
+		out = append(out, a.traySnapshot(rec))
+	}
+	return out
+}
+
+// Tray returns the live tray icon selector names, index:N in the order live icons were opened or title:Title for a tray's title, and fails the test unless exactly one matches.
+func (a *App) Tray(selector string) Tray {
+	a.t.Helper()
+	a.Settle()
+	return a.traySnapshot(a.trays[a.trayID(selector)])
+}
+
+func (a *App) traySnapshot(rec trayRecord) Tray {
+	var surface *Surface
+	if rec.view != 0 {
+		if s := a.surfaceModels[rec.view]; s != nil && !s.closed {
+			surface = s
+		}
+	}
+	return Tray{
+		ID:       rec.id,
+		Title:    rec.title,
+		Tooltip:  rec.tooltip,
+		Icon:     slices.Clone(rec.icon),
+		Template: rec.template,
+		HasView:  rec.view != 0,
+		Visible:  rec.visible,
+		Surface:  surface,
+	}
+}
+
+func (a *App) setTrayVisibleRecord(id uint32, visible bool) {
+	if rec, exists := a.trays[id]; exists && !rec.removed {
+		rec.visible = visible
+		a.trays[id] = rec
+	}
+}
+
 // ClickTray reports a primary or secondary click on a tray icon. selector is index:N in the order icons were opened, or title:Title for a tray's title. Headless clicks have no icon bounds unless bounds supplies one rectangle. The click's menu, when any, can be chosen with ChoosePopup.
 func (a *App) ClickTray(selector string, button core.MouseButton, bounds ...core.Bounds) {
 	a.t.Helper()
@@ -278,6 +360,34 @@ func (a *App) ClickTray(selector string, button core.MouseButton, bounds ...core
 	if a.target != nil {
 		a.t.Skip("nsgotest: ClickTray runs headless only until a tray test-host surface is available")
 	}
+	a.Settle()
+	id := a.trayID(selector)
+	var data any
+	if len(bounds) == 1 {
+		data = bounds[0]
+	}
+	index := 0
+	if button == core.MouseButtonRight {
+		index = 1
+	}
+	a.dispatch(driver.Event{Kind: driver.EventTray, Count: id, Index: index, Data: data})
+}
+
+// SetTrayVisible reports that a tray icon can or cannot be seen, as macOS reports an icon its menu bar has no room for, such as one behind a MacBook's notch, so a test can check what the app shows in its place: Tray.Visible follows. selector picks the icon as ClickTray's does. Icons are visible until a test says otherwise.
+func (a *App) SetTrayVisible(selector string, visible bool) {
+	a.t.Helper()
+	if a.target != nil {
+		a.t.Skip("nsgotest: SetTrayVisible runs headless only until a tray test-host surface is available")
+	}
+	a.Settle()
+	id := a.trayID(selector)
+	a.setTrayVisibleRecord(id, visible)
+	a.dispatch(driver.Event{Kind: driver.EventTrayVisible, Count: id, Finished: visible})
+}
+
+// trayID finds the open tray icon selector names, index:N in the order icons were opened or title:Title, and fails the test unless exactly one matches.
+func (a *App) trayID(selector string) uint32 {
+	a.t.Helper()
 	kind, value, ok := strings.Cut(selector, ":")
 	if !ok || (kind != "index" && kind != "title") {
 		a.t.Fatalf("nsgotest: invalid tray selector %q: use title: or index:", selector)
@@ -316,15 +426,7 @@ func (a *App) ClickTray(selector string, button core.MouseButton, bounds ...core
 	if !found {
 		a.t.Fatalf("nsgotest: tray selector %q matched no open icon", selector)
 	}
-	var data any
-	if len(bounds) == 1 {
-		data = bounds[0]
-	}
-	index := 0
-	if button == core.MouseButtonRight {
-		index = 1
-	}
-	a.dispatch(driver.Event{Kind: driver.EventTray, Count: id, Index: index, Data: data})
+	return id
 }
 
 // ClickTrayIndex clicks the live tray icon at index in opening order.
@@ -781,6 +883,25 @@ func (a *App) DropFiles(selector string, uris ...string) {
 		a.dispatch(driver.Event{Kind: driver.EventFileDragEnter, ID: v.ID})
 	}
 	a.dispatch(driver.Event{Kind: driver.EventFileDrop, ID: v.ID, URIs: uris})
+}
+
+// DragFilesOut drags files out of the app from the view selector matches, as a desktop does when the user drags them to Finder, Explorer or another app: from the match or the nearest view around it with Desktop.DragFiles, within the modal it is in. It returns the paths the drag carries, then ends the drag with op, which OnDragFilesEnd receives; DragCancelled is a drag dropped where nothing took the files. It fails when that view offers no files or is disabled, or there is none.
+func (a *App) DragFilesOut(selector string, op core.DragOperation) []string {
+	a.t.Helper()
+	v := a.pick(selector, "view dragging files out", func(m *View) (*View, bool) {
+		for p := m; p != nil; p = p.Parent {
+			if p.Events.Has(driver.EventDragFilesEnd) {
+				return p, !p.disabled(nil) && len(p.Props.DragFileList()) > 0
+			}
+			if p.Kind == KindModal {
+				break
+			}
+		}
+		return nil, false
+	})
+	files := slices.Clone(v.Props.DragFileList())
+	a.dispatch(driver.Event{Kind: driver.EventDragFilesEnd, ID: v.ID, Index: int(op)})
+	return files
 }
 
 // Emit reports that the component of the native view selector matches

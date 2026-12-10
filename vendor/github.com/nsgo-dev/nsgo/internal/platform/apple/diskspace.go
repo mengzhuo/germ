@@ -4,6 +4,7 @@ package apple
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"unsafe"
 
@@ -16,14 +17,24 @@ import (
 // privacy manifest. Embedding builds carry it in the framework.
 var diskSpaceDeclared = "0"
 
-var diskSpaceKeys = sync.OnceValue(func() [4]objc.ID {
-	return [4]objc.ID{
-		Global(foundationPath, "NSURLVolumeTotalCapacityKey"),
-		Global(foundationPath, "NSURLVolumeAvailableCapacityKey"),
-		Global(foundationPath, "NSURLVolumeAvailableCapacityForImportantUsageKey"),
-		Global(foundationPath, "NSURLVolumeAvailableCapacityForOpportunisticUsageKey"),
-	}
-})
+var (
+	diskSpaceKeysOnce sync.Once
+	diskSpaceKeysVal  [4]objc.ID
+)
+
+func diskSpaceKeys() [4]objc.ID {
+	diskSpaceKeysOnce.Do(func() {
+		diskSpaceKeysVal = func() [4]objc.ID {
+			return [4]objc.ID{
+				Global(foundationPath, "NSURLVolumeTotalCapacityKey"),
+				Global(foundationPath, "NSURLVolumeAvailableCapacityKey"),
+				Global(foundationPath, "NSURLVolumeAvailableCapacityForImportantUsageKey"),
+				Global(foundationPath, "NSURLVolumeAvailableCapacityForOpportunisticUsageKey"),
+			}
+		}()
+	})
+	return diskSpaceKeysVal
+}
 
 // DiskSpace answers a volume capacity request. The mount loop starts this
 // off the main thread. tvOS and watchOS offer one available-space figure.
@@ -46,11 +57,9 @@ func volumeDiskSpace(path string, separate bool) (space driver.DiskSpace, err er
 		if separate {
 			usageKeys = []objc.ID{keys[0], keys[2], keys[3]}
 		}
-		for _, key := range usageKeys {
-			if key == 0 {
-				err = driver.ErrDiskSpaceUnavailable
-				return
-			}
+		if slices.Contains(usageKeys, 0) {
+			err = driver.ErrDiskSpaceUnavailable
+			return
 		}
 		nsKeys := objc.ID(Class("NSArray")).Send(sel("arrayWithObjects:count:"), unsafe.Pointer(&usageKeys[0]), uint(len(usageKeys)))
 		url := objc.ID(Class("NSURL")).Send(sel("fileURLWithPath:isDirectory:"), NSString(path), true)

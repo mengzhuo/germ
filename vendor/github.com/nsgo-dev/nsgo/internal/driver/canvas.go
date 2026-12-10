@@ -29,6 +29,9 @@ type Drawing struct {
 	// Sprites holds the sprite records drawn by DrawAtlas ops, referenced
 	// by DrawOp.SpriteStart and DrawOp.SpriteLen.
 	Sprites []AtlasSprite
+	// Vertices holds the triangle vertices drawn by DrawVertices ops,
+	// referenced by DrawOp.VertexStart and DrawOp.VertexLen.
+	Vertices []CanvasVertex
 	// Slots bind arguments of Ops to animated nodes: the platform plays
 	// the ops with the nodes' values in their place, and plays them again
 	// when one changes, with no work on the engine.
@@ -53,14 +56,17 @@ type Drawing struct {
 	// pathAside is set while the current path is only the track's,
 	// after a FillPath, StrokePath or ClipPath (restorePath).
 	pathAside bool
+	// noBind is set when a drawing method skips recording an op, so a
+	// chained Bind leaves the preceding op untouched.
+	noBind bool
 
-	sampling      ImageSampling
-	samplingStack []ImageSampling
-	// shader shades the images drawn (SetShader), and shaderStack keeps
-	// it for Restore.
-	shader      *Shader
-	shaderStack []*Shader
-	shaded      bool
+	sampling ImageSampling
+	// shader shades the images drawn (SetShader).
+	shader        *Shader
+	shaded        bool
+	textRendering TextRendering
+	// saved keeps sampling, shader and textRendering for Restore.
+	saved []savedDrawing
 	// lease counts active platform retains on a pooled drawing (nil for
 	// unpooled drawings). Stored behind a pointer so shallow Drawing copies
 	// (core's scaled/Painted/copyDrawingFrames) share the lease without
@@ -98,6 +104,43 @@ func (d *Drawing) InUse() bool {
 	return d != nil && d.lease != nil && d.lease.Load() > 0
 }
 
+// SnapshotDrawing returns a read-only recording that does not keep a pool
+// lease. While d and previous are retained, their shared buffers can reuse
+// the corresponding owned slices of snapshot, the snapshot of previous.
+// Resources referenced by the recording (pixel frames, etc.) are already
+// immutable after handoff; the pool only reuses the recording slices.
+func SnapshotDrawing(d, previous, snapshot *Drawing) *Drawing {
+	if d == previous {
+		return snapshot
+	}
+	if d.lease == nil {
+		return d
+	}
+	if previous == nil {
+		previous, snapshot = &Drawing{}, &Drawing{}
+	}
+	return &Drawing{
+		Ops:        drawingSnapshotSlice(d.Ops, previous.Ops, snapshot.Ops),
+		Images:     drawingSnapshotSlice(d.Images, previous.Images, snapshot.Images),
+		Sprites:    drawingSnapshotSlice(d.Sprites, previous.Sprites, snapshot.Sprites),
+		Vertices:   drawingSnapshotSlice(d.Vertices, previous.Vertices, snapshot.Vertices),
+		Slots:      drawingSnapshotSlice(d.Slots, previous.Slots, snapshot.Slots),
+		Nodes:      drawingSnapshotSlice(d.Nodes, previous.Nodes, snapshot.Nodes),
+		ViewPaints: drawingSnapshotSlice(d.ViewPaints, previous.ViewPaints, snapshot.ViewPaints),
+		Resolution: d.Resolution,
+		Upscale:    d.Upscale,
+		text:       d.text,
+		shaded:     d.shaded,
+	}
+}
+
+func drawingSnapshotSlice[T any](src, previous, snapshot []T) []T {
+	if len(src) > 0 && len(src) == len(previous) && &src[0] == &previous[0] {
+		return snapshot
+	}
+	return slices.Clone(src)
+}
+
 // RetainBatchDrawings retains every canvas drawing carried by b.
 func RetainBatchDrawings(b *MountBatch) {
 	if b == nil {
@@ -123,15 +166,16 @@ func ReleaseBatchDrawings(b *MountBatch) {
 }
 
 // Reset clears d's recorded operations and state while retaining the capacity
-// of its slices (Ops, Images, Sprites, Slots, Nodes, ViewPaints, and internal
-// stacks) so subsequent frames record without heap allocations. A drawing
-// handed to a platform must not be reset while the platform still reads it.
+// of its slices (Ops, Images, Sprites, Vertices, Slots, Nodes, ViewPaints, and
+// internal stacks) so subsequent frames record without heap allocations. A
+// drawing handed to a platform must not be reset while the platform still reads it.
 func (d *Drawing) Reset() {
 	clear(d.Ops)
 	d.Ops = d.Ops[:0]
 	clear(d.Images)
 	d.Images = d.Images[:0]
 	d.Sprites = d.Sprites[:0]
+	d.Vertices = d.Vertices[:0]
 	d.Slots = d.Slots[:0]
 	clear(d.Nodes)
 	d.Nodes = d.Nodes[:0]
@@ -145,12 +189,21 @@ func (d *Drawing) Reset() {
 		d.track.reset()
 	}
 	d.pathAside = false
+	d.noBind = false
 	d.sampling = ImageSamplingSmooth
-	d.samplingStack = d.samplingStack[:0]
 	d.shader = nil
-	clear(d.shaderStack)
-	d.shaderStack = d.shaderStack[:0]
 	d.shaded = false
+	d.textRendering = TextRenderingAuto
+	clear(d.saved)
+	d.saved = d.saved[:0]
+}
+
+// savedDrawing is the state a Drawing keeps itself across Save and
+// Restore, rather than recording it as an op.
+type savedDrawing struct {
+	sampling      ImageSampling
+	shader        *Shader
+	textRendering TextRendering
 }
 
 // Image returns the image source op draws, or nil when op has none or its
@@ -174,10 +227,24 @@ func (d *Drawing) AtlasSprites(op *DrawOp) AtlasSprites {
 	}
 	start := int(op.SpriteStart)
 	end := start + int(op.SpriteLen)
-	if start < 0 || end > len(d.Sprites) {
+	if start < 0 || end < start || end > len(d.Sprites) {
 		return nil
 	}
 	return AtlasSprites(d.Sprites[start:end])
+}
+
+// MeshVertices returns the triangle vertex list recorded for a DrawVertices
+// op, or nil when op has none.
+func (d *Drawing) MeshVertices(op *DrawOp) []CanvasVertex {
+	if d == nil || op == nil || op.VertexLen <= 0 {
+		return nil
+	}
+	start := int(op.VertexStart)
+	end := start + int(op.VertexLen)
+	if start < 0 || end < start || end > len(d.Vertices) {
+		return nil
+	}
+	return d.Vertices[start:end]
 }
 
 // addImage appends img to d.Images and returns its 1-based index, sharing
@@ -187,6 +254,7 @@ func (d *Drawing) addImage(img ImageSource) int32 {
 	if img.Empty() {
 		return 0
 	}
+	canvasImagesHook.CompareAndSwap(nil, &enableCanvasImagesFn)
 	if n := len(d.Images); n > 0 && sameDrawingImage(d.Images[n-1], img) {
 		return int32(n)
 	}
@@ -307,7 +375,8 @@ const (
 	// them, so players skip these.
 	DrawTextAlign
 	DrawTextBaseline
-	// DrawVertices draws Image through Mesh, with its bounds in X, Y, W, H.
+	// DrawVertices draws Image through Drawing.Vertices[VertexStart:VertexStart+VertexLen],
+	// with its bounds in X, Y, W, H.
 	DrawVertices
 	// DrawAtlas draws a list of sprites from Image, in Atlas's order.
 	DrawAtlas
@@ -341,7 +410,9 @@ type DrawOp struct {
 	// ImageIndex is a 1-based index into Drawing.Images (0 means no image).
 	ImageIndex int32
 	Sampling   ImageSampling
-	Mesh       *CanvasMesh
+	// VertexStart and VertexLen select a DrawVertices op's vertices in Drawing.Vertices.
+	VertexStart int32
+	VertexLen   int32
 	// SpriteStart and SpriteLen select a DrawAtlas op's sprites in Drawing.Sprites.
 	SpriteStart int32
 	SpriteLen   int32
@@ -355,6 +426,9 @@ type DrawOp struct {
 	// TextAlign and TextBaseline are what a text op was placed with.
 	TextAlign    TextAlign
 	TextBaseline TextBaseline
+	// TextRendering is how a text op places its glyphs
+	// (Drawing.SetTextRendering).
+	TextRendering TextRendering
 }
 
 // LineDash is the lengths of a stroke's dashes and gaps in turn, an even
@@ -753,6 +827,19 @@ const (
 	BaselineBottom
 )
 
+// TextRendering is how a canvas text places its glyphs, as the web's
+// textRendering.
+type TextRendering uint8
+
+const (
+	// TextRenderingAuto lets the platform snap glyphs to the pixel grid,
+	// as its text elsewhere does, for the crispest still text.
+	TextRenderingAuto TextRendering = iota
+	// TextRenderingGeometricPrecision places glyphs exactly where the
+	// drawing puts them, for text that moves by fractions of a pixel.
+	TextRenderingGeometricPrecision
+)
+
 // FillRule is how a fill or a clip decides what is inside a path.
 type FillRule uint8
 
@@ -889,12 +976,16 @@ func (d *Drawing) op(o DrawOp) *Drawing {
 	case o.Kind.UsesPath():
 		d.restorePath()
 	}
+	if o.Kind == DrawFillText || o.Kind == DrawStrokeText {
+		o.TextRendering = d.textRendering
+	}
 	if o.ImageIndex > 0 {
 		o.Sampling = d.sampling
 		if d.shader != nil {
 			o.Shader = ShaderPaint{d.shader}
 		}
 	}
+	d.noBind = false
 	d.Ops = append(d.Ops, o)
 	if o.Shader.s != nil {
 		d.bindLanes(o.Shader.s)
@@ -903,15 +994,16 @@ func (d *Drawing) op(o DrawOp) *Drawing {
 }
 
 func (d *Drawing) Save() *Drawing {
-	d.samplingStack = append(d.samplingStack, d.sampling)
-	d.shaderStack = append(d.shaderStack, d.shader)
+	d.saved = append(d.saved, savedDrawing{d.sampling, d.shader, d.textRendering})
 	return d.op(DrawOp{Kind: DrawSave})
 }
 
 func (d *Drawing) Restore() *Drawing {
-	if n := len(d.samplingStack); n != 0 {
-		d.sampling, d.samplingStack = d.samplingStack[n-1], d.samplingStack[:n-1]
-		d.shader, d.shaderStack = d.shaderStack[n-1], d.shaderStack[:n-1]
+	if n := len(d.saved); n != 0 {
+		s := d.saved[n-1]
+		d.saved[n-1] = savedDrawing{}
+		d.saved = d.saved[:n-1]
+		d.sampling, d.shader, d.textRendering = s.sampling, s.shader, s.textRendering
 	}
 	return d.op(DrawOp{Kind: DrawRestore})
 }
@@ -982,35 +1074,51 @@ func (d *Drawing) CubicTo(x1, y1, x2, y2, x, y float32) *Drawing {
 }
 
 // Arc adds an arc of radius r around (x, y) from angle a0 to a1, joined
-// to the path by a line.
+// to the path by a line. A negative radius adds nothing.
 func (d *Drawing) Arc(x, y, r, a0, a1 float32, ccw bool) *Drawing {
+	if r < 0 {
+		d.noBind = true
+		return d
+	}
 	return d.op(DrawOp{Kind: DrawArc, X: x, Y: y, R: r, A0: a0, A1: a1, CCW: ccw})
 }
 
 // ArcTo adds an arc of radius r touching the line from the current point
 // to (x1, y1) and the line from there to (x2, y2), joined to the path by
-// a line, as the web's arcTo.
+// a line, as the web's arcTo. A negative radius adds nothing.
 func (d *Drawing) ArcTo(x1, y1, x2, y2, r float32) *Drawing {
+	if r < 0 {
+		d.noBind = true
+		return d
+	}
 	t := d.tracked()
 	if !t.has {
 		return d.MoveTo(x1, y1)
 	}
 	inv, ok := t.st.m.invert()
 	if !ok {
+		d.noBind = true
 		return d
 	}
 	p0 := inv.apply(t.cur)
 	d.restorePath()
+	d.noBind = false
 	d.Ops = appendArcTo(d.Ops, p0, x1, y1, x2, y2, r)
 	return d
 }
 
 // EllipseArc adds an arc of the ellipse around (x, y) with radii rx and
 // ry turned by rotation, from angle a0 to a1, joined to the path by a
-// line, as the web's ellipse. Its curves are cubic Béziers.
+// line, as the web's ellipse. Its curves are cubic Béziers. If either
+// radius is negative, it adds nothing.
 func (d *Drawing) EllipseArc(x, y, rx, ry, rotation, a0, a1 float32, ccw bool) *Drawing {
+	if rx < 0 || ry < 0 {
+		d.noBind = true
+		return d
+	}
 	has := d.tracked().has
 	d.restorePath()
+	d.noBind = false
 	d.Ops = appendEllipseArc(d.Ops, has, x, y, rx, ry, rotation, a0, a1, ccw)
 	return d
 }
@@ -1029,13 +1137,18 @@ func (d *Drawing) RoundRect(x, y, w, h, r float32) *Drawing {
 // as the web's roundRect.
 func (d *Drawing) RoundRectCorners(x, y, w, h, topLeft, topRight, bottomRight, bottomLeft float32) *Drawing {
 	d.restorePath()
+	d.noBind = false
 	d.Ops = appendRoundRect(d.Ops, x, y, w, h, [4]float32{topLeft, topRight, bottomRight, bottomLeft})
 	return d
 }
 
 // Ellipse adds the whole ellipse around (x, y) with radii rx and ry, as a
-// subpath of its own.
+// subpath of its own. If either radius is negative, it adds nothing.
 func (d *Drawing) Ellipse(x, y, rx, ry float32) *Drawing {
+	if rx < 0 || ry < 0 {
+		d.noBind = true
+		return d
+	}
 	return d.op(DrawOp{Kind: DrawEllipse, X: x, Y: y, R: rx, RY: ry})
 }
 
@@ -1059,6 +1172,7 @@ func (d *Drawing) ClipPath(p *Path, rule FillRule) *Drawing {
 // rectangle alone.
 func (d *Drawing) withPath(p *Path, use DrawOp) *Drawing {
 	t := d.tracked()
+	d.noBind = false
 	d.Ops = append(d.Ops, DrawOp{Kind: DrawBeginPath})
 	if p != nil {
 		d.Ops = append(d.Ops, p.ops...)
@@ -1199,7 +1313,10 @@ func (d *Drawing) SetLineDashOffset(offset float32) *Drawing {
 	return d.op(DrawOp{Kind: DrawLineDashOffset, W: offset})
 }
 
-// SetAlpha multiplies everything drawn after it by alpha.
+// SetAlpha sets the global alpha applied to later drawing until the next
+// SetAlpha or Restore, as the web's globalAlpha: calling it again replaces
+// the current alpha rather than multiplying it. Alpha starts at 1, and Save
+// and Restore keep this setting.
 func (d *Drawing) SetAlpha(alpha float32) *Drawing { return d.op(DrawOp{Kind: DrawAlpha, A: alpha}) }
 
 // SetComposite sets how later drawing mixes with the canvas.
@@ -1219,6 +1336,16 @@ func (d *Drawing) SetShadow(color Color, dx, dy, blur float32) *Drawing {
 // right end, center at their middle.
 func (d *Drawing) SetTextAlign(a TextAlign) *Drawing {
 	return d.op(DrawOp{Kind: DrawTextAlign, TextAlign: a})
+}
+
+// SetTextRendering sets how later texts' glyphs are placed, as the web's
+// textRendering: TextRenderingGeometricPrecision keeps them at their exact
+// positions, unsnapped to the pixel grid, so text that moves, scales or
+// rotates by fractions of a pixel moves smoothly and its fill stays on its
+// stroke. Save and Restore keep this setting.
+func (d *Drawing) SetTextRendering(r TextRendering) *Drawing {
+	d.textRendering = r
+	return d
 }
 
 // SetTextBaseline sets which line of later texts the point they are
@@ -1244,12 +1371,13 @@ func (d *Drawing) drawText(kind DrawKind, text string, x, y float32, font Font) 
 	op := DrawOp{Kind: kind, Text: text, X: x, Y: y, Font: font}
 	t := d.tracked()
 	op.TextAlign, op.TextBaseline = t.st.align, t.st.baseline
-	if op.TextAlign == TextAlignCenter || op.TextAlign == TextAlignEnd || op.TextBaseline != BaselineAlphabetic {
+	if op.TextAlign == TextAlignCenter || op.TextAlign == TextAlignEnd || op.TextAlign == TextAlignRight ||
+		op.TextBaseline != BaselineAlphabetic {
 		m := d.TextMetrics(text, font)
 		switch op.TextAlign {
 		case TextAlignCenter:
 			op.X1 = -m.Width / 2
-		case TextAlignEnd:
+		case TextAlignEnd, TextAlignRight:
 			op.X1 = -m.Width
 		}
 		switch op.TextBaseline {
@@ -1439,6 +1567,7 @@ func (d *Drawing) DrawImageFrom(img ImageSource, sx, sy, sw, sh, x, y, w, h floa
 // platform's text engine.
 func (d *Drawing) DrawSVG(svg *SVG, x, y float32) *Drawing {
 	if svg == nil {
+		d.noBind = true
 		return d
 	}
 	w, h := svg.Size()
@@ -1452,15 +1581,18 @@ func (d *Drawing) DrawSVG(svg *SVG, x, y float32) *Drawing {
 // platform's text engine.
 func (d *Drawing) DrawSVGIn(svg *SVG, x, y, w, h float32) *Drawing {
 	if svg == nil || w <= 0 || h <= 0 {
+		d.noBind = true
 		return d
 	}
 	t := d.tracked()
 	hasPath := len(t.pathOps) > 0
 	color := t.st.fill
-	svg.drawAt(d, x, y, w, h, color)
+	before := len(d.Ops)
+	svg.drawAtHooked(d, x, y, w, h, color)
 	if len(svg.ops) > 0 || svg.aspectSlice {
 		d.Ops = append(d.Ops, DrawOp{Kind: DrawBeginPath})
 	}
+	d.noBind = len(d.Ops) == before
 	if hasPath {
 		d.pathAside = true
 	}
@@ -1497,7 +1629,7 @@ func (d *Drawing) DrawTintedImageFrom(img ImageSource, tint Color, sx, sy, sw, s
 // value of node, every frame it changes, in place of the one recorded.
 // The queries and the text placement read the recorded value.
 func (d *Drawing) Bind(arg DrawArg, node AnimatedArg) *Drawing {
-	if node == nil || len(d.Ops) == 0 || d.Ops[len(d.Ops)-1].Kind == DrawVertices {
+	if node == nil || d.noBind || len(d.Ops) == 0 || d.Ops[len(d.Ops)-1].Kind == DrawVertices {
 		return d
 	}
 	if id := node.AnimatedNodeID(); id != 0 {
@@ -1609,7 +1741,7 @@ func (d *Drawing) Painted(p *PaintStyle, current Color) *Drawing {
 	if len(d.ViewPaints) == 0 {
 		return d
 	}
-	out := &Drawing{Ops: slices.Clone(d.Ops), Images: d.Images, Sprites: d.Sprites,
+	out := &Drawing{Ops: slices.Clone(d.Ops), Images: d.Images, Sprites: d.Sprites, Vertices: d.Vertices,
 		Slots: d.Slots, Nodes: d.Nodes, ViewPaints: d.ViewPaints,
 		Resolution: d.Resolution, Upscale: d.Upscale, text: d.text, shaded: d.shaded, lease: d.lease}
 	for _, v := range d.ViewPaints {

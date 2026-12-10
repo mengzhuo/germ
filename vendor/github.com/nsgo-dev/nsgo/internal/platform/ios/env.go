@@ -29,10 +29,17 @@ func applyCapabilities(env *driver.Environment, idiom driver.Idiom, c capabiliti
 	env.Camera = !tv && c.camera
 	env.ScanCode = !tv && c.camera
 	env.CanSendInput = !tv
+	if !tv {
+		// A touch has no buttons, clicks, hover, wheel or modifier keys of its own.
+		env.WebInputFeatures = driver.WebInputFeatureKeyModifiers | driver.WebInputFeatureDrag
+	}
 	env.HasWebView = !tv
 	env.SignInWithApple = c.signInApple
 	env.Purchases = c.purchases
 	// tvOS's center shows badges only.
 	env.ScheduledNotifications = !tv && c.notifications
+	env.NotificationActions = !tv && c.notifications
+	env.NotificationReply = !tv && c.notifications
+	env.NotificationSound = !tv && c.notifications
 	env.CustomCursor = false
 }

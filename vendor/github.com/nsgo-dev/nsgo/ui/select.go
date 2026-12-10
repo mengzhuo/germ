@@ -11,8 +11,8 @@ import (
 )
 
 // Select picks one of Options from a field that opens them as a list:
-// over it on desktops, the chosen row on the field, where the keys move
-// through them and letters jump, and as a sheet on touch screens. The field
+// over it, the chosen row on the field, where the keys move through them
+// and letters jump, or as a sheet in the touch form (SetAdapt). The field
 // shows the chosen option's label, or Placeholder while Value matches none,
 // and the list marks it with its row's selected face. The rows are made as
 // they scroll in, so a list may be long. Options' Icon and Content go unused.
@@ -26,7 +26,10 @@ type Select[T comparable] struct {
 	OptionsFunc func() []Option[T]
 	Value       func() T
 	OnChange    func(value T)
-	Placeholder string
+	// Placeholder shows while no option is chosen. PlaceholderFunc replaces
+	// it with text that follows the signals it reads.
+	Placeholder     string
+	PlaceholderFunc func() string
 	// Searchable shows a field above the rows that filters them by label,
 	// with SearchPlaceholder in it and Empty while none matches.
 	Searchable        bool
@@ -39,13 +42,10 @@ type Select[T comparable] struct {
 	// chosen, which asks to choose none.
 	OnClear  func()
 	Disabled func() bool
-	// Presentation is base's: a popup at the field by default, or a
-	// sheet, which ui chooses on no device of its own.
-	Presentation base.Presentation
-	// Label names the field for assistive technology. An empty label uses Placeholder.
+	// Label names the field for assistive technology. An empty label uses the current placeholder.
 	Label     string
 	LabelFunc func() string
-	// TestID names the field; each option adds "-" and its index.
+	// TestID names the field. An option's row takes the option's TestID, or without one this TestID, "-" and its index.
 	TestID string
 	// Style merges over the field's, 200 pt wide: its height, padding and
 	// type reach the field, as an Input's do, so a smaller one lines up
@@ -76,7 +76,7 @@ func optionRow[T comparable](cx *core.Scope, o Option[T], id string) core.Node {
 	if o.Leading != nil {
 		children = append(children, o.Leading)
 	}
-	children = append(children, core.Text{ContentFunc: o.label, MaxLines: 1, Style: TypeBody.Merge(core.Style{FlexGrow: 1, FlexShrink: 1}), StyleFunc: Colored(colors.Text)})
+	children = append(children, core.Text{ContentFunc: o.label, MaxLines: 1, Style: TypeBody.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}), StyleFunc: Colored(colors.Text)})
 	if o.Trailing != nil {
 		children = append(children, o.Trailing)
 	}
@@ -84,7 +84,10 @@ func optionRow[T comparable](cx *core.Scope, o Option[T], id string) core.Node {
 }
 
 // Render implements core.Node.
-func (s Select[T]) Render(cx *core.Scope) core.Node {
+func (s Select[T]) Render(cx *core.Scope) core.Node { return compactForms(cx, s.render) }
+
+// render is the select in a small window's forms (Adapt.Compact) or not.
+func (s Select[T]) render(cx *core.Scope, compact bool) core.Node {
 	options := func() []Option[T] {
 		if s.OptionsFunc != nil {
 			return s.OptionsFunc()
@@ -119,17 +122,17 @@ func (s Select[T]) Render(cx *core.Scope) core.Node {
 		return ""
 	}
 	root, field := pickerStyle(s.Style)
-	face := pickerField(cx, field, leading, pickerText(cx, field, title, s.Placeholder), lucide.ChevronDown, open.Get)
-	row, look := listRowStyle(cx, s.Presentation)
+	face := pickerField(cx, field, leading, pickerText(cx, field, title, s.Placeholder, s.PlaceholderFunc), lucide.ChevronDown, open.Get)
+	present := presentation(compact)
+	row, look := listRowStyle(cx, present)
 	group, groupLook := listGroupStyle(cx)
-	popup, backdrop := pickerSurface(cx, s.Presentation)
-	label, labelFunc := s.Label, s.LabelFunc
-	if labelFunc == nil {
-		label = cmp.Or(label, s.Placeholder)
-	} else {
-		labelFunc = func() string { return cmp.Or(s.LabelFunc(), s.Placeholder) }
+	popup, backdrop := pickerSurface(cx, present)
+	label, labelFunc := textBinding(s.Label, s.LabelFunc, s.Placeholder, s.PlaceholderFunc)
+	var end core.Style
+	if present != base.PresentSheet {
+		end = popupFaded
 	}
-	b := base.Select{Items: optionItemsFunc(options), Disabled: s.Disabled, Presentation: s.Presentation, Open: open.Get, OnOpenChange: func(v bool, _ base.Reason) { open.Set(v) },
+	b := base.Select{Items: optionItemsFunc(options), Disabled: s.Disabled, Presentation: present, Open: open.Get, OnOpenChange: func(v bool, _ base.Reason) { open.Set(v) },
 		Value: func() *string {
 			if i := chosen.Get(); i >= 0 {
 				v := strconv.Itoa(i)
@@ -155,18 +158,19 @@ func (s Select[T]) Render(cx *core.Scope) core.Node {
 		Offset: 4, Margin: 8, RootStyle: root,
 		Style:     core.Style{Group: "button", CornerRadius: RadiusControl},
 		StyleFunc: func() core.Style { return core.Style{FocusVisible: FocusRing(cx, 2)} },
-		Trigger:   face, PopupStyleFunc: popup, BackdropStyle: backdrop, ListStyle: core.Style{MaxHeight: core.Pt(320)},
+		Trigger:   face, PopupStyleFunc: popup, BackdropStyle: backdrop, EndingStyle: end, ListStyle: core.Style{MaxHeight: core.Pt(320)},
 		ItemStyle: row, ItemStyleFunc: look, GroupStyle: group, GroupStyleFunc: groupLook, Ref: s.Ref, LabelledBy: s.LabelledBy, Invalid: s.Invalid, Label: label, LabelFunc: labelFunc, TestID: s.TestID,
 		RenderItem: func(e base.SelectEntry) core.Node {
-			id := ""
-			if s.TestID != "" {
-				id = s.TestID + "-" + strconv.Itoa(e.Index)
-			}
 			options := options()
 			if e.Index < 0 || e.Index >= len(options) {
 				return nil
 			}
-			return optionRow(cx, options[e.Index], id)
+			o := options[e.Index]
+			id := o.TestID
+			if id == "" && s.TestID != "" {
+				id = s.TestID + "-" + strconv.Itoa(e.Index)
+			}
+			return optionRow(cx, o, id)
 		}}
 	if s.Searchable {
 		b.Searchable = func() bool { return true }

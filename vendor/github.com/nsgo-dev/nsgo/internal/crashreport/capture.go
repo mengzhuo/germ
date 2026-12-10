@@ -3,15 +3,19 @@
 package crashreport
 
 import (
-	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 )
+
+func randomReportID() string {
+	return strconv.FormatUint(rand.Uint64(), 36) + strconv.FormatUint(rand.Uint64(), 36)
+}
 
 // Capture directs fatal Go diagnostics to a file as well as stderr.
 func Capture(logs, version, build string) (stop func(), err error) {
@@ -19,7 +23,7 @@ func Capture(logs, version, build string) (stop func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	name := "report-" + rand.Text() + ".log"
+	name := "report-" + randomReportID() + ".log"
 	file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		root.Close()
@@ -40,7 +44,7 @@ func Capture(logs, version, build string) (stop func(), err error) {
 		return nil, errors.New("crash output file is busy")
 	}
 	info := Header{Platform: runtime.GOOS, Version: version, Build: build, Kind: "go"}
-	if err := json.NewEncoder(file).Encode(info); err != nil {
+	if _, err := file.Write(info.appendLine(nil)); err != nil {
 		return nil, err
 	}
 	start, err := file.Seek(0, io.SeekCurrent)
@@ -67,14 +71,14 @@ func Record(logs string, info Header, trace string) error {
 		return err
 	}
 	defer root.Close()
-	id := rand.Text()
+	id := randomReportID()
 	tmp := ".report-" + id
 	file, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
 	defer root.Remove(tmp)
-	err = json.NewEncoder(file).Encode(info)
+	_, err = file.Write(info.appendLine(nil))
 	if err == nil {
 		_, err = io.WriteString(file, trace)
 	}

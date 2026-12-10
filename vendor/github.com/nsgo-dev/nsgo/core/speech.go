@@ -72,6 +72,7 @@ func (cx *Scope) StartSpeech(opts SpeechOptions) (*SpeechSession, error) {
 	if t == nil || cx.denied(serviceSpeech, "") {
 		return nil, SpeechUnavailable
 	}
+	enableService(t, driver.SpeechEnabler.EnableSpeech)
 	if rt.speech != nil {
 		rt.speech.Abort()
 	}
@@ -115,7 +116,7 @@ func (s *SpeechSession) Abort() {
 }
 
 func (s *SpeechSession) send(r driver.SpeechRequest) {
-	s.tree.commands = append(s.tree.commands, driver.MountItem{Kind: driver.ItemSpeech, Count: s.id, Speech: &r})
+	s.tree.commands = append(s.tree.commands, driver.MountItem{Kind: driver.ItemSpeech, Count: s.id, Payload: &r})
 	s.tree.changed = true
 }
 
@@ -165,7 +166,7 @@ func (s *SpeechSession) end(report driver.SpeechEvent) {
 // within runs fn under the session's owner, or the root once it is gone.
 func (s *SpeechSession) within(fn func()) {
 	owner := s.owner
-	if owner.disposed {
+	if owner.Disposed() {
 		owner = s.tree.root
 	}
 	s.tree.within(owner, fn)

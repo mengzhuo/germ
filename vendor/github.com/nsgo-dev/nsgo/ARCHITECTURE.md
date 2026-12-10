@@ -24,34 +24,31 @@ Apps import the public packages; `internal/` holds the implementation, which onl
 | `mobile`, `desktop` | `nsh/mobile`, `nsh/desktop` | What only phones have (the tab bar) and only desktops (the window, menus) |
 | `web` | `nsh/web` | Scoped browser document metadata through `Head`, ignored by native and embedded hosts ([publishing](docs/public/en/web.md)) |
 | `base/textview`, `base/textview/highlight` | `nsh-base`'s `text_view`, `highlight` | `TextView`: Markdown, HTML or the app's blocks, and its code highlighting ([text view](docs/architecture/textview.md)) |
-| `base/formula` | — (MyGo's `contrib/mygo` adapter of Untie) | `View`: TeX and Typst math laid out by Untie and drawn as canvas shapes in New Computer Modern Math, and `RenderMath` for `TextView` ([formulas](docs/architecture/components.md#formulas)) |
-| `base/diagram` | — (limu's `limumygo`, its MyGo adapter) | `View`: Mermaid diagrams read and laid out by limu and drawn on a canvas in the platform's font, and `RenderDiagram` for `TextView` ([diagrams](docs/architecture/components.md#diagrams)) |
 | `base/terminal`, `ui/terminal`, `tools/libghostty` | — (Ghostty's libghostty-vt) | `Terminal` and its `View`, its styled form, local programs and remote byte streams with libghostty-vt loaded through purego or instantiated as browser WebAssembly, and the command building the library ([terminal](docs/architecture/terminal.md)) |
 | `base/editor`, `base/diff` | `nsh-base`'s `editor`, `diff` | `Editor`, a code editor, and `DiffView`, the changes between texts or of a patch ([editor](docs/architecture/editor.md)) |
 | `base/richeditor`, `ui/richeditor` | `nsh-base`'s `rich_editor` | `RichEditor`, a ProseMirror-style document with Tiptap's extensions, and its styled form ([rich editor](docs/architecture/richeditor.md)) |
 | `base/internal/*` | `nsh-base`'s `syntax`, `window` | What `base`'s packages share: highlighting, the rows a virtualized view makes, part styles and sheets |
-| `tsx`, `tsx/textview`, `tsx/diagram`, `tsx/formula`, `tsx/editor`, `tsx/diff`, `tsx/richeditor`, `tsx/terminal`, `tsx/ui`, `tsx/ui/chat`, `tsx/ui/richeditor` | `nsh-js` | TSX apps on goja, or the page's engine on the web, with NSH's modules, named `nsgo`, and Go components; the subpackages register `base`'s own, the rich editor's sessions and the terminal, and `ui`'s as `nsgo/ui` and `nsgo/ui/chat` ([TSX](docs/architecture/tsx.md)) |
-| `tsx/internal/js` | `nsh-platform-web`'s `browser` | The shared JavaScript API with adapters for Goja and the page's engine over `syscall/js` ([engines](docs/architecture/tsx.md#the-engines)) |
-| `tsx/websrc` | | The scripts a TSX app's realm runs on the web, which a release's page ships as files of its own ([engines](docs/architecture/tsx.md#the-engines)) |
-| `tsx/bundler` | `nsh-bundler` | TSX to one script with esbuild and a port of NSH's JSX compiler; hot and split bundles |
-| `tsx/compiler` | | `compiler.App`: runs an app's bundle compiled ahead, loading a split one's chunks on the web, or compiles it as it starts |
-| `tsx/tsxtest` | `nsh-testing`'s `nsh/test` | Runs `*.test.tsx` files as Go tests on `nsgotest` |
-| `tsx/pkg` | `nsh-package` | Signed packages of TSX apps: keys, certificates, revocation lists and the `Trust` that verifies them for `tsx.View` ([signed packages](docs/architecture/tsx.md#signed-packages)) |
 | `i18n`, `*/locales`, `internal/cldr` | — | The language the app shows, and what the code `nsgo` writes from a package's catalogs runs on, formatting by CLDR's data; `base`'s own catalogs ([languages](docs/architecture/languages.md)) |
 | `icons/lucide`, `tools/lucidegen` | — (NSH loads SVG as images) | The bundled Lucide pack, an accessor per icon, and its generator ([icons](docs/architecture/icons.md)) |
 | `audio` | `nsh`'s `Sound` and `AudioPlayer` | Overlapping, panned short sounds and streaming players on macOS, iOS, Windows, Linux, Android and the web, with shared state in `core` ([audio playback](docs/architecture/audio.md)) |
+| `audio/stream` | — | Optional native audio input for authenticated HTTP media and application-owned seekable readers ([streamed sources](docs/architecture/audio.md#streamed-sources)) |
+| `audio/sequence` | — | Continuous stereo PCM across prepared tracks, on one output's frame clock, with bounded lookahead and a WAV reader ([PCM sequences](docs/architecture/audio.md#pcm-sequences)) |
 | `cloud` | — | Provider-neutral cloud key-value and file/snapshot storage: iCloud KV store and ubiquity files on macOS and iOS, Google Play Games Saved Games hook on Android, and isolated per-app in-memory testing in `nsgotest` ([cloud storage](docs/architecture/cloud.md)) |
 | `gamepad` | — | Connected game controllers (`Pads`) and per-frame button and axis readings (`State`) in the W3C Standard Gamepad layout on macOS, iOS, Windows, Linux, Android and the web |
 | `microphone` | — | Recording the default input (`Capture`) on macOS, iOS, Windows (WASAPI) and Linux (PulseAudio/ALSA), and WAV files (`RecordWAV`) on macOS, iOS, Windows, Linux and Android (in the runtime's foreground service, [Android recording](docs/architecture/android-recording.md)), reporting `ErrUnsupported` elsewhere |
 | `internal/audiosession` | — | iOS's one `AVAudioSession`, set by the highest level its holders ask for: videos, speech, `microphone` and audio's players and sounds ([sessions](docs/architecture/audio.md#sessions)) |
-| `updater`, `updater/locales` | `nsh/updater` | Updating the app the way its platform and channel do: Sparkle, WinSparkle, the appcast `nsgo build` signs, or the App Store ([updates](docs/architecture/updates.md)) |
+| `updater`, `updater/locales`, `updater/updatekey` | `nsh/updater` | Updating the app the way its platform and channel do: Sparkle, WinSparkle, the appcast `nsgo build` signs with the key `updatekey` reads, or the App Store ([updates](docs/architecture/updates.md)) |
 | `widget` | — | Timelines of views that macOS and iOS widgets show, drawn by a SwiftUI extension the tool compiles, and Live Activities, which the extension draws on iOS and Android's runtime posts as Live Updates ([widgets](docs/architecture/tool.md#widgets)) |
 | `gameservices` | — | Provider-neutral platform game services: player sign-in, achievements, leaderboards and native Game Center / Play Games UI overlays, via `purego` GameKit on macOS/iOS/tvOS and Android's runtime bridge, reporting `ErrUnsupported` elsewhere ([game services](docs/architecture/gameservices.md)) |
+| `miniprogram` | — | WeChat's and Douyin's mini program and mini game host APIs: launch options, sharing, hosted data and the friend ranking drawn by an open data context, ads, virtual payments, subscribe messages and the game club button, over the runtime's `nsgoMP.host`, gated by `Env.HasMiniProgramAPI` and reporting `ErrUnsupported` elsewhere ([mini programs](docs/architecture/miniprogram.md#host-apis)) |
+| `apple` | — | What an app calling an Apple framework NSGo does not wrap needs on macOS, iOS, tvOS and watchOS: GC-safe Objective-C blocks, the main thread and autorelease pools, forwarded to `internal/platform/objcblock` and `internal/platform/apple` and empty on other targets ([native code](docs/public/en/native-code.md#macos-ios-and-tvos)) |
+| `nativeext` | — | Versioned in-process desktop native extension ABI (`nsgo_nativeext_entry_v1`, `include/nsgo_nativeext.h`), YAML manifest & integrity verifier, opaque handle tables, engine-goroutine callback scheduling via `core.Scope.Post`, and purego/syscall loaders for macOS, Windows and Linux, reporting `ErrUnsupported` elsewhere ([native extensions](docs/architecture/native-extensions.md)) |
 | `nsgotest` | `nsh-testing` | App tests, headless or on a platform, and the agent `nsgo dev -automation` drives a running app through ([testing](docs/architecture/testing.md)) |
 | `automation` | — | Registers app-defined MCP tools for Go apps and libraries ([automation](docs/architecture/tool.md#automation)) |
 | `internal/automation` | — (MyGo's `plugins/automation`) | The requests the nsgo tool sends a running dev build's agent ([automation](docs/architecture/tool.md#automation)) |
 | `internal/testhost` | `nsh-testing`'s agent | A backend's test host for `nsgotest`: the main thread, native input, screenshots |
 | `internal/appstartup` | — | Packaged startup identities shared by the tool and native backends without linking the runtime |
+| `internal/processstart` | — | The OS or browser launch timestamp used by `core.ProcessStart`, without a backend |
 | `internal/mimeinfo` | — | Fixed extension/MIME tables shared by packaging and the driver, independent of the host's database |
 | `internal/driver` | `nsh-core`'s mount protocol | The mount protocol, events and `TextEngine`; what every backend runs, such as the `Animator` |
 | `internal/devtools` | — | What DevTools read from a running app's trees and send them; `core` draws their overlay, the layout audit's included ([tool](docs/architecture/tool.md#dev-loop)) |
@@ -64,19 +61,19 @@ Apps import the public packages; `internal/` holds the implementation, which onl
 | `examples/gallery` | `examples/gallery` | NSH's gallery in Go, with headless tests; the website runs its web build |
 | `examples/previews` | | The docs' component examples, one demo per marked code block, in one web build the website mounts per block |
 | `examples/embedded`, `examples/embed-*` | `examples/embed-*` | An app to embed, and desktop, iOS and Android apps and a web page embedding it |
-| `examples/tsx` | — | An app written in TSX and styled with Tailwind classes, with tests |
-| `examples/gallery-tsx` | — | The gallery's Components in TSX, its apps among them, on `nsgo/ui`, `nsgo/ui/chat` and `nsgo/base`, with tests |
 | `examples/gallery-miniprogram` | — | The gallery for mini programs: the components they show, on `base` in `ui`'s look, small enough for their 2 MB package, with tests |
-| `examples/plugins` | — | A Go app installing signed TSX packages once the user grants their capabilities, running one in `tsx.View` and calling another's functions, with tests refusing tampered, revoked and older ones |
+| `examples/minigame` | — | Catch the Star, the smallest mini game: a star to tap for 20 seconds, the best score in storage and no network, built for WeChat and Douyin, with tests |
 | `examples/orbit` | — | Six live native views on a ring in perspective, one animated angle turning the cards, a floor dial shader and the header, with tests |
 | `examples/widgets` | — | A counter whose macOS and iOS widgets show its count in each family, and whose Live Activity changes it, with tests |
 | `examples/appclip` | — | A café whose iOS App Clip, a package of its own, orders at the table its link names, with tests |
 | `examples/hello` | — | A greeting in English and Chinese, built for every target but mini programs, whose 2 MB it is past, and an App Clip greeting the name its link gives, to try the packages and installers, with tests |
+| `examples/nativeext` | — | A desktop host exposing command and declarative UI contribution points to an in-process C native extension (`plugin/wordcount.c`), with lifecycle tests |
 | `targets` | — | The build target names `nsgo` accepts and their group expansion (`all`, `tui`, `miniprogram`, bare OS names), shared with external tools |
+| `toolplugin` | — | The contract of the tool's plugins, the Go tools an app's `go.mod` pins that join `build`, `dev`, `check` and `test` ([plugins](docs/architecture/tool.md#plugins)) |
 | `project` | — | `nsgo.yaml`'s typed configuration (`Config`), strict loader (`Load`) with validation and defaults without network or Git calls, and effective channel resolution (`Channel`), shared by `cmd/nsgo` and external tools |
 | `cmd/nsgo` | `nsh-cli` | The `nsgo` tool, run on an app's `nsgo.yaml` ([tool](docs/architecture/tool.md)), with `nsgo mcp` serving agents MCP; `apk` signs Android packages in Go, `authenticode` signs Windows images and MSIX packages in Go, and `install` holds the scripts installing a release from GitHub |
 
-[nsgo-dev/game](https://github.com/nsgo-dev/game) is the companion repository for Go games built on NSGo's public API. The [games roadmap](docs/roadmap.md#games) tracks its 2D and 3D goals and the NSGo primitives they need.
+[nsgo-dev/game](https://github.com/nsgo-dev/game) is the companion repository for Go games built on NSGo's public API. The [games roadmap](docs/roadmap.md#games) tracks its 2D and 3D goals and the NSGo primitives they need. [nsgo-dev/nsgo-tsx](https://github.com/nsgo-dev/nsgo-tsx) is the one for apps written in TSX, with their signed packages and sandbox, joining the tool as a [plugin](docs/architecture/tool.md#plugins).
 
 ## Platforms
 
@@ -94,7 +91,8 @@ Every target builds on macOS with Go; iOS, tvOS and watchOS also need Xcode, and
 | Linux | `internal/platform/linux` | GTK 4, Pango and Cairo loaded with purego; WebKitGTK and GStreamer | Runs |
 | Android | `internal/platform/android` | A Go executable the prebuilt Java runtime starts and talks to over pipes | Runs on arm64 devices and x86_64 emulators |
 | Mini programs: WeChat, QQ, Alipay, Douyin | `internal/platform/miniprogram` | `syscall/js` in WebAssembly in the logic layer; a runtime that hands the render layer a tree of views with `setData`, through each platform's APIs and markup | Experimental: runs in a stand-in host, unchecked in the platforms' tools, and larger apps exceed the platforms' 2 MB package |
-| HarmonyOS | `internal/platform/harmonyos` | `GOOS=js/wasm` in ArkWeb under an ArkTS host, which draws what it mounts with ArkUI `FrameNode`s | Preview with emulator support and optional HAP signing |
+| Mini games: WeChat, Douyin | `internal/platform/miniprogram` with `nsgominigame` | The same WebAssembly, with Go painting every view onto the game's screen canvas, through WebGL 2 when the game compiles shaders | Experimental: neither platform's tool has run one yet |
+| HarmonyOS | `internal/platform/harmonyos` | `GOOS=js/wasm` in ArkWeb under an ArkTS host, which draws what it mounts with ArkUI `FrameNode`s | Experimental: runs on emulators, with optional HAP signing |
 
 A mini program runs the engine in its logic layer, which has no DOM: text breaks into lines there on an offscreen canvas's widths, and the render layer draws views and lines where they were placed ([mini programs](docs/architecture/miniprogram.md)). Android runs the app as a second process because Go builds Android shared libraries only with cgo and the NDK, and executables without cgo for arm64 only. iOS forbids child processes, so it links in-process with Xcode. watchOS has no public UIKit or Core Animation, so its views are SwiftUI's in `cmd/nsgo/watch/Host.swift`, which places, clips and scrolls them; Go keeps their state, hit-tests touches, runs what animates on the host's frames, and builds only the views within a screen of what each scroll view shows, as a watch has the memory for a screen's views, not a page's.
 
@@ -107,8 +105,8 @@ Packages import only downward, which `internal/moduletest/layering_test.go` chec
 - What animates runs on the platform's frame clock, which stops when idle: the engine sends transitions and animated values once, never a commit per frame ([animation](docs/architecture/animation.md)).
 - The reactive graph belongs to the engine goroutine and never locks; other goroutines reach it through `Scope.Post`.
 - Text is prepared and laid out on the engine side through a platform `TextEngine`; the main thread only draws the result.
-- One engine is one app with no global state, so a host app embeds several; its windows are surfaces of that engine, a tree each. `tsx.Register` configures the process before apps start.
-- Go code, an app's and its components', is trusted native code; only TSX is signed, sandboxed and held to capabilities (decided by the user, 2026-11-08).
+- One engine is one app with no global state, so a host app embeds several; its windows are surfaces of that engine, a tree each.
+- Go code, an app's and its components', is trusted native code; only TSX, now nsgo-tsx's, is signed, sandboxed and held to capabilities (decided by the user, 2026-11-08).
 - Layout (`internal/layout`) ports Taffy 0.15's algorithms step by step and passes every Taffy fixture that applies to NSH's features.
 
 ## Tool
@@ -116,7 +114,7 @@ Packages import only downward, which `internal/moduletest/layering_test.go` chec
 `nsgo` is the only build entry point; it shells out to `go` and Xcode's tools ([tool](docs/architecture/tool.md)).
 
 - Targets name an OS and an architecture (`macos_arm64`, `windows_x64`). Universal macOS apps and dual-ABI Android App Bundles combine their architecture builds in one package.
-- A TSX app's bundles are compiled ahead into its package, so packages ship no compiler.
+- Plugins, Go tools the app's module pins and its `nsgo.yaml` enables, join `build`, `dev`, `check` and `test` ([plugins](docs/architecture/tool.md#plugins)), such as nsgo-tsx's, which compiles an app's TSX ahead into its package, so the tool links none of it.
 - A package's catalogs compile to Go committed beside them, so apps parse no catalog and `go build` needs no tool.
 - Desktop installers are written in Go: Linux packages, the native Windows setup and uninstaller, and disk images' layouts, with `hdiutil` for the image ([installers](docs/architecture/tool.md#installers)).
 
@@ -188,9 +186,10 @@ Record a design question here, and confirm the answer with the user before choos
 | [Performance](docs/architecture/performance.md) | The performance monitor, a frame clock or a per-frame path |
 | [Embedding](docs/architecture/embedding.md) | `nsgo.NewView`, the host channel or `-embed` packages |
 | [Android engine and view lifetime](docs/architecture/android-lifecycle.md) | `NsgoEngine`, `NsgoView`'s attach and detach, or Android embedding in services and several Activities |
-| [Mini programs](docs/architecture/miniprogram.md) | The mini program backend, its runtime or the `miniprogram_*` targets |
+| [Mini programs](docs/architecture/miniprogram.md) | The mini program backend, its runtime, the `miniprogram_*` and `minigame_*` targets or package `miniprogram` |
 | [HarmonyOS](docs/architecture/harmonyos.md) | The ArkTS host, the render layer or the `harmonyos` target |
 | [Testing](docs/architecture/testing.md) | `nsgotest`, its steps or a backend's test host |
 | [Tool](docs/architecture/tool.md) | `nsgo`: the dev server, tests on targets, packages or signing |
-| [TSX and dynamic delivery](docs/architecture/tsx.md) | TSX, signed packages or the sandbox |
+| [Native extensions](docs/architecture/native-extensions.md) | `nativeext`, the versioned in-process desktop C ABI, YAML extension manifests, handle ownership or resident unload semantics |
+| [TSX](docs/architecture/tsx.md) | TSX, signed packages or the sandbox, which nsgo-tsx holds |
 | [NSGo and NSH](docs/architecture/nsh.md) | Porting NSH's work, departing from it or moving to its next release |

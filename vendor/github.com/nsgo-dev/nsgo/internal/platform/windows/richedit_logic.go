@@ -433,6 +433,14 @@ func colorToColorRef(c driver.Color) uint32 {
 	return r | g<<8 | b<<16
 }
 
+// textColorPaints reports whether RichEdit should draw this text.
+// COLORREF has no alpha, and core.Transparent is 0x00000100 so it stays a
+// set color: handing it to TxDrawD2D paints nearly black over the segments
+// a time field and an OTP field draw themselves.
+func textColorPaints(c driver.Color) bool {
+	return c&0xff != 0
+}
+
 // dipsToTwips converts DIPs (1/96 inch) to twips (1/1440 inch). 1440 / 96 = 15 twips per DIP.
 func dipsToTwips(d float64) int32 {
 	return int32(math.Round(d * 15))
@@ -599,16 +607,14 @@ func buildCharFormat2W(cfg driver.InputConfig, faceName string) charFormat2W {
 		effects |= cfeStrikeOut
 	}
 	cf := charFormat2W{
-		charFormatW: charFormatW{
-			cbSize:    116, // sizeof(CHARFORMAT2W)
-			mask:      cfmFace | cfmSize | cfmWeight | cfmBold | cfmItalic | cfmUnderline | cfmStrikeOut | cfmColor | cfmCharSet | cfmSpacing,
-			effects:   effects,
-			yHeight:   dipsToTwips(size),
-			textColor: colorToColorRef(s.Color),
-			charSet:   defaultCharSet,
-		},
-		weight:  weight,
-		spacing: int16(dipsToTwips(float64(s.LetterSpacing))),
+		cbSize:    116, // sizeof(CHARFORMAT2W)
+		mask:      cfmFace | cfmSize | cfmWeight | cfmBold | cfmItalic | cfmUnderline | cfmStrikeOut | cfmColor | cfmCharSet | cfmSpacing,
+		effects:   effects,
+		yHeight:   dipsToTwips(size),
+		textColor: colorToColorRef(s.Color),
+		charSet:   defaultCharSet,
+		weight:    weight,
+		spacing:   int16(dipsToTwips(float64(s.LetterSpacing))),
 	}
 	if faceName != "" {
 		u := utf16.Encode([]rune(faceName))
@@ -754,4 +760,26 @@ func (s *richEditScrollState) setPos(bar, pos int32) {
 // one scrolls the caret back into view, undoing the user's scrolling (#2661).
 func imeFollowsCaret(richEdit, composing bool) bool {
 	return !richEdit || composing
+}
+
+// imeContextTracker tracks whether the host HWND currently has an associated
+// IME input context. Calling ImmAssociateContextEx unconditionally on every
+// focus switch between windowless RichEdit controls overwrites TSF focus on
+// Windows 10 (CUAS re-associates the HWND's default ITfDocumentMgr) without
+// sending WM_IME_SETCONTEXT, leaving the newly focused RichEdit without active
+// IME/TSF focus (#3411).
+type imeContextTracker struct {
+	synced  bool
+	enabled bool
+}
+
+// sync updates the tracked IME association state and reports whether the host
+// must call ImmAssociateContextEx to transition to want.
+func (t *imeContextTracker) sync(want bool) bool {
+	if t.synced && t.enabled == want {
+		return false
+	}
+	t.synced = true
+	t.enabled = want
+	return true
 }

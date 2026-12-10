@@ -28,6 +28,7 @@ type canvasRequestOps struct {
 type videoOps struct {
 	writeVideo func(*writer, *driver.VideoConfig)
 	writeSeek  func(*writer, *driver.MountItem)
+	pipEvent   func(*surface, uint32, driver.NodeID, string, string)
 }
 
 type webViewOps struct {
@@ -35,6 +36,7 @@ type webViewOps struct {
 	cookiesSet     func(*surface, *reader)
 	writeWeb       func(*writer, *driver.WebConfig)
 	writeCommand   func(*writer, *driver.MountItem)
+	readDownload   func(string) *driver.WebDownload
 }
 
 type nativeOps struct {
@@ -43,6 +45,7 @@ type nativeOps struct {
 	closeSurface func(*surface, uint32)
 	writeNative  func(*writer, *driver.MountItem, nativeItem)
 	writeCommand func(*writer, *driver.MountItem)
+	nativeEvent  func(*surface, uint32, driver.NodeID, string, string)
 }
 
 type gpuOps struct {
@@ -78,7 +81,8 @@ func enableCanvasRequests() {
 	})
 }
 
-func (*surface) EnableShaders() {
+func (s *surface) EnableShaders() {
+	s.enableImageLoad()
 	enableCanvasRequests()
 	if shaders.Load() != nil {
 		return
@@ -89,7 +93,8 @@ func (*surface) EnableShaders() {
 	})
 }
 
-func (*surface) EnableCanvas() {
+func (s *surface) EnableCanvas() {
+	s.enableImageLoad()
 	enableCanvasRequests()
 	if canvases.Load() != nil {
 		return
@@ -107,6 +112,7 @@ func (*surface) EnableVideo() {
 	videos.Store(&videoOps{
 		writeVideo: writeVideo,
 		writeSeek:  writeVideoSeek,
+		pipEvent:   (*surface).pipEvent,
 	})
 }
 
@@ -119,6 +125,7 @@ func (*surface) EnableWebView() {
 		cookiesSet:     (*surface).webCookiesSet,
 		writeWeb:       writeWebConfig,
 		writeCommand:   writeWebCommand,
+		readDownload:   readWebDownload,
 	})
 }
 
@@ -132,22 +139,23 @@ func (*surface) EnableNative() {
 		closeSurface: (*surface).closeSurfaceNatives,
 		writeNative:  writeNative,
 		writeCommand: writeNativeCommand,
+		nativeEvent:  (*surface).nativeEvent,
 	})
 }
 
-func (*overlay) EnableShaders() { (*surface)(nil).EnableShaders() }
-func (*overlay) EnableGPU()     { (*surface)(nil).EnableGPU() }
-func (*overlay) EnableCanvas()  { (*surface)(nil).EnableCanvas() }
-func (*overlay) EnableVideo()   { (*surface)(nil).EnableVideo() }
-func (*overlay) EnableWebView() { (*surface)(nil).EnableWebView() }
-func (*overlay) EnableNative()  { (*surface)(nil).EnableNative() }
+func (o *overlay) EnableShaders() { o.s.EnableShaders() }
+func (*overlay) EnableGPU()       { (*surface)(nil).EnableGPU() }
+func (o *overlay) EnableCanvas()  { o.s.EnableCanvas() }
+func (*overlay) EnableVideo()     { (*surface)(nil).EnableVideo() }
+func (*overlay) EnableWebView()   { (*surface)(nil).EnableWebView() }
+func (*overlay) EnableNative()    { (*surface)(nil).EnableNative() }
 
 func writeWebCommand(w *writer, it *driver.MountItem) {
 	w.byte(byte(it.WebCommand))
 	if it.WebCommand == driver.WebPostMessage {
 		w.str(driver.WebMessageScript(it.Value))
 	} else if it.WebCommand == driver.WebLoad {
-		if src, ok := it.Data.(*driver.WebSource); ok && src != nil {
+		if src, ok := it.Data().(*driver.WebSource); ok && src != nil {
 			w.str(src.Src)
 			w.str(src.HTML)
 			w.str(src.BaseURL)
@@ -158,6 +166,12 @@ func writeWebCommand(w *writer, it *driver.MountItem) {
 		}
 	} else {
 		w.str(it.Value)
+	}
+	if it.WebCommand == driver.WebSnapshotPage {
+		// The request and its flags follow the value, which only a runtime that sets capWebSnapshot reads.
+		opts, _ := it.Data().(*driver.WebSnapshot)
+		w.u32(it.Count)
+		w.flags(opts != nil && opts.FullPage)
 	}
 }
 
@@ -188,10 +202,10 @@ func writeNative(w *writer, it *driver.MountItem, n nativeItem) {
 		w.str(jsonValue(p.Value))
 	}
 	// The props animated nodes drive, when they changed: Java hands the view their values on the frames they change.
-	w.flags(it.Native.Bind)
-	if it.Native.Bind {
-		w.u32(uint32(len(it.Native.Bindings)))
-		for _, b := range it.Native.Bindings {
+	w.flags(it.Native().Bind)
+	if it.Native().Bind {
+		w.u32(uint32(len(it.Native().Bindings)))
+		for _, b := range it.Native().Bindings {
 			w.str(b.Name)
 			w.u32(b.Node)
 			w.flags(b.Color)
@@ -201,5 +215,5 @@ func writeNative(w *writer, it *driver.MountItem, n nativeItem) {
 
 func writeNativeCommand(w *writer, it *driver.MountItem) {
 	w.str(it.Value)
-	w.str(jsonValue(it.Data))
+	w.str(jsonValue(it.Data()))
 }

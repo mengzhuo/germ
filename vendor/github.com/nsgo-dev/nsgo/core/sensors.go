@@ -74,12 +74,19 @@ type SensorStream struct {
 	started              time.Time
 }
 
-// sensorPermissions are the sensors' kinds by their permissions, which PermissionStatus and RequestPermission ask the sensor service for.
-var sensorPermissions = map[Permission]driver.SensorKind{
-	PermissionLocation:            driver.SensorLocation,
-	PermissionBackgroundLocation:  driver.SensorBackgroundLocation,
-	PermissionMotion:              driver.SensorMotion,
-	PermissionActivityRecognition: driver.SensorActivityPermission,
+// sensorPermissionKind returns the sensor kind for a sensor permission, which PermissionStatus and RequestPermission ask the sensor service for.
+func sensorPermissionKind(p Permission) (driver.SensorKind, bool) {
+	switch p {
+	case PermissionLocation:
+		return driver.SensorLocation, true
+	case PermissionBackgroundLocation:
+		return driver.SensorBackgroundLocation, true
+	case PermissionMotion:
+		return driver.SensorMotion, true
+	case PermissionActivityRecognition:
+		return driver.SensorActivityPermission, true
+	}
+	return 0, false
 }
 
 // sensorGate is gate's refusal of the sensor of kind, held to AccessLocation, AccessBackgroundLocation or AccessMotion.
@@ -191,9 +198,10 @@ func (cx *Scope) newSensor(r driver.SensorRequest) (*SensorStream, error) {
 		return nil, err
 	}
 	t := cx.tree()
-	if t == nil || cx.disposed {
+	if t == nil || cx.Disposed() {
 		return nil, SensorNotAvailable
 	}
+	enableService(t, driver.SensorEnabler.EnableSensors)
 	t.alertID++
 	s := &SensorStream{tree: t, owner: cx, id: t.alertID, request: r}
 	if t.sensors == nil {
@@ -246,7 +254,7 @@ func (s *SensorStream) send() { s.command(s.request.Command) }
 func (s *SensorStream) command(command driver.SensorCommand) {
 	r := s.request
 	r.Command = command
-	s.tree.commands = append(s.tree.commands, driver.MountItem{Kind: driver.ItemSensor, Count: s.id, Sensor: &r})
+	s.tree.commands = append(s.tree.commands, driver.MountItem{Kind: driver.ItemSensor, Count: s.id, Payload: &r})
 	s.tree.changed = true
 }
 
@@ -271,7 +279,7 @@ func (s *SensorStream) Stopped() bool { return s == nil || s.stopped }
 
 func (s *SensorStream) fail(err error) {
 	s.Stop()
-	if !s.owner.disposed && s.onError != nil {
+	if !s.owner.Disposed() && s.onError != nil {
 		s.tree.within(s.owner, func() { s.onError(err) })
 	}
 }
@@ -291,7 +299,7 @@ func (t *Tree) sensorEvent(ev driver.Event) {
 		return
 	}
 	s := t.sensors[ev.Count]
-	if s == nil || s.stopped || s.paused || s.owner.disposed || r.Generation != s.request.Generation {
+	if s == nil || s.stopped || s.paused || s.owner.Disposed() || r.Generation != s.request.Generation {
 		return
 	}
 	if r.Error != "" {

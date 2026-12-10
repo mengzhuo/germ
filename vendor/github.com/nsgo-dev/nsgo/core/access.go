@@ -76,7 +76,7 @@ const (
 	AccessSecrets = "secrets"
 	// AccessPermissions is checking, asking for and opening the settings of the system's permissions, by the permission's key (AccessRequest.Resource), and guiding the user to give them.
 	AccessPermissions = "permissions"
-	// AccessOverlay is windows over other apps on Android (OpenOverlay), and desktop windows that let the pointer through to them (SetWindowPointerEvents), which TSX packages cannot declare.
+	// AccessOverlay is windows over other apps on Android (OpenOverlay), and desktop windows that let the pointer through to them (SetWindowPointerEvents), which a sandbox host need not offer the code it runs.
 	AccessOverlay = "overlay"
 	// AccessAudio is the audio package's sounds and players, refused with AudioNotAllowed.
 	AccessAudio = "audio"
@@ -100,9 +100,11 @@ const (
 	AccessServiceDiscovery = "serviceDiscovery"
 	// AccessCursorPoint is the pointer position outside the app's windows (desktop.CursorPoint).
 	AccessCursorPoint = "cursorPoint"
+	// AccessIdleTime is the time since the user's last input in any app (desktop.IdleTime, desktop.CanReadIdleTime and desktop.WatchIdle), as it says whether the user is at the computer.
+	AccessIdleTime = "idleTime"
 )
 
-// AccessInput is AccessRequest.Method for a web view's trusted input, AccessMedia for the devices its pages capture, AccessCookies for writing, listing or clearing the store every web view of the app shares, which no TSX capability grants, and AccessRead for reading local media files under AccessFS.
+// AccessInput is AccessRequest.Method for a web view's trusted input, AccessMedia for the devices its pages capture, AccessCookies for writing, listing or clearing the store every web view of the app shares, which a sandbox host grants only on purpose, and AccessRead for reading local media files under AccessFS.
 const (
 	AccessInput   = "input"
 	AccessMedia   = "media"
@@ -129,9 +131,11 @@ func (cx *Scope) ProvideAccess(a Access) {
 	}
 	o.values[accessKey{}] = a
 	cx.rt.restricted = true
+	cx.rt.gate = gateScopes
+	cx.rt.access = &activeAccessHooks
 }
 
-// CheckAccess returns AccessDenied when the current owner's Access refuses req, for the requests core does not make itself, such as a fetch of tsx's. Call it on the graph's goroutine, as it reads the current owner; Scope.Post enters the receiving scope on that goroutine.
+// CheckAccess returns AccessDenied when the current owner's Access refuses req, for the requests core does not make itself, such as a fetch a script runtime makes for its code. Call it on the graph's goroutine, as it reads the current owner; Scope.Post enters the receiving scope on that goroutine.
 func (cx *Scope) CheckAccess(req AccessRequest) error {
 	if !cx.rt.restricted {
 		return nil
@@ -195,6 +199,7 @@ const (
 	serviceFrontmostApp       service = "frontmostApp"
 	serviceDiscovery          service = "serviceDiscovery"
 	serviceCursorPoint        service = "cursorPoint"
+	serviceIdleTime           service = "idleTime"
 )
 
 // serviceRule is how core holds a kind of service to Access.
@@ -205,45 +210,95 @@ type serviceRule struct {
 	source bool
 	// method is the request's Method, with the request's resource.
 	method string
-	// runtimeOnly says core lets the service through and only TSX's runtime asks Access for it, as a Go component's copy, paste, pickers and microphone act on the user's own input (docs/architecture/tsx.md).
+	// runtimeOnly says core lets the service through and only a sandbox host's runtime asks Access for it, as a Go component's copy, paste, pickers and microphone act on the user's own input.
 	runtimeOnly bool
 }
 
-// services are the kinds of service gate knows, and how it holds each.
-var services = map[service]serviceRule{
-	serviceOpenURL:            {permission: AccessOpenURL},
-	serviceStatusBar:          {permission: AccessStatusBar},
-	serviceNotifications:      {permission: AccessNotifications},
-	serviceBiometrics:         {permission: AccessBiometrics},
-	serviceSignInWithApple:    {permission: AccessSignInWithApple},
-	servicePurchases:          {permission: AccessPurchases},
-	serviceSecrets:            {permission: AccessSecrets},
-	servicePermissions:        {permission: AccessPermissions},
-	serviceHost:               {permission: AccessHost},
-	serviceImage:              {permission: AccessNetwork, source: true},
-	serviceClipboard:          {permission: AccessClipboard, runtimeOnly: true},
-	servicePicker:             {permission: AccessPicker, runtimeOnly: true},
-	serviceSpeech:             {permission: AccessSpeech, runtimeOnly: true},
-	serviceSpeak:              {permission: AccessTextToSpeech},
-	serviceOverlay:            {permission: AccessOverlay},
-	serviceAudio:              {permission: AccessAudio},
-	serviceAuthSession:        {permission: AccessAuthSession},
-	serviceMiniProgramSignIn:  {permission: AccessMiniProgramSignIn},
-	serviceLocation:           {permission: AccessLocation},
-	serviceBackgroundLocation: {permission: AccessBackgroundLocation},
-	serviceMotion:             {permission: AccessMotion},
-	serviceBackgroundMotion:   {permission: AccessBackgroundMotion},
-	serviceWebCookies:         {permission: AccessWebView, method: AccessCookies},
-	serviceFrontmostApp:       {permission: AccessFrontmostApp},
-	serviceDiscovery:          {permission: AccessServiceDiscovery},
-	serviceCursorPoint:        {permission: AccessCursorPoint},
+type accessHooks struct {
+	resolveSource    func(o *Scope, permission, uri string) (string, error)
+	refuseSource     func(t *Tree, n *node, permission string, uri, refused *string, report func(error))
+	refuseImage      func(t *Tree, n *node, src *ImageSource, refused *string, report func(error))
+	refuseImageOwner func(t *Tree, owner *Scope, src *ImageSource)
+}
+
+var activeAccessHooks = accessHooks{
+	resolveSource:    resolveSourceImpl,
+	refuseSource:     (*Tree).refuseSourceImpl,
+	refuseImage:      (*Tree).refuseImageImpl,
+	refuseImageOwner: (*Tree).refuseImageOwnerImpl,
+}
+
+// serviceRuleOf returns how gate holds kind, or false when kind is unknown.
+func serviceRuleOf(kind service) (serviceRule, bool) {
+	switch kind {
+	case serviceOpenURL:
+		return serviceRule{permission: AccessOpenURL}, true
+	case serviceStatusBar:
+		return serviceRule{permission: AccessStatusBar}, true
+	case serviceNotifications:
+		return serviceRule{permission: AccessNotifications}, true
+	case serviceBiometrics:
+		return serviceRule{permission: AccessBiometrics}, true
+	case serviceSignInWithApple:
+		return serviceRule{permission: AccessSignInWithApple}, true
+	case servicePurchases:
+		return serviceRule{permission: AccessPurchases}, true
+	case serviceSecrets:
+		return serviceRule{permission: AccessSecrets}, true
+	case servicePermissions:
+		return serviceRule{permission: AccessPermissions}, true
+	case serviceHost:
+		return serviceRule{permission: AccessHost}, true
+	case serviceImage:
+		return serviceRule{permission: AccessNetwork, source: true}, true
+	case serviceClipboard:
+		return serviceRule{permission: AccessClipboard, runtimeOnly: true}, true
+	case servicePicker:
+		return serviceRule{permission: AccessPicker, runtimeOnly: true}, true
+	case serviceSpeech:
+		return serviceRule{permission: AccessSpeech, runtimeOnly: true}, true
+	case serviceSpeak:
+		return serviceRule{permission: AccessTextToSpeech}, true
+	case serviceOverlay:
+		return serviceRule{permission: AccessOverlay}, true
+	case serviceAudio:
+		return serviceRule{permission: AccessAudio}, true
+	case serviceAuthSession:
+		return serviceRule{permission: AccessAuthSession}, true
+	case serviceMiniProgramSignIn:
+		return serviceRule{permission: AccessMiniProgramSignIn}, true
+	case serviceLocation:
+		return serviceRule{permission: AccessLocation}, true
+	case serviceBackgroundLocation:
+		return serviceRule{permission: AccessBackgroundLocation}, true
+	case serviceMotion:
+		return serviceRule{permission: AccessMotion}, true
+	case serviceBackgroundMotion:
+		return serviceRule{permission: AccessBackgroundMotion}, true
+	case serviceWebCookies:
+		return serviceRule{permission: AccessWebView, method: AccessCookies}, true
+	case serviceFrontmostApp:
+		return serviceRule{permission: AccessFrontmostApp}, true
+	case serviceDiscovery:
+		return serviceRule{permission: AccessServiceDiscovery}, true
+	case serviceCursorPoint:
+		return serviceRule{permission: AccessCursorPoint}, true
+	case serviceIdleTime:
+		return serviceRule{permission: AccessIdleTime}, true
+	}
+	return serviceRule{}, false
 }
 
 // gate is the refusal of a service of kind for resource by the running owner's Access (and cx's own when they differ), as services holds it; a kind services lacks is refused.
 func (cx *Scope) gate(kind service, resource string) error {
-	if !cx.rt.restricted {
+	if cx.rt.gate == nil {
 		return nil
 	}
+	return cx.rt.gate(cx, kind, resource)
+}
+
+// gateScopes is gate once an owner holds an Access, which ProvideAccess sets as the runtime's, so an app that never restricts its code links none of the checks.
+func gateScopes(cx *Scope, kind service, resource string) error {
 	o := cx.current()
 	if err := gateScope(o, kind, resource); err != nil {
 		return err
@@ -259,7 +314,7 @@ func gateScope(o *Scope, kind service, resource string) error {
 	if a == nil {
 		return nil
 	}
-	rule, ok := services[kind]
+	rule, ok := serviceRuleOf(kind)
 	switch {
 	case !ok:
 		return AccessDenied(string(kind), resource)
@@ -345,6 +400,13 @@ func isURLScheme(s string) bool {
 // assets (asset:) need no grant. Web views (AccessWebView) also allow about:
 // and registered ServeScheme schemes, and never allow local fs.read files.
 func resolveSource(o *Scope, permission, uri string) (string, error) {
+	if o == nil || !o.rt.restricted || o.rt.access == nil || uri == "" {
+		return uri, nil
+	}
+	return o.rt.access.resolveSource(o, permission, uri)
+}
+
+func resolveSourceImpl(o *Scope, permission, uri string) (string, error) {
 	a := accessOf(o)
 	if a == nil || uri == "" {
 		return uri, nil
@@ -457,6 +519,13 @@ func imageSourceCheck(a Access) func(string) error {
 // with the canonical checked URL when granted, or emptying *uri and having
 // report hear each refused URI once after the commit.
 func (t *Tree) refuseSource(n *node, permission string, uri, refused *string, report func(error)) {
+	if !t.rt.restricted || t.rt.access == nil {
+		return
+	}
+	t.rt.access.refuseSource(t, n, permission, uri, refused, report)
+}
+
+func (t *Tree) refuseSourceImpl(n *node, permission string, uri, refused *string, report func(error)) {
 	raw := *uri
 	resolved, err := resolveSource(n.owner, permission, raw)
 	if err == nil {
@@ -466,7 +535,7 @@ func (t *Tree) refuseSource(n *node, permission string, uri, refused *string, re
 	if *refused != raw && report != nil && t.rt.post != nil {
 		owner := n.owner
 		t.rt.post(func() {
-			if !owner.disposed {
+			if !owner.Disposed() {
 				t.within(owner, func() { report(err) })
 			}
 		})
@@ -478,6 +547,13 @@ func (t *Tree) refuseSource(n *node, permission string, uri, refused *string, re
 // granted URIs so backends load the exact URL that was checked, and attaches
 // the scope's redirect/local-file validator for imageload.
 func (t *Tree) refuseImage(n *node, src *ImageSource, refused *string, report func(error)) {
+	if !t.rt.restricted || t.rt.access == nil {
+		return
+	}
+	t.rt.access.refuseImage(t, n, src, refused, report)
+}
+
+func (t *Tree) refuseImageImpl(n *node, src *ImageSource, refused *string, report func(error)) {
 	if len(src.Data) > 0 || src.Pixels != nil || src.Offscreen != nil {
 		return
 	}
@@ -501,6 +577,13 @@ func (t *Tree) refuseImage(n *node, src *ImageSource, refused *string, report fu
 }
 
 func (t *Tree) refuseImageOwner(owner *Scope, src *ImageSource) {
+	if !t.rt.restricted || t.rt.access == nil {
+		return
+	}
+	t.rt.access.refuseImageOwner(t, owner, src)
+}
+
+func (t *Tree) refuseImageOwnerImpl(owner *Scope, src *ImageSource) {
 	if len(src.Data) > 0 || src.Pixels != nil || src.Offscreen != nil {
 		return
 	}

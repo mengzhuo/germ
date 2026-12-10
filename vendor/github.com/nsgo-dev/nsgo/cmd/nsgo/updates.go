@@ -7,14 +7,13 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -23,7 +22,7 @@ import (
 	"github.com/yuin/goldmark"
 
 	projectcfg "github.com/nsgo-dev/nsgo/project"
-	"github.com/nsgo-dev/nsgo/tsx/pkg"
+	"github.com/nsgo-dev/nsgo/updater/updatekey"
 )
 
 // nsgo.yaml's updates have the app update the way its platform and the
@@ -45,6 +44,20 @@ const (
 	channelSteam  = projectcfg.ChannelSteam
 	channelNone   = projectcfg.ChannelNone
 )
+
+// keygen prints a key pair for updates on standard output and writes
+// nothing: the public key for nsgo.yaml's updates.key, the secret one for
+// the user to keep and set in NSGO_UPDATES_KEY.
+func keygen() error {
+	key, err := updatekey.Generate()
+	if err != nil {
+		return err
+	}
+	pub := key.Public().(ed25519.PublicKey)
+	fmt.Printf("public: %s\nsecret: %s\n", updatekey.EncodePublic(pub), updatekey.EncodeSecret(key))
+	done("made key %s: set updates.key to the public one, and keep the secret one out of the repository, in NSGO_UPDATES_KEY", updatekey.ID(pub))
+	return nil
+}
 
 // readReleaseNotes renders -release-notes' Markdown, if any, into the HTML each appcast's item carries as its description, which Sparkle and WinSparkle show in their update dialogs and the other backends' updater shows as text.
 func (p *project) readReleaseNotes() error {
@@ -70,7 +83,7 @@ func (p *project) resolveUpdatesRuntime(ctx context.Context) error {
 	if p.Updates.Key == "" {
 		return nil
 	}
-	key, err := pkg.DecodePublicKey(p.Updates.Key)
+	key, err := updatekey.DecodePublic(p.Updates.Key)
 	if err != nil {
 		return fmt.Errorf("updates: key: %w; set it to the public key nsgo keygen prints", err)
 	}
@@ -117,6 +130,32 @@ func feedTarget(target string) bool {
 // appcastName is target's appcast's file name.
 func appcastName(target string) string { return "appcast-" + target + ".xml" }
 
+// releaseAppcastName is the file this release's appcast for target goes in: target's appcast, or on Windows, whose WinSparkle reads no sparkle:channel, the release channel's own beside it (updates.ChannelFeed).
+func (p *project) releaseAppcastName(target string) string {
+	if strings.HasPrefix(target, "windows_") && p.releaseChannel != "" {
+		return "appcast-" + target + "-" + p.releaseChannel + ".xml"
+	}
+	return appcastName(target)
+}
+
+// releaseChannelName is what -release-channel may name: letters, digits, periods, hyphens and underscores, as it names a Windows appcast's file.
+var releaseChannelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// checkRelease refuses a -release-channel or -phased-rollout an appcast cannot carry.
+func (p *project) checkRelease() error {
+	if p.releaseChannel != "" && !releaseChannelName.MatchString(p.releaseChannel) {
+		return fmt.Errorf("-release-channel %q: use letters, digits, periods, hyphens and underscores", p.releaseChannel)
+	}
+	// GitHub's releases/latest/download/ names the latest release alone, so a channel's release published there would replace the default stream's appcasts, and one published as a prerelease would never be read.
+	if p.releaseChannel != "" && p.Updates.Feed == "" {
+		return fmt.Errorf("-release-channel %q: a channel needs a feed you maintain: set updates.feed", p.releaseChannel)
+	}
+	if p.phasedRollout < 0 || (p.phasedRollout > 0 && p.phasedRollout < time.Second) {
+		return fmt.Errorf("-phased-rollout %v: give an interval of at least a second, such as 24h", p.phasedRollout)
+	}
+	return nil
+}
+
 // feedBase is the URL the release's files are under, "" when neither
 // updates.feed nor a GitHub repository names one.
 func (p *project) feedBase() string {
@@ -143,6 +182,9 @@ func (p *project) appcastURL(target string) string {
 // to read.
 func (p *project) checkUpdateFeed(target string) error {
 	if err := checkChannel(p.Updates.Channel); err != nil {
+		return err
+	}
+	if err := p.checkRelease(); err != nil {
 		return err
 	}
 	if p.updates() && p.updatesPublic == nil {
@@ -203,17 +245,20 @@ func (p *project) updateLdflags(env []string) []string {
 	}
 	if feed := p.appcastURL(envTarget(env)); feed != "" && p.updates() {
 		flags = append(flags, fmt.Sprintf("-X '%s.updateFeed=%s'", pkgPath, feed),
-			fmt.Sprintf("-X %s.updateKey=%s", pkgPath, pkg.EncodePublicKey(p.updatesPublic)))
+			fmt.Sprintf("-X %s.updateKey=%s", pkgPath, updatekey.EncodePublic(p.updatesPublic)))
 	}
 	if p.updatesAutomatic() {
 		flags = append(flags, fmt.Sprintf("-X %s.updateAutomatic=1", pkgPath))
+	}
+	if p.Updates.Interval != "" {
+		flags = append(flags, fmt.Sprintf("-X %s.updateInterval=%d", pkgPath, int64(p.UpdatesInterval()/time.Second)))
 	}
 	return flags
 }
 
 // sparklePlist is what a macOS app's Info.plist tells Sparkle: its
-// appcast, the key its downloads are signed with and whether it checks on
-// its own. A user's choice in Sparkle's settings wins.
+// appcast, the key its downloads are signed with, whether it checks on
+// its own and how often. A user's choice in Sparkle's settings wins.
 func (p *project) sparklePlist(target string) string {
 	if !p.updates() {
 		return ""
@@ -226,12 +271,13 @@ func (p *project) sparklePlist(target string) string {
 	if p.Updates.AutomaticDownloads {
 		downloads = "<true/>"
 	}
-	return fmt.Sprintf("\t<key>SUAutomaticallyUpdate</key>%s\n\t<key>SUFeedURL</key><string>%s</string>\n\t<key>SUPublicEDKey</key><string>%s</string>\n\t<key>SUEnableAutomaticChecks</key>%s",
-		downloads, xmlText(p.appcastURL(target)), pkg.EncodePublicKey(p.updatesPublic), automatic)
+	plist := fmt.Sprintf("\t<key>SUAutomaticallyUpdate</key>%s\n\t<key>SUFeedURL</key><string>%s</string>\n\t<key>SUPublicEDKey</key><string>%s</string>\n\t<key>SUEnableAutomaticChecks</key>%s",
+		downloads, xmlText(p.appcastURL(target)), updatekey.EncodePublic(p.updatesPublic), automatic)
+	if p.Updates.Interval != "" {
+		plist += fmt.Sprintf("\n\t<key>SUScheduledCheckInterval</key><integer>%d</integer>", int64(p.UpdatesInterval()/time.Second))
+	}
+	return plist
 }
-
-// pinned is a release of an updater nsgo bundles, by its SHA-256.
-type pinned struct{ name, url, sha256 string }
 
 // The updaters nsgo bundles: Sparkle in macOS packages and WinSparkle in Windows ones, under their MIT licenses. Moving WinSparkle to another release means checking its translations against internal/platform/updates' WinSparkleLanguage.
 var (
@@ -243,66 +289,8 @@ var (
 		"6037df37fc263bd1650a1c4949681a9d40ffe991d01f35892a406cb5d103c976"}
 )
 
-// The targets build at once (buildPackages), so one at a time downloads
-// the updaters and unpacks Sparkle into the user's cache.
-var fetching, unpacking sync.Mutex
-
-// fetch returns the release's path in the user's cache, downloading it
-// the first time.
-func (r pinned) fetch(ctx context.Context) (string, error) {
-	fetching.Lock()
-	defer fetching.Unlock()
-	cache, err := os.UserCacheDir()
-	if err != nil {
-		return "", err
-	}
-	dir := filepath.Join(cache, "nsgo", "downloads")
-	path := filepath.Join(dir, r.name)
-	if data, err := os.ReadFile(path); err == nil && r.matches(data) {
-		return path, nil
-	}
-	stage(ctx, "downloading %s", r.name)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.url, nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%s answered %s", r.url, resp.Status)
-	}
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	if !r.matches(data) {
-		return "", fmt.Errorf("%s does not have the SHA-256 nsgo pins", r.url)
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	tmp, err := os.CreateTemp(dir, r.name+".*")
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-	return path, os.Rename(tmp.Name(), path)
-}
-
-func (r pinned) matches(data []byte) bool {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]) == r.sha256
-}
+// Targets can build at once, so only one unpacks Sparkle into the cache.
+var unpacking sync.Mutex
 
 // sparkleFramework returns Sparkle.framework, unpacked once from its
 // release in the user's cache. Unpacking takes macOS's tar, as the
@@ -429,7 +417,7 @@ func (p *project) updatesSecretKey() (ed25519.PrivateKey, error) {
 	if text == "" {
 		return nil, nil
 	}
-	key, err := pkg.DecodeSecretKey(text)
+	key, err := updatekey.DecodeSecret(text)
 	if err != nil {
 		return nil, fmt.Errorf("NSGO_UPDATES_KEY: %w", err)
 	}
@@ -471,7 +459,7 @@ func (p *project) writeAppcast(target string, installers ...string) error {
 	}
 	system, _, _ := strings.Cut(target, "_")
 	if key == nil && (system == "macos" || system == "windows") {
-		warn("no %s: sign the installers with updates.key's secret key, in NSGO_UPDATES_KEY", appcastName(target))
+		warn("no %s: sign the installers with updates.key's secret key, in NSGO_UPDATES_KEY", p.releaseAppcastName(target))
 		return nil
 	}
 	name, err := p.displayName()
@@ -489,7 +477,8 @@ func (p *project) writeAppcast(target string, installers ...string) error {
 			return err
 		}
 		item := appcastItem{name: name, version: p.Version, build: p.BundleVersion(), page: p.releasePage(), notes: p.updatesNotesHTML,
-			url: p.downloadURL(filepath.Base(installer)), os: system, length: len(data), sha256: fmt.Sprintf("%x", sha256.Sum256(data)), published: now}
+			url: p.downloadURL(filepath.Base(installer)), os: system, length: len(data), sha256: fmt.Sprintf("%x", sha256.Sum256(data)), published: now,
+			channel: p.releaseChannel, rollout: p.phasedRollout}
 		if key != nil {
 			item.signature = base64.StdEncoding.EncodeToString(ed25519.Sign(key, data))
 		}
@@ -502,7 +491,7 @@ func (p *project) writeAppcast(target string, installers ...string) error {
 	if len(items) == 0 {
 		return nil
 	}
-	path := filepath.Join(p.releaseDir(), appcastName(target))
+	path := filepath.Join(p.releaseDir(), p.releaseAppcastName(target))
 	if err := writeFile(path, appcastFeed(name, items)); err != nil {
 		return err
 	}
@@ -524,6 +513,9 @@ type appcastItem struct {
 	// notes is the release's notes in HTML, "" without any.
 	notes     string
 	published time.Time
+	// channel is the release channel it is offered on, "" for the default stream, and rollout its phased rollout's interval between groups, 0 for none.
+	channel string
+	rollout time.Duration
 }
 
 // appcastFeed writes the Sparkle RSS appcast listing items. Each item's
@@ -547,6 +539,12 @@ func appcastFeed(title string, items []appcastItem) []byte {
 		fmt.Fprintf(&b, "      <pubDate>%s</pubDate>\n", it.published.UTC().Format(time.RFC1123Z))
 		fmt.Fprintf(&b, "      <sparkle:version>%s</sparkle:version>\n", xmlText(it.build))
 		fmt.Fprintf(&b, "      <sparkle:shortVersionString>%s</sparkle:shortVersionString>\n", xmlText(it.version))
+		if it.channel != "" {
+			fmt.Fprintf(&b, "      <sparkle:channel>%s</sparkle:channel>\n", xmlText(it.channel))
+		}
+		if it.rollout > 0 {
+			fmt.Fprintf(&b, "      <sparkle:phasedRolloutInterval>%d</sparkle:phasedRolloutInterval>\n", int64(it.rollout/time.Second))
+		}
 		fmt.Fprintf(&b, "      <enclosure url=\"%s\" length=\"%d\" type=\"application/octet-stream\" sparkle:os=\"%s\" sparkle:version=\"%s\" sparkle:shortVersionString=\"%s\" sparkle:sha256=\"%s\"",
 			xmlText(it.url), it.length, xmlText(it.os), xmlText(it.build), xmlText(it.version), xmlText(it.sha256))
 		if it.signature != "" {

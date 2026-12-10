@@ -357,10 +357,22 @@ func (s *Surface) DropFiles(selector string, uris ...string) {
 	s.open().DropFiles(selector, uris...)
 }
 
+// DragFilesOut delegates to App.DragFilesOut in this surface.
+func (s *Surface) DragFilesOut(selector string, op core.DragOperation) []string {
+	s.app.t.Helper()
+	return s.open().DragFilesOut(selector, op)
+}
+
 // AccessibilityAction delegates to App.AccessibilityAction in this surface.
 func (s *Surface) AccessibilityAction(selector, name string) {
 	s.app.t.Helper()
 	s.open().AccessibilityAction(selector, name)
+}
+
+// SelectionAction delegates to App.SelectionAction in this surface.
+func (s *Surface) SelectionAction(selector, name string) {
+	s.app.t.Helper()
+	s.open().SelectionAction(selector, name)
 }
 
 // Report delegates to App.Report in this surface.
@@ -569,7 +581,7 @@ func (s *Surface) Screenshot(name string) {
 
 // Post queues fn with App.Post's scheduling. The surface is checked on the test goroutine before fn is handed to the app's graph. Like App.Post, it is safe to call from any goroutine; fn takes no test steps.
 func (s *Surface) Post(fn func()) {
-	s.app.postTest(func() {
+	s.app.postFromCaller(func() {
 		if t := s.app.target; t != nil && !t.live {
 			deadline := time.Now().Add(settleWait)
 			// Finish a previous step's barrier before starting one ordered after the graph callbacks already dispatched by this queue.

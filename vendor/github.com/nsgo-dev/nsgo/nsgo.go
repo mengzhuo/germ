@@ -133,10 +133,7 @@ func LaunchFiles(parse func(args []string) []string) Option {
 	return func(o *options) { o.platform.LaunchFiles = parse }
 }
 
-// WindowFrame opens the main window with frame f, as desktop.Frame
-// reported it, instead of centered at WindowSize: an app restores its
-// window with it. A window no screen would show, as on a screen that
-// went away, opens centered on the main screen. Linux takes only the size.
+// WindowFrame opens the main window with frame f, as desktop.Frame reported it, instead of centered at WindowSize: an app restores its window with it. A window no screen would show, as on a screen that went away, opens centered on the main screen. Linux takes only the size. A frame the app keeps in its storage, which it reads only once Run has started, goes to desktop.SetMainWindowFrame in the app's function instead.
 func WindowFrame(f core.WindowFrame) Option {
 	return func(o *options) { o.platform.Frame = f }
 }
@@ -144,6 +141,16 @@ func WindowFrame(f core.WindowFrame) Option {
 // StartHidden opens the main window on macOS, Windows and Linux without showing it, as a tray app or one launched at login (desktop.LaunchedAtLogin) does: the app shows it with core.Scope.MainWindow's Show. Phones and the web show the app as they launch it.
 func StartHidden() Option {
 	return func(o *options) { o.platform.Hidden = true }
+}
+
+// WindowMaximized opens the main window maximized, zoomed on macOS, on macOS, Windows and Linux, rather than showing it at WindowSize first (desktop.WindowOptions.Maximized): desktop.Maximized reads true from its first frame, and restoring the window gives back WindowSize or WindowFrame. desktop.SetMaximized changes it later. Phones and the web ignore it.
+func WindowMaximized() Option {
+	return func(o *options) { o.platform.Maximized = true }
+}
+
+// WindowTitleBar opens the main window with its title bar so on macOS, Windows and Linux, as desktop.WindowOptions.TitleBar and TitleBarHeight do: with core.TitleBarHidden the app fills the window up to its top edge from the first frame, and the system's title bar never shows first, as a game's or an immersive app's window wants. height is the app's bar's height, 0 to 200 points, in which the platform centers its window controls, 0 being the platform's; desktop.TitleBar reports the area the controls keep, and views with Desktop.WindowDrag move the window. desktop.SetTitleBar changes it later. Phones and the web ignore it.
+func WindowTitleBar(style core.TitleBarStyle, height core.Points) Option {
+	return func(o *options) { o.platform.TitleBar, o.platform.TitleBarHeight = style, height }
 }
 
 // WindowConstraints limits the main window's content size and what the
@@ -183,6 +190,11 @@ func WindowNoShadow() Option {
 // SkipTaskbar keeps the main window off the Windows taskbar and Alt+Tab, off the task list on X11, and out of macOS's Window menu and Cmd+` (desktop.WindowOptions.SkipTaskbar); desktop.SetSkipTaskbar changes it later, and desktop.CanSkipTaskbar says whether it takes effect.
 func SkipTaskbar() Option {
 	return func(o *options) { o.platform.SkipTaskbar = true }
+}
+
+// WindowExcludedFromCapture keeps the main window out of screenshots, screen recordings and screen sharing from its first frame, on macOS and on Windows 10 version 2004 and later (desktop.WindowOptions.ExcludeFromCapture); desktop.SetWindowExcludedFromCapture changes it later, and desktop.CanExcludeWindowsFromCapture says whether it takes effect.
+func WindowExcludedFromCapture() Option {
+	return func(o *options) { o.platform.ExcludeFromCapture = true }
 }
 
 // Fonts registers the font files at paths, slash-separated under the

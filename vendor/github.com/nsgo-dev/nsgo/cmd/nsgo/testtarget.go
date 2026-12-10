@@ -13,6 +13,7 @@ import (
 	"go/token"
 	"hash/crc32"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,7 +38,12 @@ type targetRunner struct {
 	close func()
 	// timesFromStart reports that run holds the test to -timeout itself, from the moment the test host starts, so the context it gets carries no deadline.
 	timesFromStart bool
+	// fetch, when set, copies a file a test host wrote on the target, named relative to its home, as a screenshot it saved to a file rather than printing it (screenshotFileDirEnv).
+	fetch func(file string) ([]byte, error)
 }
+
+// screenshotFileDirEnv names the directory, relative to the test host's home, nsgotest saves its screenshots to as files, printing only where it put each, for a target whose console drops a burst of output, as devicectl's does for an iPhone: https://github.com/nsgo-dev/nsgo/issues/3390.
+const screenshotFileDirEnv = "NSGO_TEST_SCREENSHOT_DIR"
 
 // targetDeviceLostError stops a target run once when the device disappears; a transient test-level failure remains attached to that test instead.
 type targetDeviceLostError struct{ err error }
@@ -53,6 +59,9 @@ func runTargetTests(ctx context.Context, p *project, opts testOptions) error {
 	if err != nil {
 		return err
 	}
+	if opts.failfast {
+		flags = withTargetFailFast(flags)
+	}
 	if flags.count <= 0 {
 		plain("no tests run (-count=%d)", flags.count)
 		return (&testRun{out: os.Stderr}).finish(opts, nil)
@@ -62,8 +71,10 @@ func runTargetTests(ctx context.Context, p *project, opts testOptions) error {
 	if err != nil {
 		return err
 	}
-	if p.steps != nil {
-		names = []string{stepsTest}
+	if p.testEntry != nil {
+		if _, names, err = p.pluginTests(ctx); err != nil {
+			return err
+		}
 	}
 	if len(names) == 0 {
 		plain("no tests match")
@@ -134,8 +145,7 @@ tests:
 			code, err := runner.run(tctx, args, env, w)
 			timedOut := errors.Is(tctx.Err(), context.DeadlineExceeded)
 			cancel()
-			var lost *targetDeviceLostError
-			if errors.As(err, &lost) {
+			if _, ok := errors.AsType[*targetDeviceLostError](err); ok {
 				// The tests that ran still get their summary and JUnit report; the rest did not run.
 				return errors.Join(err, r.finish(opts, nil))
 			}
@@ -148,7 +158,7 @@ tests:
 			if repeated {
 				dir = filepath.Join(shots, fmt.Sprintf("run-%d", iteration))
 			}
-			t, saved := targetResult(name, depth, out.String(), code, err, dir, savedPaths)
+			t, saved := targetResult(name, depth, out.String(), code, err, dir, savedPaths, runner.fetch)
 			if t.Elapsed == 0 {
 				t.Elapsed = time.Since(started)
 			}
@@ -167,6 +177,20 @@ tests:
 		}
 	}
 	return r.finish(opts, nil)
+}
+
+// withTargetFailFast enables fail-fast both between target test invocations and inside the test process itself, so library repetitions and sibling subtests stop at the first failure too.
+func withTargetFailFast(flags targetTestFlags) targetTestFlags {
+	flags.failfast = true
+	flags.args = slices.Clone(flags.args)
+	for i, arg := range flags.args {
+		if strings.HasPrefix(arg, "-test.failfast=") {
+			flags.args[i] = "-test.failfast=true"
+			return flags
+		}
+	}
+	flags.args = append(flags.args, "-test.failfast=true")
+	return flags
 }
 
 // needsTestHost reports whether target runs a test only through the platform's test host, which nsgotest.Main starts: Android's runtime reads its protocol from the test process's standard output, where go test would otherwise write its own lines, and the tool reads the test's output and exit code on Android and an iPhone between the marks the host writes (readMarkedRun).
@@ -212,7 +236,7 @@ func linksPlatform(ctx context.Context, p *project, target string) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	for _, dep := range strings.Fields(string(out)) {
+	for dep := range strings.FieldsSeq(string(out)) {
 		if dep == "github.com/nsgo-dev/nsgo" || slices.Contains(hostBackends, dep) {
 			return true, nil
 		}
@@ -284,16 +308,12 @@ func listTests(ctx context.Context, p *project, target, run string, extra ...str
 	}
 	args := append([]string{"test", "-list", top}, tagsArgs(tags)...)
 	args = append(args, extra...)
-	// The TSX tests are in a file the tool adds.
-	if tsxTest, err := p.tsxTestFile(); err != nil {
+	// The plugins' tests are in files they add.
+	overlay, err := p.testOverlay(ctx)
+	if err != nil {
 		return nil, err
-	} else if tsxTest != "" {
-		ov, err := p.overlay(map[string]string{"zz_nsgo_tsx_test.go": tsxTest})
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, "-overlay", ov)
 	}
+	args = append(args, overlay...)
 	var stderr bytes.Buffer
 	out, err := execute(ctx, processCommand{
 		name: "go", args: append(args, "."), dir: p.Dir, stderr: &stderr,
@@ -302,7 +322,7 @@ func listTests(ctx context.Context, p *project, target, run string, extra ...str
 		return nil, fmt.Errorf("go test -list: %w\n%s%s", err, out, stderr.Bytes())
 	}
 	var names []string
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		if strings.HasPrefix(line, "Test") || strings.HasPrefix(line, "Example") {
 			names = append(names, strings.TrimSpace(line))
 		}
@@ -408,19 +428,19 @@ func listTestSources(ctx context.Context, p *project, target, run string) ([]str
 	return names, nil
 }
 
-// testFuncs lists the functions the package's test files declare for target, methods and examples without output aside, which go test compiles but does not run, with the file of TSX tests the tool adds to every target's test build.
+// testFuncs lists the functions the package's test files declare for target, methods and examples without output aside, which go test compiles but does not run, with the files of tests the plugins add to every target's test build.
 func testFuncs(ctx context.Context, p *project, target string) ([]string, error) {
 	out, err := goListFor(ctx, p, target, "-f", "{{range .TestGoFiles}}{{$.Dir}}/{{.}}\n{{end}}{{range .XTestGoFiles}}{{$.Dir}}/{{.}}\n{{end}}")
 	if err != nil {
 		return nil, err
 	}
 	paths := strings.Split(strings.TrimSpace(string(out)), "\n")
-	tsxTest, err := p.tsxTestFile()
+	tests, _, err := p.pluginTests(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if tsxTest != "" {
-		paths = append(paths, tsxTest)
+	for _, name := range slices.Sorted(maps.Keys(tests)) {
+		paths = append(paths, tests[name])
 	}
 	var names []string
 	fset := token.NewFileSet()
@@ -472,8 +492,8 @@ func formatSavedScreenshot(s savedScreenshot) string {
 }
 
 // targetResult turns one test process's output into its result and saves the screenshots it carries in dir, returning the files written.
-func targetResult(name string, depth int, out string, code int, runErr error, dir string, seen map[string]bool) (*testResult, []savedScreenshot) {
-	text, saved, saveErr := saveScreenshots(out, dir, seen)
+func targetResult(name string, depth int, out string, code int, runErr error, dir string, seen map[string]bool, fetch func(string) ([]byte, error)) (*testResult, []savedScreenshot) {
+	text, saved, saveErr := saveScreenshots(out, dir, seen, fetch)
 	t := parseTestOutput(name, depth, text, code, runErr)
 	// A screenshot the tool cannot save, as one whose path an earlier one took, fails its test, and the run goes on.
 	if saveErr != nil {
@@ -498,7 +518,7 @@ func parseTestOutput(name string, depth int, out string, code int, runErr error)
 	outputs := map[string]string{}
 	current := ""
 	var subtests []string
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		// Each of Go's own lines, RUN, PAUSE, CONT, NAME and the rest, names the test the lines after it belong to, as its verbose printer tracks it.
 		if fields := strings.Fields(line); len(fields) >= 3 && fields[0] == "===" {
 			current = fields[2]
@@ -571,11 +591,11 @@ func parseTestOutput(name string, depth int, out string, code int, runErr error)
 	return t
 }
 
-// screenshotLine is how nsgotest hands the tool a screenshot: its encoded name, the chunk's number and count, the PNG's length and CRC-32 (with optional :fallback when taken through a degraded capture path), then the PNG in base64, in chunks a device's log keeps whole.
+// screenshotLine is how nsgotest hands the tool a screenshot: its encoded name, the chunk's number and count, the PNG's length and CRC-32 (with optional :fallback when taken through a degraded capture path), then the PNG in base64, in chunks a device's log keeps whole. A shot saved to a file on the target (screenshotFileDirEnv) is one chunk whose payload is @ and the file's path, which base64 cannot start with.
 var screenshotLine = regexp.MustCompile(`nsgo-screenshot (\S+) (\d+)/(\d+) (\d+):([0-9a-f]{8})(?::(fallback))? (\S*)`)
 
-// saveScreenshots saves the screenshots out carries in dir and returns out without them, the files written and an error for each shot whose chunks are missing, repeated, inconsistent or do not add up to the PNG they declare, or whose path is invalid, taken before or cannot be written, which it skips.
-func saveScreenshots(out, dir string, seen map[string]bool) (string, []savedScreenshot, error) {
+// saveScreenshots saves the screenshots out carries in dir, those saved to files on the target copied with fetch, and returns out without them, the files written and an error for each shot whose chunks are missing, repeated, inconsistent or do not add up to the PNG they declare, or whose path is invalid, taken before or cannot be written, which it skips.
+func saveScreenshots(out, dir string, seen map[string]bool, fetch func(string) ([]byte, error)) (string, []savedScreenshot, error) {
 	var kept strings.Builder
 	// Each Screenshot call is a shot of its own, so a name taken twice in one process is a duplicate rather than one image's chunks overwritten.
 	type shot struct {
@@ -600,8 +620,8 @@ func saveScreenshots(out, dir string, seen map[string]bool) (string, []savedScre
 			continue
 		}
 		name := m[1]
-		if strings.HasPrefix(name, "~") {
-			decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(name, "~"))
+		if after, ok := strings.CutPrefix(name, "~"); ok {
+			decoded, err := base64.RawURLEncoding.DecodeString(after)
 			if err != nil {
 				kept.WriteString("screenshot: invalid name encoding\n")
 				continue
@@ -659,8 +679,18 @@ func saveScreenshots(out, dir string, seen map[string]bool) (string, []savedScre
 			errs = append(errs, fmt.Errorf("screenshot %q: missing chunks %s of %d", name, strings.Join(missing, ", "), s.total))
 			continue
 		}
-		data, err := base64.StdEncoding.DecodeString(strings.Join(s.parts, ""))
-		if err != nil {
+		var data []byte
+		var err error
+		if file, ok := strings.CutPrefix(s.parts[0], "@"); ok && s.total == 1 {
+			if fetch == nil {
+				errs = append(errs, fmt.Errorf("screenshot %q: saved on the target as %s, which this target cannot copy", name, file))
+				continue
+			}
+			if data, err = fetch(file); err != nil {
+				errs = append(errs, fmt.Errorf("screenshot %q: copy %s from the target: %w", name, file, err))
+				continue
+			}
+		} else if data, err = base64.StdEncoding.DecodeString(strings.Join(s.parts, "")); err != nil {
 			errs = append(errs, fmt.Errorf("screenshot %q: %w", name, err))
 			continue
 		}
@@ -712,12 +742,7 @@ func sameFileAsSeen(path string, seen map[string]bool) bool {
 }
 
 func screenshotPathHasParent(name string) bool {
-	for _, part := range strings.FieldsFunc(filepath.ToSlash(name), func(r rune) bool { return r == '/' }) {
-		if part == ".." {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(strings.FieldsFunc(filepath.ToSlash(name), func(r rune) bool { return r == '/' }), "..")
 }
 
 // targetFor builds the tests as opts.target's package and returns how to
@@ -911,7 +936,7 @@ func buildTargetRunner(ctx context.Context, p *project, dir string, opts testOpt
 		}
 		return local(filepath.Join(dir, p.Name)), nil
 	case "web":
-		return webTestRunner(ctx, p, dir, opts)
+		return webTestRunner(ctx, p, dir)
 	case "ios":
 		return iosDeviceTestRunner(ctx, p, iOS, dir, opts)
 	case "ios_simulator":

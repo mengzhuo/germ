@@ -3,6 +3,7 @@
 package windows
 
 import (
+	"slices"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -122,8 +123,7 @@ func (w *window) wheelZoom(p driver.Point, delta int16) bool {
 		return false
 	}
 	under := scrollsAt(root, p, nil)
-	for i := len(under) - 1; i >= 0; i-- {
-		v := under[i]
+	for _, v := range slices.Backward(under) {
 		if !v.scroll.Zooms() || v.scroll.NoPinchZoom {
 			continue
 		}
@@ -131,8 +131,8 @@ func (w *window) wheelZoom(p driver.Point, delta int16) bool {
 		focus := v.surfacePoint(p)
 		z := v.zoomScale()
 		center := scrollbar.ContentAt(v.offset, focus, z)
-		// Positive wheel delta (away from user) zooms in.
-		next := scrollbar.LimitZoom(&v.scroll, scrollbar.WheelZoom(z, -float64(delta)/120*float64(wheelNotch)), false)
+		// Positive wheel delta (away from user) zooms in, a notch by the default three lines whatever the user set.
+		next := scrollbar.LimitZoom(&v.scroll, scrollbar.WheelZoom(z, -float64(delta)/120*float64(3*wheelLine)), false)
 		at := scrollbar.ClampZoomOffset(&v.scroll, v.frame.Size, v.size, scrollbar.OffsetFor(center, focus, next), next)
 		if next != z || at != v.offset {
 			v.zoom = next
@@ -152,8 +152,30 @@ func (w *window) scrollEvent(v *view, kind driver.EventKind) {
 	}
 }
 
-// interruptScroll stops v's snap, zoom animation or the glide a finger let go of, which ends its momentum: the app's ScrollTo, the wheel or the bar takes over, as a finger on the view does (touchDown).
+// interruptScroll stops user scrolling before an app command, touch or scrollbar drag takes over.
 func (w *window) interruptScroll(v *view) {
+	v.wheeling, v.wheel = nil, nil
+	w.interruptScrollAnimation(v)
+}
+
+// stopWheelScrolls stops the wheel's eased movement of the views in under at
+// their displayed offsets, for a reversed turn or precise input, even at an
+// edge where its first delta cannot select a scroll view. Each view but
+// target, which the new input moves and settles, settles where it stopped:
+// a snapping view snaps and every view reports its scroll's end.
+func (w *window) stopWheelScrolls(under []*view, target *view) {
+	for _, v := range under {
+		if v.wheeling != nil {
+			w.interruptScroll(v)
+			if v != target {
+				w.settle(v, 0)
+			}
+		}
+	}
+}
+
+// interruptScrollAnimation lets a new wheel turn stop a snap, zoom or touch glide while retaining the wheel's pending settlement.
+func (w *window) interruptScrollAnimation(v *view) {
 	host := scrollbar.InterruptHost{
 		Momentum:       v.scrolling != nil && v.scrolling.Momentum,
 		ClearAnimation: func() { v.scrolling, v.zooming = nil, nil },
@@ -168,17 +190,23 @@ func (w *window) interruptScroll(v *view) {
 // wheelTurned follows a wheel turn that moved snapping view v by d, to
 // settle it once the wheel rests.
 func (w *window) wheelTurned(v *view, d driver.Points) {
-	turning := v.wheel.Turning()
-	v.wheel.Turn(time.Now(), d)
-	if turning {
+	if v.wheel != nil {
+		v.wheel.Turn(time.Now(), d)
 		return
 	}
+	turns := &scrollbar.Wheel{}
+	v.wheel = turns
+	turns.Turn(time.Now(), d)
 	w.onFrame(func(now time.Time) bool {
-		if v.deleted {
+		if v.deleted || v.wheel != turns {
 			return false
 		}
-		velocity, ok := v.wheel.Settled(now)
+		if v.wheeling != nil {
+			return true
+		}
+		velocity, ok := turns.Settled(now)
 		if ok {
+			v.wheel = nil
 			w.settle(v, velocity)
 		}
 		return !ok
@@ -223,7 +251,7 @@ func (w *window) releaseBar() {
 // and the pointer leaves it, as macOS's does: IndicatorHold at full, then
 // IndicatorFade to nothing. A held thumb stays until it is let go.
 func (w *window) showBar(v *view) {
-	if v.deleted || v.scroll.HideIndicator {
+	if v == nil || v.deleted || v.scroll.HideIndicator || (v.field != nil && v.field.config.HideIndicator) {
 		return
 	}
 	if _, _, ok := v.bar().Indicator(); !ok {
@@ -256,20 +284,31 @@ func (w *window) showBar(v *view) {
 	}
 }
 
-// scrollBy moves v's offset by d unclamped, carrying a snap or a bar
-// drag in flight along: the core keeps the visible content in place as
-// rows above it change size.
+// scrollBy moves v's offset by d unclamped, carrying a finger's drag, a
+// glide, a snap or a bar drag in flight along: the core keeps the visible
+// content in place as rows above it change size.
 func (w *window) scrollBy(v *view, d driver.Point) {
 	var drag *scrollbar.Drag
 	if b := w.barDrag; b != nil && b.v == v {
 		drag = &b.drag
 	}
+	if v.wheeling != nil {
+		scrollbar.RebaseOffset(&v.scroll, v.offset, d, v.wheeling, nil)
+	}
+	by := scrollbar.Along(&v.scroll, d)
+	if t := w.touching; t != nil {
+		t.Shift(v, by)
+	}
+	if m := v.glide; m != nil {
+		m.Shift(by)
+		m.Fit(&v.scroll, v.frame.Size, v.size, v.refreshing, time.Now())
+	}
 	w.moveOffset(v, scrollbar.RebaseOffset(&v.scroll, v.offset, d, v.scrolling, drag))
 }
 
-// scrollMoveShowsIndicator reports whether an offset move is the momentum or snap continuation of user scrolling. App-owned ScrollTo, ScrollBy, reveal, inset and animated moves leave the indicator alone.
+// scrollMoveShowsIndicator reports whether an offset move continues a wheel turn, momentum or snap. App-owned ScrollTo, ScrollBy, reveal, inset and animated moves leave the indicator alone.
 func scrollMoveShowsIndicator(v *view) bool {
-	return v.scrolling != nil && v.scrolling.Momentum
+	return v.wheeling != nil || v.scrolling != nil && v.scrolling.Momentum
 }
 
 // setSticky replaces scroll view v's sticky cells; cells no longer

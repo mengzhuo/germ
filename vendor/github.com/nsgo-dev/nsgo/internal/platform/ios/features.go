@@ -23,19 +23,15 @@ type shaderOps struct {
 	drawShaders     func(*surface)
 	staleEffects    func(*surface)
 	sizeShader      func(*view)
+	attachLayer     func(*view)
 	release         func(*surface, *view)
 }
 
 type canvasOps struct {
-	apply            func(*surface, *view, *driver.Drawing)
-	paint            func(*view, uintptr, bool)
-	redrawAnimated   func(*view)
-	releaseView      func(*view)
-	releaseSurface   func(*surface)
-	keepImage        func(*surface, string)
-	releaseImage     func(*surface, string)
-	releaseOffscreen func(uint64)
-	renderDrawing    func(*surface, uint32, *driver.RenderDrawingRequest)
+	apply          func(*surface, *view, *driver.Drawing)
+	paint          func(*view, uintptr, bool)
+	redrawAnimated func(*view)
+	releaseView    func(*view)
 }
 
 type videoOps struct {
@@ -78,6 +74,7 @@ var (
 )
 
 func (*surface) EnableShaders() {
+	apple.EnableHTTP(iosCacheDir)
 	if shaders.Load() != nil {
 		return
 	}
@@ -91,6 +88,11 @@ func (*surface) EnableShaders() {
 		drawShaders:     (*surface).drawShaders,
 		staleEffects:    (*surface).staleEffects,
 		sizeShader:      (*view).sizeShader,
+		attachLayer: func(v *view) {
+			if sl := v.shaderLayer(); sl != nil {
+				v.attachContentLayer(sl.Layer)
+			}
+		},
 		release: func(s *surface, v *view) {
 			s.endEffect(v)
 			if sl := v.shaderLayer(); sl != nil {
@@ -104,7 +106,11 @@ func (*surface) EnableShaders() {
 // EnableCanvasShaders implements driver.CanvasShaderEnabler.
 func (*surface) EnableCanvasShaders() { apple.EnableCanvasShaders() }
 
+// EnableCanvasVertices implements driver.CanvasVerticesEnabler.
+func (*surface) EnableCanvasVertices() { apple.EnableCanvasVertices() }
+
 func (*surface) EnableCanvas() {
+	apple.EnableHTTP(iosCacheDir)
 	apple.EnableCanvas()
 	if canvases.Load() != nil {
 		return
@@ -132,19 +138,6 @@ func (*surface) EnableCanvas() {
 			v.drawing = nil
 			v.releaseCanvasNodes()
 		},
-		releaseSurface: func(s *surface) {
-			apple.ReleaseCanvasImages(s)
-		},
-		keepImage: func(s *surface, key string) {
-			apple.KeepCanvasImage(s, key)
-		},
-		releaseImage: func(s *surface, key string) {
-			apple.ReleaseCanvasImage(s, key)
-		},
-		releaseOffscreen: apple.ReleaseOffscreen,
-		renderDrawing: func(s *surface, count uint32, req *driver.RenderDrawingRequest) {
-			apple.RenderDrawingAsync(req, count, s.engine.Dispatch)
-		},
 	})
 }
 
@@ -154,9 +147,10 @@ func (*surface) EnableVideo() {
 	}
 	videos.Store(&videoOps{
 		create: func(s *surface, v *view) {
-			v.video = apple.NewVideo(v.native)
-			v.video.Dispatch = v.report
-			v.video.Parent = s.viewController()
+			av := apple.NewVideo(v.native)
+			av.Dispatch = v.report
+			av.Parent = s.viewController()
+			v.video = av
 			v.native.Send(sel("setClipsToBounds:"), true)
 			s.videos = append(s.videos, v)
 		},
@@ -204,20 +198,27 @@ func (*surface) EnableWebView() {
 			}
 		},
 		command: func(v *view, it *driver.MountItem) {
+			if it.WebCommand == driver.WebSnapshotPage {
+				v.snapshotWeb(it)
+				return
+			}
 			if v.web == nil {
 				return
 			}
-			if in, ok := it.Data.(*driver.WebInput); ok && it.WebCommand == driver.WebSendInput {
+			if in, ok := it.Data().(*driver.WebInput); ok && it.WebCommand == driver.WebSendInput {
 				if web := v.web.View(); web != 0 {
 					sendWebInput(web, *in)
 				}
 				return
 			}
-			v.web.Command(it.WebCommand, it.Value, it.Data)
+			v.web.Command(it.WebCommand, it.Value, it.Data())
 		},
 		cookies: apple.WebCookies,
 		close: func(v *view) {
 			if v.web != nil {
+				if web := v.web.View(); web != 0 {
+					cancelWebDrag(web)
+				}
 				v.web.Close()
 			}
 		},

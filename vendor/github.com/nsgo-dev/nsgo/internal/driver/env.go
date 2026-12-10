@@ -1,7 +1,8 @@
 package driver
 
 import (
-	"reflect"
+	"maps"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -27,13 +28,14 @@ type Environment struct {
 	// TitleBar is what a hidden desktop title bar still covers: its
 	// height on top, its buttons on the left or right.
 	TitleBar Edges
+	// MenuButton is the frame of the menu and close buttons a mini game's host keeps over the screen (WeChat's and Douyin's capsule), in the surface's points; the zero Bounds where the host draws none, as on every other target. SafeArea leaves it out.
+	MenuButton Bounds
 	// WindowMaterial is the material behind the window's content; None
 	// when the window is opaque.
 	WindowMaterial WindowMaterial
 	// WindowTransparent is whether the surface's window or panel draws nothing of its own now: a panel opened with SurfaceConfig.Transparent, or a window opened so or made so by WindowSetTransparent; false where the platform could not make it so, and for any other surface. CanMakeWindowsTransparent is whether a window could be.
 	WindowTransparent bool
-	// Maximized is whether the window is maximized or zoomed, so an
-	// app-drawn maximize button can show restore.
+	// Maximized is whether the window is maximized or zoomed, so an app-drawn maximize button can show restore; a window opened maximized (SurfaceConfig.Maximized), or asked to be before it first shows (WindowSetMaximized), reports it before it shows.
 	Maximized bool
 	// FullScreen is whether the window fills its screen in full screen.
 	FullScreen bool
@@ -43,6 +45,8 @@ type Environment struct {
 	// takes them; zero without a window, and a position only where the
 	// platform knows one (Move).
 	WindowFrame WindowFrame
+	// NativeWindow is the surface's own window's handle on its platform (core.Window.NativeHandle); none for a surface in no window of its own, as an embedded view's, a tray icon's and the app's own surface where that is hidden or no window, but the handle of the main window the platform opens for a root view on Windows and Linux (their Options.PlatformMain), which is the app's own surface there.
+	NativeWindow NativeHandle
 	// KeyboardHeight is how much of the bottom the software keyboard
 	// covers; KeyboardDuration is how long it takes to move.
 	KeyboardHeight   Points
@@ -50,7 +54,9 @@ type Environment struct {
 	Dark             bool
 	// FontScale multiplies text sizes, as the user's text size setting
 	// asks; 0 means 1.
-	FontScale    float32
+	FontScale float32
+	// TypeScale is how much larger the platform sets its body text than the 13-point body the components are drawn in: 17/13 on an iPhone, whose body text is 17 points. Text is drawn at TypeScale times FontScale; 0 means 1.
+	TypeScale    float32
 	ReduceMotion bool
 	// IncreaseContrast says the user asked the system for stronger contrast.
 	IncreaseContrast bool
@@ -71,16 +77,22 @@ type Environment struct {
 	HapticPatterns bool
 	// ClipboardItems says the clipboard supports native representations and a change count.
 	ClipboardItems bool
+	// ClipboardFiles says ItemSetClipboardFiles puts files on the clipboard here.
+	ClipboardFiles bool
 	// NowPlaying reports ItemNowPlaying support on this platform.
 	NowPlaying bool
 	// Camera says ItemTakePhoto shows a camera here.
 	Camera bool
 	// ScanCode says ItemScanCode shows a camera that reads codes here.
 	ScanCode bool
+	// CameraPreview says CameraPreviewComponent shows a camera's live picture here, and Cameras are the video capture devices it can show, in the platform's order; empty where the platform lists none.
+	CameraPreview bool
+	Cameras       []CameraDevice
 	// DiscoverServices says the target can advertise and browse DNS-SD services.
 	DiscoverServices bool
-	// CanSendInput says Ref.SendInput can deliver trusted input to web views.
-	CanSendInput bool
+	// CanSendInput says Ref.SendInput can deliver trusted input to web views: a primary click, text and a key, and WebInputFeatures what more.
+	CanSendInput     bool
+	WebInputFeatures WebInputFeatures
 	// CanLockPointer says ItemPointerLock can capture relative motion.
 	CanLockPointer bool
 	// CanLookUp says ItemLookUp can show the system dictionary panel.
@@ -100,6 +112,8 @@ type Environment struct {
 	SignInWithApple bool
 	// MiniProgramSignIn says ItemMiniProgramSignIn reaches the host login API.
 	MiniProgramSignIn bool
+	// MiniProgramAPIs are the host APIs package miniprogram reaches here, none outside mini programs and mini games.
+	MiniProgramAPIs MiniProgramAPI
 	// Purchases says ItemPurchase reaches the platform's store here.
 	Purchases bool
 	// CanRequestReview says ItemRequestReview can ask the platform's store to show an in-app rating prompt.
@@ -110,9 +124,16 @@ type Environment struct {
 	CanUseGameServices bool
 	// ScheduledNotifications says ItemShowNotification schedules a notification for a later At, natively where the platform offers a schedule or while the app runs elsewhere.
 	ScheduledNotifications bool
+	// NotificationActions says a Notification's Actions show as its buttons, and NotificationReply that a reply action takes typed text.
+	NotificationActions bool
+	NotificationReply   bool
+	// NotificationSound says a Notification's Sound plays: its File, or its Name where the platform names sounds.
+	NotificationSound bool
 	// CanMakeWindowsTransparent says SurfaceConfig.Transparent and WindowSetTransparent show what is behind the surface's window wherever the app draws nothing, and CanSkipTaskbar that SurfaceConfig.SkipTaskbar and WindowSetSkipTaskbar keep it off the taskbar; both false without a desktop window of the surface's own (an embedded view, the app's own hidden surface, a panel, a tray icon), and where the platform or session has no way (see desktop.CanMakeWindowsTransparent and desktop.CanSkipTaskbar).
 	CanMakeWindowsTransparent bool
 	CanSkipTaskbar            bool
+	// CanExcludeFromCapture says SurfaceConfig.ExcludeFromCapture and WindowSetExcludedFromCapture keep the surface's window or panel out of screenshots, screen recordings and screen sharing: on macOS, and on Windows 10 version 2004 and later; false without a desktop window or panel of the surface's own (an embedded view, the app's own hidden surface, a tray icon), on Windows before 2004, Linux, phones and the web (see desktop.CanExcludeWindowsFromCapture).
+	CanExcludeFromCapture bool
 	// VerticalBarEdge is the edge the system chose for a vertical bar where it may place one, as iOS 27.1 does; Unspecified elsewhere. It is not geometry: Tree.Resize reports that.
 	VerticalBarEdge VerticalBarEdge
 	// RTL lays the app out right to left.
@@ -148,6 +169,8 @@ type Environment struct {
 	// ThermalState and LowPowerMode describe system power constraints.
 	ThermalState ThermalState
 	LowPowerMode LowPowerMode
+	// Battery is the device's charge and charging state; a zero Battery where the platform reports none (core.Env.Battery).
+	Battery Battery
 	// AppClip says the app runs as an iOS App Clip, and OpenedURL is the link that last invoked the iOS or Android app, or the current address of a whole-page web app; "" when none was supplied.
 	AppClip   bool
 	OpenedURL string
@@ -158,10 +181,108 @@ type Environment struct {
 	// FrontmostApp is the application in front on the desktop, the app itself included, and CanReadFrontmostApp says the platform follows it: on macOS, Windows, X11 and supported Wayland compositors. FrontmostApp is zero where CanReadFrontmostApp is false.
 	FrontmostApp        FrontmostAppInfo
 	CanReadFrontmostApp bool
+	// CanReadIdleTime says ItemIdleTime can answer the time since the user's last input in any app: on macOS, Windows, and Linux sessions under GNOME, under X11 with the XScreenSaver extension, or serving org.freedesktop.ScreenSaver's GetSessionIdleTime, as KDE Plasma does.
+	CanReadIdleTime bool
 	// CustomCursor says the platform shows image-based custom cursors (Style.CursorImage): true on macOS, Windows, Linux and the web; false on touch platforms.
 	CustomCursor bool
 	// CanRenderDrawings says ItemRenderDrawing plays a drawing into pixels off the screen here.
 	CanRenderDrawings bool
+	// WeakRandom says crypto/rand reads bytes from weak entropy here (core.Env.HasSecureRandom): set by the mini-program backend, mini games included, on a host without a secure random source (Alipay, Douyin's sandbox, a Douyin base library before 2.87.0, Douyin mini games, whose API documents none), whose runtime seeds its generator from the time and Math.random rather than refuse to start; false on every other backend, whose crypto/rand is secure.
+	WeakRandom bool
+	// Lazy marks capability groups left deferred from this snapshot so the
+	// platform skips expensive framework loads and hardware/IPC probes at
+	// startup. core.Env resolves a group through EnvProbe on first read.
+	Lazy EnvLazy
+}
+
+// EnvLazy marks environment capability groups deferred from eager snapshots.
+// It aliases uint32 so core.Environment exposes no internal driver type.
+type EnvLazy = uint32
+
+const (
+	EnvLazyCamera        EnvLazy = 1 << iota // Camera, ScanCode, CameraPreview, Cameras
+	EnvLazyGPU                               // GPU
+	EnvLazyAudio                             // Audio, AudioSchedule, AudioPlaybackControls
+	EnvLazySpeech                            // Speech, Speak
+	EnvLazyMedia                             // NowPlaying, HapticPatterns
+	EnvLazyStore                             // Purchases, CanRequestReview, CanUseGameServices
+	EnvLazyCloud                             // CloudStorage
+	EnvLazyNotifications                     // ScheduledNotifications, NotificationActions, NotificationReply, NotificationSound
+	EnvLazyQuickLook                         // CanQuickLook
+	EnvLazyScreenColor                       // ScreenColor
+	EnvLazyDiscovery                         // DiscoverServices
+	EnvLazyBattery                           // Battery
+	EnvLazyDevice                            // DeviceName, DeviceModel
+	EnvLazyFrontmost                         // FrontmostApp
+)
+
+// EnvProbe resolves deferred environment groups (EnvLazy) on first read.
+// ProbeEnv runs on the engine goroutine and populates the fields of group into
+// env. Implementations must be safe to call concurrently with the platform's
+// main thread.
+type EnvProbe interface {
+	ProbeEnv(surface uint32, group EnvLazy, env *Environment)
+}
+
+// MergeLazy copies the fields belonging to group from src into e and clears
+// group from e.Lazy.
+func (e *Environment) MergeLazy(group EnvLazy, src Environment) {
+	if group&EnvLazyCamera != 0 {
+		e.Camera = src.Camera
+		e.ScanCode = src.ScanCode
+		e.CameraPreview = src.CameraPreview
+		e.Cameras = slices.Clone(src.Cameras)
+	}
+	if group&EnvLazyGPU != 0 {
+		e.GPU = src.GPU
+	}
+	if group&EnvLazyAudio != 0 {
+		e.Audio = src.Audio
+		e.AudioSchedule = src.AudioSchedule
+		e.AudioPlaybackControls = src.AudioPlaybackControls
+	}
+	if group&EnvLazySpeech != 0 {
+		e.Speech = src.Speech
+		e.Speak = src.Speak
+	}
+	if group&EnvLazyMedia != 0 {
+		e.NowPlaying = src.NowPlaying
+		e.HapticPatterns = src.HapticPatterns
+	}
+	if group&EnvLazyStore != 0 {
+		e.Purchases = src.Purchases
+		e.CanRequestReview = src.CanRequestReview
+		e.CanUseGameServices = src.CanUseGameServices
+	}
+	if group&EnvLazyCloud != 0 {
+		e.CloudStorage = src.CloudStorage
+	}
+	if group&EnvLazyNotifications != 0 {
+		e.ScheduledNotifications = src.ScheduledNotifications
+		e.NotificationActions = src.NotificationActions
+		e.NotificationReply = src.NotificationReply
+		e.NotificationSound = src.NotificationSound
+	}
+	if group&EnvLazyQuickLook != 0 {
+		e.CanQuickLook = src.CanQuickLook
+	}
+	if group&EnvLazyScreenColor != 0 {
+		e.ScreenColor = src.ScreenColor
+	}
+	if group&EnvLazyDiscovery != 0 {
+		e.DiscoverServices = src.DiscoverServices
+	}
+	if group&EnvLazyBattery != 0 {
+		e.Battery = src.Battery
+	}
+	if group&EnvLazyDevice != 0 {
+		e.DeviceName = src.DeviceName
+		e.DeviceModel = src.DeviceModel
+	}
+	if group&EnvLazyFrontmost != 0 {
+		e.FrontmostApp = src.FrontmostApp
+	}
+	e.Lazy &^= group
 }
 
 // ThermalState is the system's current thermal pressure.
@@ -182,6 +303,28 @@ const (
 	LowPowerUnknown LowPowerMode = iota
 	LowPowerOff
 	LowPowerOn
+)
+
+// Battery is the device's battery as the system reports it.
+type Battery struct {
+	// Level is the charge from 0 to 1, or -1 where the system reports no level.
+	Level float32
+	// State is whether the device draws power from its battery.
+	State BatteryState
+}
+
+// BatteryState says whether the device draws power from its battery.
+type BatteryState uint8
+
+const (
+	// BatteryUnknown is a target or a reading that does not report the battery.
+	BatteryUnknown BatteryState = iota
+	// BatteryUnplugged is a device running on its battery.
+	BatteryUnplugged
+	// BatteryCharging is a device whose battery is taking a charge.
+	BatteryCharging
+	// BatteryFull is a device on external power whose battery takes no more charge.
+	BatteryFull
 )
 
 // Network is the device's connectivity as its system reports it.
@@ -214,8 +357,113 @@ type FrontmostAppInfo struct {
 }
 
 // Equal reports whether two platform environments have the same values.
-// Environment includes a slice of displays, so it cannot use ==.
-func (e Environment) Equal(other Environment) bool { return reflect.DeepEqual(e, other) }
+// Environment includes slices and a map, so it cannot use ==.
+func (e Environment) Equal(other Environment) bool {
+	return e.CanSetPageHead == other.CanSetPageHead &&
+		sameNetwork(e.Network, other.Network) &&
+		e.DeviceName == other.DeviceName &&
+		e.DeviceModel == other.DeviceModel &&
+		slices.Equal(e.Displays, other.Displays) &&
+		e.DisplayID == other.DisplayID &&
+		e.SafeArea == other.SafeArea &&
+		e.TitleBar == other.TitleBar &&
+		e.MenuButton == other.MenuButton &&
+		e.WindowMaterial == other.WindowMaterial &&
+		e.WindowTransparent == other.WindowTransparent &&
+		e.Maximized == other.Maximized &&
+		e.FullScreen == other.FullScreen &&
+		e.Minimized == other.Minimized &&
+		e.WindowFrame == other.WindowFrame &&
+		e.NativeWindow == other.NativeWindow &&
+		e.KeyboardHeight == other.KeyboardHeight &&
+		e.KeyboardDuration == other.KeyboardDuration &&
+		e.Dark == other.Dark &&
+		e.FontScale == other.FontScale && e.TypeScale == other.TypeScale &&
+		e.ReduceMotion == other.ReduceMotion &&
+		e.IncreaseContrast == other.IncreaseContrast &&
+		e.ScreenReader == other.ScreenReader &&
+		e.ScreenColor == other.ScreenColor &&
+		e.Speech == other.Speech &&
+		e.Speak == other.Speak &&
+		e.Audio == other.Audio &&
+		e.Gamepads == other.Gamepads &&
+		e.GPU == other.GPU &&
+		e.AudioSchedule == other.AudioSchedule &&
+		e.AudioPlaybackControls == other.AudioPlaybackControls &&
+		e.HapticPatterns == other.HapticPatterns &&
+		e.ClipboardItems == other.ClipboardItems &&
+		e.ClipboardFiles == other.ClipboardFiles &&
+		e.NowPlaying == other.NowPlaying &&
+		e.Camera == other.Camera &&
+		e.ScanCode == other.ScanCode &&
+		e.CameraPreview == other.CameraPreview &&
+		slices.Equal(e.Cameras, other.Cameras) &&
+		e.DiscoverServices == other.DiscoverServices &&
+		e.CanSendInput == other.CanSendInput &&
+		e.WebInputFeatures == other.WebInputFeatures &&
+		e.CanLockPointer == other.CanLockPointer &&
+		e.CanLookUp == other.CanLookUp &&
+		e.CanQuickLook == other.CanQuickLook &&
+		e.CanDockPanels == other.CanDockPanels &&
+		e.CanSetWindowLevel == other.CanSetWindowLevel &&
+		e.CanPlaceWindows == other.CanPlaceWindows &&
+		e.CanSetWindowWorkspaces == other.CanSetWindowWorkspaces &&
+		e.HasWebView == other.HasWebView &&
+		e.SignInWithApple == other.SignInWithApple &&
+		e.MiniProgramSignIn == other.MiniProgramSignIn &&
+		e.MiniProgramAPIs == other.MiniProgramAPIs &&
+		e.Purchases == other.Purchases &&
+		e.CanRequestReview == other.CanRequestReview &&
+		e.CloudStorage == other.CloudStorage &&
+		e.CanUseGameServices == other.CanUseGameServices &&
+		e.ScheduledNotifications == other.ScheduledNotifications &&
+		e.NotificationActions == other.NotificationActions &&
+		e.NotificationReply == other.NotificationReply &&
+		e.NotificationSound == other.NotificationSound &&
+		e.CanMakeWindowsTransparent == other.CanMakeWindowsTransparent &&
+		e.CanSkipTaskbar == other.CanSkipTaskbar &&
+		e.CanExcludeFromCapture == other.CanExcludeFromCapture &&
+		e.VerticalBarEdge == other.VerticalBarEdge &&
+		e.RTL == other.RTL &&
+		e.PixelRatio == other.PixelRatio &&
+		e.Locale == other.Locale &&
+		e.LocaleSettings == other.LocaleSettings &&
+		e.OS == other.OS &&
+		e.OSVersion == other.OSVersion &&
+		e.Idiom == other.Idiom &&
+		e.Pointer == other.Pointer &&
+		e.Simulated == other.Simulated &&
+		e.AppleKeyboard == other.AppleKeyboard &&
+		maps.Equal(e.KeyCodeNames, other.KeyCodeNames) &&
+		e.HeaderHeight == other.HeaderHeight &&
+		e.LargeHeaderHeight == other.LargeHeaderHeight &&
+		e.Lifecycle == other.Lifecycle &&
+		e.ThermalState == other.ThermalState &&
+		e.LowPowerMode == other.LowPowerMode &&
+		e.Battery == other.Battery &&
+		e.AppClip == other.AppClip &&
+		e.OpenedURL == other.OpenedURL &&
+		e.PageURL == other.PageURL &&
+		e.PageBaseURL == other.PageBaseURL &&
+		e.LaunchedAtLogin == other.LaunchedAtLogin &&
+		e.FrontmostApp == other.FrontmostApp &&
+		e.CanReadFrontmostApp == other.CanReadFrontmostApp &&
+		e.CanReadIdleTime == other.CanReadIdleTime &&
+		e.CustomCursor == other.CustomCursor &&
+		e.CanRenderDrawings == other.CanRenderDrawings &&
+		e.WeakRandom == other.WeakRandom &&
+		e.Lazy == other.Lazy
+}
+
+func sameNetwork(a, b *Network) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
 
 // VerticalBarEdge is the edge where the system places a vertical bar.
 type VerticalBarEdge uint8

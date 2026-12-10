@@ -9,7 +9,6 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
-	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
 
 // Overlays over other apps (driver.SurfaceOverlay, mobile.OpenOverlay) show in windows of WindowManager's, each an NsgoView of its own that the activity's view, the first surface, hands its batches, images and events on to by the surface's ID. Go keeps an overlay from the ItemOpenSurface that opens it, attaches its tree as Java first reports the window's size, frame and environment (msgSurface), and ends it as Java reports it refused or removed. The process shares fonts, shader programs and the host channel. The engine measures and lays out text at the overlay surface's density.
@@ -29,10 +28,10 @@ type overlay struct {
 func (s *surface) openOverlays(b *driver.MountBatch) {
 	for i := range b.Items {
 		it := &b.Items[i]
-		if it.Kind != driver.ItemOpenSurface || it.Surface.Kind != driver.SurfaceOverlay {
+		if it.Kind != driver.ItemOpenSurface || it.Surface().Kind != driver.SurfaceOverlay {
 			continue
 		}
-		id := it.Surface.ID
+		id := it.Surface().ID
 		s.omu.Lock()
 		s.overlays[id] = &overlay{s: s, view: treeView{id: id, images: map[driver.NodeID]*imageView{}}}
 		s.omu.Unlock()
@@ -89,7 +88,7 @@ func (o *overlay) Mount(b *driver.MountBatch) {
 	if !ended {
 		s.mount(&o.view, b)
 	}
-	if len(b.Items) == 1 && b.Items[0].Kind == driver.ItemWindow && b.Items[0].Window.Action == driver.WindowDestroy {
+	if len(b.Items) == 1 && b.Items[0].Kind == driver.ItemWindow && b.Items[0].Window().Action == driver.WindowDestroy {
 		s.forget(o)
 	}
 }
@@ -115,7 +114,9 @@ func (s *surface) forget(o *overlay) {
 	}
 	s.audioFiles.closeSurface(o.view.id)
 	s.soundVoices.closeSurface(o.view.id)
-	imageload.ReleaseOwner(&o.view)
+	if fn, ok := andImageReleaseOwner.Get(); ok {
+		fn(&o.view)
+	}
 	if nh := natives.Load(); nh != nil {
 		nh.closeSurface(s, o.view.id)
 	}

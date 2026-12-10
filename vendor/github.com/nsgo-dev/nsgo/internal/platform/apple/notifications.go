@@ -3,49 +3,71 @@
 package apple
 
 import (
+	"encoding/hex"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
-	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/objcblock"
 )
 
-// System notifications for macOS and iOS through UserNotifications' UNUserNotificationCenter, as NSH's notifications: its delegate shows them while the app is in front and reports their presses, the one that launched the app included. The center serves only an app in a bundle, and raises for a bare executable, so one outside a bundle answers unavailable. A scheduled notification is the center's pending request, which the system shows at its trigger with the app's process ended.
+// System notifications for macOS and iOS through UserNotifications' UNUserNotificationCenter, as NSH's notifications: its delegate shows them while the app is in front and reports their presses and the actions chosen, the one that launched the app included. A notification's actions are those of a category the center registers for that set of actions, named after its hash; actions run in the background, without bringing the app to the front. The center serves only an app in a bundle, and raises for a bare executable, so one outside a bundle answers unavailable. A scheduled notification is the center's pending request, which the system shows at its trigger with the app's process ended.
 
 const notificationsPath = "/System/Library/Frameworks/UserNotifications.framework/UserNotifications"
 
-// notifications holds what the delegate reports: the presses it heard
-// before a surface listened, and where they go once one does.
+// notifications holds what the delegate reports: the presses and actions it heard before a surface listened, and where they go once one does, and the categories of actions registered in this run.
 var notifications struct {
-	mu      sync.Mutex
-	press   func(id string)
-	pending []string
+	mu         sync.Mutex
+	press      func(driver.Event)
+	pending    []driver.Event
+	categories map[string]bool
 }
 
 // hasNotificationCenter reports whether the process has a notification center, an app bundle with the framework, without touching the center, which on macOS ties the Dock badge to the user's badge setting.
-var hasNotificationCenter = sync.OnceValue(func() bool {
-	bundle := objc.ID(Class("NSBundle")).Send(sel("mainBundle"))
-	if bundle.Send(sel("bundleIdentifier")) == 0 || !strings.HasSuffix(GoString(bundle.Send(sel("bundlePath"))), ".app") {
-		return false
-	}
-	if _, err := purego.Dlopen(notificationsPath, purego.RTLD_NOW|purego.RTLD_GLOBAL); err != nil {
-		return false
-	}
-	return Class("UNUserNotificationCenter") != 0
-})
+var (
+	hasNotificationCenterOnce sync.Once
+	hasNotificationCenterVal  bool
+)
+
+func hasNotificationCenter() bool {
+	hasNotificationCenterOnce.Do(func() {
+		hasNotificationCenterVal = func() bool {
+			bundle := objc.ID(Class("NSBundle")).Send(sel("mainBundle"))
+			if bundle.Send(sel("bundleIdentifier")) == 0 || !strings.HasSuffix(GoString(bundle.Send(sel("bundlePath"))), ".app") {
+				return false
+			}
+			if _, err := loadOptional(notificationsPath); err != nil {
+				return false
+			}
+			return Class("UNUserNotificationCenter") != 0
+		}()
+	})
+	return hasNotificationCenterVal
+}
 
 // notificationCenter returns the current center, or 0 where the process has none: outside an app bundle, or without the framework.
-var notificationCenter = sync.OnceValue(func() objc.ID {
-	if !hasNotificationCenter() {
-		return 0
-	}
-	return objc.ID(Class("UNUserNotificationCenter")).Send(sel("currentNotificationCenter"))
-})
+var (
+	notificationCenterOnce sync.Once
+	notificationCenterVal  objc.ID
+)
+
+func notificationCenter() objc.ID {
+	notificationCenterOnce.Do(func() {
+		notificationCenterVal = func() objc.ID {
+			if !hasNotificationCenter() {
+				return 0
+			}
+			return objc.ID(Class("UNUserNotificationCenter")).Send(sel("currentNotificationCenter"))
+		}()
+	})
+	return notificationCenterVal
+}
 
 // notificationsUsedKey is the defaults key NSGo sets once the app checks or asks for the notification permission or shows a notification, so later launches set the delegate before launching ends and hear a press on a notification an earlier run showed.
 const notificationsUsedKey = "NSGoNotifications"
@@ -71,26 +93,45 @@ func useNotifications() objc.ID {
 }
 
 // notificationDelegate is the one delegate WatchNotifications gives the center: its class can be registered only once.
-var notificationDelegate = sync.OnceValue(func() objc.ID {
-	// UNNotificationPresentationOptions: banner, list, sound and badge, as the notification asks.
-	const present = 1<<4 | 1<<3 | 1<<1 | 1<<0
-	var protocols []*objc.Protocol
-	if p := objc.GetProtocol("UNUserNotificationCenterDelegate"); p != nil {
-		protocols = append(protocols, p)
-	}
-	return objc.ID(RegisterClass("NsgoNotificationDelegate", Class("NSObject"), protocols, []objc.MethodDef{
-		{Cmd: sel("userNotificationCenter:willPresentNotification:withCompletionHandler:"),
-			Fn: func(_ objc.ID, _ objc.SEL, _, _, done objc.ID) { CallBlock(done, present) }},
-		{Cmd: sel("userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"),
-			Fn: func(_ objc.ID, _ objc.SEL, _, response, done objc.ID) {
-				action := GoString(response.Send(sel("actionIdentifier")))
-				if action == "com.apple.UNNotificationDefaultActionIdentifier" {
-					notificationPressed(GoString(response.Send(sel("notification")).Send(sel("request")).Send(sel("identifier"))))
-				}
-				CallBlock(done)
-			}},
-	})).Send(sel("new"))
-})
+var (
+	notificationDelegateOnce sync.Once
+	notificationDelegateVal  objc.ID
+)
+
+func notificationDelegate() objc.ID {
+	notificationDelegateOnce.Do(func() {
+		notificationDelegateVal = func() objc.ID {
+			// UNNotificationPresentationOptions: banner, list, sound and badge, as the notification asks.
+			const present = 1<<4 | 1<<3 | 1<<1 | 1<<0
+			var protocols []*objc.Protocol
+			if p := objc.GetProtocol("UNUserNotificationCenterDelegate"); p != nil {
+				protocols = append(protocols, p)
+			}
+			return objc.ID(RegisterClass("NsgoNotificationDelegate", Class("NSObject"), protocols, []objc.MethodDef{
+				{Cmd: sel("userNotificationCenter:willPresentNotification:withCompletionHandler:"),
+					Fn: func(_ objc.ID, _ objc.SEL, _, _, done objc.ID) { CallBlock(done, present) }},
+				{Cmd: sel("userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"),
+					Fn: func(_ objc.ID, _ objc.SEL, _, response, done objc.ID) {
+						action := GoString(response.Send(sel("actionIdentifier")))
+						id := GoString(response.Send(sel("notification")).Send(sel("request")).Send(sel("identifier")))
+						switch action {
+						case "com.apple.UNNotificationDefaultActionIdentifier":
+							notificationPressed(driver.Event{Kind: driver.EventNotificationPress, Text: id})
+						case "com.apple.UNNotificationDismissActionIdentifier":
+						default:
+							r := &driver.NotificationResponse{ActionID: action}
+							if objc.Send[bool](response, sel("isKindOfClass:"), Class("UNTextInputNotificationResponse")) {
+								r.Text = GoString(response.Send(sel("userText")))
+							}
+							notificationPressed(driver.Event{Kind: driver.EventNotificationPress, Text: id, Data: r})
+						}
+						CallBlock(done)
+					}},
+			})).Send(sel("new"))
+		}()
+	})
+	return notificationDelegateVal
+}
 
 // WatchNotifications makes NSGo the center's delegate; calling it again changes nothing. Call it as the app starts, before it finishes launching, so the press that launched it is heard; macOS calls it then only for an app that used notifications before (NotificationsUsed), so one that only sets a Dock badge never touches the center.
 func WatchNotifications() {
@@ -101,28 +142,27 @@ func WatchNotifications() {
 	center.Send(sel("setDelegate:"), notificationDelegate())
 }
 
-// SetNotificationPress sends the presses of notifications to press, those
-// heard before it first.
-func SetNotificationPress(press func(id string)) {
+// SetNotificationPress sends the presses of notifications and the actions chosen, as EventNotificationPress, to press, those heard before it first.
+func SetNotificationPress(press func(driver.Event)) {
 	notifications.mu.Lock()
 	notifications.press = press
 	pending := notifications.pending
 	notifications.pending = nil
 	notifications.mu.Unlock()
-	for _, id := range pending {
-		press(id)
+	for _, ev := range pending {
+		press(ev)
 	}
 }
 
-func notificationPressed(id string) {
+func notificationPressed(ev driver.Event) {
 	notifications.mu.Lock()
 	press := notifications.press
 	if press == nil {
-		notifications.pending = append(notifications.pending, id)
+		notifications.pending = append(notifications.pending, ev)
 	}
 	notifications.mu.Unlock()
 	if press != nil {
-		press(id)
+		press(ev)
 	}
 }
 
@@ -163,7 +203,7 @@ func NotificationPermission(ask bool, answer func(int)) {
 	asked.Release()
 }
 
-// NotificationsAvailable reports whether the process has a notification center, which also shows the notifications it schedules after the process ends: Environment.ScheduledNotifications. It leaves the center untouched, as the environment is read before the app uses notifications.
+// NotificationsAvailable reports whether the process has a notification center, which also shows the notifications it schedules after the process ends, their actions, and plays their sounds from the bundle: Environment.ScheduledNotifications, NotificationActions, NotificationReply and NotificationSound. It leaves the center untouched, as the environment is read before the app uses notifications.
 func NotificationsAvailable() bool { return hasNotificationCenter() }
 
 // ShowNotification shows n, or schedules it for its At, replacing a notification of its ID, delivered or pending, and answers with whether the center took it: not without the permission. answer runs on any goroutine.
@@ -177,14 +217,95 @@ func ShowNotification(n driver.Notification, answer func(bool)) {
 	content.Send(sel("setTitle:"), NSString(n.Title))
 	content.Send(sel("setBody:"), NSString(n.Body))
 	if !n.Silent {
-		content.Send(sel("setSound:"), objc.ID(Class("UNNotificationSound")).Send(sel("defaultSound")))
+		content.Send(sel("setSound:"), notificationSound(n.Sound))
 	}
-	request := objc.ID(Class("UNNotificationRequest")).Send(sel("requestWithIdentifier:content:trigger:"),
-		NSString(n.ID), content, notificationTrigger(n))
-	content.Send(sel("release"))
-	added := objcblock.New(func(_ objc.Block, failure objc.ID) { answer(failure == 0) })
-	center.Send(sel("addNotificationRequest:withCompletionHandler:"), request, added)
-	added.Release()
+	add := func() {
+		request := objc.ID(Class("UNNotificationRequest")).Send(sel("requestWithIdentifier:content:trigger:"),
+			NSString(n.ID), content, notificationTrigger(n))
+		content.Send(sel("release"))
+		added := objcblock.New(func(_ objc.Block, failure objc.ID) { answer(failure == 0) })
+		center.Send(sel("addNotificationRequest:withCompletionHandler:"), request, added)
+		added.Release()
+	}
+	if len(n.Actions) == 0 {
+		add()
+		return
+	}
+	category := notificationCategoryID(n.Actions)
+	content.Send(sel("setCategoryIdentifier:"), NSString(category))
+	registerNotificationCategory(center, category, n.Actions, add)
+}
+
+// notificationCategoryID names the category of a set of actions after their hash, so notifications with the same actions share one, in this run and later ones.
+func notificationCategoryID(actions []driver.NotificationAction) string {
+	var buf []byte
+	for _, a := range actions {
+		for _, s := range []string{a.ID, a.Title, strconv.FormatBool(a.Destructive), strconv.FormatBool(a.Reply), a.ReplyPlaceholder} {
+			buf = strconv.AppendQuote(buf, s)
+		}
+	}
+	sum := driver.Sum256(buf)
+	return "nsgo.actions." + hex.EncodeToString(sum[:])[:16]
+}
+
+// registerNotificationCategory adds the category id of actions to the center's, keeping those it has, which notifications earlier runs scheduled may name, and then calls then, at once when this run registered it already.
+func registerNotificationCategory(center objc.ID, id string, actions []driver.NotificationAction, then func()) {
+	notifications.mu.Lock()
+	done := notifications.categories[id]
+	notifications.mu.Unlock()
+	if done {
+		then()
+		return
+	}
+	category := notificationCategory(id, actions)
+	got := objcblock.New(func(_ objc.Block, have objc.ID) {
+		set := objc.ID(Class("NSSet")).Send(sel("setWithObject:"), category)
+		if have != 0 {
+			set = have.Send(sel("setByAddingObject:"), category)
+		}
+		center.Send(sel("setNotificationCategories:"), set)
+		category.Send(sel("release"))
+		notifications.mu.Lock()
+		if notifications.categories == nil {
+			notifications.categories = map[string]bool{}
+		}
+		notifications.categories[id] = true
+		notifications.mu.Unlock()
+		then()
+	})
+	center.Send(sel("getNotificationCategoriesWithCompletionHandler:"), got)
+	got.Release()
+}
+
+// notificationCategory makes the category id of actions, retained: each a background action, destructive where it says, and a text input one for a reply.
+func notificationCategory(id string, actions []driver.NotificationAction) objc.ID {
+	// UNNotificationActionOptions' destructive.
+	const destructive = 1 << 1
+	items := make([]objc.ID, len(actions))
+	for i, a := range actions {
+		var options uint
+		if a.Destructive {
+			options |= destructive
+		}
+		if a.Reply {
+			items[i] = objc.ID(Class("UNTextInputNotificationAction")).Send(sel("actionWithIdentifier:title:options:textInputButtonTitle:textInputPlaceholder:"),
+				NSString(a.ID), NSString(a.Title), options, NSString(a.Title), NSString(a.ReplyPlaceholder))
+		} else {
+			items[i] = objc.ID(Class("UNNotificationAction")).Send(sel("actionWithIdentifier:title:options:"), NSString(a.ID), NSString(a.Title), options)
+		}
+	}
+	list := objc.ID(Class("NSArray")).Send(sel("arrayWithObjects:count:"), unsafe.Pointer(&items[0]), uint(len(items)))
+	none := objc.ID(Class("NSArray")).Send(sel("array"))
+	return objc.ID(Class("UNNotificationCategory")).Send(sel("categoryWithIdentifier:actions:intentIdentifiers:options:"),
+		NSString(id), list, none, uint(0)).Send(sel("retain"))
+}
+
+// notificationSound is the sound of a notification that plays one: its file, which the center finds by its path in the bundle's resources, the resource root asset: paths resolve against, else the default. Apple's platforms name no system sounds for notifications.
+func notificationSound(s driver.NotificationSound) objc.ID {
+	if s.File != "" {
+		return objc.ID(Class("UNNotificationSound")).Send(sel("soundNamed:"), NSString(s.File))
+	}
+	return objc.ID(Class("UNNotificationSound")).Send(sel("defaultSound"))
 }
 
 // notificationTrigger is when the center shows n: nil for now, an interval's trigger for one At, and for a repeated one a calendar trigger matching At's time of day, and its weekday for a weekly one, in the device's time zone as it changes.

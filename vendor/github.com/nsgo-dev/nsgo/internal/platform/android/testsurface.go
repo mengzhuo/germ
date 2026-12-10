@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -133,7 +134,12 @@ func (t *testSurface) Type(text string) error {
 	return t.do(map[string]any{"op": "type", "text": text})
 }
 
-func (t *testSurface) Key(key string) error { return t.do(map[string]any{"op": "key", "key": key}) }
+func (t *testSurface) Key(key string) error {
+	mods, name := driver.SplitKeyStroke(strings.ToLower(key))
+	parts := append(mods, name)
+	// The checked-in Android runtime still reads "key" until it is rebuilt.
+	return t.do(map[string]any{"op": "key", "key": key, "parts": parts})
+}
 
 // KeyDown and KeyUp hold and release one key through the agent's test keyboard, as the hardware keyboard's own events, and wait until Java has run what each one caused.
 func (t *testSurface) KeyDown(key string) error {
@@ -231,11 +237,11 @@ func (t *testSurface) Animating() bool {
 // Resize does nothing: a phone's screen is the size it is.
 func (t *testSurface) Resize(driver.Size) error { return nil }
 
-func (t *testSurface) SetEnvironment(env driver.Environment) error {
+func (t *testSurface) SetEnvironment(pin testhost.EnvironmentPin) error {
 	if t.test == nil {
 		return errors.New("a running app's window follows the system's settings")
 	}
-	t.test.pin.Set(&env)
+	t.test.pin.Set(pin)
 	t.s.engine.Repin()
 	return nil
 }

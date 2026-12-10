@@ -121,6 +121,7 @@ const (
 )
 
 var (
+	metalMu    sync.Mutex
 	metalTried bool
 	mtlDevice  objc.ID
 	mtlQueue   objc.ID
@@ -136,11 +137,13 @@ var (
 // loadMetal loads Metal and makes the device and queue every shader view
 // shares, once; it reports whether the machine has a Metal device.
 func loadMetal() bool {
+	metalMu.Lock()
+	defer metalMu.Unlock()
 	if metalTried {
 		return mtlDevice != 0
 	}
 	metalTried = true
-	lib, err := purego.Dlopen("/System/Library/Frameworks/Metal.framework/Metal", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	lib, err := loadOptional("/System/Library/Frameworks/Metal.framework/Metal")
 	if err != nil {
 		return false
 	}
@@ -221,8 +224,8 @@ func (l *ShaderLayer) Draw(animated func(lanes []float64)) {
 	textures := make([]objc.ID, p.textures)
 	for i := range p.textures {
 		textures[i] = blankTexture()
-		if l.shader.Program.WGSL {
-			if pic := l.pictures[i]; pic != nil && pic.tex != 0 {
+		if slot := l.shader.PictureSlot(i); slot >= 0 {
+			if pic := l.pictures[slot]; pic != nil && pic.tex != 0 {
 				textures[i] = pic.tex
 				l.lanes[3+2*i], l.lanes[4+2*i] = float64(pic.w), float64(pic.h)
 			}
@@ -362,6 +365,9 @@ func (l *ShaderLayer) setImages(images []driver.ImageSource) {
 	l.sources = images
 	l.textures, l.sizes = make([]objc.ID, len(images)), make([][2]float64, len(images))
 	for i, src := range images {
+		if src.Empty() {
+			continue
+		}
 		if i < len(oldTextures) && oldTextures[i] != 0 && old[i].Same(src) {
 			l.textures[i], l.sizes[i], kept[i] = oldTextures[i], oldSizes[i], true
 			continue
@@ -408,7 +414,11 @@ func (l *ShaderLayer) loadImage(i int, src driver.ImageSource) {
 		if i >= len(l.sources) || !l.sources[i].Same(src) || l.textures[i] != 0 {
 			return
 		}
-		img := canvasImage(src, CanvasHost{Ratio: l.scale, Redraw: try, Owner: l})
+		load, ok := canvasImageLoader.Get()
+		if !ok {
+			return
+		}
+		img := load(src, CanvasHost{Ratio: l.scale, Redraw: try, Owner: l})
 		if img == nil || img.image == 0 {
 			return
 		}

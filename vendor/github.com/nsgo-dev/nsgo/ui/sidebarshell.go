@@ -44,8 +44,10 @@ const (
 // header: the sidebar's toggle stays after the window controls, the
 // app's SidebarActions end the sidebar's header, and its Header and
 // Actions are the content's. Hiding the sidebar slides the content over
-// it, the sidebar keeping its width, and the content's header with it
-// until it meets the toggle, where it stays; its edge is a handle the user drags
+// it, the sidebar keeping its width, and the content's title to its place
+// after the toggle: in the plain variant the platform plays the slide, the
+// title gliding there; in the inset one the title moves with the content
+// until it meets the toggle, where it stays. Its edge is a handle the user drags
 // to resize it and double-clicks to restore DefaultWidth. SidebarFooter
 // is a bar at the sidebar's bottom, with no line above it.
 //
@@ -145,10 +147,12 @@ func (s SidebarShell) Render(cx *core.Scope) core.Node {
 	}
 
 	inset := s.Variant == SidebarShellInset
-	// reveal is how much of the sidebar shows, from 0 to 1, moved a
-	// display frame at a time with the content's title and, in the inset
-	// variant, the margin and the window controls.
-	shown, reveal := slideFrames(cx, open)
+	// reveal is how much of the sidebar shows, from 0 to 1. The inset
+	// variant moves it a display frame at a time with the content's title,
+	// the margin and the window controls; the plain one sets it at once
+	// and lets the platform slide every frame that changes, so a slide
+	// costs the app one layout however much the content holds.
+	shown, reveal := slideFrames(cx, open, inset)
 	// margin is the inset variant's around the sidebar and the content,
 	// by which the window controls and the toggle move too.
 	margin := func() core.Points {
@@ -189,12 +193,12 @@ func (s SidebarShell) Render(cx *core.Scope) core.Node {
 		clearOfSides(FillRest, func() core.EnvEdges { return core.EnvEdges{Left: core.EnvSafeArea} }, core.View{Style: FillRest, Children: s.Sidebar}),
 	}
 	if s.SidebarFooter != nil {
-		sidebar = append(sidebar, clearOfSides(core.Style{FlexShrink: 0}, func() core.EnvEdges { return core.EnvEdges{Left: core.EnvSafeArea} },
+		sidebar = append(sidebar, clearOfSides(core.Style{FlexShrink: core.NoShrink}, func() core.EnvEdges { return core.EnvEdges{Left: core.EnvSafeArea} },
 			core.View{TestID: "sidebar-footer", Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4, Padding: core.All(8)}, Children: s.SidebarFooter}))
 	}
 	// The slot narrows over the sidebar, which keeps its width.
 	slot := core.View{TestID: "sidebar-slot", StyleFunc: func() core.Style {
-		return core.Style{Width: core.Pt(width() * reveal()), FlexShrink: 0, Overflow: core.Hidden}
+		return core.Style{Width: core.Pt(width() * reveal()), FlexShrink: core.NoShrink, Overflow: core.Hidden}
 	}, Children: []core.Node{core.View{TestID: "sidebar-panel", Disabled: closed, Children: sidebar, StyleFunc: func() core.Style {
 		st := core.Style{Width: core.Pt(width()), Height: core.Pct(100), MinHeight: core.Pt(0)}
 		if !shown.Get() {
@@ -208,15 +212,16 @@ func (s SidebarShell) Render(cx *core.Scope) core.Node {
 		right, rightHandle = s.rightPanel(cx)
 	}
 	head := []core.Node{core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8,
-		FlexGrow: 1, FlexShrink: 1, MinWidth: core.Pt(0), Height: core.Pct(100), Overflow: core.Hidden}, Children: s.Header}}
+		FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Height: core.Pct(100), Overflow: core.Hidden}, Children: s.Header}}
 	headerFill := colors.Background
 	if inset {
 		headerFill = func() core.Color { return 0 }
 	}
 	var content core.Node = core.View{TestID: "content", Style: FillRest.Merge(core.Style{Overflow: core.Hidden}), StyleFunc: Filled(colors.Background), Children: []core.Node{
 		shellHeader(cx, "content-header", func() core.Points {
-			// The title slides with the content until it meets the toggle,
-			// where it stays.
+			// The title keeps clear of the toggle: a display frame at a time
+			// in the inset variant, moving with the content until it meets
+			// the toggle; in the plain one the platform glides it there.
 			return max(reserve()-(2*margin()+width()*reveal()), 0)
 		}, true, headerFill, append(append(head, s.Actions...), s.rightToggle()...)),
 		// The content keeps clear of the right inset unless the right panel is open there, and of the left while the sidebar is closed.
@@ -369,9 +374,11 @@ func slideShown(cx *core.Scope, open func() bool) *core.Signal[bool] {
 	return shown
 }
 
-// slideFrames is slideShown for a slide the shell moves itself a display
-// frame at a time: whether the sidebar is seen, and how much of it shows.
-func slideFrames(cx *core.Scope, open func() bool) (*core.Signal[bool], func() core.Points) {
+// slideFrames is slideShown for the sidebar: whether it is seen, and how
+// much of it shows. With frames the shell moves it itself a display frame
+// at a time; without, reveal takes its end at once under a layout
+// animation, which the platform plays.
+func slideFrames(cx *core.Scope, open func() bool, frames bool) (*core.Signal[bool], func() core.Points) {
 	env := cx.Env()
 	was := core.Untracked(cx, open)
 	shown := core.NewSignal(cx, was)
@@ -401,6 +408,15 @@ func slideFrames(cx *core.Scope, open func() bool) (*core.Signal[bool], func() c
 			if env.ReduceMotion() {
 				reveal.Set(to)
 				shown.Set(o)
+				return
+			}
+			if !frames {
+				cx.AnimateLayout(core.LayoutAnimation{Update: &core.LayoutTransition{Curve: core.LayoutEaseInEaseOut, Duration: sidebarSlide}})
+				reveal.Set(to)
+				if !o {
+					hide := cx.AfterFunc(sidebarSlide, func() { shown.Set(open()) })
+					stop = func() { hide() }
+				}
 				return
 			}
 			stop = cx.Animate(sidebarSlide, core.EaseInOut, func(p float64) {
@@ -510,11 +526,11 @@ func (s SidebarShell) rightPanel(cx *core.Scope) (panel, handle core.Node) {
 		if s.rightOpen() {
 			w = width()
 		}
-		return core.Style{Width: core.Pt(w), FlexShrink: 0, Height: core.Pct(100), AlignItems: core.AlignEnd, Overflow: core.Hidden}
+		return core.Style{Width: core.Pt(w), FlexShrink: core.NoShrink, Height: core.Pct(100), AlignItems: core.AlignEnd, Overflow: core.Hidden}
 	}, Children: []core.Node{core.Show{When: shown.Get, Then: func(cx *core.Scope) core.Node {
 		head := []core.Node{shellHeader(cx, "right-header", func() core.Points { return 0 }, false, func() core.Color { return 0 }, s.RightHeader)}
 		return core.View{TestID: "right-panel", Disabled: closed, StyleFunc: func() core.Style {
-			return core.Style{Width: core.Pt(width()), FlexShrink: 0, Height: core.Pct(100), MinHeight: core.Pt(0), Background: Alpha(colors.Background(), 0.8), Color: colors.Text()}
+			return core.Style{Width: core.Pt(width()), FlexShrink: core.NoShrink, Height: core.Pct(100), MinHeight: core.Pt(0), Background: Alpha(colors.Background(), 0.8), Color: colors.Text()}
 		}, Children: append(head, clearOfSides(FillRest, func() core.EnvEdges { return core.EnvEdges{Right: core.EnvSafeArea} }, core.View{Style: FillRest, Children: s.Right}))}
 	}}}}
 	handle = core.View{TestID: "right-resize", Disabled: closed, StyleFunc: func() core.Style {

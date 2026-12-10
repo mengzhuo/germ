@@ -29,6 +29,8 @@ type Terminal struct {
 	rectSelect  *Selection
 	held        bool
 	promptInput bool
+	// oscPending holds an OSC 133 sequence split across writes.
+	oscPending []byte
 }
 
 // ClipboardRead is a program's request to read the clipboard.
@@ -61,6 +63,8 @@ type Effects struct {
 	Dark          func() bool
 	Notify        func(title, body string)
 	Progress      func(state, progress int)
+	// SemanticPrompt reports an OSC 133 shell integration boundary.
+	SemanticPrompt func(SemanticPrompt)
 }
 
 // NewTerminal makes a terminal of cols columns and rows rows.
@@ -176,7 +180,7 @@ func (t *Terminal) Write(p []byte) {
 	}
 	t.modeVersion++
 	wasHeld := t.held
-	_, _ = t.core.Write(p)
+	t.writeSemantic(p)
 	t.held = t.core.SynchronizedOutput()
 	if wasHeld != t.held && t.effects.RenderHold != nil {
 		t.effects.RenderHold(t.held)
@@ -391,6 +395,7 @@ type Mode uint16
 
 const (
 	ModeCursorKeys     Mode = 1
+	ModeKeypad         Mode = 66
 	ModeCursorVisible  Mode = 25
 	ModeFocusEvent     Mode = 1004
 	ModeAltScroll      Mode = 1007

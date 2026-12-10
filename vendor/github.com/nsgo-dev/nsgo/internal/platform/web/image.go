@@ -4,13 +4,13 @@ package web
 
 import (
 	"bytes"
-	"encoding/json"
 	"os"
 	"strconv"
 	"strings"
 	"syscall/js"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/wasmhost"
 	"github.com/nsgo-dev/nsgo/internal/platform/webstyle"
 )
 
@@ -153,8 +153,8 @@ func (p *picture) load(s *surface, v *view, src driver.ImageSource) bool {
 	}
 	p.release()
 	if src.Offscreen != nil {
-		if ch := canvases.Load(); ch != nil {
-			if canvas, _, ok := ch.offscreenCanvas(s, src.Offscreen, v); ok && canvas.Truthy() {
+		if getOff, ok := webOffscreenCanvas.Get(); ok {
+			if canvas, _, ok := getOff(s, src.Offscreen, v); ok && canvas.Truthy() {
 				p.url, p.object = canvas.Call("toDataURL", "image/png").String(), false
 			}
 		}
@@ -195,10 +195,7 @@ func imageURL(src driver.ImageSource) (url string, object bool) {
 	return src.URI, false
 }
 
-// resourceURL returns where the browser fetches the app's resource path:
-// the page's resources, which a published site names by their content
-// (globalThis.nsgoResources maps each path to its name) and a dev build
-// serves under the paths themselves.
+// resourceURL returns where the browser fetches the app's resource path: the page's resources, which a published site names by their content (resourceNames maps each path to its name) and a dev build serves under the paths themselves.
 func resourceURL(path string) string {
 	path = strings.TrimPrefix(path, "/")
 	if name, ok := resourceNames[path]; ok {
@@ -207,27 +204,58 @@ func resourceURL(path string) string {
 	return resourceBase + path
 }
 
-// resourceBase is where the app's files are from the page, and
-// resourceNames the names a published site gave its resources. Each app
-// on a page is a Go program of its own, so they are its: the page sets
-// them in its environment (NSGO_BASE, NSGO_RESOURCES), or a page of the
-// app's own in globalThis.nsgoResources.
+// resourceBase and resourceNames say where the app's files are from the page. The loader sets NSGO_BASE in the app's environment and the names in its loader object, or a page of the app's own sets them in globalThis.nsgoResources.
 var (
 	resourceBase  string
 	resourceNames map[string]string
 )
 
-// loadResourceNames reads where the app's files are.
+// loadResourceNames reads where the app's files are. NSGO_RESOURCES, the environment variable earlier loaders set, is still read, though a large map in it exceeds what wasm_exec.js allows.
 func loadResourceNames() {
 	resourceBase = os.Getenv("NSGO_BASE")
-	if s := os.Getenv("NSGO_RESOURCES"); s != "" {
-		json.Unmarshal([]byte(s), &resourceNames)
+	if names := wasmhost.Field("resources"); names.Type() == js.TypeObject && !names.IsNull() {
+		resourceNames = jsStringMap(names)
 		return
 	}
-	if names := js.Global().Get("nsgoResources"); names.Type() == js.TypeObject {
-		s := js.Global().Get("JSON").Call("stringify", names).String()
-		json.Unmarshal([]byte(s), &resourceNames)
+	if s := os.Getenv("NSGO_RESOURCES"); s != "" {
+		if parsed, ok := jsParseJSON(s); ok && parsed.Type() == js.TypeObject && !parsed.IsNull() {
+			resourceNames = jsStringMap(parsed)
+		}
+		return
 	}
+	if names := js.Global().Get("nsgoResources"); names.Type() == js.TypeObject && !names.IsNull() {
+		resourceNames = jsStringMap(names)
+	}
+}
+
+// ReleaseConfig returns the published nsgo.json the loader started the app from, or "" outside a release.
+func ReleaseConfig() string {
+	if config := wasmhost.Field("config"); config.Type() == js.TypeString {
+		return config.String()
+	}
+	return ""
+}
+
+func jsParseJSON(raw string) (val js.Value, ok bool) {
+	defer func() {
+		if recover() != nil {
+			val, ok = js.Undefined(), false
+		}
+	}()
+	return js.Global().Get("JSON").Call("parse", raw), true
+}
+
+func jsStringMap(obj js.Value) map[string]string {
+	keys := js.Global().Get("Object").Call("keys", obj)
+	n := keys.Length()
+	out := make(map[string]string, n)
+	for i := range n {
+		k := keys.Index(i).String()
+		if v := obj.Get(k); v.Type() == js.TypeString {
+			out[k] = v.String()
+		}
+	}
+	return out
 }
 
 // release stops loading and revokes the object URL the picture made.
@@ -322,8 +350,8 @@ func (p *picture) natural() driver.Size {
 func (s *surface) imageInfo(it *driver.MountItem) {
 	id := it.Count
 	var src driver.ImageSource
-	if it.Image != nil {
-		src = it.Image.Source
+	if it.Image() != nil {
+		src = it.Image().Source
 	}
 	url, object := imageURL(src)
 	answer := func(ev driver.Event) {

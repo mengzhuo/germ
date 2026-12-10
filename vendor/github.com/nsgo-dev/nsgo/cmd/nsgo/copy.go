@@ -767,7 +767,7 @@ func (m *addModule) planCopy(ctx context.Context, o addOptions, reqs []addReques
 			if err != nil {
 				return nil, fmt.Errorf("add: %w", err)
 			}
-			if err := validateCopyDestination(m.dir, destAbs, destRel, r.component, cur.explicit); err != nil {
+			if err := validateCopyDestination(m.dir, destRel, r.component, cur.explicit); err != nil {
 				return nil, fmt.Errorf("add: %w", err)
 			}
 		}
@@ -1207,8 +1207,7 @@ func (m *addModule) suggestVersionWithComponent(ctx context.Context, r addReques
 			}
 		}
 		semver.Sort(newer)
-		for i := len(newer) - 1; i >= 0; i-- {
-			v := newer[i]
+		for _, v := range slices.Backward(newer) {
 			dm, err := m.downloadVerifiedModule(ctx, r.path, v, appGoSum)
 			if err != nil {
 				continue
@@ -1267,7 +1266,7 @@ func resolveCopyDestination(modDir, cwd, baseDir, explicitDir, pkgName string, h
 	return destAbs, filepath.ToSlash(relPath), nil
 }
 
-func validateCopyDestination(modDir, destAbs, destRel, compName string, explicit bool) error {
+func validateCopyDestination(modDir, destRel, compName string, explicit bool) error {
 	// Refuse vendor, testdata, and any segment starting with '.' or '_'.
 	for seg := range strings.SplitSeq(destRel, "/") {
 		if seg == "" || seg == "." || seg == ".." {
@@ -1278,7 +1277,7 @@ func validateCopyDestination(modDir, destAbs, destRel, compName string, explicit
 		}
 	}
 
-	// Walk every ancestor from modDir down to destAbs: refuse symlinks and nested modules.
+	// Walk every ancestor from modDir down to destRel: refuse symlinks and nested modules.
 	cur := modDir
 	segs := strings.Split(destRel, "/")
 	for i, seg := range segs {
@@ -1671,10 +1670,6 @@ func isStdlibImport(imp string) bool {
 // evaluateCopyLicenses classifies every license document carried by c and
 // enforces the app's licenses policy.
 func evaluateCopyLicenses(c *plannedComponent, policy licensePolicy) error {
-	classifier, err := licenseClassifier()
-	if err != nil {
-		return err
-	}
 	types := map[string]bool{}
 	var unknown []string
 	var docCount int
@@ -1684,14 +1679,14 @@ func evaluateCopyLicenses(c *plannedComponent, policy licensePolicy) error {
 			continue
 		}
 		docCount++
-		known := false
-		for _, match := range classifier.Match(f.data).Matches {
-			if match.MatchType == "License" {
-				types[match.Name] = true
-				known = true
-			}
+		matched, err := classifyLicenseData(f.data)
+		if err != nil {
+			return err
 		}
-		if primary && !known {
+		for _, name := range matched {
+			types[name] = true
+		}
+		if primary && len(matched) == 0 {
 			unknown = append(unknown, f.relPath)
 		}
 	}
@@ -2025,8 +2020,7 @@ func (p *copyPlan) resolveCopyCatalogSupplies(ctx context.Context, cs *catalogSe
 		c := cs.order[i]
 		for _, f := range c.files {
 			for _, s := range f.supplies {
-				if s.importPath == c.importPath {
-					cs.ds.errorf(f.path, s.line, "supplies its own catalog; write the messages at the top level")
+				if !cs.checkSupplyImport(c, f, s) {
 					continue
 				}
 				s.target = cs.byPath[s.importPath]
@@ -2196,7 +2190,7 @@ func (p *copyPlan) vetCopies(ctx context.Context) error {
 
 	baseEnv := slices.Clone(p.m.listEnv)
 	if p.m.workspace != "" {
-		vetWork, err := writeShadowGoWork(vetParent, p.m.workspace, p.m.dir, vetModDir)
+		vetWork, err := writeShadowGoWork(vetParent, p.m.workspace, p.m.dir)
 		if err != nil {
 			return fmt.Errorf("add: %w", err)
 		}
@@ -2289,9 +2283,9 @@ func absolutizeModFileReplaces(raw []byte, modDir string) ([]byte, error) {
 }
 
 // writeShadowGoWork writes a temporary go.work replacing modDir's use entry
-// with vetModDir and resolving all other relative paths against the original
-// go.work's directory.
-func writeShadowGoWork(vetParent, origWork, modDir, vetModDir string) (string, error) {
+// with the parent's ./mod and resolving all other relative paths against the
+// original go.work's directory.
+func writeShadowGoWork(vetParent, origWork, modDir string) (string, error) {
 	raw, err := os.ReadFile(origWork)
 	if err != nil {
 		return "", err
@@ -2786,8 +2780,7 @@ func (p *copyPlan) apply(ctx context.Context) (retErr error) {
 		if retErr == nil {
 			return
 		}
-		for i := len(updateRollbacks) - 1; i >= 0; i-- {
-			rb := updateRollbacks[i]
+		for _, rb := range slices.Backward(updateRollbacks) {
 			if rb.existed {
 				if dir := path.Dir(rb.relPath); dir != "." {
 					_ = rb.root.MkdirAll(filepath.FromSlash(dir), 0o755)
@@ -2800,21 +2793,20 @@ func (p *copyPlan) apply(ctx context.Context) (retErr error) {
 				}
 			}
 		}
-		for i := len(createdRootDirs) - 1; i >= 0; i-- {
-			_ = createdRootDirs[i].root.Remove(filepath.FromSlash(createdRootDirs[i].relDir))
+		for _, createdRootDir := range slices.Backward(createdRootDirs) {
+			_ = createdRootDir.root.Remove(filepath.FromSlash(createdRootDir.relDir))
 		}
-		for i := len(staged) - 1; i >= 0; i-- {
-			if staged[i].moved {
-				retErr = errors.Join(retErr, os.RemoveAll(staged[i].destAbs))
+		for _, s := range slices.Backward(staged) {
+			if s.moved {
+				retErr = errors.Join(retErr, os.RemoveAll(s.destAbs))
 			} else {
-				retErr = errors.Join(retErr, os.RemoveAll(staged[i].stageDir))
+				retErr = errors.Join(retErr, os.RemoveAll(s.stageDir))
 			}
 		}
-		for i := len(createdParents) - 1; i >= 0; i-- {
-			_ = os.Remove(createdParents[i]) // remove only if empty
+		for _, createdParent := range slices.Backward(createdParents) {
+			_ = os.Remove(createdParent) // remove only if empty
 		}
-		for i := len(writtenMod) - 1; i >= 0; i-- {
-			f := writtenMod[i]
+		for _, f := range slices.Backward(writtenMod) {
 			path := filepath.Join(p.m.dir, f.name)
 			if f.existed {
 				retErr = errors.Join(retErr, replaceFile(path, f.old))
@@ -2829,7 +2821,7 @@ func (p *copyPlan) apply(ctx context.Context) (retErr error) {
 		if c.isUpdate {
 			continue
 		}
-		if err := validateCopyDestination(p.m.dir, c.destAbs, c.destRel, c.compName, c.explicit); err != nil {
+		if err := validateCopyDestination(p.m.dir, c.destRel, c.compName, c.explicit); err != nil {
 			return fmt.Errorf("add: %w", err)
 		}
 		parent := filepath.Dir(c.destAbs)

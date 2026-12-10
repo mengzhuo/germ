@@ -1,4 +1,4 @@
-//go:build linux && !android && !nsgo_steam
+//go:build linux && !android && !nsgo_steam && !nsgo_noupdates
 
 package linux
 
@@ -10,6 +10,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/appimage"
+	"github.com/nsgo-dev/nsgo/internal/platform/updatedownload"
 	"github.com/nsgo-dev/nsgo/internal/platform/updates"
 )
 
@@ -59,6 +60,7 @@ func selfUpdatable(ctx context.Context, download string) bool {
 
 // configureUpdates probes, once at launch and only in builds with a self-updater, whether a package can replace the app: updates.LinuxConfig asks dpkg, and an Arch package pacman owns or the AppImage the app runs from replaces it as well.
 func configureUpdates(c updates.Config) updates.Config {
+	enableHTTP()
 	c = updates.LinuxConfig(c)
 	if c.PageOnly && c.Checks(false) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -69,13 +71,13 @@ func configureUpdates(c updates.Config) updates.Config {
 }
 
 // checkForUpdates reads the appcast off the main thread and selects the signed package matching this installation, or falls back to the release's page.
-func (w *window) checkForUpdates(id uint32) {
+func (w *window) checkForUpdates(id uint32, r driver.UpdateRequest) {
 	c := updateConfig
 	if c.Key != "" && !c.PageOnly {
-		updates.EnableDownload()
+		updatedownload.Enable()
 	}
 	updates.Answer(id, func(ctx context.Context) driver.Update {
-		return updates.FindMatching(ctx, c, func(it updates.Item) bool {
+		return updates.FindMatching(ctx, c, r, func(it updates.Item) bool {
 			return it.Download != "" && selfUpdatable(ctx, it.Download)
 		})
 	}, w.engine.Dispatch)

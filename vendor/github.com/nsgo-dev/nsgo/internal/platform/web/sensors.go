@@ -56,7 +56,7 @@ func motionBrowser(g js.Value) (available, reverseAcceleration bool) {
 }
 
 func (s *surface) sensor(it *driver.MountItem) {
-	id, req := it.Count, *it.Sensor
+	id, req := it.Count, *it.Sensor()
 	if req.Command == driver.SensorStop {
 		if stream := s.location.streams[id]; stream != nil && stream.req.Generation == req.Generation {
 			s.endLocation(id, stream)
@@ -123,7 +123,7 @@ func (s *surface) sensor(it *driver.MountItem) {
 func (s *surface) locationSensor(id uint32, req driver.SensorRequest) {
 	geo := js.Global().Get("navigator").Get("geolocation")
 	if !geo.Truthy() || req.Location.Background {
-		s.engine.Dispatch(driver.NoSensor(&driver.MountItem{Count: id, Sensor: &req}))
+		s.engine.Dispatch(driver.NoSensor(&driver.MountItem{Count: id, Payload: &req}))
 		return
 	}
 	if req.Command == driver.SensorReadPermission {
@@ -196,10 +196,7 @@ func locationOptions(opts driver.LocationOptions) map[string]any {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	maxAge := opts.MaxAge
-	if maxAge < 0 {
-		maxAge = 0
-	}
+	maxAge := max(opts.MaxAge, 0)
 	return map[string]any{"enableHighAccuracy": opts.Accuracy > 0 && opts.Accuracy <= 50, "timeout": timeout.Milliseconds(), "maximumAge": maxAge.Milliseconds()}
 }
 

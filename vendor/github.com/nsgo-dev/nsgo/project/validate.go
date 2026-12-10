@@ -4,18 +4,21 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"mime"
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
-	"github.com/nsgo-dev/nsgo/tsx/pkg"
+	"github.com/nsgo-dev/nsgo/updater/updatekey"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -230,6 +233,16 @@ func (c *Config) validateIPadMultitasking() error {
 	return nil
 }
 
+func validateAllowResources(paths []string) error {
+	for _, entry := range paths {
+		name := strings.TrimSuffix(entry, "/")
+		if name == "." || !fs.ValidPath(name) || strings.ContainsAny(name, "\\:*?[]{}\x00\r\n") {
+			return fmt.Errorf("nsgo.yaml: build.allow_resources entry %q must be an exact project-relative path with forward slashes and no globs", entry)
+		}
+	}
+	return nil
+}
+
 func (c *Config) validateAssetPacks() error {
 	names := map[string]bool{}
 	for i := range c.Mobile.AssetPacks {
@@ -250,6 +263,13 @@ func (c *Config) validateAssetPacks() error {
 		info, err := os.Lstat(pack.Dir)
 		if err != nil {
 			return fmt.Errorf("mobile.asset_packs %s: %w", pack.Name, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			name, err := filepath.Rel(c.Dir, pack.Dir)
+			if err != nil || !filepath.IsLocal(name) {
+				name = filepath.Base(pack.Dir)
+			}
+			return fmt.Errorf("mobile.asset_packs %s: %q is a symbolic link; use a real directory", pack.Name, filepath.ToSlash(name))
 		}
 		if !info.IsDir() {
 			return fmt.Errorf("mobile.asset_packs %s: %s must be a directory", pack.Name, rel(pack.Dir))
@@ -285,8 +305,8 @@ func (c *Config) validateLaunchScreen() error {
 	if s.Background == "" && s.Image == "" {
 		return fmt.Errorf("launch_screen needs a background or image")
 	}
-	if (s.Dark.Background != "" && s.Background == "") || (s.Dark.Image != "" && s.Image == "") {
-		return fmt.Errorf("launch_screen.dark overrides a background or image set in launch_screen")
+	if (s.Dark.Background != "" && s.Background == "") || (s.Dark.Image != "" && s.Image == "") || (s.Dark.Progress != "" && s.Progress == "") {
+		return fmt.Errorf("launch_screen.dark overrides a background, image or progress set in launch_screen")
 	}
 	if _, ok := c.Apple.Info["UILaunchScreen"]; ok {
 		return fmt.Errorf("launch_screen and apple.info.UILaunchScreen both set the iOS launch screen")
@@ -303,8 +323,16 @@ func (c *Config) resolveLaunchAppearance(key string, a *LaunchAppearance) error 
 			return fmt.Errorf("%s.background: %q is not a #RRGGBB color", key, a.Background)
 		}
 	}
+	if a.Progress != "" {
+		if _, ok := parseLaunchColor(a.Progress); !ok {
+			return fmt.Errorf("%s.progress: %q is not a #RRGGBB color", key, a.Progress)
+		}
+	}
 	if a.Image != "" {
 		a.Image = c.Resolve(a.Image)
+		if _, err := os.Stat(a.Image); err != nil {
+			return fmt.Errorf("%s.image: %w", key, err)
+		}
 	}
 	return nil
 }
@@ -393,7 +421,7 @@ func (c *Config) validateAppLinks() error {
 		if strings.HasPrefix(domain, "*.") || !domainPattern.MatchString(domain) || len(domain) > 253 || net.ParseIP(domain) != nil {
 			return fmt.Errorf("app_links[%d] %q is not an explicit DNS host; write example.com without a scheme, path, port or wildcard", i, raw)
 		}
-		for _, label := range strings.Split(domain, ".") {
+		for label := range strings.SplitSeq(domain, ".") {
 			if len(label) > 63 {
 				return fmt.Errorf("app_links[%d] %q has a DNS label longer than 63 bytes", i, raw)
 			}
@@ -430,6 +458,64 @@ func (c *Config) validateCommands() error {
 		if cmd.Package == "" || strings.HasPrefix(cmd.Package, "-") || strings.Contains(cmd.Package, "...") || strings.ContainsAny(cmd.Package, " \t\r\n") {
 			return fmt.Errorf("commands: %s's package %q is not one Go package's path", cmd.Name, cmd.Package)
 		}
+	}
+	return nil
+}
+
+// validateDevServices checks dev.services and dev.env, and makes each service's watch paths absolute.
+func (c *Config) validateDevServices() error {
+	for i := range c.Dev.Services {
+		s := &c.Dev.Services[i]
+		if !ValidCommandName(s.Name) {
+			return fmt.Errorf("dev.services entry %d: name %q must be letters, digits, '-' and '_', starting with a letter or a digit", i+1, s.Name)
+		}
+		for _, other := range c.Dev.Services[:i] {
+			if other.Name == s.Name {
+				return fmt.Errorf("dev.services: two services are named %s", s.Name)
+			}
+		}
+		if strings.TrimSpace(s.Run) == "" {
+			return fmt.Errorf("dev.services: %s has no run command", s.Name)
+		}
+		if err := validateDevReady(s.Ready); err != nil {
+			return fmt.Errorf("dev.services: %s's ready %q %w", s.Name, s.Ready, err)
+		}
+		for j, w := range s.Watch {
+			if w == "" {
+				return fmt.Errorf("dev.services: %s's watch entry %d is empty", s.Name, j+1)
+			}
+			s.Watch[j] = c.Resolve(w)
+		}
+	}
+	for name := range c.Dev.Env {
+		if name == "" || strings.ContainsAny(name, "=\x00") {
+			return fmt.Errorf("dev.env: %q is not an environment variable's name", name)
+		}
+	}
+	return nil
+}
+
+// DevReadyCommand reports whether a dev service's ready is a command line, which has a space, rather than a host:port or a URL, which have none.
+func DevReadyCommand(ready string) bool { return strings.ContainsAny(ready, " \t") }
+
+// validateDevReady checks a dev service's ready: empty, a command line, a host:port or an http or https URL.
+func validateDevReady(ready string) error {
+	if ready == "" || DevReadyCommand(ready) {
+		return nil
+	}
+	if strings.Contains(ready, "://") {
+		u, err := url.Parse(ready)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return errors.New("must be an http or https URL, or a host:port")
+		}
+		return nil
+	}
+	host, port, err := net.SplitHostPort(ready)
+	if err != nil || host == "" {
+		return errors.New("must be a host:port, such as 127.0.0.1:5432, an http or https URL, or a command line with its arguments")
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return errors.New("has no port from 1 to 65535")
 	}
 	return nil
 }
@@ -487,6 +573,14 @@ func (c *Config) validateIOSShareTypes() error {
 			return fmt.Errorf("apple.share_types: duplicate type %q", uti)
 		}
 		seen[uti] = true
+	}
+	if c.Apple.ShareOpenApp {
+		if len(c.Apple.ShareTypes) == 0 {
+			return errors.New("apple.share_open_app: the app has no share extension; set apple.share_types")
+		}
+		if len(c.URLSchemes) == 0 {
+			return errors.New("apple.share_open_app: the share extension opens the app through its URL scheme; set url_schemes")
+		}
 	}
 	return nil
 }
@@ -653,13 +747,19 @@ func (c *Config) validateUpdates() error {
 	if err := ValidateChannel(u.Channel); err != nil {
 		return err
 	}
+	if u.Interval != "" {
+		d, err := time.ParseDuration(u.Interval)
+		if err != nil || d < MinUpdatesInterval {
+			return fmt.Errorf("updates: interval %q is not a duration of at least an hour, such as 6h", u.Interval)
+		}
+	}
 	if u.Key == "" {
-		if u.Channel == "" && (u.Feed != "" || u.Automatic != nil || u.AutomaticDownloads) {
+		if u.Channel == "" && (u.Feed != "" || u.Automatic != nil || u.AutomaticDownloads || u.Interval != "") {
 			return errors.New("updates: key holds no public key; make one with nsgo keygen, or set channel to store")
 		}
 		return nil
 	}
-	if _, err := pkg.DecodePublicKey(u.Key); err != nil {
+	if _, err := updatekey.DecodePublic(u.Key); err != nil {
 		return fmt.Errorf("updates: key: %w; set it to the public key nsgo keygen prints", err)
 	}
 	if u.Feed == "" {
@@ -1031,3 +1131,68 @@ func isLoopbackHost(host string) bool {
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }
+
+// miniGameSubpackageName is a subpackage's name in nsgo.yaml's minigame.subpackages, which names its folder and its game.json entry.
+var miniGameSubpackageName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+// reservedMiniGameSubpackage is the subpackage the build puts the module in.
+const reservedMiniGameSubpackage = "nsgo-app"
+
+// validateMiniGameSubpackages refuses minigame.subpackages whose names are not valid or repeat, whose resources are empty, outside resources/ or not valid patterns, and two subpackages that name the same files where that shows without the files: the same path, one path in another's folder, or a pattern that takes another's path. The build refuses a file two patterns take when it lays the files out.
+func validateMiniGameSubpackages(subs []MiniGameSubpackage) error {
+	type owned struct{ sub, pattern string }
+	var all []owned
+	names := map[string]string{}
+	for i, s := range subs {
+		if !miniGameSubpackageName.MatchString(s.Name) {
+			return fmt.Errorf("minigame.subpackages[%d]: name %q must be letters, digits, _ and -, starting with a letter or digit, at most 64 characters", i, s.Name)
+		}
+		if strings.EqualFold(s.Name, reservedMiniGameSubpackage) {
+			return fmt.Errorf("minigame.subpackages[%d]: name %q is the module's own subpackage", i, s.Name)
+		}
+		// Folder names may not differ only in case: macOS and Windows file systems would merge them.
+		if prev, ok := names[strings.ToLower(s.Name)]; ok {
+			return fmt.Errorf("minigame.subpackages: %q and %q name the same subpackage", prev, s.Name)
+		}
+		names[strings.ToLower(s.Name)] = s.Name
+		if len(s.Resources) == 0 {
+			return fmt.Errorf("minigame.subpackages %s: resources is empty; list the files, folders or patterns under resources/ it holds", s.Name)
+		}
+		seen := map[string]bool{}
+		for _, entry := range s.Resources {
+			pattern := strings.TrimSuffix(entry, "/")
+			if pattern == "." || pattern == "" || !fs.ValidPath(pattern) || strings.ContainsAny(pattern, "\\:\x00\r\n") {
+				return fmt.Errorf("minigame.subpackages %s: resources entry %q must be a path under resources/ with forward slashes, without .. or a leading /", s.Name, entry)
+			}
+			if _, err := path.Match(pattern, ""); err != nil {
+				return fmt.Errorf("minigame.subpackages %s: resources entry %q is not a valid pattern: %v", s.Name, entry, err)
+			}
+			if seen[pattern] {
+				return fmt.Errorf("minigame.subpackages %s: resources lists %q twice", s.Name, entry)
+			}
+			seen[pattern] = true
+			all = append(all, owned{s.Name, pattern})
+		}
+	}
+	for i, a := range all {
+		for _, b := range all[i+1:] {
+			if a.sub == b.sub {
+				continue
+			}
+			if miniGamePatternsOverlap(a.pattern, b.pattern) || miniGamePatternsOverlap(b.pattern, a.pattern) {
+				return fmt.Errorf("minigame.subpackages: %s's %q and %s's %q take the same files; a resource goes in one subpackage", a.sub, a.pattern, b.sub, b.pattern)
+			}
+		}
+	}
+	return nil
+}
+
+// miniGamePatternsOverlap reports whether a takes b's files where that shows from the patterns alone: b is a path a takes, or a is a path in folder b. Two patterns that both take some file show only against the files.
+func miniGamePatternsOverlap(a, b string) bool {
+	if !hasMiniGameGlob(b) && MatchMiniGameResource(a, b) {
+		return true
+	}
+	return !hasMiniGameGlob(b) && strings.HasPrefix(a, b+"/")
+}
+
+func hasMiniGameGlob(s string) bool { return strings.ContainsAny(s, "*?[") }

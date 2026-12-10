@@ -267,6 +267,7 @@ var (
 	gdkMonitorGetScaleFactor      func(uintptr) int32
 	gdkMonitorGetConnector        func(uintptr) uintptr
 	gdkToplevelBeginMove          func(uintptr, uintptr, int32, float64, float64, uint32)
+	gdkToplevelBeginResize        func(uintptr, int32, uintptr, int32, float64, float64, uint32)
 	gdkToplevelLower              func(uintptr) int32
 	gdkToplevelShowWindowMenu     func(uintptr, uintptr) int32
 	gtkGestureGetDevice           func(uintptr) uintptr
@@ -470,6 +471,10 @@ func registerWindow(w *window) uintptr {
 
 // windowOf returns the window a handler's data names, or nil.
 func windowOf(data uintptr) *window {
+	// An overlay's popup's input is its window's (overlaypopup.go).
+	if p := overlayPopups[data]; p != nil {
+		return p.w
+	}
 	v, ok := windowHandles.Load(data)
 	if !ok {
 		return nil
@@ -685,6 +690,7 @@ func bind() {
 		}
 	}
 	purego.RegisterLibFunc(&gdkToplevelBeginMove, gtkLib, "gdk_toplevel_begin_move")
+	purego.RegisterLibFunc(&gdkToplevelBeginResize, gtkLib, "gdk_toplevel_begin_resize")
 	purego.RegisterLibFunc(&gdkToplevelLower, gtkLib, "gdk_toplevel_lower")
 	purego.RegisterLibFunc(&gdkToplevelShowWindowMenu, gtkLib, "gdk_toplevel_show_window_menu")
 
@@ -720,6 +726,7 @@ func bind() {
 	bindRasterGTK()
 	bindDecor()
 	bindFileDrop()
+	bindFileDrag()
 	bindPaste()
 	bindSystem()
 	bindEditing()

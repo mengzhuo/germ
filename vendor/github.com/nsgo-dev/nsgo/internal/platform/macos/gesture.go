@@ -50,14 +50,14 @@ func gestureView(native objc.ID, kind driver.EventKind) *view {
 }
 
 // startPan follows a mouse down on native for the pan of the view
-// around it, if one pans.
+// around it, if one pans or drags files out.
 func (s *surface) startPan(native, event objc.ID) {
 	s.pan = nil
-	v := gestureView(native, driver.EventPan)
+	v := panView(native)
 	if v == nil {
 		return
 	}
-	t := &panTrack{view: v, start: objc.Send[apple.CGPoint](event, selLocationInWindow),
+	t := &panTrack{view: v, start: eventLocation(event),
 		time: objc.Send[float64](event, selTimestamp)}
 	if p := views[native]; p != nil && p.pressable() {
 		t.pressed = p
@@ -76,7 +76,7 @@ func mouseDragged(self objc.ID, cmd objc.SEL, event objc.ID) {
 		return
 	}
 	t := v.surface.pan
-	at := objc.Send[apple.CGPoint](event, selLocationInWindow)
+	at := eventLocation(event)
 	// Window points go up.
 	d := driver.Point{X: driver.Points(at.X - t.start.X), Y: driver.Points(t.start.Y - at.Y)}
 	now := objc.Send[float64](event, selTimestamp)
@@ -92,8 +92,17 @@ func mouseDragged(self objc.ID, cmd objc.SEL, event objc.ID) {
 		case 1:
 			t.active, phase = true, driver.GestureBegan
 			if p := t.pressed; p != nil && p.pressing.Swap(false) {
+				if p.viewStyle().Interaction != nil && !p.disabled {
+					p.restyleWith(true)
+				}
 				p.longFired.Store(true)
 				p.pressed(driver.EventPressUp)
+			}
+			// A view offering files drags them out of the app instead: AppKit's session takes the mouse until it ends.
+			if t.view.dragsFiles() {
+				v.surface.pan = nil
+				t.view.dragFilesOut(event)
+				return
 			}
 		case -1:
 			v.surface.pan = nil
@@ -124,6 +133,26 @@ func (s *surface) endPan(event objc.ID) bool {
 	return true
 }
 
+// cancelPan cancels an in-progress pan when the window stops being key,
+// reporting GestureCancelled if the pan had already activated so views do not
+// receive stale translation deltas when focus returns.
+func (s *surface) cancelPan() {
+	t := s.pan
+	s.pan = nil
+	if t == nil || !t.active {
+		return
+	}
+	at := apple.CGPoint{X: float64(t.start.X) + float64(t.at.X), Y: float64(t.start.Y) - float64(t.at.Y)}
+	local := t.view.windowPoint(at)
+	t.view.report(driver.Event{
+		Kind:         driver.EventPan,
+		Phase:        driver.GestureCancelled,
+		Point:        t.at,
+		Position:     driver.Point{X: driver.Points(local.X), Y: driver.Points(local.Y)},
+		PagePosition: t.view.page(at),
+	})
+}
+
 // NSEventPhase's bits.
 const phaseBegan, phaseChanged, phaseEnded, phaseCancelled = 1, 4, 8, 16
 
@@ -138,7 +167,7 @@ func readTrackpad(event objc.ID) trackpadSample {
 	return trackpadSample{
 		phase: objc.Send[uint](event, sel("phase")),
 		time:  objc.Send[float64](event, selTimestamp),
-		at:    objc.Send[apple.CGPoint](event, selLocationInWindow),
+		at:    eventLocation(event),
 	}
 }
 

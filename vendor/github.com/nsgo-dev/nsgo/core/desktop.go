@@ -3,6 +3,7 @@ package core
 import (
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
@@ -13,15 +14,75 @@ import (
 
 func (cx *Scope) window(c driver.WindowCommand) {
 	if t := cx.tree(); t != nil {
-		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemWindow, Window: &c})
+		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemWindow, Payload: &c})
 		t.changed = true
 	}
 }
 
+// emitWindowBackground sends WindowSetBackground when the color along the top of the window's content changed, which a default title bar blends with. Platforms without desktop windows ignore it.
+func (t *Tree) emitWindowBackground() {
+	if c := t.view.topBackground(); c != t.topBackground {
+		t.topBackground = c
+		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemWindow, Payload: &driver.WindowCommand{Action: driver.WindowSetBackground, Color: c}})
+	}
+}
+
+// topBackground returns the opaque color that n, as the platform was last sent it, shows along its whole top edge: its own background when that is a solid opaque color, else that of the topmost child that spans the edge (skipping hoisted overlays and modals, and transparent pass-through siblings), or 0 when none does or something between, such as an opacity, a transform, a gradient or a material, changes what shows.
+func (n *node) topBackground() Color {
+	c, _ := n.topBackgroundAt(64)
+	return c
+}
+
+// topBackgroundAt walks n's top edge up to depth levels deep, returning the opaque color showing along n's whole top edge and whether n covers or alters that edge so siblings behind n cannot show cleanly through.
+func (n *node) topBackgroundAt(depth int) (Color, bool) {
+	if depth <= 0 {
+		return 0, true
+	}
+	vs := n.sent.viewStyle
+	if vs.Hidden || vs.Opacity <= 0 {
+		return 0, false
+	}
+	width := n.sent.frame.Size.Width
+	if width <= 0 || n.sent.frame.Size.Height <= 0 {
+		return 0, false
+	}
+	if vs.Opacity < 1 || vs.Transform != (driver.Transform{}) || vs.Material != 0 || vs.Glass != 0 ||
+		vs.Effects != nil && (len(vs.Effects.Gradients) > 0 || len(vs.Effects.Filters) > 0 || len(vs.Effects.BackdropFilters) > 0) {
+		return 0, true
+	}
+	if vs.Background&0xff == 0xff {
+		return vs.Background, true
+	}
+	for _, c := range slices.Backward(n.sent.children) {
+		if c.deleted || c.sent.viewStyle.Hidden {
+			continue
+		}
+		if c.hoist != nil && (c.hoist.overlay != nil || c.hoist.modal != nil) {
+			continue
+		}
+		f := c.sent.frame
+		if f.Origin.X <= 0 && f.Origin.Y <= 0 && f.Origin.X+f.Size.Width >= width && f.Origin.Y+f.Size.Height > 0 {
+			if col, stops := c.topBackgroundAt(depth - 1); stops {
+				return col, true
+			}
+		}
+	}
+	if vs.Background&0xff != 0 {
+		return 0, true
+	}
+	if n.kind != driver.KindView && n.kind != driver.KindScroll && n.kind != driver.KindText {
+		return 0, true
+	}
+	return 0, false
+}
+
 // SetTitleBar is the core's part of desktop.SetTitleBar, which apps use.
 func (cx *Scope) SetTitleBar(style TitleBarStyle, height Points) {
-	cx.window(driver.WindowCommand{Action: driver.WindowSetTitleBar, TitleBar: style, Height: min(max(height, 0), 200)})
+	cx.window(driver.WindowCommand{Action: driver.WindowSetTitleBar, TitleBar: style, Height: titleBarHeight(height)})
 }
+
+// titleBarHeight keeps an app's title bar height within what the platforms center their controls in: 0, the platform's, to 200 points.
+func titleBarHeight(height Points) Points { return min(max(height, 0), 200) }
 
 // MinimizeWindow is the core's part of desktop.MinimizeWindow, which apps use.
 func (cx *Scope) MinimizeWindow() { cx.window(driver.WindowCommand{Action: driver.WindowMinimize}) }
@@ -29,6 +90,11 @@ func (cx *Scope) MinimizeWindow() { cx.window(driver.WindowCommand{Action: drive
 // ToggleMaximize is the core's part of desktop.ToggleMaximize, which apps use.
 func (cx *Scope) ToggleMaximize() {
 	cx.window(driver.WindowCommand{Action: driver.WindowToggleMaximize})
+}
+
+// SetMaximized is the core's part of desktop.SetMaximized, which apps use.
+func (cx *Scope) SetMaximized(on bool) {
+	cx.window(driver.WindowCommand{Action: driver.WindowSetMaximized, On: on})
 }
 
 // ToggleFullScreen is the core's part of desktop.ToggleFullScreen, which apps use.
@@ -118,12 +184,36 @@ func (cx *Scope) CursorPoint(done func(Point, bool)) {
 	done(Point{}, false)
 }
 
+// IdleTime is the core's part of desktop.IdleTime, which apps use: it calls done once with the time since the user's last input in any app, false where the platform gives none (CanReadIdleTime) or the current owner's Access refuses AccessIdleTime.
+func (cx *Scope) IdleTime(done func(time.Duration, bool)) {
+	if done == nil {
+		return
+	}
+	t := cx.rt.tree
+	if t != nil && Untracked(cx, cx.Env().canReadIdleTime.Get) && !cx.denied(serviceIdleTime, "") {
+		t.request(cx, driver.MountItem{Kind: driver.ItemIdleTime}, func(ev driver.Event) {
+			done(max(ev.Duration, 0), ev.Finished)
+		})
+		return
+	}
+	done(0, false)
+}
+
+// CanReadIdleTime is the core's part of desktop.CanReadIdleTime, which apps use: whether IdleTime answers, read tracked, false where the platform gives no idle time or the current owner's Access refuses AccessIdleTime. Asking logs no refusal.
+func (cx *Scope) CanReadIdleTime() bool {
+	if cx.gate(serviceIdleTime, "") != nil {
+		return false
+	}
+	return cx.Env().canReadIdleTime.Get()
+}
+
 // FrontmostApp is the core's part of desktop.FrontmostApp, which apps use: the application in front, read tracked, zero where the platform does not follow it (CanReadFrontmostApp) or the current owner's Access refuses AccessFrontmostApp.
 func (cx *Scope) FrontmostApp() FrontmostAppInfo {
 	if cx.denied(serviceFrontmostApp, "") {
 		return FrontmostAppInfo{}
 	}
 	if env := cx.Env(); env.canReadFrontmost.Get() {
+		env.resolve(driver.EnvLazyFrontmost)
 		return env.frontmost.Get()
 	}
 	return FrontmostAppInfo{}
@@ -170,6 +260,11 @@ func (cx *Scope) SetWindowShadow(on bool) {
 // SetSkipTaskbar is the core's part of desktop.SetSkipTaskbar, which apps use.
 func (cx *Scope) SetSkipTaskbar(on bool) {
 	cx.window(driver.WindowCommand{Action: driver.WindowSetSkipTaskbar, On: on})
+}
+
+// SetWindowExcludedFromCapture is the core's part of desktop.SetWindowExcludedFromCapture, which apps use.
+func (cx *Scope) SetWindowExcludedFromCapture(on bool) {
+	cx.window(driver.WindowCommand{Action: driver.WindowSetExcludedFromCapture, On: on})
 }
 
 // MenuItem is one item of a menu: an action, a submenu when it has
@@ -242,7 +337,7 @@ func (cx *Scope) SetApplicationMenu(items []MenuItem) {
 	// cleanup of the effect setting it again asked for, which would show
 	// for a moment.
 	t.commands = slices.DeleteFunc(t.commands, func(it driver.MountItem) bool { return it.Kind == driver.ItemMenu })
-	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemMenu, Menu: entries})
+	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemMenu, Payload: entries})
 	t.changed = true
 }
 
@@ -325,7 +420,7 @@ func (cx *Scope) SetDockMenu(items []MenuItem) {
 	}
 	// It replaces a menu not sent yet, as SetApplicationMenu's does.
 	t.commands = slices.DeleteFunc(t.commands, func(it driver.MountItem) bool { return it.Kind == driver.ItemDockMenu })
-	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemDockMenu, Menu: d.entries})
+	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemDockMenu, Payload: d.entries})
 	t.changed = true
 	if pending := d.pending; d.actions != nil && len(pending) > 0 {
 		d.pending = nil
@@ -386,7 +481,7 @@ func (cx *Scope) PopupMenu(items []MenuItem, at Point, closed func()) {
 	// The menu before it can no longer report a choice.
 	t.popup = popupMenu{id: t.alertID, actions: map[uint32]menuAction{}, owner: owner, closed: closed}
 	entries := t.menuEntries(items, owner, t.popup.actions)
-	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemPopupMenu, Menu: entries, Point: at,
+	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemPopupMenu, Payload: entries, Point: at,
 		Count: t.popup.id})
 	t.changed = true
 }
@@ -400,7 +495,7 @@ func (t *Tree) popupClosed(id uint32, user bool) {
 	t.popup.id, t.popup.closed = 0, nil
 	if p.closed != nil {
 		owner := p.owner
-		if owner.disposed {
+		if owner.Disposed() {
 			owner = t.root
 		}
 		if user {
@@ -415,6 +510,9 @@ func (t *Tree) menuEntries(items []MenuItem, owner *Scope, actions map[uint32]me
 	out := make([]driver.MenuEntry, 0, len(items))
 	for _, it := range items {
 		icon := it.Icon.Clone()
+		if !icon.Empty() {
+			enableService(t, driver.MenuIconEnabler.EnableMenuIcons)
+		}
 		if !icon.Source.Empty() {
 			icon.Source = t.pickScale(icon.Source)
 			t.refuseImageOwner(owner, &icon.Source)
@@ -450,7 +548,7 @@ func (t *Tree) chooseMenu(id uint32) {
 	if !ok {
 		a, ok = t.popup.actions[id]
 	}
-	if ok && !a.owner.disposed {
+	if ok && !a.owner.Disposed() {
 		// Choosing it is the user's input on its owner's views (mayMoveFocus).
 		t.activated = a.owner
 		t.within(a.owner, a.fn)
@@ -467,7 +565,7 @@ func (t *Tree) chooseDockMenu(ev driver.Event) {
 	if d.tree != t {
 		return
 	}
-	if a, ok := d.actions[ev.Count]; ok && !a.owner.disposed {
+	if a, ok := d.actions[ev.Count]; ok && !a.owner.Disposed() {
 		d.tree.activated = a.owner
 		d.tree.within(a.owner, a.fn)
 	}
@@ -486,7 +584,7 @@ func (t *Tree) chooseDockTask(label string) {
 		if e.Label != label || e.ID == 0 || e.Disabled || len(e.Items) > 0 {
 			continue
 		}
-		if a, ok := d.actions[e.ID]; ok && !a.owner.disposed {
+		if a, ok := d.actions[e.ID]; ok && !a.owner.Disposed() {
 			d.tree.activated = a.owner
 			d.tree.within(a.owner, a.fn)
 		}

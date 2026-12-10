@@ -145,6 +145,7 @@ func embedMethods() []objc.MethodDef {
 		{Cmd: sel("dealloc"), Fn: func(self objc.ID, cmd objc.SEL) {
 			if s := embedded(self); s != nil {
 				s.close()
+				s.releaseEmbed()
 				delete(views, self)
 			}
 			apple.Super(self, cmd)
@@ -287,7 +288,7 @@ func embedMoved(self objc.ID, cmd objc.SEL) {
 	}
 	if s.engine == nil {
 		s.watch()
-		s.env = s.environment()
+		s.env = s.environmentLazy()
 		s.startEngine(nil)
 		return
 	}
@@ -315,11 +316,15 @@ func (s *surface) close() {
 		return
 	}
 	s.closed = true
+	s.releaseSpareBar()
 	s.dismissAppClipOverlay()
 	s.stopHapticPattern()
 	s.sensors.Close()
-	s.discovery.Close()
+	if closeDisc, ok := discoveryClose.Get(); ok {
+		closeDisc(s)
+	}
 	s.stopPictureInPictureTimer()
+	s.stopKeyRepeat()
 	s.dropLink()
 	if s.hud != nil {
 		s.hud.stop()
@@ -332,9 +337,11 @@ func (s *surface) close() {
 		s.engine.Close()
 		engine.SyncStorage()
 	}
-	s.releaseAllAwake()
-	if ch := canvases.Load(); ch != nil {
-		ch.releaseSurface(s)
+	if relAll, ok := awakeReleaseAll.Get(); ok {
+		relAll(s)
+	}
+	if clearImgs, ok := canvasImageClear.Get(); ok {
+		clearImgs(s)
 	}
 	s.setSystemGestureEdges(0)
 	if s.audio != nil {
@@ -353,6 +360,28 @@ func (s *surface) close() {
 		if v.surface == s && id != s.native {
 			delete(views, id)
 		}
+	}
+}
+
+// releaseEmbed lets go of the objects and blocks the host set on a closed NSGoView.
+func (s *surface) releaseEmbed() {
+	e := s.embed
+	if e == nil {
+		return
+	}
+	for _, o := range []*objc.ID{&e.params, &e.dataDir, &e.locale, &e.tokens, &e.darkTokens, &e.onError, &e.onOpenURL} {
+		if *o != 0 {
+			o.Send(selRelease)
+			*o = 0
+		}
+	}
+	for name, block := range e.handlers {
+		block.Send(selRelease)
+		delete(e.handlers, name)
+	}
+	for name, block := range e.factories {
+		block.Send(selRelease)
+		delete(e.factories, name)
 	}
 }
 

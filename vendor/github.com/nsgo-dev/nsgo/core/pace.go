@@ -213,11 +213,20 @@ func (t *Tree) makeCommanded() {
 			if n == nil || n.deleted || t.detached(n) && (!n.created || commandNeedsPlacement(it.Kind)) {
 				continue
 			}
+			switch it.Kind {
+			case driver.ItemFocus, driver.ItemBlur, driver.ItemAccessibilityFocus:
+				if deferOverlayFocus(n, it) {
+					continue
+				}
+			}
+			if it.Kind == driver.ItemFocus && n.input != nil && n.hidden {
+				continue
+			}
 			if !n.created {
 				t.makeNow(n)
 			}
 		}
-		for _, c := range it.Sticky {
+		for _, c := range it.Sticky() {
 			if n := t.nodes[c.Cell]; n != nil && !n.deleted && !t.detached(n) && !n.created {
 				t.makeNow(n)
 			}
@@ -226,7 +235,7 @@ func (t *Tree) makeCommanded() {
 	}
 	clear(t.commands[len(kept):])
 	t.commands = kept
-	if t.focus != nil && !t.focus.created && !t.detached(t.focus) {
+	if t.focus != nil && !t.focus.created && !t.detached(t.focus) && !(t.remounting && t.focus.input != nil && t.focus.hidden) {
 		t.makeNow(t.focus)
 	}
 }
@@ -267,6 +276,7 @@ func (t *Tree) syncPaced() {
 			}
 			rank = append(rank, ranked{far, n})
 		}
+		clear(t.waiting)
 		t.waiting = t.waiting[:0]
 		slices.SortStableFunc(rank, func(a, b ranked) int {
 			switch {

@@ -113,7 +113,7 @@ func (w *window) setFrame(v *view, it *driver.MountItem, lb *layoutBatch) {
 	f.Origin.X += v.shift.X
 	f.Origin.Y += v.shift.Y
 	v.frame = f
-	tr, start := it.Transition, time.Now()
+	tr, start := it.Transition(), time.Now()
 	if lb != nil && lb.anim.Update != nil && !lb.created[v] {
 		tr, start = lb.anim.Update, lb.now
 	}
@@ -244,8 +244,11 @@ func (v *view) shownStyle() *driver.ViewStyle {
 	if v.animated.Set == 0 {
 		return s
 	}
-	v.drawn = v.animated.Apply(*s)
-	return &v.drawn
+	if v.drawn == nil {
+		v.drawn = new(driver.ViewStyle)
+	}
+	*v.drawn = v.animated.Apply(*s)
+	return v.drawn
 }
 
 // applyAnimations applies a batch's changes to the animation graph.
@@ -331,10 +334,8 @@ func (w *window) scrollAnimated(v *view, offset driver.Point) {
 
 // animate ticks v's animations each frame until they end.
 func (w *window) animate(v *view) {
-	for _, a := range w.animating {
-		if a == v {
-			return
-		}
+	if slices.Contains(w.animating, v) {
+		return
 	}
 	w.animating = append(w.animating, v)
 	w.startClock()
@@ -656,6 +657,17 @@ func (w *window) tick() {
 				w.restScroll(v)
 			}
 		}
+		if sc := v.wheeling; sc != nil && !v.deleted {
+			at, done := wheelScrollOffset(sc, now)
+			if v.scroll.Behavior.NoScroll {
+				w.interruptScroll(v)
+			} else {
+				w.scrollTo(v, at)
+				if done {
+					v.wheeling = nil
+				}
+			}
+		}
 		if zm := v.zooming; zm != nil && !v.deleted {
 			x := min(float64(now.Sub(zm.start))/float64(scrollbar.Animation), 1)
 			at, z := zm.ease.Step(&v.scroll, v.frame.Size, v.size, scrollbar.EaseOut(x))
@@ -670,7 +682,7 @@ func (w *window) tick() {
 		if keyframed {
 			_, keyframed = v.style.Animation.At(now.Sub(v.keyframeStart))
 		}
-		if v.transition != nil || v.scrolling != nil || v.zooming != nil || v.moving != nil || v.fading != nil || keyframed {
+		if v.transition != nil || v.scrolling != nil || v.wheeling != nil || v.zooming != nil || v.moving != nil || v.fading != nil || keyframed {
 			live = append(live, v)
 		}
 	}

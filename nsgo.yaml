@@ -11,3 +11,7 @@ dev:
 build:
   output: dist
   targets: [windows]
+
+licenses:
+  allow:
+    - github.com/segmentio/asm

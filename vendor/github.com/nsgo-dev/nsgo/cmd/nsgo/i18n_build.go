@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,8 +13,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
-	"github.com/nsgo-dev/nsgo/i18n"
+	"github.com/nsgo-dev/nsgo/internal/cldr"
 	"golang.org/x/text/language"
 )
 
@@ -70,7 +74,7 @@ func goPackages(ctx context.Context, dir string, deps bool, tags []string, pkgs 
 		return nil, fmt.Errorf("go list: %v\n%s", err, strings.TrimSpace(stderr.String()))
 	}
 	var list []goPackage
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		f := strings.Split(line, "\t")
 		// A package without Go files yet has no directory. The last line's
 		// empty patterns and error, trimmed, leave it fields short.
@@ -108,32 +112,13 @@ func (p *project) appPackages(ctx context.Context, patterns ...string) ([]goPack
 // nsgoModule is NSGo's module path.
 const nsgoModule = "github.com/nsgo-dev/nsgo"
 
-// tidy runs go mod tidy in the app's module, then requires what tsx needs,
-// which the types nsgo check and dev write import through an overlay that
-// go mod tidy cannot see, at the NSGo version the app requires.
+// tidy runs go mod tidy in the app's module.
 func (p *project) tidy(ctx context.Context) error {
 	stage(ctx, "running go mod tidy")
-	gocmd := func(args ...string) error {
-		cmd := exec.CommandContext(ctx, "go", args...)
-		cmd.Dir = p.Dir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("go %s failed\n%s", strings.Join(args, " "), strings.TrimSpace(string(out)))
-		}
-		return nil
-	}
-	if err := gocmd("mod", "tidy"); err != nil {
-		return err
-	}
-	// NSGo's own module, and one it replaces with a directory, has no
-	// version to require tsx at; tidy keeps all its packages' needs.
-	cmd := exec.CommandContext(ctx, "go", "list", "-m", "-f", "{{if not .Main}}{{if not .Replace}}{{.Version}}{{end}}{{end}}", nsgoModule)
+	cmd := exec.CommandContext(ctx, "go", "mod", "tidy")
 	cmd.Dir = p.Dir
-	if out, err := cmd.Output(); err == nil {
-		if v := strings.TrimSpace(string(out)); v != "" {
-			if err := gocmd("get", nsgoModule+"/tsx@"+v); err != nil {
-				return err
-			}
-		}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("go mod tidy failed\n%s", strings.TrimSpace(string(out)))
 	}
 	detailIn(ctx, "ran go mod tidy for the modules the app's imports need")
 	return nil
@@ -146,6 +131,32 @@ func lacksModule(err string) bool {
 		strings.Contains(err, "updates to go.mod needed")
 }
 
+// catalogCanImport applies Go's module import-path rule: the last internal
+// element limits imports to packages in the tree rooted at its parent.
+func catalogCanImport(importer, imported string) bool {
+	parent, terminal := strings.CutSuffix(imported, "/internal")
+	if !terminal {
+		i := strings.LastIndex(imported, "/internal/")
+		if i < 0 {
+			return imported != "internal" && !strings.HasPrefix(imported, "internal/")
+		}
+		parent = imported[:i]
+	}
+	return importer == parent || strings.HasPrefix(importer, parent+"/")
+}
+
+func (cs *catalogSet) checkSupplyImport(c *catalog, f *catalogFile, s *supply) bool {
+	if s.importPath == c.importPath {
+		cs.ds.errorf(f.path, s.line, "supplies its own catalog; write the messages at the top level")
+		return false
+	}
+	if !catalogCanImport(c.importPath, s.importPath) {
+		cs.ds.errorf(f.path, s.line, "cannot supply %s: %s cannot import this internal package", s.importPath, c.importPath)
+		return false
+	}
+	return true
+}
+
 // resolve finds the catalogs each catalog's files supply, loading those
 // outside the set, and checks the supplied messages against them.
 func (cs *catalogSet) resolve() {
@@ -153,8 +164,7 @@ func (cs *catalogSet) resolve() {
 		c := cs.order[i]
 		for _, f := range c.files {
 			for _, s := range f.supplies {
-				if s.importPath == c.importPath {
-					cs.ds.errorf(f.path, s.line, "supplies its own catalog; write the messages at the top level")
+				if !cs.checkSupplyImport(c, f, s) {
 					continue
 				}
 				s.target = cs.byPath[s.importPath]
@@ -189,8 +199,8 @@ func (cs *catalogSet) checkSupply(f *catalogFile, s *supply) {
 	}
 }
 
-// checkCoverage warns when a dependency falls back to its source for
-// messages in a language the app shows.
+// checkCoverage warns when a dependency the app's catalog can import
+// falls back to its source for messages in a language the app shows.
 func (cs *catalogSet) checkCoverage(app *catalog) {
 	if app == nil {
 		return
@@ -221,7 +231,7 @@ func (cs *catalogSet) checkCoverage(app *catalog) {
 	}
 	appLangs := app.languages()
 	for _, c := range cs.order {
-		if c == app || len(c.keys) == 0 {
+		if c == app || len(c.keys) == 0 || !catalogCanImport(app.importPath, c.importPath) {
 			continue
 		}
 		added := supplied[c]
@@ -240,7 +250,7 @@ func (cs *catalogSet) checkCoverage(app *catalog) {
 		matcher := language.NewMatcher(tags)
 		var lacking []string
 		for _, lang := range appLangs {
-			if i18n.IsPseudo(lang) {
+			if cldr.IsPseudo(lang) {
 				continue
 			}
 			_, i, confidence := matcher.Match(language.Make(lang))
@@ -269,7 +279,7 @@ func (cs *catalogSet) checkCoverage(app *catalog) {
 // language through its CLDR parents, before the final source fallback.
 func missingCatalogKeys(c *catalog, matched string, supplied map[string]map[string]bool) []string {
 	var chain []string
-	for lang := matched; lang != ""; lang = i18n.Parent(lang) {
+	for lang := matched; lang != ""; lang = cldr.ParentLocale(lang) {
 		if lang == c.source {
 			return nil
 		}
@@ -348,37 +358,243 @@ func (p *project) prepareCatalogs(ctx context.Context, check bool, patterns ...s
 // writeCatalogs is prepareCatalogs on packages listed already, with their
 // dependencies, reporting whether it wrote any code.
 func (p *project) writeCatalogs(ctx context.Context, pkgs []goPackage, check bool) (bool, error) {
-	cs := newCatalogSet(ctx)
-	var app *catalog
+	type catalogRef struct {
+		dir, importPath, source string
+		app, writable, imported bool
+	}
+	var refs []catalogRef
+	var appImport string
 	if p.I18n.Dir != "" && hasCatalogs(p.I18n.Dir) {
 		importPath, err := importPathOf(p.I18n.Dir)
 		if err != nil {
 			return false, err
 		}
-		app = cs.add(p.I18n.Dir, importPath, p.I18n.Source, true)
-		cs.writable[app] = true
-		if !slices.ContainsFunc(pkgs, func(g goPackage) bool { return g.importPath == app.importPath }) {
-			cs.ds.warnf(p.I18n.Dir, 0, "the app does not import %s, so shows English and supplies nothing; import it, as _ if it says nothing itself", app.importPath)
-		}
+		appImport = importPath
+		refs = append(refs, catalogRef{
+			dir:        p.I18n.Dir,
+			importPath: importPath,
+			source:     p.I18n.Source,
+			app:        true,
+			writable:   true,
+			imported:   slices.ContainsFunc(pkgs, func(g goPackage) bool { return g.importPath == importPath }),
+		})
 	}
 	for _, g := range pkgs {
-		if g.dir == "" || g.standard || app != nil && g.importPath == app.importPath {
+		if g.dir == "" || g.standard || appImport != "" && g.importPath == appImport {
 			continue
 		}
 		if source, isApp, ok := generatedCatalog(g.dir); ok {
-			c := cs.add(g.dir, g.importPath, source, isApp)
-			cs.writable[c] = g.main
+			refs = append(refs, catalogRef{
+				dir:        g.dir,
+				importPath: g.importPath,
+				source:     source,
+				app:        isApp,
+				writable:   g.main,
+				imported:   true,
+			})
 		}
 	}
-	if len(cs.order) == 0 {
+	if len(refs) == 0 {
 		return false, nil
+	}
+
+	computeKey := func() (string, bool) {
+		h := sha256.New()
+		fmt.Fprintf(h, "%s\x00%s\x00%d\n", catalogCacheVersion, p.I18n.Coverage, len(refs))
+		for _, r := range refs {
+			digest, ok := hashCatalogDir(r.dir)
+			if !ok {
+				return "", false
+			}
+			fmt.Fprintf(h, "%s\x00%s\x00%s\x00%t\x00%t\x00%t\x00%s\n",
+				r.dir, r.importPath, r.source, r.app, r.writable, r.imported, digest)
+		}
+		return hex.EncodeToString(h.Sum(nil)), true
+	}
+
+	if key, ok := computeKey(); ok {
+		if entry, hit := loadCatalogCache(key); hit && entry.extraDirsMatch() {
+			for _, w := range entry.Warnings {
+				d := diag{path: rel(w.Path), line: w.Line, msg: w.Msg, warn: true}
+				warn("%s", d)
+			}
+			return false, nil
+		}
+	}
+
+	cs := newCatalogSet(ctx)
+	var app *catalog
+	refDirs := make(map[string]bool, len(refs))
+	for _, r := range refs {
+		refDirs[r.dir] = true
+		c := cs.add(r.dir, r.importPath, r.source, r.app)
+		if r.writable {
+			cs.writable[c] = true
+		}
+		if r.app && app == nil && appImport == r.importPath {
+			app = c
+			if !r.imported {
+				cs.ds.warnf(p.I18n.Dir, 0, "the app does not import %s, so shows English and supplies nothing; import it, as _ if it says nothing itself", app.importPath)
+			}
+		}
 	}
 	cs.resolve()
 	if p.I18n.Coverage != "off" {
 		cs.checkCoverage(app)
 	}
 	cs.ds.printWarnings()
-	return cs.write(check)
+	wrote, err := cs.write(check)
+	if err != nil {
+		return wrote, err
+	}
+	if key, ok := computeKey(); ok {
+		entry := catalogCacheEntry{}
+		for _, d := range cs.ds {
+			if d.warn {
+				entry.Warnings = append(entry.Warnings, catalogCachedWarning{
+					Path: d.path,
+					Line: d.line,
+					Msg:  d.msg,
+				})
+			}
+		}
+		extraOK := true
+		for _, c := range cs.order {
+			if refDirs[c.dir] {
+				continue
+			}
+			digest, ok := hashCatalogDir(c.dir)
+			if !ok {
+				extraOK = false
+				break
+			}
+			entry.ExtraDirs = append(entry.ExtraDirs, catalogDirDigest{
+				Dir:    c.dir,
+				Digest: digest,
+			})
+		}
+		if extraOK {
+			saveCatalogCache(key, entry)
+		}
+	}
+	return wrote, nil
+}
+
+const catalogCacheVersion = "v2"
+
+type catalogCachedWarning struct {
+	Path string `json:"p"`
+	Line int    `json:"l,omitempty"`
+	Msg  string `json:"m"`
+}
+
+type catalogDirDigest struct {
+	Dir    string `json:"d"`
+	Digest string `json:"h"`
+}
+
+type catalogCacheEntry struct {
+	ExtraDirs []catalogDirDigest     `json:"e,omitempty"`
+	Warnings  []catalogCachedWarning `json:"w,omitempty"`
+}
+
+func (e catalogCacheEntry) extraDirsMatch() bool {
+	for _, d := range e.ExtraDirs {
+		digest, ok := hashCatalogDir(d.Dir)
+		if !ok || digest != d.Digest {
+			return false
+		}
+	}
+	return true
+}
+
+var catalogMemCache sync.Map // string -> catalogCacheEntry
+
+func hashCatalogDir(dir string) (string, bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	h := sha256.New()
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name != genFile && !strings.HasSuffix(name, ".yaml") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return "", false
+		}
+		// Normalize CRLF on genFile just as write() does so cache keys stay consistent.
+		if name == genFile {
+			data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00", name, len(data))
+		h.Write(data)
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)), true
+}
+
+func catalogCachePath(key string) (string, bool) {
+	cacheDir, err := os.UserCacheDir()
+	if err != nil || cacheDir == "" {
+		return "", false
+	}
+	return filepath.Join(cacheDir, "nsgo", "i18n-cache", catalogCacheVersion, key[:2], key+".json"), true
+}
+
+func loadCatalogCache(key string) (catalogCacheEntry, bool) {
+	if v, ok := catalogMemCache.Load(key); ok {
+		return v.(catalogCacheEntry), true
+	}
+	path, ok := catalogCachePath(key)
+	if !ok {
+		return catalogCacheEntry{}, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return catalogCacheEntry{}, false
+	}
+	var entry catalogCacheEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return catalogCacheEntry{}, false
+	}
+	catalogMemCache.Store(key, entry)
+	return entry, true
+}
+
+func saveCatalogCache(key string, entry catalogCacheEntry) {
+	catalogMemCache.Store(key, entry)
+	path, ok := catalogCachePath(key)
+	if !ok {
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	_, werr := tmp.Write(raw)
+	cerr := tmp.Close()
+	if werr != nil || cerr != nil {
+		os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+	}
 }
 
 // generateCatalog writes the generated code of the catalogs in dir, a
@@ -421,7 +637,7 @@ func importPathOf(dir string) (string, error) {
 	for mod := dir; ; mod = filepath.Dir(mod) {
 		data, err := os.ReadFile(filepath.Join(mod, "go.mod"))
 		if err == nil {
-			for _, line := range strings.Split(string(data), "\n") {
+			for line := range strings.SplitSeq(string(data), "\n") {
 				if path, ok := strings.CutPrefix(strings.TrimSpace(line), "module "); ok {
 					path = strings.Trim(strings.TrimSpace(path), `"`)
 					sub, err := filepath.Rel(mod, dir)

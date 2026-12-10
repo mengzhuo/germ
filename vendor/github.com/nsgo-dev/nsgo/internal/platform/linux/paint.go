@@ -4,6 +4,7 @@ package linux
 
 import (
 	"math"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -86,8 +87,8 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 				0, float32(s.ShadowRadius)*shadowBlurPerUnit)
 		}
 		// The first shadow is on top.
-		for i := len(e.Shadows) - 1; i >= 0; i-- {
-			if b := e.Shadows[i]; !b.Inset {
+		for _, b := range slices.Backward(e.Shadows) {
+			if !b.Inset {
 				c := rgba(b.Color)
 				gtkSnapshotAppendOutset(cur, &sh.rect, &c, float32(b.Offset.X), float32(b.Offset.Y), float32(b.Spread), float32(b.Blur))
 			}
@@ -136,9 +137,8 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 				if c == 0 {
 					continue
 				}
-				// A view inserted since the last layout has no allocation until
-				// the next frame's; a snapshot taken between skips it.
-				if !child.allocated && child.frame.Size.Width >= 1 && child.frame.Size.Height >= 1 &&
+				// A view inserted since the last layout has no allocation until the next frame's; a snapshot taken between skips it. A tray icon's views are never allocated and draw where their frames are (walkChild).
+				if !w.trayWalk && !child.allocated && child.frame.Size.Width >= 1 && child.frame.Size.Height >= 1 &&
 					gtkWidgetGetWidth(c) == 0 && gtkWidgetGetHeight(c) == 0 {
 					continue
 				}
@@ -156,9 +156,8 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 				if c == v.fxArea {
 					continue // drawn only while its effect shows
 				}
-				// A view inserted since the last layout has no allocation until
-				// the next frame's; a snapshot taken between skips it.
-				if r, ok := lookupWidget(c); ok && r.v != nil && !r.v.allocated &&
+				// A view inserted since the last layout has no allocation until the next frame's; a snapshot taken between skips it, unless it draws a tray icon.
+				if r, ok := lookupWidget(c); ok && r.v != nil && !w.trayWalk && !r.v.allocated &&
 					r.v.frame.Size.Width >= 1 && r.v.frame.Size.Height >= 1 &&
 					gtkWidgetGetWidth(c) == 0 && gtkWidgetGetHeight(c) == 0 {
 					continue
@@ -267,8 +266,18 @@ func (w *window) snapshotChild(v *view, c, cur uintptr, clip bool, sh *shape) ui
 	return cur
 }
 
-// snapshotChildWidget snapshots child widget c of v into snap: walking directly into the next ancestor on backdropPath without touching GTK's cached render nodes, and delegating other children to GTK.
+// snapshotChildWidget snapshots child widget c of v into snap: walking directly into the next ancestor on backdropPath without touching GTK's cached render nodes, walking every view of a tray icon's tree (walkChild), and delegating other children to GTK.
 func (w *window) snapshotChildWidget(v *view, c, snap uintptr) {
+	// An overlay shown past the window is its popup's to draw.
+	if w.captureOverlay(v, c) {
+		return
+	}
+	if w.trayWalk {
+		if r, ok := lookupWidget(c); ok && r.v != nil {
+			w.walkChild(v, r.v, snap)
+		}
+		return
+	}
 	if next := w.backdropPath[v]; next != nil && next.widget == c {
 		ox, oy := float32(math.Round(float64(v.offset.X))), float32(math.Round(float64(v.offset.Y)))
 		gtkSnapshotSave(snap)
@@ -303,8 +312,8 @@ func (w *window) snapshotInsets(snap uintptr, s *driver.ViewStyle, sh *shape, sh
 	for i, r := range inner {
 		padding.corner[i] = grapheneSize{float32(r[0]), float32(r[1])}
 	}
-	for i := len(shadows) - 1; i >= 0; i-- {
-		if b := shadows[i]; b.Inset {
+	for _, b := range slices.Backward(shadows) {
+		if b.Inset {
 			c := rgba(b.Color)
 			gtkSnapshotAppendInset(snap, &padding, &c, float32(b.Offset.X), float32(b.Offset.Y), float32(b.Spread), float32(b.Blur))
 		}
@@ -319,7 +328,9 @@ func (w *window) snapshotContent(v *view, s *driver.ViewStyle, snap uintptr) {
 	switch {
 	case width <= 0 || height <= 0:
 	case v.kind == driver.KindImage && (v.source.pic != nil || v.placeholder.pic != nil):
-		w.snapshotImage(v, s.TintColor, snap, width, height)
+		if snapImg, ok := linuxImageSnapshot.Get(); ok {
+			snapImg(w, v, s.TintColor, snap, width, height)
+		}
 	case v.kind == driver.KindCanvas && v.drawing != nil:
 		if ch := canvases.Load(); ch != nil {
 			ch.snapshotCanvas(w, v, snap, width, height)
@@ -443,7 +454,9 @@ type rect struct {
 	x, y, w, h, r float64
 }
 
-// roundRect adds a rounded rectangle to the current path.
+// roundRect adds a rounded rectangle to the current path, from its top
+// edge clockwise as the web's roundRect goes, so a canvas's dashes start
+// where they do on the other targets.
 func roundRect(cr uintptr, r rect) {
 	if r.w <= 0 || r.h <= 0 {
 		return
@@ -454,7 +467,7 @@ func roundRect(cr uintptr, r rect) {
 		return
 	}
 	x, y, w, h := r.x, r.y, r.w, r.h
-	cairoNewSubPath(cr)
+	cairoMoveTo(cr, x+radius, y)
 	cairoArc(cr, x+w-radius, y+radius, radius, -math.Pi/2, 0)
 	cairoArc(cr, x+w-radius, y+h-radius, radius, 0, math.Pi/2)
 	cairoArc(cr, x+radius, y+h-radius, radius, math.Pi/2, math.Pi)

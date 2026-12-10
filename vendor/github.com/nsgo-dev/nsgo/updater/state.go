@@ -2,7 +2,9 @@ package updater
 
 import (
 	"log"
+	"math/rand/v2"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -20,16 +22,18 @@ const (
 	ManagedStore       = core.UpdaterStore
 )
 
-// Capability describes how this copy updates. Store names its installer when ManagedStore.
+// Capability describes how this copy updates. Store names its installer when ManagedStore. Channels reports whether SetChannel applies: this copy reads an appcast, where release channels and phased rollouts apply (Sparkle, WinSparkle, and the direct Linux and Android reader), so an app offers a channel choice only then.
 type Capability struct {
-	Managed Managed
-	Store   string
+	Managed  Managed
+	Store    string
+	Channels bool
 }
 
-// State is the updater's latest knowledge. Reading Status in a binding tracks changes. AutomaticDownloads is supported only by Sparkle on macOS. Phase, Loaded and Total follow an in-app update that downloads and installs on Linux and Android.
+// State is the updater's latest knowledge. Reading Status in a binding tracks changes. AutomaticDownloads is supported only by Sparkle on macOS. Channel is the release channel the user opted into (SetChannel), "" for the default stream. Phase, Loaded and Total follow an in-app update that downloads and installs on Linux and Android.
 type State struct {
 	Capability                          Capability
 	AutomaticChecks, AutomaticDownloads bool
+	Channel                             string
 	Available, Notes                    string
 	LastCheck                           time.Time
 	Phase                               Phase
@@ -44,24 +48,29 @@ func (s State) Fraction() float64 {
 // CapabilityOf reports how this copy updates, synchronously and without network I/O.
 func CapabilityOf(cx *core.Scope) Capability {
 	s := core.UpdaterStatus(cx)
-	return Capability{Managed: s.Managed, Store: s.Store}
+	return Capability{Managed: s.Managed, Store: s.Store, Channels: releaseChannels(cx, s)}
 }
 
 const schedulePartition = "nsgo.updater"
 const checkedKey = "checked"
 const automaticKey = "automatic"
 const lastCheckKey = "last-check"
+const channelKey = "channel"
+const rolloutKey = "rollout-id"
 
 // Status returns tracked state and preferences, without checking for updates.
 func Status(cx *core.Scope) State {
 	s := core.UpdaterStatus(cx)
-	result := State{Capability: Capability{s.Managed, s.Store}, AutomaticChecks: s.AutomaticChecks,
-		AutomaticDownloads: s.AutomaticDownloads, Available: s.Available, Notes: s.Notes, LastCheck: s.LastCheck,
+	result := State{Capability: Capability{Managed: s.Managed, Store: s.Store, Channels: releaseChannels(cx, s)}, AutomaticChecks: s.AutomaticChecks,
+		AutomaticDownloads: s.AutomaticDownloads, Channel: s.Channel, Available: s.Available, Notes: s.Notes, LastCheck: s.LastCheck,
 		Phase: s.Phase, Loaded: s.Loaded, Total: s.Total}
 	if !s.NativePreferences {
 		storage := scheduleStorage(cx)
 		if value, ok := storage.GetItem(automaticKey); ok {
 			result.AutomaticChecks = value == "true"
+		}
+		if releaseChannels(cx, s) {
+			result.Channel, _ = storage.GetItem(channelKey)
 		}
 		if value, ok := storage.GetItem(lastCheckKey); ok {
 			if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
@@ -77,6 +86,7 @@ func Status(cx *core.Scope) State {
 	if s.Managed != ManagedSelf && s.Managed != ManagedPage {
 		result.AutomaticChecks = false
 		result.AutomaticDownloads = false
+		result.Channel = ""
 	}
 	return result
 }
@@ -94,6 +104,75 @@ func SetAutomaticChecks(cx *core.Scope, on bool) {
 	if err := scheduleStorage(cx).SetItem(automaticKey, strconv.FormatBool(on)); err != nil {
 		log.Printf("updater: %v", err)
 	}
+}
+
+// SetChannel persists the release channel the user opts into, such as "beta", or "" for the default stream. Checks then offer the appcast's items whose sparkle:channel is name besides those with none, as Sparkle does. Sparkle keeps it in the app's user defaults and allows it through its delegate, from its next check; WinSparkle, which reads no sparkle:channel, reads the channel's own appcast (appcast-<target>-<name>.xml beside the default one) from the next launch; Linux and Android keep it in the updater's private partition. name takes the letters, digits, periods, hyphens and underscores nsgo build's -release-channel accepts; SetChannel logs and ignores any other name. Store, development and disabled builds, Apple App Store builds and platforms without an appcast have no release channels: they ignore it and report "".
+func SetChannel(cx *core.Scope, name string) {
+	name = strings.TrimSpace(name)
+	if name != "" && !validChannel(name) {
+		log.Printf("updater: release channel %q: use letters, digits, periods, hyphens and underscores", name)
+		return
+	}
+	s := core.UpdaterStatus(cx)
+	if !releaseChannels(cx, s) {
+		return
+	}
+	if s.NativePreferences {
+		core.SetUpdaterChannel(cx, name)
+		return
+	}
+	storage := scheduleStorage(cx)
+	var err error
+	if name == "" {
+		storage.RemoveItem(channelKey)
+		err = storage.Err()
+	} else {
+		err = storage.SetItem(channelKey, name)
+	}
+	if err != nil {
+		log.Printf("updater: %v", err)
+	}
+}
+
+// validChannel reports whether name is a channel nsgo build's -release-channel accepts: a letter or digit, then letters, digits, periods, hyphens and underscores, since WinSparkle's channel names its appcast's file. SetChannel refuses other names, which no release could be published on.
+func validChannel(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case i > 0 && (c == '.' || c == '-' || c == '_'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// releaseChannels reports whether s's updater reads an appcast, where release channels and phased rollouts apply: Sparkle, WinSparkle, and the direct Linux and Android reader. Apple App Store builds, which report ManagedPage and keep their preferences in the partition, look the app up in the store instead.
+func releaseChannels(cx *core.Scope, s core.UpdaterState) bool {
+	if s.Managed != ManagedSelf && s.Managed != ManagedPage {
+		return false
+	}
+	if s.NativePreferences {
+		return true
+	}
+	os := cx.Env().OS()
+	return os != core.OSIOS && os != core.OSMacOS
+}
+
+// rolloutID is the installation's random identifier, kept in the updater's partition, whose group decides when a phased rollout reaches it.
+func rolloutID(cx *core.Scope) uint32 {
+	storage := scheduleStorage(cx)
+	if value, ok := storage.GetItem(rolloutKey); ok {
+		if id, err := strconv.ParseUint(value, 10, 32); err == nil {
+			return uint32(id)
+		}
+	}
+	id := rand.Uint32()
+	if err := storage.SetItem(rolloutKey, strconv.FormatUint(uint64(id), 10)); err != nil {
+		log.Printf("updater: %v", err)
+	}
+	return id
 }
 
 // SetAutomaticDownloads changes Sparkle's persisted choice on macOS. It is a no-op on platforms with no automatic-download setting.

@@ -21,7 +21,7 @@ const (
 	ResourceErrored
 )
 
-// String returns its name in TSX: "unresolved", "pending", "ready", "refreshing" or "errored".
+// String returns its name: "unresolved", "pending", "ready", "refreshing" or "errored".
 func (s ResourceState) String() string {
 	switch s {
 	case ResourcePending:
@@ -70,7 +70,7 @@ func NewResource[S, T any](cx *Scope, source func() (S, bool), fetch func(ctx co
 	return newResource(cx, resourceValue[T]{}, source, fetch)
 }
 
-// NewResourceWithValue returns a resource as NewResource does that holds value until its first load ends, which is a refresh (TSX's initialValue).
+// NewResourceWithValue returns a resource as NewResource does that holds value until its first load ends, which is a refresh, as an initial value is.
 func NewResourceWithValue[S, T any](cx *Scope, value T, source func() (S, bool), fetch func(ctx context.Context, source S, info ResourceInfo) (T, error)) *Resource[T] {
 	return newResource(cx, resourceValue[T]{v: value, ok: true}, source, fetch)
 }
@@ -163,7 +163,7 @@ func (r *Resource[T]) State() ResourceState { return r.state.Get() }
 // Loading reports whether a load runs; it subscribes the running computation.
 func (r *Resource[T]) Loading() bool { return r.state.Get().Loading() }
 
-// Refetch loads the resource again from the same source, as a retry or a pull to refresh does, keeping the value meanwhile. A resource whose source is not set stays as it is.
+// Refetch loads the resource again from the same source, as a retry or a pull to refresh does, keeping the value meanwhile. A resource whose source is not set starts no load and drops a load still running: it keeps its value and its last error, and State follows the value, ResourceReady when it has one and ResourceUnresolved when not.
 func (r *Resource[T]) Refetch() {
 	r.refetching = true
 	r.trigger.Update(func(n uint64) uint64 { return n + 1 })

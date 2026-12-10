@@ -45,6 +45,8 @@ type ViewProps struct {
 	Invalid    bool
 	Expandable bool
 	Expanded   bool
+	// Position is where the view is among the rows or items around it.
+	Position core.AccessibilityPosition
 	// Value is a range's or a textual element's value.
 	Value core.AccessibilityValue
 	// Accessible makes the view one element, or none.
@@ -66,9 +68,10 @@ type ViewProps struct {
 	// inside it where the drag starts, on iOS (core.View.PanScrollHandoff).
 	PanScrollHandoff bool
 	// SelectionArea is a view's, Selectable and SelectionColor a text's.
-	SelectionArea  bool
-	Selectable     core.Selectable
-	SelectionColor core.Color
+	SelectionArea    bool
+	Selectable       core.Selectable
+	SelectionColor   core.Color
+	SelectionActions *[]core.SelectionAction
 	// NoFocus keeps a pressable view out of the Tab stops, and Focusable
 	// makes a Tab stop of a view that takes no presses.
 	NoFocus, Focusable bool
@@ -91,6 +94,17 @@ type ViewProps struct {
 	DelayLongPress time.Duration
 	// Ripple is Android's press ripple, nil for none. The model owns a copy.
 	Ripple *core.Ripple
+	// DragFiles are the paths a drag on the view carries out of the app (core.DesktopViewProps.DragFiles), nil for none. The model owns a copy; read it with DragFileList. DragFilesMove lets the destination move them.
+	DragFiles     *[]string
+	DragFilesMove bool
+}
+
+// DragFileList returns the paths a drag on the view carries out of the app, or nil.
+func (p ViewProps) DragFileList() []string {
+	if p.DragFiles == nil {
+		return nil
+	}
+	return *p.DragFiles
 }
 
 func viewProps(p driver.ViewProps) ViewProps {
@@ -104,10 +118,20 @@ func viewProps(p driver.ViewProps) ViewProps {
 		list := slices.Clone(*p.Actions)
 		actions = &list
 	}
+	var selectionActions *[]core.SelectionAction
+	if p.SelectionActions != nil {
+		list := slices.Clone(*p.SelectionActions)
+		selectionActions = &list
+	}
 	var ripple *core.Ripple
 	if p.Ripple != nil {
 		copy := *p.Ripple
 		ripple = &copy
+	}
+	var dragFiles *[]string
+	if p.DragFiles != nil {
+		files := slices.Clone(*p.DragFiles)
+		dragFiles = &files
 	}
 	return ViewProps{
 		Role:             p.Role,
@@ -130,6 +154,7 @@ func viewProps(p driver.ViewProps) ViewProps {
 		Invalid:          p.Invalid,
 		Expandable:       p.Expandable,
 		Expanded:         p.Expanded,
+		Position:         p.Position,
 		Value:            p.Value,
 		Accessible:       p.Accessible,
 		ElementsHidden:   p.ElementsHidden,
@@ -142,6 +167,7 @@ func viewProps(p driver.ViewProps) ViewProps {
 		SelectionArea:    p.SelectionArea,
 		Selectable:       p.Selectable,
 		SelectionColor:   p.SelectionColor,
+		SelectionActions: selectionActions,
 		NoFocus:          p.NoFocus,
 		Focusable:        p.Focusable,
 		TabAfter:         p.TabAfter,
@@ -151,6 +177,8 @@ func viewProps(p driver.ViewProps) ViewProps {
 		HitSlop:          p.HitSlop,
 		DelayLongPress:   p.DelayLongPress,
 		Ripple:           ripple,
+		DragFiles:        dragFiles,
+		DragFilesMove:    p.DragFilesMove,
 	}
 }
 
@@ -176,6 +204,7 @@ func (p ViewProps) driverProps() driver.ViewProps {
 		Invalid:          p.Invalid,
 		Expandable:       p.Expandable,
 		Expanded:         p.Expanded,
+		Position:         p.Position,
 		Value:            p.Value,
 		Accessible:       p.Accessible,
 		ElementsHidden:   p.ElementsHidden,
@@ -188,6 +217,7 @@ func (p ViewProps) driverProps() driver.ViewProps {
 		SelectionArea:    p.SelectionArea,
 		Selectable:       p.Selectable,
 		SelectionColor:   p.SelectionColor,
+		SelectionActions: p.SelectionActions,
 		NoFocus:          p.NoFocus,
 		Focusable:        p.Focusable,
 		TabAfter:         p.TabAfter,
@@ -197,6 +227,8 @@ func (p ViewProps) driverProps() driver.ViewProps {
 		HitSlop:          p.HitSlop,
 		DelayLongPress:   p.DelayLongPress,
 		Ripple:           p.Ripple,
+		DragFiles:        p.DragFiles,
+		DragFilesMove:    p.DragFilesMove,
 	}
 }
 
@@ -216,6 +248,18 @@ func (p *ViewProps) HasAction(name string) bool {
 func (p *ViewProps) ActionList() []core.AccessibilityAction {
 	native := p.driverProps()
 	return native.ActionList()
+}
+
+// SelectionActionList returns the recorded custom selection menu actions.
+func (p *ViewProps) SelectionActionList() []core.SelectionAction {
+	native := p.driverProps()
+	return native.SelectionActionList()
+}
+
+// HasSelectionAction reports whether the view offers a custom selection menu action named name.
+func (p *ViewProps) HasSelectionAction(name string) bool {
+	native := p.driverProps()
+	return native.HasSelectionAction(name)
 }
 
 // FocusStop reports whether a visible, mounted non-input view takes keyboard focus.

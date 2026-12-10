@@ -3,6 +3,7 @@ package driver
 import (
 	"cmp"
 	"math"
+	"slices"
 	"time"
 )
 
@@ -241,8 +242,8 @@ func (a *Animator) apply(o *AnimationOp) {
 		a.touch()
 	case AnimRead:
 		v := 0.0
-		if n := a.value(o.Node); n != nil {
-			v = n.value + n.offset
+		if n := a.nodes[o.Node]; n != nil {
+			v, _ = a.eval(n)
 		}
 		a.report(Event{Kind: EventAnimation, Count: o.ID, Value: float32(v), Finished: true})
 	case AnimStart:
@@ -1144,12 +1145,7 @@ func endless(an *Animation) bool {
 	if an.Kind == AnimationLoop && an.Iterations == 0 {
 		return true
 	}
-	for _, s := range an.Steps {
-		if endless(s) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(an.Steps, endless)
 }
 
 // astep is a node of a running animation's tree.

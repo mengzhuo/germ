@@ -12,21 +12,22 @@ import (
 // TestPin is the environment a test pins over the platform's, which it
 // may change while the app runs.
 type TestPin struct {
-	mu  sync.Mutex
-	env *driver.Environment
+	mu    sync.Mutex
+	value testhost.EnvironmentPin
 }
 
-// Set pins env from now on.
-func (p *TestPin) Set(env *driver.Environment) {
+// Set replaces the test's environment overrides.
+func (p *TestPin) Set(value testhost.EnvironmentPin) {
 	p.mu.Lock()
-	p.env = env
+	p.value = value
 	p.mu.Unlock()
 }
 
-func (p *TestPin) apply(env driver.Environment) driver.Environment {
+// Apply overlays the test's current overrides on the platform's environment.
+func (p *TestPin) Apply(env driver.Environment) driver.Environment {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return testhost.Pin(env, p.env)
+	return testhost.Pin(env, p.value)
 }
 
 // UseTest sets what a test host opens an app with over o: the test's size,
@@ -35,13 +36,15 @@ func (p *TestPin) apply(env driver.Environment) driver.Environment {
 func (o *Options) UseTest(t testhost.Options, pin *TestPin) {
 	o.CheckCommits = t.CheckCommits
 	o.Updater = driver.UpdaterState{Managed: driver.UpdateManaged(t.Updater.Managed), Store: t.Updater.Store, NativePreferences: t.Updater.NativePreferences,
-		AutomaticChecks: t.Updater.AutomaticChecks, AutomaticDownloads: t.Updater.AutomaticDownloads, Available: t.Updater.Available, Notes: t.Updater.Notes, LastCheck: t.Updater.LastCheck}
+		AutomaticChecks: t.Updater.AutomaticChecks, AutomaticDownloads: t.Updater.AutomaticDownloads, Channel: t.Updater.Channel, Available: t.Updater.Available, Notes: t.Updater.Notes,
+		LastCheck: t.Updater.LastCheck, CheckInterval: t.Updater.CheckInterval}
 	if t.Size.Width > 0 && t.Size.Height > 0 {
 		// A geometry measured at the surface's size is not the test's.
 		o.Size, o.Geometry = t.Size, driver.Geometry{}
 	}
 	o.Observe, o.Event = t.Observe, t.Event
 	o.TakePhoto, o.ScanCode = t.TakePhoto, t.ScanCode
+	o.Answer = t.Answer
 	o.DiskSpace = &t.DiskSpace
 	o.LogPerf = t.FPS
 	// The machine's clipboard is never the test's, and its clock is.
@@ -52,7 +55,7 @@ func (o *Options) UseTest(t testhost.Options, pin *TestPin) {
 	o.TransitionEnds = t.TransitionEnds
 	pin.Set(t.Environment)
 	o.Pin = func(env driver.Environment) driver.Environment {
-		env = pin.apply(env)
+		env = pin.Apply(env)
 		env.ClipboardItems = true
 		return env
 	}

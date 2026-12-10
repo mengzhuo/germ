@@ -15,8 +15,9 @@ import (
 // parent as in CSS. A style with nothing set draws nothing: NSGo has no
 // look of its own.
 type Style struct {
-	// Layout, with React Native's defaults: a column flexbox, items that
-	// do not shrink and stretch on the cross axis, border-box sizes, no
+	// Layout: a column flexbox whose ordinary items keep their size while
+	// growing items and scroll views (and their auto-sized wrappers) shrink
+	// to fit, stretching on the cross axis, with border-box sizes and no
 	// automatic minimum sizes. Grid and block layout are CSS's.
 	Display        Display
 	Position       Position
@@ -31,7 +32,7 @@ type Style struct {
 	JustifyItems Align
 	JustifySelf  Align
 	FlexGrow     float32
-	FlexShrink   float32
+	FlexShrink   FlexShrink
 	FlexBasis    Length
 
 	Width, Height       Length
@@ -578,6 +579,39 @@ const (
 	// CSS's overflow: scroll, and clips it; only Scroll views scroll.
 	OverflowScroll
 )
+
+// FlexShrink is a flex item's shrink factor. Its zero value is unset:
+// ordinary items do not shrink (0), while growing items (FlexGrow > 0),
+// scroll views along their scroll axis, and auto-sized wrappers around
+// them shrink to fit (1). Direct children of a Scroll along its scroll
+// axis default to 0. Make an explicit factor with Shrink, or use NoShrink
+// for 0.
+type FlexShrink struct {
+	value float32
+	set   bool
+}
+
+// NoShrink keeps a flex item from shrinking (a shrink factor of 0).
+var NoShrink = Shrink(0)
+
+// Shrink returns a flex shrink factor, clamped to at least 0.
+func Shrink(factor float32) FlexShrink {
+	if factor <= 0 || factor != factor {
+		factor = 0
+	}
+	return FlexShrink{value: factor, set: true}
+}
+
+// IsSet reports whether the shrink factor was set explicitly.
+func (f FlexShrink) IsSet() bool { return f.set }
+
+// Value returns the shrink factor, 0 when unset.
+func (f FlexShrink) Value() float32 {
+	if !f.set {
+		return 0
+	}
+	return f.value
+}
 
 // Opacity is a node's opacity from 0 to 1. Its zero value is unset,
 // which is opaque; make one with Alpha.
@@ -1172,28 +1206,25 @@ func (s *textFields) textStyle() driver.TextStyle {
 // viewStyle is what platforms draw for a view of size whose text color
 // is color, laid out right to left when rtl.
 func (s *Style) viewStyle(size Size, color Color, rtl bool) driver.ViewStyle {
-	cc := func(c Color) Color { return currentIn(c, color) }
-	// A border's color is the text color until set, as CSS's.
 	border := func(c Color, width Points) Color {
 		if c == 0 && width > 0 {
 			return color
 		}
-		return cc(c)
+		return currentIn(c, color)
 	}
 	v := driver.ViewStyle{
-		Background:        cc(s.Background),
+		Background:        currentIn(s.Background, color),
 		CornerRadius:      s.CornerRadius,
 		ContinuousCorners: s.BorderCurve == BorderCurveContinuous,
 		BorderWidth:       s.BorderWidth,
 		BorderColor:       border(s.BorderColor, s.BorderWidth),
 		Opacity:           s.Opacity.Value(),
 		Clip:              s.clips(),
-		ShadowColor:       cc(s.ShadowColor),
+		ShadowColor:       currentIn(s.ShadowColor, color),
 		ShadowOffset:      s.ShadowOffset,
 		ShadowRadius:      s.ShadowRadius,
-		TintColor:         cc(s.TintColor),
+		TintColor:         currentIn(s.TintColor, color),
 		Cursor:            s.Cursor,
-		Transform:         s.frameTransform(size),
 		BackfaceHidden:    s.BackfaceHidden,
 		ChildPerspective:  max(s.Perspective, 0),
 		BlendMode:         s.BlendMode,
@@ -1202,6 +1233,11 @@ func (s *Style) viewStyle(size Size, color Color, rtl bool) driver.ViewStyle {
 		Transition:        s.Transition,
 		Animation:         s.Animation,
 		Hidden:            s.Visibility == VisibilityHidden,
+	}
+	if len(s.Transforms) != 0 || s.Transform.TranslateXPercent != 0 || s.Transform.TranslateYPercent != 0 {
+		v.Transform = s.frameTransform(size)
+	} else {
+		v.Transform = s.Transform
 	}
 	if s.CursorImage != nil {
 		ci := *s.CursorImage
@@ -1243,7 +1279,7 @@ func (s *Style) viewStyle(size Size, color Color, rtl bool) driver.ViewStyle {
 		v.BorderStyle = s.BorderStyle
 	}
 	if s.OutlineWidth > 0 {
-		o := driver.Outline{Width: s.OutlineWidth, Offset: s.OutlineOffset, Color: cc(s.OutlineColor), Style: s.OutlineStyle}
+		o := driver.Outline{Width: s.OutlineWidth, Offset: s.OutlineOffset, Color: currentIn(s.OutlineColor, color), Style: s.OutlineStyle}
 		if s.OutlineColor == 0 {
 			o.Color = color
 		}
@@ -1259,7 +1295,9 @@ func (s *Style) viewStyle(size Size, color Color, rtl bool) driver.ViewStyle {
 		v.Origin = Point{X: at.X - size.Width/2, Y: at.Y - size.Height/2}
 	}
 	v.OriginZ = s.TransformOriginZ
-	v.Effects = s.effects(size, cc)
+	if s.Shadows != nil || s.Gradients != nil || s.Filters != nil || s.BackdropFilters != nil || s.Mask != nil {
+		v.Effects = s.effects(size, func(c Color) Color { return currentIn(c, color) })
+	}
 	return v
 }
 

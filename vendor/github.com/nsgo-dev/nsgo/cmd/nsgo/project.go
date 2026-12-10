@@ -3,16 +3,16 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	projectcfg "github.com/nsgo-dev/nsgo/project"
+	"github.com/nsgo-dev/nsgo/toolplugin"
 )
 
 // Type aliases for nsgo.yaml's nested config types, which live in package project.
@@ -39,6 +39,7 @@ type (
 	assetPackConfig  = projectcfg.AssetPack
 	signing          = projectcfg.Signing
 	registryConfig   = projectcfg.Registry
+	devServiceConfig = projectcfg.DevService
 )
 
 // project is an app's nsgo.yaml configuration beside the tool's run-time state.
@@ -54,6 +55,8 @@ type project struct {
 	idDefault bool
 	// devURL is the dev server's address for targets that pass the app no environment, and devToken the run's token for it, which the build gives the app in a file it adds (devTokenFile).
 	devURL, devToken string
+	// devEnv is dev.env as a URL query, built into the dev builds of the targets nsgo dev starts without an environment (devEnvQuery).
+	devEnv string
 	// devDebug retains DWARF and disables optimization for Delve.
 	devDebug bool
 	// devClient builds the dev client in, which connects to nsgo dev's server:
@@ -71,9 +74,6 @@ type project struct {
 	devLayout string
 	// devAutomation links the agent nsgo dev -automation drives the app through (package nsgotest), with the nsgoautomation tag.
 	devAutomation bool
-	// devLimits runs a TSX app sandboxed, as tsx.View would, within these limits
-	// (tsx.ParseLimits) and its capabilities: nsgo dev -limits sets it.
-	devLimits string
 	// buildRun starts the package built for this machine afterwards (-run),
 	// on buildDevice (-device), an iPhone signed for buildTeam (-team);
 	// buildEmbed packages the app for host apps of their own (-embed).
@@ -92,6 +92,9 @@ type project struct {
 	// Markdown as HTML for the appcasts.
 	updatesNotes     string
 	updatesNotesHTML string
+	// releaseChannel is build's -release-channel, "" for the default stream, and phasedRollout its -phased-rollout, 0 for none.
+	releaseChannel string
+	phasedRollout  time.Duration
 	// testBinary builds the package's tests with the nsgotest tag in
 	// place of the app, for nsgo test -target.
 	testBinary bool
@@ -99,11 +102,21 @@ type project struct {
 	// module's root, that nsgo test and nsgo check take as a tree of
 	// packages.
 	bare bool
-	// steps, when set, are what nsgo test <entry> runs in place of the
-	// package's tests: the steps of standard input on the app at entry.
-	steps *steps
-	// split, set while a web release builds, holds its split bundles.
-	split *splitBundles
+	// testEntry, when set, is what nsgo test <file> runs in place of the
+	// package's tests: a plugin's entry, with the steps of standard input.
+	testEntry *testEntry
+	// pluginFlags are -plugin's name.setting=value flags, and pluginList the
+	// plugins nsgo.yaml enables, once pluginsResolved (plugins).
+	pluginFlags     []string
+	pluginList      []*plugin
+	pluginsResolved bool
+	// pluginTestCache holds the plugins' test files for a test build and a
+	// headless run (pluginTests).
+	pluginTestCache map[bool]pluginTestFiles
+	// site is set while a web release builds, and pluginWeb then holds the
+	// files its plugins give its site.
+	site      bool
+	pluginWeb []toolplugin.Web
 	// clipParent is the app's ID when this is its App Clip's project
 	// (clipProject), and parentClip the app's app_clip.
 	clipParent string
@@ -125,6 +138,13 @@ type project struct {
 	nativeLibraries map[string][]nativeLibrary
 	// nativeLinuxDeps are, for each Linux target, the linux entries of the selected packages, in the order go list gives the packages (linuxRequirements).
 	nativeLinuxDeps map[string][]nativeLinuxDeps
+	// devPackages holds the host package list from dev's loop so macNativeInputs
+	// can reuse it instead of running another go list -deps.
+	devPackages []goPackage
+	// devListedPackages caches goBuildCommand's package metadata across dev
+	// rebuilds when no Go imports, embeds or manifests changed.
+	devListedPackages []licensePackage
+	devListedKey      string
 }
 
 // openOutput reports whether nsgo build opens its output directory.
@@ -169,7 +189,7 @@ func loadOrDir(dir string) (*project, error) {
 	}
 	name := filepath.Base(abs)
 	return &project{
-		Config:    projectcfg.Config{Dir: abs, Name: name, ID: generatedID(name)},
+		Dir: abs, Name: name, ID: generatedID(name),
 		idDefault: true,
 		bare:      true,
 	}, nil
@@ -240,7 +260,10 @@ func (p *project) ldflags(extra ...string) string {
 		flags += fmt.Sprintf(" -X %s.appearance=%s", pkg, p.Appearance)
 	}
 	if p.devURL != "" {
-		flags += fmt.Sprintf(" -X '%s.devServer=%s' -X '%s.devServer=%s'", devPkg, p.devURL, compilerPath, p.devURL)
+		flags += fmt.Sprintf(" -X '%s.devServer=%s'", devPkg, p.devURL)
+	}
+	if p.devClient && p.devEnv != "" {
+		flags += fmt.Sprintf(" -X '%s.devEnv=%s'", devPkg, p.devEnv)
 	}
 	if p.devClient && p.devTrace {
 		flags += fmt.Sprintf(" -X %s.devTrace=1", devPkg)
@@ -257,15 +280,12 @@ func (p *project) ldflags(extra ...string) string {
 	if p.devClient && p.devLayout != "" {
 		flags += fmt.Sprintf(" -X %s.devLayout=%s", devPkg, p.devLayout)
 	}
-	if p.devClient && p.devLimits != "" {
-		flags += fmt.Sprintf(" -X '%s.devLimits=%s'", compilerPath, p.devLimits)
-		if caps, _ := p.capabilities(); caps != nil {
-			data, _ := json.Marshal(caps)
-			flags += fmt.Sprintf(" -X %s.devCapabilities=%s", compilerPath, base64.RawURLEncoding.EncodeToString(data))
-		}
-	}
 	if p.Release {
 		flags += fmt.Sprintf(" -X %s.appRelease=1 -s -w", corePath)
+	} else if p.devClient && !p.devDebug {
+		// Omit DWARF in ordinary dev builds for faster linking; pclntab still
+		// keeps Go stack traces, line numbers, DevTools sites and pprof intact.
+		flags += " -w"
 	}
 	for _, e := range extra {
 		flags += " " + e

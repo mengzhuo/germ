@@ -90,11 +90,13 @@ type View struct {
 	modalInsets    *driver.Edges
 	presented      bool
 	modalDismissed bool
-	// Drawing is a canvas's last drawing, and Ops its operations as the
-	// platform plays them now, with the values of the animated nodes its
-	// arguments are bound to.
+	// Drawing is a read-only snapshot of a canvas's last recorded drawing.
+	// Ops are its read-only operations as played, with bound animation values
+	// applied. Saved drawings and operation slices remain valid across steps,
+	// redraws and unmounting.
 	Drawing *driver.Drawing
 	Ops     []driver.DrawOp
+	drawing *driver.Drawing // retained source for comparing buffers on the next mount
 	// ResolutionScale is what a canvas's Canvas.ResolutionScale
 	// multiplies the pixels per point it is drawn at by, within (0, 1],
 	// and CanvasSampling how its pixels stretch to its box; CanvasScale
@@ -231,11 +233,12 @@ const (
 	WebInjectJavaScript
 	WebSendInput
 	WebLoad
+	WebSnapshot
 )
 
 // WebCommand records what the app asked a web view to do. Value is a
-// message or script. WebLoad's Data is a *core.WebSource and WebSendInput's
-// is a *core.WebInput.
+// message or script. WebLoad's Data is a *core.WebSource, WebSendInput's
+// a *core.WebInput and WebSnapshot's a *core.WebSnapshot.
 type WebCommand struct {
 	Command WebCommandKind
 	Value   string
@@ -251,10 +254,17 @@ var webCommandKinds = map[driver.WebCommand]WebCommandKind{
 	driver.WebInjectJavaScript: WebInjectJavaScript,
 	driver.WebSendInput:        WebSendInput,
 	driver.WebLoad:             WebLoad,
+	driver.WebSnapshotPage:     WebSnapshot,
 }
 
 // animate steps the animator and any running layout motions to the clock and records the values they moved.
 func (a *App) animate() {
+	a.stepAnim()
+	a.syncAnim()
+}
+
+// stepAnim advances the animator and layout motions to the current clock time without copying animated snapshots onto views.
+func (a *App) stepAnim() {
 	now := a.Clock.Now().Sub(a.start)
 	if a.anim.Running() {
 		a.anim.Step(now)
@@ -268,6 +278,10 @@ func (a *App) animate() {
 			}
 		}
 	}
+}
+
+// syncAnim records the animator's changed values onto the modeled views.
+func (a *App) syncAnim() {
 	a.anim.Changed(func(id driver.NodeID, vals driver.AnimatedValues) {
 		if v := a.views[id]; v != nil {
 			v.Animated = animatedValues(vals)
@@ -298,14 +312,18 @@ func (a *App) drawCanvas(v *View, d *driver.Drawing) {
 	if v == nil {
 		return
 	}
-	if v.Drawing != d {
+	if v.drawing != d {
 		d.Retain()
-		v.Drawing.Release()
-		v.Drawing = d
+		v.Drawing = driver.SnapshotDrawing(d, v.drawing, v.Drawing)
+		v.drawing.Release()
+		v.drawing = d
 	}
 	v.ResolutionScale, v.CanvasSampling = float32(d.ResolutionScale()), d.Upscale
-	a.anim.BindCanvas(v.ID, d.Slots)
-	v.Ops = slices.Clone(a.anim.CanvasOps(v.ID, d))
+	a.anim.BindCanvas(v.ID, v.Drawing.Slots)
+	v.Ops = v.Drawing.Ops
+	if len(v.Drawing.Slots) != 0 {
+		v.Ops = slices.Clone(a.anim.CanvasOps(v.ID, v.Drawing))
+	}
 	pass := a.canvasImageUse
 	for i := range d.Ops {
 		if img := d.Image(&d.Ops[i]); img != nil {
@@ -329,8 +347,8 @@ func (a *App) drawCanvas(v *View, d *driver.Drawing) {
 		}
 	}
 	v.Children = kept
-	for i := range d.Nodes {
-		n := &d.Nodes[i]
+	for i := range v.Drawing.Nodes {
+		n := &v.Drawing.Nodes[i]
 		child := &View{Kind: KindView, Parent: v, Frame: n.Bounds, Node: n,
 			Style: ViewStyle{Opacity: 1},
 			Props: viewProps(driver.CanvasNodeViewProps(*n))}
@@ -341,10 +359,23 @@ func (a *App) drawCanvas(v *View, d *driver.Drawing) {
 	}
 }
 
+func (v *View) releaseDrawing() {
+	v.drawing.Release()
+	v.drawing, v.Drawing = nil, nil
+}
+
 func (a *App) releaseDrawings() {
 	for _, v := range a.views {
-		v.Drawing.Release()
-		v.Drawing = nil
+		v.releaseDrawing()
+	}
+}
+
+func (a *App) releaseSurfaceDrawings() {
+	a.releaseDrawings()
+	for _, s := range a.surfaceModels {
+		if s.model != a {
+			s.model.releaseDrawings()
+		}
 	}
 }
 
@@ -523,6 +554,7 @@ func (a *App) closed(surface *core.Tree) {
 		a.SystemGestures = core.SystemGestureOptions{}
 		a.pointerLock = driver.PointerLock{}
 		a.views, a.rootID, a.tree, a.main, a.Keymap, a.keyBindings, a.heldKeys, a.heldMouse = map[driver.NodeID]*View{}, 0, a.appTree, nil, nil, nil, false, false
+		a.keyMatcher.SetKeymap(nil)
 	}
 	// A key or mouse button held stays held, but its up has no window to go to.
 	for name, h := range a.held {
@@ -610,8 +642,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			created[it.ID] = true
 		case driver.ItemDelete:
 			if v != nil {
-				v.Drawing.Release()
-				v.Drawing = nil
+				v.releaseDrawing()
 				if v.Kind == KindModal {
 					a.cancelModalPresent(it.ID)
 					if !v.modalDismissed {
@@ -628,6 +659,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			a.deleteGPUView(it.ID)
 			delete(a.views, it.ID)
 			delete(a.edits, it.ID)
+			delete(a.bound, it.ID)
 		case driver.ItemRemove:
 			v.detach()
 		case driver.ItemInsert:
@@ -657,7 +689,7 @@ func (a *App) apply(b *driver.MountBatch) {
 				target = v.motion.Target()
 			}
 			v.Frame = it.Frame
-			tr := it.Transition
+			tr := it.Transition()
 			if b.LayoutAnimation != nil && b.LayoutAnimation.Update != nil && !created[it.ID] {
 				tr = b.LayoutAnimation.Update
 			}
@@ -735,7 +767,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			v.Text, v.TextStyle, v.Spans, v.TextShadow = it.Text.Text, it.Text.Style, it.Text.Spans, it.Text.Shadow
 			v.MaxLines, v.Ellipsize = it.Text.MaxLines, it.Text.Ellipsize
 		case driver.ItemInput:
-			v.Input = inputConfig(*it.Input)
+			v.Input = inputConfig(*it.Input())
 			resized = append(resized, v)
 		case driver.ItemInputValue:
 			if v.Composing != "" {
@@ -761,40 +793,49 @@ func (a *App) apply(b *driver.MountBatch) {
 			v.Content = it.Size
 			resized = append(resized, v)
 		case driver.ItemScrollConfig:
-			if !v.Scroll.Zooms() && it.Scroll.Zooms() || it.Scroll.ZoomScale != v.Scroll.ZoomScale {
-				v.ZoomScale = it.Scroll.ZoomScale
+			if !v.Scroll.Zooms() && it.Scroll().Zooms() || it.Scroll().ZoomScale != v.Scroll.ZoomScale {
+				v.ZoomScale = it.Scroll().ZoomScale
 			}
-			v.Scroll = scrollConfig(*it.Scroll)
+			v.Scroll = scrollConfig(*it.Scroll())
 			a.pullValue(v)
 		case driver.ItemZoomTo:
-			v.ZoomScale = it.Zoom.Scale
+			v.ZoomScale = it.Zoom().Scale
 			id, at, z := it.ID, v.Offset, v.ZoomScale
 			a.post(driver.Event{Kind: driver.EventScroll, ID: id, Point: at, Value: z})
 		case driver.ItemImage:
-			v.Image = imageConfig(*it.Image)
-			if it.Image != nil {
-				if it.Image.Source.Offscreen != nil {
-					a.recordOffscreen(it.Image.Source.Offscreen, nil)
+			v.Image = imageConfig(*it.Image())
+			if it.Image() != nil {
+				if it.Image().Source.Offscreen != nil {
+					a.recordOffscreen(it.Image().Source.Offscreen, nil)
 				} else {
-					a.touchEncodedImage(it.Image.Source)
+					a.touchEncodedImage(it.Image().Source)
 				}
-				if !it.Image.Placeholder.Empty() {
-					a.touchEncodedImage(it.Image.Placeholder)
+				if !it.Image().Placeholder.Empty() {
+					a.touchEncodedImage(it.Image().Placeholder)
 				}
 			}
 		case driver.ItemWeb:
-			v.Web = webConfig(*it.Web)
+			v.Web = webConfig(*it.Web())
 		case driver.ItemWebCommand:
-			v.WebCommands = append(v.WebCommands, WebCommand{Command: webCommandKinds[it.WebCommand], Value: it.Value, Data: it.Data})
+			v.WebCommands = append(v.WebCommands, WebCommand{Command: webCommandKinds[it.WebCommand], Value: it.Value, Data: it.Data()})
+			if it.WebCommand == driver.WebSnapshotPage && a.target == nil {
+				opts, _ := it.Data().(*driver.WebSnapshot)
+				if a.SnapshotWeb != nil && opts != nil {
+					data, err := a.SnapshotWeb(v, *opts)
+					a.post(driver.CaptureResult(it.Count, data, err))
+				} else {
+					a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoWebSnapshot})
+				}
+			}
 		case driver.ItemVideo:
 			enabled := v.Video.PictureInPicture
-			v.Video = videoConfig(*it.Video)
-			if it.Video.PictureInPicture && !enabled {
+			v.Video = videoConfig(*it.Video())
+			if it.Video().PictureInPicture && !enabled {
 				a.configurePiP(v)
 			}
 		case driver.ItemPictureInPicture:
 			first := v.PictureInPicture.Size == (driver.Size{})
-			v.PictureInPicture = pictureInPictureConfig(*it.PictureInPicture)
+			v.PictureInPicture = pictureInPictureConfig(*it.PictureInPicture())
 			if first {
 				a.configurePiP(v)
 			}
@@ -805,26 +846,26 @@ func (a *App) apply(b *driver.MountBatch) {
 		case driver.ItemVideoSeek:
 			v.Seeks = append(v.Seeks, it.Time)
 		case driver.ItemNative:
-			v.Component = it.Native.Component
+			v.Component = it.Native().Component
 			if v.NativeProps == nil {
 				v.NativeProps = map[string]any{}
 			}
-			for k, p := range it.Native.Props {
+			for k, p := range it.Native().Props {
 				if p == nil {
 					delete(v.NativeProps, k)
 				} else {
 					v.NativeProps[k] = p
 				}
 			}
-			if it.Native.Bind {
-				a.anim.BindNative(it.ID, it.Native.Bindings)
+			if it.Native().Bind {
+				a.anim.BindNative(it.ID, it.Native().Bindings)
 			}
 		case driver.ItemNativeCommand:
-			v.NativeCommands = append(v.NativeCommands, NativeCommand{it.Value, it.Data})
+			v.NativeCommands = append(v.NativeCommands, NativeCommand{it.Value, it.Data()})
 		case driver.ItemHotKeys:
 			// As the desktop platforms do, a combination the app registered already is taken.
 			held := map[string]bool{}
-			for _, key := range it.Keys {
+			for _, key := range it.Keys() {
 				state := core.HotKeyRegistered
 				if configured, ok := a.hotKeyStates[key.Key]; ok {
 					state = configured
@@ -838,13 +879,15 @@ func (a *App) apply(b *driver.MountBatch) {
 			a.drawCanvas(v, it.Drawing)
 		case driver.ItemShader:
 			v.Shader = nil
-			if sh := it.Shader; sh != nil {
+			if sh := it.Shader(); sh != nil {
 				v.Shader = &Shader{Role: sh.Role, WGSL: sh.Program != nil && sh.Program.WGSL, Lanes: sh.Lanes,
 					Images: slices.Clone(sh.Images), Nodes: sh.Nodes,
 					Pictures: sh.Pictures, Overflow: sh.Overflow, Running: sh.Running, Backwards: sh.Backwards}
 				pass := a.canvasImageUse
 				for _, src := range sh.Images {
-					a.touchCanvasImage(src, pass)
+					if !src.Empty() {
+						a.touchCanvasImage(src, pass)
+					}
 				}
 			}
 		case driver.ItemShaderTransition:
@@ -852,32 +895,35 @@ func (a *App) apply(b *driver.MountBatch) {
 		case driver.ItemShaderInput:
 			v.ShaderInputs++
 		case driver.ItemGPU:
-			if it.GPU != nil {
-				a.configureGPUView(v, *it.GPU)
+			if it.GPU() != nil {
+				a.configureGPUView(v, *it.GPU())
 				gpuConfigured = append(gpuConfigured, v)
 			}
 		case driver.ItemAnimation:
-			a.anim.Apply(it.Animation)
-			for _, op := range it.Animation {
-				if a.bound == nil {
-					a.bound = map[driver.NodeID]*Bindings{}
-				}
-				b := a.bound[op.View]
-				if b == nil {
-					b = &Bindings{}
-					a.bound[op.View] = b
-				}
+			a.anim.Apply(it.Animation())
+			for _, op := range it.Animation() {
 				switch op.Kind {
-				case driver.AnimBindPan:
-					b.PanX, b.PanY = op.X, op.Y
-				case driver.AnimBindScroll:
-					b.ScrollX, b.ScrollY = op.X, op.Y
-				case driver.AnimBindPinch:
-					b.Pinch = op.Node
-				case driver.AnimBindRotation:
-					b.Rotation = op.Node
-				case driver.AnimBindPull:
-					b.Pull = op.Node
+				case driver.AnimBindPan, driver.AnimBindScroll, driver.AnimBindPinch, driver.AnimBindRotation, driver.AnimBindPull:
+					if a.bound == nil {
+						a.bound = map[driver.NodeID]*Bindings{}
+					}
+					b := a.bound[op.View]
+					if b == nil {
+						b = &Bindings{}
+						a.bound[op.View] = b
+					}
+					switch op.Kind {
+					case driver.AnimBindPan:
+						b.PanX, b.PanY = op.X, op.Y
+					case driver.AnimBindScroll:
+						b.ScrollX, b.ScrollY = op.X, op.Y
+					case driver.AnimBindPinch:
+						b.Pinch = op.Node
+					case driver.AnimBindRotation:
+						b.Rotation = op.Node
+					case driver.AnimBindPull:
+						b.Pull = op.Node
+					}
 				}
 			}
 		case driver.ItemPointerLock:
@@ -925,8 +971,8 @@ func (a *App) apply(b *driver.MountBatch) {
 				a.post(driver.Event{Kind: driver.EventScrollEnd, ID: id, Point: at, Count: n})
 			}
 		case driver.ItemStickyCells:
-			v.Sticky = stickyCells(it.Sticky)
-		case driver.ItemSetClipboard, driver.ItemSetClipboardImage, driver.ItemSetClipboardItems, driver.ItemReadClipboard:
+			v.Sticky = stickyCells(it.Sticky())
+		case driver.ItemSetClipboard, driver.ItemSetClipboardImage, driver.ItemSetClipboardItems, driver.ItemSetClipboardFiles, driver.ItemReadClipboard:
 			a.applyClipboard(&it)
 		case driver.ItemOpenURL:
 			a.OpenedURLs = append(a.OpenedURLs, it.Value)
@@ -935,6 +981,7 @@ func (a *App) apply(b *driver.MountBatch) {
 		case driver.ItemCheckForUpdates:
 			a.checkForUpdates(&it)
 		case driver.ItemNotificationPermission:
+			answer, _ := a.answerer(it.Count)
 			perm := a.notificationPermission()
 			if it.On && perm == core.NotificationsNotAsked {
 				ans := a.NotificationAnswer
@@ -947,12 +994,19 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 			a.NotificationPermission = perm
 			a.Permissions[core.PermissionNotifications] = notificationToPermission(perm)
-			a.post(driver.Event{Kind: driver.EventNotification, Count: it.Count, Index: int(perm)})
+			answer(driver.Event{Kind: driver.EventNotification, Count: it.Count, Index: int(perm)})
 		case driver.ItemShowNotification:
+			answer, taken := a.answerer(it.Count)
+			if taken {
+				a.notificationPress = answer
+			}
 			shown := a.notificationPermission() == core.NotificationsGranted
 			if shown {
-				d := it.Notification
-				n := core.Notification{ID: d.ID, Title: d.Title, Body: d.Body, Silent: d.Silent, At: d.At, Repeat: core.NotificationRepeat(d.Repeat)}
+				d := it.Notification()
+				n := core.Notification{ID: d.ID, Title: d.Title, Body: d.Body, Silent: d.Silent, Sound: core.NotificationSound(d.Sound), At: d.At, Repeat: core.NotificationRepeat(d.Repeat)}
+				for _, a := range d.Actions {
+					n.Actions = append(n.Actions, core.NotificationAction(a))
+				}
 				a.PendingNotifications = slices.DeleteFunc(a.PendingNotifications, func(o core.Notification) bool { return o.ID == n.ID })
 				if n.At.IsZero() {
 					a.showNotification(n)
@@ -960,7 +1014,7 @@ func (a *App) apply(b *driver.MountBatch) {
 					a.PendingNotifications = append(a.PendingNotifications, n)
 				}
 			}
-			a.post(driver.Event{Kind: driver.EventNotification, Count: it.Count, Finished: shown})
+			answer(driver.Event{Kind: driver.EventNotification, Count: it.Count, Finished: shown})
 		case driver.ItemCloseNotification:
 			if it.Value == "" {
 				a.Notifications, a.PendingNotifications = nil, nil
@@ -973,17 +1027,17 @@ func (a *App) apply(b *driver.MountBatch) {
 		case driver.ItemBadge:
 			a.Badge = int(it.Count)
 		case driver.ItemSystemGestures:
-			a.SystemGestures = *it.SystemGestures
-			a.SystemGestures.AndroidRects = slices.Clone(it.SystemGestures.AndroidRects)
+			a.SystemGestures = *it.SystemGestures()
+			a.SystemGestures.AndroidRects = slices.Clone(it.SystemGestures().AndroidRects)
 		case driver.ItemHapticPattern:
 			var pattern core.HapticPattern
-			if it.HapticPattern != nil {
-				pattern = slices.Clone(*it.HapticPattern)
+			if it.HapticPattern() != nil {
+				pattern = slices.Clone(*it.HapticPattern())
 			}
 			a.HapticPatterns = append(a.HapticPatterns, pattern)
 		case driver.ItemKeepAwake:
-			if it.Awake != nil {
-				hold := AwakeHold{ID: it.Count, Reason: it.Awake.Reason, Display: it.Awake.Display}
+			if it.Awake() != nil {
+				hold := AwakeHold{ID: it.Count, Reason: it.Awake().Reason, Display: it.Awake().Display}
 				a.AwakeHolds = append(a.AwakeHolds, hold)
 				a.Awake = append(a.Awake, hold)
 			}
@@ -1002,10 +1056,10 @@ func (a *App) apply(b *driver.MountBatch) {
 			s.Released = true
 			s.Ops = nil
 		case driver.ItemTaskProgress:
-			if it.Progress == nil {
+			if it.Progress() == nil {
 				a.TaskProgress = core.TaskProgress{}
 			} else {
-				a.TaskProgress = core.TaskProgress{State: core.TaskProgressState(it.Progress.State), Value: it.Progress.Value}
+				a.TaskProgress = core.TaskProgress{State: core.TaskProgressState(it.Progress().State), Value: it.Progress().Value}
 			}
 		case driver.ItemBiometricAvailability:
 			a.post(driver.Event{Kind: driver.EventBiometric, Count: it.Count, Index: int(a.BiometricAvailability)})
@@ -1024,11 +1078,11 @@ func (a *App) apply(b *driver.MountBatch) {
 			state := cmp.Or(a.AppleCredentialStates[it.Value], core.AppleCredentialNotFound)
 			a.post(driver.Event{Kind: driver.EventSignInWithApple, Count: it.Count, Index: int(state)})
 		case driver.ItemPurchase:
-			a.purchase(it.Count, *it.Purchase)
+			a.purchase(it.Count, *it.Purchase())
 		case driver.ItemPermission:
 			a.permission(&it)
 		case driver.ItemPickImages:
-			pick := imagePick(*it.Pick)
+			pick := imagePick(*it.Pick())
 			a.Picks = append(a.Picks, pick)
 			var files []driver.PickedFile
 			if a.target == nil && a.PickImages != nil {
@@ -1042,7 +1096,7 @@ func (a *App) apply(b *driver.MountBatch) {
 				// The target observer routes this request through testhost.Options.TakePhoto.
 				continue
 			}
-			pick := imagePick(*it.Pick)
+			pick := imagePick(*it.Pick())
 			a.Photos = append(a.Photos, pick)
 			ev := driver.Event{Kind: driver.EventPick, Count: it.Count}
 			if a.TakePhoto != nil {
@@ -1056,7 +1110,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 			a.post(ev)
 		case driver.ItemScanCode:
-			scan := codeScan(*it.Scan)
+			scan := codeScan(*it.Scan())
 			a.Scans = append(a.Scans, scan)
 			if a.target != nil {
 				// The target's engine asks targetOptions' ScanCode.
@@ -1074,7 +1128,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 			a.post(ev)
 		case driver.ItemPickFiles:
-			pick := filePick(*it.Files)
+			pick := filePick(*it.Files())
 			a.FilePicks = append(a.FilePicks, pick)
 			var files []driver.File
 			if a.PickFiles != nil {
@@ -1082,7 +1136,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 			a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Data: files})
 		case driver.ItemPickDirectories:
-			pick := directoryPick(*it.Directories)
+			pick := directoryPick(*it.Directories())
 			a.DirectoryPicks = append(a.DirectoryPicks, pick)
 			var dirs []driver.Directory
 			if a.PickDirectories != nil {
@@ -1143,19 +1197,19 @@ func (a *App) apply(b *driver.MountBatch) {
 		case driver.ItemSavePreflightAnswer:
 			a.answerSavePreflight(it)
 		case driver.ItemOpenFile:
-			a.OpenedFiles = append(a.OpenedFiles, *it.Open)
-			opened := a.OpenFile == nil || a.OpenFile(*it.Open)
+			a.OpenedFiles = append(a.OpenedFiles, *it.Open())
+			opened := a.OpenFile == nil || a.OpenFile(*it.Open())
 			a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Finished: opened})
 		case driver.ItemRevealFile:
-			a.RevealedFiles = append(a.RevealedFiles, it.Open.Path)
-			ok := a.RevealFile == nil || a.RevealFile(it.Open.Path)
+			a.RevealedFiles = append(a.RevealedFiles, it.Open().Path)
+			ok := a.RevealFile == nil || a.RevealFile(it.Open().Path)
 			a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Finished: ok})
 		case driver.ItemTrashFile:
-			a.TrashedFiles = append(a.TrashedFiles, it.Open.Path)
+			a.TrashedFiles = append(a.TrashedFiles, it.Open().Path)
 			ev := driver.Event{Kind: driver.EventFiles, Count: it.Count}
 			if a.TrashFile == nil {
 				ev.Finished = true
-			} else if path, err := a.TrashFile(it.Open.Path); errors.Is(err, core.ErrNoTrash) {
+			} else if path, err := a.TrashFile(it.Open().Path); errors.Is(err, core.ErrNoTrash) {
 				ev.Text = driver.NoTrash
 			} else if err != nil {
 				ev.Text = err.Error()
@@ -1168,10 +1222,10 @@ func (a *App) apply(b *driver.MountBatch) {
 				a.post(driver.NoPackageInstaller(it.Count))
 				break
 			}
-			a.Installs = append(a.Installs, *it.Open)
+			a.Installs = append(a.Installs, *it.Open())
 			ev := driver.Event{Kind: driver.EventFiles, Count: it.Count, Finished: true}
 			if a.InstallPackage != nil {
-				if err := a.InstallPackage(it.Open.Path); err != nil {
+				if err := a.InstallPackage(it.Open().Path); err != nil {
 					ev.Finished, ev.Text = false, err.Error()
 				}
 			}
@@ -1200,7 +1254,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemRenderDrawing:
 			if a.target == nil {
-				req := it.RenderDrawing
+				req := it.RenderDrawing()
 				if req == nil {
 					a.post(driver.RenderDrawingResult(it.Count, nil, errors.New("nsgotest: no drawing")))
 					break
@@ -1219,10 +1273,13 @@ func (a *App) apply(b *driver.MountBatch) {
 				}
 			}
 		case driver.ItemShare:
-			a.Shares = append(a.Shares, Share{Files: slices.Clone(it.Share.Files), Text: it.Share.Text, From: it.Share.From})
+			a.Shares = append(a.Shares, Share{Files: slices.Clone(it.Share().Files), Text: it.Share().Text, From: it.Share().From})
 			a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Finished: true})
 		case driver.ItemCursorPoint:
 			a.post(driver.Event{Kind: driver.EventCursorPoint, Count: it.Count})
+		case driver.ItemIdleTime:
+			d, ok := a.idleTime()
+			a.post(driver.Event{Kind: driver.EventIdleTime, Count: it.Count, Duration: d, Finished: ok})
 		case driver.ItemAppearance:
 			a.Appearance = it.Appearance
 		case driver.ItemQuit:
@@ -1240,38 +1297,50 @@ func (a *App) apply(b *driver.MountBatch) {
 			if a.popupID != 0 {
 				a.postTo(a.popupTree, driver.Event{Kind: driver.EventMenuClosed, Count: a.popupID})
 			}
-			a.popupMenu, a.PopupMenu = it.Menu, menuItems(it.Menu)
+			a.popupMenu, a.PopupMenu = it.Menu(), menuItems(it.Menu())
 			a.PopupAt, a.popupID, a.popupTree = it.Point, it.Count, a.responseTree
 		case driver.ItemTray:
 			if a.trays == nil {
 				a.trays = make(map[uint32]trayRecord)
 			}
-			tray := it.Tray
+			tray := it.Tray()
 			if tray == nil {
 				break
 			}
-			if _, exists := a.trays[tray.ID]; !exists {
+			rec, exists := a.trays[tray.ID]
+			if !exists {
 				a.trayOrder = append(a.trayOrder, tray.ID)
+				rec.visible = true
 			}
-			a.trays[tray.ID] = trayRecord{id: tray.ID, title: tray.Title, removed: tray.Removed}
+			rec.id = tray.ID
+			rec.title = tray.Title
+			rec.tooltip = tray.Tooltip
+			rec.icon = slices.Clone(tray.Icon)
+			rec.template = tray.Template
+			rec.view = tray.View
+			rec.removed = tray.Removed
+			if tray.Removed {
+				rec.visible = false
+			}
+			a.trays[tray.ID] = rec
 		case driver.ItemTrayMenu:
 			if a.popupID != 0 {
 				a.postTo(a.popupTree, driver.Event{Kind: driver.EventMenuClosed, Count: a.popupID})
 			}
-			a.popupMenu, a.PopupMenu = it.Menu, menuItems(it.Menu)
+			a.popupMenu, a.PopupMenu = it.Menu(), menuItems(it.Menu())
 			a.PopupAt, a.popupID, a.popupTree = core.Point{}, it.Count, a.responseTree
 		case driver.ItemDiskSpace:
 			a.post(driver.DiskSpaceEvent(it.Count, a.diskSpace.Space, a.diskSpace.Err))
 		case driver.ItemImageInfo:
 			ev := driver.Event{Kind: driver.EventImageInfo, Count: it.Count}
-			if size, ok := a.ImageSizes[it.Image.Source.URI]; ok {
+			if size, ok := a.ImageSizes[it.Image().Source.URI]; ok {
 				ev.Size = size
-				a.touchEncodedImage(it.Image.Source)
-			} else if len(it.Image.Source.Data) > 0 {
-				a.touchEncodedImage(it.Image.Source)
-				ev.Text = "nsgotest: no image at " + it.Image.Source.URI
+				a.touchEncodedImage(it.Image().Source)
+			} else if len(it.Image().Source.Data) > 0 {
+				a.touchEncodedImage(it.Image().Source)
+				ev.Text = "nsgotest: no image at " + it.Image().Source.URI
 			} else {
-				ev.Text = "nsgotest: no image at " + it.Image.Source.URI
+				ev.Text = "nsgotest: no image at " + it.Image().Source.URI
 			}
 			a.post(ev)
 		case driver.ItemKeepImage:
@@ -1281,11 +1350,12 @@ func (a *App) apply(b *driver.MountBatch) {
 		case driver.ItemImageCacheLimit:
 			a.setImageCacheLimit(it.Bytes)
 		case driver.ItemKeymap:
-			a.keyBindings = slices.Clone(it.Keys)
+			a.keyBindings = slices.Clone(it.Keys())
+			a.keyMatcher.SetKeymap(a.keyBindings)
 			a.heldKeys = it.HeldKeys
 			a.heldMouse = it.HeldMouseButtons
 			a.Keymap = a.Keymap[:0]
-			for _, b := range it.Keys {
+			for _, b := range it.Keys() {
 				if !slices.Contains(a.Keymap, b.Key) {
 					a.Keymap = append(a.Keymap, b.Key)
 				}
@@ -1293,32 +1363,37 @@ func (a *App) apply(b *driver.MountBatch) {
 		case driver.ItemTitle:
 			a.Title = it.Value
 		case driver.ItemStatusBar:
-			a.StatusBar = StatusBarConfig{Style: it.StatusBar.Style, Hidden: it.StatusBar.Hidden, Animated: it.StatusBar.Animated, Immersive: it.StatusBar.Immersive}
+			a.StatusBar = StatusBarConfig{Style: it.StatusBar().Style, Hidden: it.StatusBar().Hidden, Animated: it.StatusBar().Animated, Immersive: it.StatusBar().Immersive}
 		case driver.ItemScreen:
-			v.Screen = screenConfig(*it.Screen)
+			v.Screen = screenConfig(*it.Screen())
 			v.hasScreen = true
 			screensChanged = true
 		case driver.ItemModal:
-			v.Modal = modalConfig(*it.Modal)
+			v.Modal = modalConfig(*it.Modal())
 		case driver.ItemDirection:
 			a.Language, a.LanguageForced = it.Language, it.Forced
 		case driver.ItemMenu:
-			a.setMenu(a.responseTree, it.Menu)
+			a.setMenu(a.responseTree, it.Menu())
 		case driver.ItemDockMenu:
 			// The app has one, whichever surface set it last.
-			a.dockMenu, a.DockMenu, a.dockTree = it.Menu, menuItems(it.Menu), a.responseTree
+			a.dockMenu, a.DockMenu, a.dockTree = it.Menu(), menuItems(it.Menu()), a.responseTree
 		case driver.ItemWindow:
-			a.Window = append(a.Window, windowRequest(it.Window))
-		case driver.ItemOpenSurface:
-			a.Opened = append(a.Opened, surfaceRecord(it.Surface))
-			if it.Surface.Kind == driver.SurfaceOverlay {
-				a.openOverlay(it.Surface)
+			if it.Window().Action == driver.WindowSetBackground {
+				// The core's, not the app's: what the default title bar shows.
+				a.WindowBackground = it.Window().Color
+				break
 			}
-			if it.Surface.Transparent && (it.Surface.Kind == driver.SurfaceWindow || it.Surface.Kind == driver.SurfacePanel) {
+			a.Window = append(a.Window, windowRequest(it.Window()))
+		case driver.ItemOpenSurface:
+			a.Opened = append(a.Opened, surfaceRecord(it.Surface()))
+			if it.Surface().Kind == driver.SurfaceOverlay {
+				a.openOverlay(it.Surface())
+			}
+			if it.Surface().Transparent && (it.Surface().Kind == driver.SurfaceWindow || it.Surface().Kind == driver.SurfacePanel) {
 				if a.clear == nil {
 					a.clear = map[uint32]bool{}
 				}
-				a.clear[it.Surface.ID] = true
+				a.clear[it.Surface().ID] = true
 			}
 		case driver.ItemOverlayPermission:
 			if it.On && a.OverlayPermission != core.OverlayGranted && a.OverlayPermission != core.OverlayUnavailable {
@@ -1327,7 +1402,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 			a.post(driver.Event{Kind: driver.EventOverlayPermission, Count: it.Count, Index: int(a.OverlayPermission)})
 		case driver.ItemWebCookies:
-			a.webCookies(it.Count, it.Cookies)
+			a.webCookies(it.Count, it.Cookies())
 		case driver.ItemAnnounce:
 			a.Announced = append(a.Announced, it.Value)
 		case driver.ItemInputSource:
@@ -1337,21 +1412,28 @@ func (a *App) apply(b *driver.MountBatch) {
 				a.InputSource = a.inputSourceWas
 			}
 		case driver.ItemSensor:
-			a.sensor(it.Count, *it.Sensor)
+			a.sensor(it.Count, *it.Sensor())
 		case driver.ItemDiscovery:
 			a.discover(it)
 		case driver.ItemSpeech:
-			a.speech(it.Count, *it.Speech)
+			a.speech(it.Count, *it.Speech())
 		case driver.ItemAuthSession:
-			a.authSession(it.Count, *it.Auth)
+			a.authSession(it.Count, *it.Auth())
 		case driver.ItemNowPlaying:
-			a.nowPlaying, a.mediaTree, a.mediaRevision = it.NowPlaying, a.responseTree, it.Count
+			a.nowPlaying, a.mediaTree, a.mediaRevision = it.NowPlaying(), a.responseTree, it.Count
 		case driver.ItemAudio:
-			a.audio(it.Count, *it.Audio)
+			a.audio(it.Count, *it.Audio())
 		case driver.ItemSpeak:
-			a.speak(it.Count, *it.Speak)
+			a.speak(it.Count, *it.Speak())
 		case driver.ItemAlert:
-			a.alerts = append(a.alerts, *it.Alert)
+			a.alerts = append(a.alerts, *it.Alert())
+			var shown uint64
+			if len(a.reported) > 0 {
+				shown, a.reported = a.reported[0], a.reported[1:]
+			} else {
+				shown = alertCount.Add(1)
+			}
+			a.alertsShown = append(a.alertsShown, shown)
 			if a.target == nil {
 				a.alertTrees = append(a.alertTrees, a.responseTree)
 			}
@@ -1554,9 +1636,9 @@ func (a *App) canFocus(v *View) bool {
 		}
 		if p.ID == a.rootID {
 			shown := a.shown()
-			for i := len(shown) - 1; i >= 0; i-- {
-				if shown[i].Kind == KindModal {
-					return v.within(shown[i]) || v.upTo(func(u *View) bool { return u.Props.Topmost }) != nil
+			for _, s := range slices.Backward(shown) {
+				if s.Kind == KindModal {
+					return v.within(s) || v.upTo(func(u *View) bool { return u.Props.Topmost }) != nil
 				}
 			}
 			return true
@@ -1634,7 +1716,7 @@ func (a *App) authSession(id uint32, r driver.AuthRequest) {
 
 // signInWithApple records an ItemSignInWithApple and answers it as AppleSignIn says, cancelled without it.
 func (a *App) signInWithApple(it *driver.MountItem) {
-	r := AppleSignInRequest{FullName: it.AppleSignIn.FullName, Email: it.AppleSignIn.Email, Nonce: it.AppleSignIn.Nonce}
+	r := AppleSignInRequest{FullName: it.AppleSignIn().FullName, Email: it.AppleSignIn().Email, Nonce: it.AppleSignIn().Nonce}
 	a.AppleSignIns = append(a.AppleSignIns, r)
 	ev := driver.Event{Kind: driver.EventSignInWithApple, Count: it.Count, Text: driver.AppleSignInCancelled}
 	if a.AppleSignIn != nil {
@@ -1727,7 +1809,8 @@ func (a *App) notificationPermission() core.NotificationPermission {
 
 // permission answers an ItemPermission from Permissions, as a platform whose system keeps every permission does.
 func (a *App) permission(it *driver.MountItem) {
-	r := it.Permission
+	answer, _ := a.answerer(it.Count)
+	r := it.Permission()
 	p := core.Permission(r.Name)
 	if p == core.PermissionNotifications && a.Permissions[p] == core.PermissionNotAsked && a.NotificationPermission != core.NotificationsNotAsked {
 		a.Permissions[p] = notificationToPermission(a.NotificationPermission)
@@ -1740,12 +1823,12 @@ func (a *App) permission(it *driver.MountItem) {
 		}
 	case driver.PermissionOpenSettings:
 		a.PermissionSettings = append(a.PermissionSettings, p)
-		a.post(driver.Event{Kind: driver.EventPermission, Count: it.Count, Finished: true})
+		answer(driver.Event{Kind: driver.EventPermission, Count: it.Count, Finished: true})
 		return
 	case driver.PermissionGuide:
 		// One guide shows at a time, and none for what the app has.
 		a.endGuide()
-		a.guideTree = a.responseTree
+		a.guideAnswer = answer
 		if !a.Permissions[p].Allowed() {
 			a.Guide, a.guideID = p, it.Count
 			return
@@ -1756,7 +1839,19 @@ func (a *App) permission(it *driver.MountItem) {
 		}
 		return
 	}
-	a.post(driver.Event{Kind: driver.EventPermission, Count: it.Count, Index: int(a.Permissions[p])})
+	answer(driver.Event{Kind: driver.EventPermission, Count: it.Count, Index: int(a.Permissions[p])})
+}
+
+// answerer returns how the model answers the request numbered id of the batch it applies: headless to the surface that asked, and on a target through that surface's engine when the test took the request in the platform's place (target.take), which taken reports, else not at all, as the platform answers it.
+func (a *App) answerer(id uint32) (answer func(driver.Event), taken bool) {
+	if a.target == nil {
+		tree := a.responseTree
+		return func(ev driver.Event) { a.postTo(tree, ev) }, false
+	}
+	if dispatch := a.target.root().claim(id); dispatch != nil {
+		return dispatch, true
+	}
+	return func(driver.Event) {}, false
 }
 
 // endGuide ends the guide showing, answering its request with its permission's status.
@@ -1764,15 +1859,19 @@ func (a *App) endGuide() {
 	if a.Guide == "" {
 		return
 	}
-	a.postTo(a.guideTree, driver.Event{Kind: driver.EventPermission, Count: a.guideID, Index: int(a.Permissions[a.Guide])})
+	a.guideAnswer(driver.Event{Kind: driver.EventPermission, Count: a.guideID, Index: int(a.Permissions[a.Guide])})
 	a.Guide, a.guideID = "", 0
-	a.guideTree = nil
+	a.guideAnswer = nil
 }
 
 // GrantPermission has the user turn p on in the system's settings, which ends a guide of p, and settles.
 func (a *App) GrantPermission(p core.Permission) {
 	a.t.Helper()
 	a.Permissions[p] = core.PermissionGranted
+	if a.granted == nil {
+		a.granted = map[core.Permission]bool{}
+	}
+	a.granted[p] = true
 	if p == core.PermissionNotifications {
 		a.NotificationPermission = core.NotificationsGranted
 	}
@@ -1834,7 +1933,41 @@ func (a *App) PressNotification(id string) {
 		a.t.Fatalf("nsgotest: no notification %q shows", id)
 	}
 	a.Notifications = slices.Delete(a.Notifications, i, i+1)
-	a.post(driver.Event{Kind: driver.EventNotificationPress, Text: id})
+	if a.target != nil {
+		// The platform shows no notification the test showed in its place, nor one to press.
+		if a.notificationPress != nil {
+			a.notificationPress(driver.Event{Kind: driver.EventNotificationPress, Text: id})
+		}
+	} else {
+		a.post(driver.Event{Kind: driver.EventNotificationPress, Text: id})
+	}
+	a.Settle()
+}
+
+// ChooseNotificationAction has the user choose the action called action of the notification called id, typing text into it when it is a reply action, which closes the notification, and settles.
+func (a *App) ChooseNotificationAction(id, action, text string) {
+	a.t.Helper()
+	i := slices.IndexFunc(a.Notifications, func(n core.Notification) bool { return n.ID == id })
+	if i < 0 {
+		a.t.Fatalf("nsgotest: no notification %q shows", id)
+	}
+	j := slices.IndexFunc(a.Notifications[i].Actions, func(o core.NotificationAction) bool { return o.ID == action })
+	if j < 0 {
+		a.t.Fatalf("nsgotest: notification %q has no action %q", id, action)
+	}
+	if text != "" && !a.Notifications[i].Actions[j].Reply {
+		a.t.Fatalf("nsgotest: action %q of notification %q takes no reply", action, id)
+	}
+	a.Notifications = slices.Delete(a.Notifications, i, i+1)
+	ev := driver.Event{Kind: driver.EventNotificationPress, Text: id, Data: &driver.NotificationResponse{ActionID: action, Text: text}}
+	if a.target != nil {
+		// The platform shows no notification the test showed in its place, nor one to act on.
+		if a.notificationPress != nil {
+			a.notificationPress(ev)
+		}
+	} else {
+		a.post(ev)
+	}
 	a.Settle()
 }
 
@@ -1883,9 +2016,7 @@ func (a *App) postTo(tree *core.Tree, ev driver.Event) {
 		a.owner.postTo(tree, ev)
 		return
 	}
-	a.mu.Lock()
-	a.posts = append(a.posts, func() { tree.Dispatch(ev) })
-	a.mu.Unlock()
+	a.PostTest(func() { tree.Dispatch(ev) })
 }
 
 // applyClipboard applies a request to the test's own clipboard.
@@ -1909,6 +2040,7 @@ func (a *App) setFocus(v *View, on bool) {
 		return
 	}
 	v.Focused = on
+	a.keyMatcher.Reset()
 	if !on && a.EditMenu != nil && a.EditMenu.Input == v {
 		a.EditMenu = nil
 	}

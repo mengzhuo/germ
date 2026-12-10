@@ -1,6 +1,7 @@
 package scrollbar
 
 import (
+	"slices"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -39,8 +40,7 @@ type TouchSession[V comparable] struct {
 // under is the outermost-first hit-test result.
 func NewTouchSession[V comparable](under []V, at driver.Point, now time.Time, host TouchHost[V]) *TouchSession[V] {
 	session := &TouchSession[V]{}
-	for i := len(under) - 1; i >= 0; i-- {
-		v := under[i]
+	for _, v := range slices.Backward(under) {
 		state := host.State(v)
 		if state.Config.Behavior.NoScroll {
 			continue
@@ -56,6 +56,19 @@ func NewTouchSession[V comparable](under []V, at driver.Point, now time.Time, ho
 		return nil
 	}
 	return session
+}
+
+// Shift carries the finger's drag of v by along its axis, as an
+// ItemScrollBy moves v's content under the finger.
+func (session *TouchSession[V]) Shift(v V, by driver.Points) {
+	if session == nil {
+		return
+	}
+	for i, u := range session.views {
+		if u == v {
+			session.drags[i].Shift(by)
+		}
+	}
 }
 
 // Move returns whether the finger was handled and whether to keep its session.

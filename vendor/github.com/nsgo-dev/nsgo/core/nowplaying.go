@@ -120,15 +120,16 @@ func (cx *Scope) OnMediaCommand(fn func(MediaCommand)) {
 }
 
 func (rt *runtime) publishNowPlaying() {
-	if rt.root.disposed {
+	if rt.root.Disposed() {
 		return
 	}
+	enableService(rt.tree, driver.NowPlayingEnabler.EnableNowPlaying)
 	rt.mediaRevision++
 	item := driver.MountItem{Kind: driver.ItemNowPlaying, Count: rt.mediaRevision}
 	if rt.nowPlaying != nil {
 		publication := *rt.nowPlaying
 		publication.HandlesCommands = len(rt.mediaHandlers) != 0
-		item.NowPlaying = &publication
+		item.Payload = &publication
 	}
 	rt.tree.commands = append(rt.tree.commands, item)
 	rt.tree.changed = true

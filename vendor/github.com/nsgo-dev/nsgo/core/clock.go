@@ -51,7 +51,7 @@ func (c *ManualClock) Now() time.Time {
 	return c.now
 }
 
-// SetWallTime sets the wall time the app reads (Scope.WallTime, a TSX app's Date) to t, in t's location, moving no timer: the clock's own time goes on.
+// SetWallTime sets the wall time the app reads (Scope.WallTime, and a script runtime's date built on it) to t, in t's location, moving no timer: the clock's own time goes on.
 func (c *ManualClock) SetWallTime(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -109,6 +109,20 @@ func (c *ManualClock) Jump(d time.Duration) {
 	for _, t := range due {
 		t.f()
 	}
+}
+
+// NextDue returns the earliest scheduled timer time, or false when none are pending.
+func (c *ManualClock) NextDue() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var next time.Time
+	found := false
+	for _, t := range c.timers {
+		if !t.stopped && (!found || t.at.Before(next)) {
+			next, found = t.at, true
+		}
+	}
+	return next, found
 }
 
 // Advance moves the clock by d, calling the timers that come due on the

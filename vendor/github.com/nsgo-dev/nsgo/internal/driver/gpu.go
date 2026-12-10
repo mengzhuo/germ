@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"slices"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
@@ -174,7 +175,7 @@ func (f GPUTextureFormat) BlockSize() (width, height uint32) {
 	}
 }
 
-// BytesPerBlock returns the encoded byte size of one texel block. For uncompressed color formats it equals BytesPerPixel; for depth/undefined it is 0.
+// BytesPerBlock returns the encoded byte size of one texel block. For uncompressed color formats it equals BytesPerPixel; for depth, stencil, or undefined formats it is 0.
 func (f GPUTextureFormat) BytesPerBlock() uint32 {
 	switch f {
 	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB, GPUFormatETC2RGB8Unorm:
@@ -189,11 +190,34 @@ func (f GPUTextureFormat) BytesPerBlock() uint32 {
 	}
 }
 
-// ByteSize returns the tightly-packed byte size required for a 2D image of width x height texels in format f (0 for depth or undefined formats).
+// depthStencilBytesPerTexel returns the estimated GPU storage size per texel
+// for depth, stencil, and combined depth-stencil formats. These formats are not
+// directly byte-addressable on all backends, so BytesPerPixel and BytesPerBlock
+// return 0 while ByteSize uses this estimate for memory accounting.
+func (f GPUTextureFormat) depthStencilBytesPerTexel() uint32 {
+	switch f {
+	case GPUFormatDepth24Plus, GPUFormatDepth24PlusStencil8, GPUFormatDepth32Float:
+		return 4
+	case GPUFormatStencil8:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// ByteSize returns the tightly-packed byte size required for a 2D texture level of width x height texels in format f.
+// Depth, stencil, and depth-stencil formats are not directly byte-addressable on all backends, so ByteSize returns an allocation estimate (4 bytes per texel for GPUFormatDepth24Plus, GPUFormatDepth24PlusStencil8, and GPUFormatDepth32Float; 1 byte per texel for GPUFormatStencil8).
+// It returns 0 for undefined/unknown formats or when width or height is 0.
 func (f GPUTextureFormat) ByteSize(width, height uint32) uint64 {
+	if width == 0 || height == 0 {
+		return 0
+	}
 	bw, bh := f.BlockSize()
 	bpb := f.BytesPerBlock()
-	if bw == 0 || bh == 0 || bpb == 0 || width == 0 || height == 0 {
+	if bpb == 0 {
+		bpb = f.depthStencilBytesPerTexel()
+	}
+	if bw == 0 || bh == 0 || bpb == 0 {
 		return 0
 	}
 	blocksX := (uint64(width) + uint64(bw) - 1) / uint64(bw)
@@ -347,10 +371,7 @@ func GPUMipLevels3D(width, height, depth uint32) uint32 {
 // GPUMipSize3D returns the dimensions of mipLevel for a 3D base texture of width x height x depth (clamped to a minimum of 1x1x1).
 func GPUMipSize3D(width, height, depth, mipLevel uint32) (uint32, uint32, uint32) {
 	w, h := GPUMipSize(width, height, mipLevel)
-	d := depth >> mipLevel
-	if d < 1 {
-		d = 1
-	}
+	d := max(depth>>mipLevel, 1)
 	return w, h, d
 }
 
@@ -826,12 +847,7 @@ func (f GPUFeatures) SupportsCompressedFormat(fm GPUTextureFormat) bool {
 		return false
 	}
 	if len(f.CompressedFormats) > 0 {
-		for _, candidate := range f.CompressedFormats {
-			if candidate == fm {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(f.CompressedFormats, fm)
 	}
 	switch fm {
 	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB,
@@ -1190,6 +1206,8 @@ const (
 	GPUCmdSetComputePipeline
 	GPUCmdDispatch
 	GPUCmdDispatchIndirect
+	GPUCmdDrawIndirect
+	GPUCmdDrawIndexedIndirect
 )
 
 // GPUCommand is one encoded command inside a GPUPass.
@@ -1277,9 +1295,10 @@ const (
 	GPUCopyTextureToTexture
 )
 
-// GPUCopyOp describes a buffer/texture copy recorded on an encoder.
+// GPUCopyOp describes a buffer/texture copy recorded on an encoder, positioned relative to the frame's Passes slice (PassIndex is the pass index before which the copy runs, matching len(passes) when recorded).
 type GPUCopyOp struct {
 	Kind      GPUCopyOpKind
+	PassIndex int
 	SrcID     GPUID
 	DstID     GPUID
 	SrcOffset uint64
@@ -1344,4 +1363,24 @@ type GPUEvent struct {
 	FrameIndex        uint64
 	FrameSlot         int
 	FenceID           uint64
+}
+
+// GPUHeadlessHost is set by the host's backend when the program links it, as NSGo apps and nsgotest do (internal/platform/apple, windows or linux), to a value implementing GPUHeadlessMaker; it stays nil elsewhere. gpu.NewHardwareRenderer type-asserts it and calls the method, so, as with the feature enablers (features.go), a program that never makes a renderer links none of the device's code.
+var GPUHeadlessHost any
+
+// GPUHeadlessMaker makes a hardware GPU device of no view whose surface is width by height pixels of cfg's depth and sample count, reporting its events through emit, from any goroutine.
+type GPUHeadlessMaker interface {
+	NewGPUHeadless(cfg GPUViewConfig, width, height int, emit func(*GPUEvent)) (GPUHeadless, error)
+}
+
+// GPUHeadless is a hardware GPU device of no view, which gpu.HardwareRenderer draws with: Metal on macOS and iOS, Direct3D 11 on Windows, OpenGL on Linux. Its surface is a texture of the size it was made with. It reports what GPUEvent a view would, readbacks and errors among them, through the emit function it was made with, from any goroutine.
+type GPUHeadless interface {
+	// Ready is the device's GPUEventDeviceReady: its generation, surface format, limits and features.
+	Ready() *GPUEvent
+	// Submit queues frame, from one goroutine at a time.
+	Submit(frame GPUFrame)
+	// Wait blocks until the GPU has finished every frame submitted before it and their events have been emitted.
+	Wait()
+	// Release waits for the frames submitted and lets every resource go.
+	Release()
 }

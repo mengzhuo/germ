@@ -3,10 +3,10 @@
 package windows
 
 import (
-	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
 	"log"
+	"math/bits"
 	"os"
 	"runtime"
 	"sync"
@@ -69,7 +69,7 @@ func toastActivatorCLSID(id string) guid {
 	if id == "" {
 		id = "dev.nsgo.app"
 	}
-	h := sha1.Sum([]byte("nsgo-toast-activator:" + id))
+	h := sha1Sum([]byte("nsgo-toast-activator:" + id))
 	h[6] = h[6]&0x0f | 0x50
 	h[8] = h[8]&0x3f | 0x80
 	return guid{
@@ -78,6 +78,59 @@ func toastActivatorCLSID(id string) guid {
 		c: binary.BigEndian.Uint16(h[6:8]),
 		d: [8]byte{h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]},
 	}
+}
+
+// sha1Sum computes RFC 3174 SHA-1 without importing crypto/sha1 (whose FIPS140
+// self-check init pulls SHA-3 and AES into every Windows executable).
+func sha1Sum(msg []byte) [20]byte {
+	h0, h1, h2, h3, h4 := uint32(0x67452301), uint32(0xEFCDAB89), uint32(0x98BADCFE), uint32(0x10325476), uint32(0xC3D2E1F0)
+	ml := uint64(len(msg)) * 8
+	rem := (len(msg) + 9) % 64
+	padLen := len(msg) + 9
+	if rem != 0 {
+		padLen += 64 - rem
+	}
+	buf := make([]byte, padLen)
+	copy(buf, msg)
+	buf[len(msg)] = 0x80
+	binary.BigEndian.PutUint64(buf[padLen-8:], ml)
+	var w [80]uint32
+	for off := 0; off < len(buf); off += 64 {
+		for i := range 16 {
+			w[i] = binary.BigEndian.Uint32(buf[off+i*4:])
+		}
+		for i := 16; i < 80; i++ {
+			w[i] = bits.RotateLeft32(w[i-3]^w[i-8]^w[i-14]^w[i-16], 1)
+		}
+		a, b, c, d, e := h0, h1, h2, h3, h4
+		for i := range 80 {
+			var f, k uint32
+			switch {
+			case i < 20:
+				f, k = (b&c)|(^b&d), 0x5A827999
+			case i < 40:
+				f, k = b^c^d, 0x6ED9EBA1
+			case i < 60:
+				f, k = (b&c)|(b&d)|(c&d), 0x8F1BBCDC
+			default:
+				f, k = b^c^d, 0xCA62C1D6
+			}
+			t := bits.RotateLeft32(a, 5) + f + e + k + w[i]
+			e, d, c, b, a = d, c, bits.RotateLeft32(b, 30), a, t
+		}
+		h0 += a
+		h1 += b
+		h2 += c
+		h3 += d
+		h4 += e
+	}
+	var out [20]byte
+	binary.BigEndian.PutUint32(out[0:4], h0)
+	binary.BigEndian.PutUint32(out[4:8], h1)
+	binary.BigEndian.PutUint32(out[8:12], h2)
+	binary.BigEndian.PutUint32(out[12:16], h3)
+	binary.BigEndian.PutUint32(out[16:20], h4)
+	return out
 }
 
 func formatGUID(g guid) string {
@@ -249,9 +302,26 @@ func toastActivationCallbackRelease(c *toastActivationCallback) uintptr {
 	}
 	return uintptr(n)
 }
-func toastActivationCallbackActivate(_ *toastActivationCallback, _ *uint16, args *uint16, _ uintptr, _ uint32) uintptr {
-	if id, press := parseToastActivationArgs(wideString(args)); id != "" && toastPresses.first(press, time.Now()) {
-		dispatchToastActivation(id)
+
+// toastInputData is a NOTIFICATION_USER_INPUT_DATA: the ID of an input of the toast and what the user typed into it.
+type toastInputData struct {
+	key, value *uint16
+}
+
+func toastActivationCallbackActivate(_ *toastActivationCallback, _ *uint16, args *uint16, data *toastInputData, count uint32) uintptr {
+	if id, action, press := parseToastActivationArgs(wideString(args)); id != "" && toastPresses.first(press, time.Now()) {
+		var inputs []toastInputData
+		if data != nil && count > 0 {
+			inputs = unsafe.Slice(data, count)
+		}
+		dispatchToastActivation(toastActivationEvent(id, action, func(key string) string {
+			for _, in := range inputs {
+				if wideString(in.key) == key {
+					return wideString(in.value)
+				}
+			}
+			return ""
+		}))
 	}
 	return sOK
 }
@@ -291,7 +361,7 @@ var toastActivation struct {
 	sync.Mutex
 	window  *window
 	engine  *engine.Engine
-	pending []string
+	pending []driver.Event
 	clsid   guid
 	cookie  uint32
 	factory *toastClassFactory
@@ -306,11 +376,11 @@ func beginToastActivation(w *window) {
 func attachToastActivation(w *window, e *engine.Engine) {
 	toastActivation.Lock()
 	toastActivation.window, toastActivation.engine = w, e
-	pending := append([]string(nil), toastActivation.pending...)
+	pending := append([]driver.Event(nil), toastActivation.pending...)
 	toastActivation.pending = nil
 	toastActivation.Unlock()
-	for _, id := range pending {
-		dispatchToastActivation(id)
+	for _, ev := range pending {
+		dispatchToastActivation(ev)
 	}
 }
 
@@ -322,17 +392,18 @@ func endToastActivation(w *window) {
 	toastActivation.Unlock()
 }
 
-func dispatchToastActivation(id string) {
+// dispatchToastActivation hands ev, a press of a toast or of one of its buttons, to the engine, or keeps it until one runs, and brings the window to the front for a press of the toast.
+func dispatchToastActivation(ev driver.Event) {
 	toastActivation.Lock()
 	e, w := toastActivation.engine, toastActivation.window
 	if e == nil {
-		toastActivation.pending = append(toastActivation.pending, id)
+		toastActivation.pending = append(toastActivation.pending, ev)
 	}
 	toastActivation.Unlock()
 	if e != nil {
-		e.Dispatch(driver.Event{Kind: driver.EventNotificationPress, Text: id})
+		e.Dispatch(ev)
 	}
-	if w != nil {
+	if w != nil && ev.Data == nil {
 		w.post(func() {
 			showWindow.Call(w.hwnd, swRestore)
 			setForegroundWindow.Call(w.hwnd)

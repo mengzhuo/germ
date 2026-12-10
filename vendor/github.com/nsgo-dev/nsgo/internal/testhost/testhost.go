@@ -44,9 +44,9 @@ type Options struct {
 	Size    driver.Size
 	// Windows runs the app with the windowless surface that opens its windows.
 	Windows bool
-	// Environment pins what the test sets over what the platform reports
-	// (Pin's fields), from the first frame.
-	Environment *driver.Environment
+	// Environment pins what the test sets over what the platform reports,
+	// from the first frame.
+	Environment EnvironmentPin
 	// Storage seeds the app's storage; in memory when nil.
 	Storage *core.Store
 	// Secrets is the app's secure store, in place of the machine's; one in memory when nil.
@@ -75,6 +75,8 @@ type Options struct {
 	TakePhoto func(driver.PickRequest, func(*driver.PickedFile, error))
 	// ScanCode, when set, answers the codes the app asks to scan in place of the platform's camera, on every target: done takes the code read, nil when the user closes the scanner, or why it failed, and may be called on any goroutine.
 	ScanCode func(driver.ScanRequest, func(*driver.ScannedCode, error))
+	// Answer, when set, sees each permission request (driver.ItemPermission and ItemNotificationPermission) and notification to show (ItemShowNotification) of the app's surfaces before the platform does, on every target, with the number of its surface as Observe has it, and reports whether the test answers it instead: the platform then never sees it, and the test answers through dispatch, on any goroutine, as the platform would. It runs on the engine's goroutine, may not block, and may not keep it.
+	Answer func(surface uint32, it *driver.MountItem, dispatch func(driver.Event)) bool
 }
 
 // Surface is an app shown on a platform. Its methods act as the user
@@ -122,10 +124,10 @@ type Surface interface {
 	// Animating reports whether the platform is still delivering input, applying
 	// batches or running a finite animation, such as a transition or scroll glide.
 	Animating() bool
-	// Resize resizes the surface; SetEnvironment changes what it reports,
-	// as a system setting does.
+	// Resize resizes the surface.
 	Resize(size driver.Size) error
-	SetEnvironment(env driver.Environment) error
+	// SetEnvironment replaces the test's overrides of the system environment.
+	SetEnvironment(pin EnvironmentPin) error
 	// Sync returns once the app's engine ran what was posted to it before and handed the resulting commits to the platform.
 	Sync()
 }
@@ -235,45 +237,69 @@ var ErrNoMenu = errors.New("the platform shows no native menus")
 // input method to compose with, as Windows without an IME.
 var ErrNoInputMethod = errors.New("no input method composes on this machine")
 
+// ErrSurfaceClosed is a screenshot's answer when its surface closed
+// before or while it was taken.
+var ErrSurfaceClosed = errors.New("the surface is closed")
+
 // Register makes h the test host; a backend's init calls it.
 func Register(h Host) { host = h }
 
 // Current returns the test host, or nil when the backend linked has none.
 func Current() Host { return host }
 
-// PostToTest queues fn on the goroutine of the test running app, an *nsgotest.App, to run as its next step or wait settles, also on a target, where nsgotest.App.Post runs fn on the engine's goroutine: tsx/tsxtest runs its test VM's work there, as the VM is the test's. nsgotest sets it.
-var PostToTest func(app any, fn func())
+// EnvironmentPin keeps a whole environment distinct from overrides of
+// individual fields. The zero value leaves the platform's environment alone.
+type EnvironmentPin struct {
+	Full *driver.Environment
+	// VerticalBarEdge takes precedence over Full's edge, including when
+	// explicitly Unspecified to keep the platform's edge.
+	VerticalBarEdge *driver.VerticalBarEdge
+	// Locale, the Locale option's, takes precedence over Full's locale.
+	Locale *string
+}
 
-// Pin applies what a test set in pin over env, as the platform reports it: the appearance, reduced motion, increased contrast, the login launch reason, the application in front and whether the platform follows it, the camera, code scanner and timed haptic capabilities, thermal state and low-power mode, and the network when set, and the locale, text size, device name, device model, vertical bar edge and displays when set. The rest, such as the OS, the idiom and the safe area, stays the platform's.
-func Pin(env driver.Environment, pin *driver.Environment) driver.Environment {
-	if pin == nil {
-		return env
+// Pin applies the test's overrides to env as the platform reports it.
+// The OS, idiom, safe area and other fields not pinned stay the platform's.
+func Pin(env driver.Environment, p EnvironmentPin) driver.Environment {
+	edge := driver.VerticalBarUnspecified
+	if pin := p.Full; pin != nil {
+		env.Dark, env.ReduceMotion, env.IncreaseContrast = pin.Dark, pin.ReduceMotion, pin.IncreaseContrast
+		env.Camera, env.ScanCode, env.CameraPreview = pin.Camera, pin.ScanCode, pin.CameraPreview
+		env.ThermalState, env.LowPowerMode = pin.ThermalState, pin.LowPowerMode
+		env.Battery = pin.Battery
+		env.HapticPatterns = pin.HapticPatterns
+		env.LaunchedAtLogin, env.FrontmostApp, env.CanReadFrontmostApp = pin.LaunchedAtLogin, pin.FrontmostApp, pin.CanReadFrontmostApp
+		if pin.Network != nil {
+			env.Network = pin.Network
+		}
+		if pin.Displays != nil {
+			env.Displays, env.DisplayID = pin.Displays, pin.DisplayID
+		}
+		if pin.Cameras != nil {
+			env.Cameras = pin.Cameras
+		}
+		if pin.Locale != "" {
+			env.Locale = pin.Locale
+		}
+		if pin.FontScale != 0 {
+			env.FontScale = pin.FontScale
+		}
+		if pin.DeviceName != "" {
+			env.DeviceName = pin.DeviceName
+		}
+		if pin.DeviceModel != "" {
+			env.DeviceModel = pin.DeviceModel
+		}
+		edge = pin.VerticalBarEdge
 	}
-	env.Dark, env.ReduceMotion, env.IncreaseContrast = pin.Dark, pin.ReduceMotion, pin.IncreaseContrast
-	env.Camera, env.ScanCode = pin.Camera, pin.ScanCode
-	env.ThermalState, env.LowPowerMode = pin.ThermalState, pin.LowPowerMode
-	env.HapticPatterns = pin.HapticPatterns
-	env.LaunchedAtLogin, env.FrontmostApp, env.CanReadFrontmostApp = pin.LaunchedAtLogin, pin.FrontmostApp, pin.CanReadFrontmostApp
-	if pin.Network != nil {
-		env.Network = pin.Network
+	if p.Locale != nil {
+		env.Locale = *p.Locale
 	}
-	if pin.Displays != nil {
-		env.Displays, env.DisplayID = pin.Displays, pin.DisplayID
+	if p.VerticalBarEdge != nil {
+		edge = *p.VerticalBarEdge
 	}
-	if pin.Locale != "" {
-		env.Locale = pin.Locale
-	}
-	if pin.FontScale != 0 {
-		env.FontScale = pin.FontScale
-	}
-	if pin.DeviceName != "" {
-		env.DeviceName = pin.DeviceName
-	}
-	if pin.DeviceModel != "" {
-		env.DeviceModel = pin.DeviceModel
-	}
-	if pin.VerticalBarEdge != driver.VerticalBarUnspecified {
-		env.VerticalBarEdge = pin.VerticalBarEdge
+	if edge != driver.VerticalBarUnspecified {
+		env.VerticalBarEdge = edge
 	}
 	return env
 }

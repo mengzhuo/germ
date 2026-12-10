@@ -90,7 +90,7 @@ func (a *App) cursorImageControls(m messages.SettingsText, path string) []core.N
 	children := make([]core.Node, 0, 3)
 	if path != "" {
 		children = append(children, core.Text{Content: path, MaxLines: 1, EllipsizeMode: core.EllipsizeMiddle,
-			Style: core.Style{FlexShrink: 1}})
+			Style: core.Style{FlexShrink: core.Shrink(1)}})
 	}
 	return append(children,
 		ui.Button{Text: m.Choose, TestID: "cursor-image-pick", OnPress: a.pickCursorImage},

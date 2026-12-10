@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-const testVersion = "v0.4.1-0.20261129123930-40d2b3f67a0f"
+const testVersion = "v0.5.1-nightly.20261208"
 
 func TestPrepareUsesVendoredSourceAndCachedMetadata(t *testing.T) {
 	root := t.TempDir()

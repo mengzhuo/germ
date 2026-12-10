@@ -23,9 +23,6 @@ func WriteTrace(w io.Writer, label string, b *MountBatch, took time.Duration) {
 	io.WriteString(w, s.String())
 }
 
-// TraceCauses has commits record what they followed from in MountBatch.Causes: nsgo dev -trace and nsgo test -trace set it. While it is unset, a signal's write and a computation's run cost one check of it.
-var TraceCauses bool
-
 // Causes are what a commit followed from: the signal writes since the graph's last commit, grouped by the line that made them, and the computations that ran.
 type Causes struct {
 	Writes                  []Write
@@ -120,7 +117,7 @@ var itemNames = map[ItemKind]string{
 	ItemZoomTo: "zoom-to", ItemImageInfo: "image-info", ItemSelection: "selection",
 	ItemScrollBy: "scroll-by", ItemStickyCells: "sticky-cells", ItemAccessibilityLabel: "label",
 	ItemAccessibilityFocus: "accessibility-focus", ItemScreen: "screen", ItemOverflow: "overflow",
-	ItemBlockNative: "block-native", ItemShader: "shader", ItemSetClipboardImage: "set-clipboard-image",
+	ItemBlockNative: "block-native", ItemShader: "shader", ItemSetClipboardImage: "set-clipboard-image", ItemSetClipboardFiles: "set-clipboard-files",
 	ItemOpenURL: "open-url", ItemPickImages: "pick-images",
 	ItemAppearance: "appearance", ItemPopupMenu: "popup-menu", ItemQuit: "quit", ItemQuitResponse: "quit-response", ItemOverlayPermission: "overlay-permission", ItemBackPreview: "back-preview", ItemHistory: "history",
 	ItemPickFiles: "pick-files", ItemSaveFile: "save-file", ItemDirection: "direction", ItemPickDirectories: "pick-directories", ItemOpenDirectory: "open-directory", ItemReleaseDirectory: "release-directory", ItemPickScreenColor: "pick-screen-color",
@@ -140,9 +137,10 @@ var itemNames = map[ItemKind]string{
 	ItemReleaseOffscreen:    "release-offscreen",
 	ItemRequestReview:       "request-review",
 	ItemGPU:                 "gpu",
-	ItemSavePreflightAnswer: "save-preflight-answer", ItemSaveFilePreflight: "save-file-preflight",
+	ItemSavePreflightAnswer: "save-preflight-answer", ItemSaveFilePreflight: "save-file-preflight", ItemSavePhoto: "save-photo",
 	ItemSystemGestures:  "system-gestures",
 	ItemCursorPoint:     "cursor-point",
+	ItemIdleTime:        "idle-time",
 	ItemEditMenu:        "edit-menu",
 	ItemImageCacheLimit: "image-cache-limit",
 	ItemAppClipOverlay:  "app-clip-overlay",
@@ -184,17 +182,18 @@ func (it *MountItem) TraceLine() string {
 	case ItemScrollContent:
 		fmt.Fprintf(&b, " %gx%g", it.Size.Width, it.Size.Height)
 	case ItemAnimation:
-		fmt.Fprintf(&b, " %d ops", len(it.Animation))
+		fmt.Fprintf(&b, " %d ops", len(it.Animation()))
 	case ItemTaskProgress:
-		if it.Progress != nil {
-			fmt.Fprintf(&b, " state=%d value=%g", it.Progress.State, it.Progress.Value)
+		if p := it.Progress(); p != nil {
+			fmt.Fprintf(&b, " state=%d value=%g", p.State, p.Value)
 		}
 	case ItemAudio:
-		fmt.Fprintf(&b, " %d %s", it.Count, it.Audio.Command)
+		fmt.Fprintf(&b, " %d %s", it.Count, it.Audio().Command)
 	case ItemSpeak:
-		fmt.Fprintf(&b, " %d %s %q", it.Count, it.Speak.Command, it.Speak.Text)
+		s := it.Speak()
+		fmt.Fprintf(&b, " %d %s %q", it.Count, s.Command, s.Text)
 	case ItemPurchase:
-		fmt.Fprintf(&b, " %d %s", it.Count, it.Purchase.Command)
+		fmt.Fprintf(&b, " %d %s", it.Count, it.Purchase().Command)
 	case ItemImageCacheLimit:
 		fmt.Fprintf(&b, " %d", it.Bytes)
 	}

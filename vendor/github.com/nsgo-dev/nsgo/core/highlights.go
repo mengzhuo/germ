@@ -47,7 +47,7 @@ func (t *Tree) inspected(n *node) inspection {
 	if n == nil {
 		return inspection{}
 	}
-	l := &n.lstate.Rounded
+	l := n.roundedLayout()
 	return inspection{bounds: t.devGeometry()[n.id],
 		margin: [4]Points{Points(l.Margin.Top), Points(l.Margin.Right), Points(l.Margin.Bottom), Points(l.Margin.Left)},
 		borderPadding: [4]Points{Points(l.Border.Top + l.Padding.Top), Points(l.Border.Right + l.Padding.Right),
@@ -244,10 +244,14 @@ func (t *Tree) pickIn(root *node, p Point, pressed bool) {
 	}
 }
 
-// highlightKinds are the view-changing kinds of item: what a commit made, moved, restyled or filled anew.
-var highlightKinds = map[driver.ItemKind]bool{
-	driver.ItemCreate: true, driver.ItemFrame: true, driver.ItemViewStyle: true, driver.ItemText: true,
-	driver.ItemInputValue: true, driver.ItemImage: true, driver.ItemCanvas: true, driver.ItemShader: true,
+// isHighlightKind reports whether k is a view-changing item kind: what a commit made, moved, restyled or filled anew.
+func isHighlightKind(k driver.ItemKind) bool {
+	switch k {
+	case driver.ItemCreate, driver.ItemFrame, driver.ItemViewStyle, driver.ItemText,
+		driver.ItemInputValue, driver.ItemImage, driver.ItemCanvas, driver.ItemShader:
+		return true
+	}
+	return false
 }
 
 // noteChanges outlines the views items changed, other than the highlights' own, after the commit that sent them: it posts them, as a commit sets no signal.
@@ -262,7 +266,7 @@ func (t *Tree) noteChanges(items []driver.MountItem) {
 	seen := map[NodeID]bool{}
 	for i := range items {
 		it := &items[i]
-		if !highlightKinds[it.Kind] || seen[it.ID] || int(it.ID) >= len(t.nodes) {
+		if !isHighlightKind(it.Kind) || seen[it.ID] || int(it.ID) >= len(t.nodes) {
 			continue
 		}
 		seen[it.ID] = true
@@ -285,7 +289,6 @@ func (t *Tree) noteChanges(items []driver.MountItem) {
 		h.owner.Post(func() { h.showIn(h.owner, h.boxes, rootBoxes) })
 	}
 	for sh, bs := range sheetBoxes {
-		sh, bs := sh, bs
 		sh.owner.Post(func() { h.showIn(sh.owner, sh.boxes, bs) })
 	}
 }

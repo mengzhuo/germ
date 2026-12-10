@@ -144,10 +144,11 @@ type sliderDrag struct {
 
 // sliderCtl is what the slider's parts and listeners share.
 type sliderCtl struct {
-	s       Slider
-	cx      *core.Scope
-	own     *core.Signal[SliderValue]
-	pending *core.Signal[*SliderValue]
+	s   Slider
+	cx  *core.Scope
+	own *core.Signal[SliderValue]
+	// dragging holds while a pointer drags a thumb.
+	dragging *core.Signal[bool]
 	// backward holds when max lies toward the indicator's top or left.
 	backward func() bool
 	rail     core.Bounds
@@ -172,16 +173,12 @@ func (c *sliderCtl) rng() numberRange {
 	return newNumberRange(lo, hi, step, scale)
 }
 
-// shown is the value shown: a drag's, else the app's, else its own.
+// shown is the value shown: the app's, else its own, during a drag too,
+// so a value the app holds back or rewrites shows at once.
 func (c *sliderCtl) shown() SliderValue {
-	var v SliderValue
-	switch p := c.pending.Get(); {
-	case p != nil:
-		v = *p
-	case c.s.Value != nil:
+	v := c.own.Get()
+	if c.s.Value != nil {
 		v = c.s.Value()
-	default:
-		v = c.own.Get()
 	}
 	return v.held(c.rng())
 }
@@ -262,6 +259,7 @@ func (c *sliderCtl) pressTrack(e core.ResponderEvent) {
 		start = at < (s+t)/2*c.length()
 	}
 	c.drag = &sliderDrag{start: start, from: at, value: now}
+	c.dragging.Set(true)
 	c.dragTo(0)
 }
 
@@ -271,6 +269,7 @@ func (c *sliderCtl) pressThumb(start bool) {
 	now := c.current()
 	from := core.Untracked(c.cx, func() float64 { return c.fraction(start) }) * c.length()
 	c.drag = &sliderDrag{start: start, from: from, value: now, undecided: now.Range && now.Start == now.End}
+	c.dragging.Set(true)
 }
 
 // dragTo moves the drag offset points toward max since it started.
@@ -291,21 +290,18 @@ func (c *sliderCtl) dragTo(offset float64) {
 	changed := next != d.value
 	d.value = next
 	if changed {
-		// Shown at once: no wait for the app's Value.
-		c.pending.Set(&next)
 		c.request(next)
 	}
 }
 
-// release ends the drag; the app has answered every change by then, so
-// its value shows again.
+// release ends the drag.
 func (c *sliderCtl) release(core.ResponderEvent) {
 	d := c.drag
 	c.drag = nil
 	if d != nil && d.moved {
 		c.end(d.value)
 	}
-	c.pending.Set(nil)
+	c.dragging.Set(false)
 }
 
 // responder is the drags of a part.
@@ -394,7 +390,7 @@ func (c *sliderCtl) thumb(start bool, focused *core.Signal[int]) core.Node {
 		AccessibilityValue: func() core.AccessibilityValue {
 			r := c.rng()
 			v := c.a11yValue(start)
-			if c.pending.Get() != nil && !env.ScreenReader() && said != nil && r.min == saidRange.min && r.max == saidRange.max {
+			if c.dragging.Get() && !env.ScreenReader() && said != nil && r.min == saidRange.min && r.max == saidRange.max {
 				return *said
 			}
 			said, saidRange = &v, r
@@ -423,7 +419,7 @@ func (c *sliderCtl) thumb(start bool, focused *core.Signal[int]) core.Node {
 // Render implements core.Node.
 func (s Slider) Render(cx *core.Scope) core.Node {
 	env := cx.Env()
-	c := &sliderCtl{s: s, cx: cx, own: core.NewSignal(cx, s.DefaultValue), pending: core.NewSignal[*SliderValue](cx, nil),
+	c := &sliderCtl{s: s, cx: cx, own: core.NewSignal(cx, s.DefaultValue), dragging: core.NewSignal(cx, false),
 		backward: func() bool {
 			if s.Axis == Vertical {
 				return !s.Inverted
@@ -452,6 +448,8 @@ func (s Slider) Render(cx *core.Scope) core.Node {
 	}
 	keys := bindWhile(func() bool { return focused.Get() != 0 }, core.KeyNotEditing, s.Axis == Horizontal,
 		controlKey{"right", true, by(right)}, controlKey{"up", true, by(up)}, controlKey{"left", true, by(-right)}, controlKey{"down", true, by(-up)},
+		controlKey{"shift+right", true, page(right)}, controlKey{"shift+up", true, page(up)},
+		controlKey{"shift+left", true, page(-right)}, controlKey{"shift+down", true, page(-up)},
 		controlKey{"pageup", true, page(1)}, controlKey{"pagedown", true, page(-1)},
 		controlKey{"home", false, nudge(func(r numberRange, _ float64) float64 { return r.min })},
 		controlKey{"end", false, nudge(func(r numberRange, _ float64) float64 { return r.max })})

@@ -35,6 +35,9 @@ func (s *surface) applyDirection() {
 		objc.ID(apple.Class("UIView")).Send(sel("appearance")).Send(selSetSemantic, s.semantic())
 	}
 	s.directTree(s.native)
+	if s.spareBar != nil {
+		s.directTree(s.spareBar.bar)
+	}
 	for _, v := range s.views {
 		if v != nil && v.bar != nil {
 			s.setSwipeBack(v)
@@ -66,7 +69,7 @@ func (s *surface) directTree(v objc.ID) {
 	v.Send(selSetNeedsLayout)
 	subs := v.Send(sel("subviews"))
 	n := objc.Send[uint](subs, sel("count"))
-	for i := uint(0); i < n; i++ {
+	for i := range n {
 		s.directTree(subs.Send(sel("objectAtIndex:"), i))
 	}
 }

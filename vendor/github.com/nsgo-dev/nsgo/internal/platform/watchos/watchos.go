@@ -155,8 +155,9 @@ func runHost() {
 	apple.WatchNotifications()
 	apple.ObserveProcessPower(func() {
 		thermal, lowPower := apple.ProcessPower()
-		if thermal != s.env.ThermalState || lowPower != s.env.LowPowerMode {
-			s.env.ThermalState, s.env.LowPowerMode = thermal, lowPower
+		battery := apple.ProcessBattery()
+		if thermal != s.env.ThermalState || lowPower != s.env.LowPowerMode || battery != s.env.Battery {
+			s.env.ThermalState, s.env.LowPowerMode, s.env.Battery = thermal, lowPower, battery
 			if s.engine != nil {
 				s.engine.SetEnvironment(s.env)
 			}
@@ -233,10 +234,10 @@ func (s *surface) start(test *testOpen) {
 		// A watch's screen is what it is.
 		opts.Size = size
 	}
-	imageload.UseDiskCache(opts.CacheDir)
+	apple.EnableHTTP(opts.CacheDir)
 	s.engine = engine.Start(s, s.app, opts)
 	e := s.engine
-	apple.SetNotificationPress(func(id string) { e.Dispatch(driver.Event{Kind: driver.EventNotificationPress, Text: id}) })
+	apple.SetNotificationPress(e.Dispatch)
 }
 
 // environment is what the host told of the surface, with the system's.
@@ -247,8 +248,12 @@ func (s *surface) environment(scale float64, safe driver.Edges, flags uint32) dr
 	env.DeviceModel = apple.ModelIdentifier()
 	env.ThermalState = thermal
 	env.LowPowerMode = lowPower
+	env.Battery = apple.ProcessBattery()
 	// watchOS's notification center schedules once, daily and weekly notifications natively.
 	env.ScheduledNotifications = apple.NotificationsAvailable()
+	env.NotificationActions = apple.NotificationsAvailable()
+	env.NotificationReply = apple.NotificationsAvailable()
+	env.NotificationSound = apple.NotificationsAvailable()
 	env.Speak = apple.SpeakAvailable()
 	env.CanRenderDrawings = true
 	return env
@@ -430,13 +435,13 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 			continue
 		case driver.ItemAnimation:
-			s.animator.Apply(it.Animation)
+			s.animator.Apply(it.Animation())
 			continue
 		case driver.ItemBlockNative:
 			s.blockNative(s.view(it.ID))
 			continue
 		case driver.ItemAlert:
-			s.alert(it.Alert)
+			s.alert(it.Alert())
 			continue
 		case driver.ItemDiskSpace:
 			go apple.DiskSpace(it.Value, it.Count, false, s.engine.Dispatch)
@@ -469,7 +474,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 		case driver.ItemSpeech:
 			// watchOS has no Speech framework: the session reports it
 			// unavailable.
-			apple.HandleSpeech(it.Count, *it.Speech, s.engine.Dispatch)
+			apple.HandleSpeech(it.Count, *it.Speech(), s.engine.Dispatch)
 			continue
 		case driver.ItemSpeak:
 			dispatchWatchSpeak(it, apple.HandleSpeak, s.engine.Dispatch)
@@ -483,13 +488,13 @@ func (s *surface) apply(b *driver.MountBatch) {
 			s.engine.Dispatch(driver.NoWebCookies(it))
 			continue
 		case driver.ItemAuthSession:
-			if it.Auth != nil {
-				s.auths.handle(it.Count, *it.Auth, &s.w, s.engine.Dispatch)
+			if it.Auth() != nil {
+				s.auths.handle(it.Count, *it.Auth(), &s.w, s.engine.Dispatch)
 			}
 			continue
 		case driver.ItemPermission:
-			if it.Permission != nil {
-				s.perms.handle(it.Count, *it.Permission, &s.w, apple.NotificationPermission, s.engine.Dispatch)
+			if it.Permission() != nil {
+				s.perms.handle(it.Count, *it.Permission(), &s.w, apple.NotificationPermission, s.engine.Dispatch)
 			}
 			continue
 		case driver.ItemNotificationPermission, driver.ItemShowNotification, driver.ItemCloseNotification:
@@ -507,12 +512,17 @@ func (s *surface) apply(b *driver.MountBatch) {
 		case driver.ItemCapture:
 			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoCapture})
 			continue
+		case driver.ItemWebCommand:
+			if it.WebCommand == driver.WebSnapshotPage {
+				s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoWebSnapshot})
+			}
+			continue
 		case driver.ItemOpenDirectory, driver.ItemReleaseDirectory:
 			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDirectoryPersistence})
 			continue
 		case driver.ItemRenderDrawing:
 			if fn := watchRenderDrawing.Load(); fn != nil {
-				(*fn)(it.RenderDrawing, it.Count, s.engine.Dispatch)
+				(*fn)(it.RenderDrawing(), it.Count, s.engine.Dispatch)
 			} else {
 				s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDrawingRenderer})
 			}
@@ -589,10 +599,10 @@ func (s *surface) apply(b *driver.MountBatch) {
 			s.touched(v)
 			s.redraw[v.watchNode] = true
 		case driver.ItemImage:
-			v.image.Configure(it.Image)
+			v.image.Configure(it.Image())
 			s.touched(v)
 		case driver.ItemInput:
-			s.configureInput(v, it.Input)
+			s.configureInput(v, it.Input())
 		case driver.ItemInputValue:
 			if v.field != nil && v.field.Value(it.Value, it.Count) {
 				v.value = it.Value
@@ -612,8 +622,8 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 			s.crown.clearFocus(v.id)
 		case driver.ItemScrollConfig:
-			axisChanged := v.scroll.Horizontal != it.Scroll.Horizontal
-			v.scroll = *it.Scroll
+			axisChanged := v.scroll.Horizontal != it.Scroll().Horizontal
+			v.scroll = *it.Scroll()
 			s.sendScroll(v)
 			if axisChanged && s.sticky.pin(v.id, v.offset, v.scroll.Horizontal, s.animator) {
 				s.recull = true
@@ -636,7 +646,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 			s.w.f64(float64(to.X), float64(to.Y))
 			s.w.flag(false)
 		case driver.ItemStickyCells:
-			if s.sticky.set(v.id, it.Sticky, v.offset, v.scroll.Horizontal, s.animator, &s.w) {
+			if s.sticky.set(v.id, it.Sticky(), v.offset, v.scroll.Horizontal, s.animator, &s.w) {
 				s.recull = true
 			}
 		}

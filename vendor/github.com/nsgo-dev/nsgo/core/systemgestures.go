@@ -25,7 +25,7 @@ type SystemGestureOptions = driver.SystemGestureOptions
 func (cx *Scope) DeferSystemGestures(opts SystemGestureOptions) (release func()) {
 	owner := cx.current()
 	t := owner.tree()
-	if t == nil || t.closed || owner.disposed {
+	if t == nil || t.closed || owner.Disposed() {
 		return func() {}
 	}
 	hold := &SystemGestureOptions{
@@ -74,6 +74,6 @@ func (t *Tree) updateSystemGestures() {
 		combined.IOSEdges |= hold.IOSEdges
 		combined.AndroidRects = append(combined.AndroidRects, hold.AndroidRects...)
 	}
-	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemSystemGestures, SystemGestures: &combined})
+	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemSystemGestures, Payload: &combined})
 	t.changed = true
 }

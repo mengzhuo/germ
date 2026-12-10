@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -26,9 +27,69 @@ const (
 	xftDPIUnit = 1024
 )
 
-// environment reads what GTK and the session say about where the app
-// runs. There is no software keyboard, so its inset stays 0.
+// linuxProbed records which deferred capability groups have been probed at
+// least once so subsequent environmentLazy snapshots include their values.
+var linuxProbed atomic.Uint32
+
+type linuxEnvProbe struct {
+	appID string
+}
+
+func (p linuxEnvProbe) ProbeEnv(_ uint32, group driver.EnvLazy, env *driver.Environment) {
+	if group&driver.EnvLazyDevice != 0 {
+		env.DeviceName, env.DeviceModel = deviceIdentity()
+		linuxProbed.Or(uint32(driver.EnvLazyDevice))
+	}
+	if group&driver.EnvLazyScreenColor != 0 {
+		probeScreenColorPortal(p.appID)
+		env.ScreenColor = screenColorPortalReady.Load()
+		linuxProbed.Or(uint32(driver.EnvLazyScreenColor))
+	}
+	if group&driver.EnvLazySpeech != 0 {
+		env.Speak = speakAvailable()
+		linuxProbed.Or(uint32(driver.EnvLazySpeech))
+	}
+	if group&driver.EnvLazyCamera != 0 {
+		cam := scanCameraAvailable()
+		env.Camera = cam
+		env.ScanCode = cam
+		linuxProbed.Or(uint32(driver.EnvLazyCamera))
+	}
+	if group&driver.EnvLazyAudio != 0 {
+		ok := loadSound()
+		env.Audio = ok
+		env.AudioSchedule = ok
+		env.AudioPlaybackControls = ok
+		linuxProbed.Or(uint32(driver.EnvLazyAudio))
+	}
+	if group&driver.EnvLazyGPU != 0 {
+		env.GPU = loadGPU()
+		linuxProbed.Or(uint32(driver.EnvLazyGPU))
+	}
+	if group&driver.EnvLazyNotifications != 0 {
+		caps := notifyCapabilities()
+		env.ScheduledNotifications = true
+		env.NotificationActions = caps["actions"]
+		env.NotificationReply = caps["actions"] && caps["inline-reply"]
+		env.NotificationSound = true
+		linuxProbed.Or(uint32(driver.EnvLazyNotifications))
+	}
+}
+
+// environment reads what GTK and the session say about where the app runs,
+// resolving all capabilities eagerly (used directly by unit tests).
 func (w *window) environment() driver.Environment {
+	return w.buildEnvironment(false)
+}
+
+// environmentLazy reads what GTK and the session say about where the app runs
+// while deferring GStreamer, OpenGL/GLES, D-Bus portals/notifications and
+// speech-dispatcher probes until the app first reads them.
+func (w *window) environmentLazy() driver.Environment {
+	return w.buildEnvironment(true)
+}
+
+func (w *window) buildEnvironment(lazy bool) driver.Environment {
 	dark, reduce, contrast, dpi := false, false, false, int32(96*xftDPIUnit)
 	theme := ""
 	if settings := gtkSettingsGetDefault(); settings != 0 {
@@ -69,7 +130,60 @@ func (w *window) environment() driver.Environment {
 		fontScale = float32(float64(dpi) / float64(96*xftDPIUnit))
 	}
 	locale := sessionLocale()
-	deviceName, deviceModel := deviceIdentity()
+	probed := driver.EnvLazy(linuxProbed.Load())
+	var lazyMask driver.EnvLazy
+
+	var deviceName, deviceModel string
+	if lazy && probed&driver.EnvLazyDevice == 0 {
+		lazyMask |= driver.EnvLazyDevice
+	} else {
+		deviceName, deviceModel = deviceIdentity()
+	}
+
+	var screenColorOK bool
+	if lazy && probed&driver.EnvLazyScreenColor == 0 {
+		lazyMask |= driver.EnvLazyScreenColor
+	} else {
+		screenColorOK = w.screenColorAvailable()
+	}
+
+	var speakOK bool
+	if lazy && probed&driver.EnvLazySpeech == 0 {
+		lazyMask |= driver.EnvLazySpeech
+	} else {
+		speakOK = speakAvailable()
+	}
+
+	var camOK bool
+	if lazy && probed&driver.EnvLazyCamera == 0 {
+		lazyMask |= driver.EnvLazyCamera
+	} else {
+		camOK = scanCameraAvailable()
+	}
+
+	var soundOK bool
+	if lazy && probed&driver.EnvLazyAudio == 0 {
+		lazyMask |= driver.EnvLazyAudio
+	} else {
+		soundOK = loadSound()
+	}
+
+	var gpuOK bool
+	if lazy && probed&driver.EnvLazyGPU == 0 {
+		lazyMask |= driver.EnvLazyGPU
+	} else {
+		gpuOK = loadGPU()
+	}
+
+	var notifActions, notifReply bool
+	if lazy && probed&driver.EnvLazyNotifications == 0 {
+		lazyMask |= driver.EnvLazyNotifications
+	} else {
+		caps := notifyCapabilities()
+		notifActions = caps["actions"]
+		notifReply = caps["actions"] && caps["inline-reply"]
+	}
+
 	var frame driver.WindowFrame
 	if w.win != 0 {
 		var width, height int32
@@ -94,7 +208,7 @@ func (w *window) environment() driver.Environment {
 		FontScale:         fontScale,
 		ReduceMotion:      reduce,
 		IncreaseContrast:  contrast,
-		ScreenColor:       w.screenColorAvailable(),
+		ScreenColor:       screenColorOK,
 		RTL:               systemDirection() == gtkTextDirRTL || rightToLeft(locale),
 		PixelRatio:        float32(scale),
 		Locale:            locale,
@@ -107,6 +221,7 @@ func (w *window) environment() driver.Environment {
 		CanRenderDrawings: true,
 		HasWebView:        true,
 		CanSendInput:      w.canSendWebInput(),
+		WebInputFeatures:  driver.WebInputFeaturesAll,
 		OSVersion:         osVersion(),
 		Idiom:             driver.IdiomDesktop,
 		TitleBar:          w.titleBarArea(),
@@ -114,23 +229,30 @@ func (w *window) environment() driver.Environment {
 		FullScreen:        w.chrome.fullScreen,
 		Minimized:         minimized,
 		WindowFrame:       frame,
+		NativeWindow:      w.nativeWindow(),
 		CanDockPanels:     w.canDockPanels(),
 		Lifecycle:         w.lifecycle(),
 		LowPowerMode:      lowPowerMode(),
-		Speak:             speakAvailable(),
-		ScanCode:          scanCameraAvailable(),
-		Camera:            scanCameraAvailable(),
+		Battery:           battery(),
+		Speak:             speakOK,
+		ScanCode:          camOK,
+		Camera:            camOK,
 		Gamepads:          true,
-		Audio:             loadSound(),
+		ClipboardFiles:    true,
+		Audio:             soundOK,
 		DiscoverServices:  true,
-		AudioSchedule:     loadSound(),
-		GPU:               loadGPU(),
+		AudioSchedule:     soundOK,
+		GPU:               gpuOK,
 
-		AudioPlaybackControls: loadSound(),
+		AudioPlaybackControls: soundOK,
 		CanQuickLook:          w.canQuickLook(),
 
 		// org.freedesktop.Notifications has no schedule, so scheduled notifications are kept while the app runs.
 		ScheduledNotifications: true,
+		NotificationActions:    notifActions,
+		NotificationReply:      notifReply,
+		// Its sound-file and sound-name hints, which servers that play sounds follow.
+		NotificationSound: true,
 
 		// X11 positions windows and asks its window manager for stacking; a Wayland compositor chooses both for an ordinary toplevel.
 		CanPlaceWindows:        w.canPlace(),
@@ -143,10 +265,12 @@ func (w *window) environment() driver.Environment {
 
 		// Only an X11 session says which window is in front.
 		CanReadFrontmostApp: followed,
+		CanReadIdleTime:     canReadIdleTime(),
 		CustomCursor:        true,
 
 		// A window or panel cleared of its background shows through only while the display composites (look.go).
 		WindowTransparent: w.transparent && displayComposites(),
+		Lazy:              lazyMask,
 	}
 }
 
@@ -182,17 +306,27 @@ func prettyHostname(machineInfo string) string {
 }
 
 // hardwareModel is the firmware's product name, or a device tree's model on boards without DMI, such as a Raspberry Pi; empty when neither names one. It never changes while the app runs.
-var hardwareModel = sync.OnceValue(func() string {
-	if data, err := os.ReadFile("/sys/devices/virtual/dmi/id/product_name"); err == nil {
-		if model := firmwareModel(string(data)); model != "" {
-			return model
-		}
-	}
-	if data, err := os.ReadFile("/proc/device-tree/model"); err == nil {
-		return firmwareModel(string(data))
-	}
-	return ""
-})
+var (
+	hardwareModelOnce sync.Once
+	hardwareModelVal  string
+)
+
+func hardwareModel() string {
+	hardwareModelOnce.Do(func() {
+		hardwareModelVal = func() string {
+			if data, err := os.ReadFile("/sys/devices/virtual/dmi/id/product_name"); err == nil {
+				if model := firmwareModel(string(data)); model != "" {
+					return model
+				}
+			}
+			if data, err := os.ReadFile("/proc/device-tree/model"); err == nil {
+				return firmwareModel(string(data))
+			}
+			return ""
+		}()
+	})
+	return hardwareModelVal
+}
 
 // firmwareModel trims a firmware string and drops the placeholders board makers leave in it, which name no model.
 func firmwareModel(s string) string {
@@ -219,7 +353,7 @@ func displays() []driver.DisplayInfo {
 	watchDisplays(model)
 	count := gListModelGetNItems(model)
 	out := make([]driver.DisplayInfo, 0, count)
-	for i := uint32(0); i < count; i++ {
+	for i := range count {
 		monitor := gListModelGetItem(model, i)
 		if monitor == 0 {
 			continue
@@ -446,7 +580,9 @@ func mappedCallback(widget, data uintptr) {
 		}
 	}
 	if !w.canHoldPointer() {
-		w.releasePointer(true)
+		if rel, ok := linuxPointerRelease.Get(); ok {
+			rel(w, true)
+		}
 	}
 	w.syncOwnedVisibility()
 	w.updateEnvironment()
@@ -461,17 +597,24 @@ func activityCallback(object, pspec, data uintptr) {
 	windowHandles.Range(func(_, v any) bool {
 		if w := v.(*window); !w.closing {
 			if lockedPointer.owner == w && !w.canHoldPointer() {
-				w.releasePointer(true)
+				if rel, ok := linuxPointerRelease.Get(); ok {
+					rel(w, true)
+				}
 			}
 			w.syncOwnedVisibility()
 			active := windowActive(w.win)
 			if active {
 				w.focused = true
+			} else if !windowActive(w.rootWindow()) {
+				// Another window or app took the focus: a press beyond the
+				// overlays shown past this window.
+				w.pressBeyond()
 			}
 			// Keys and mouse buttons held come up in another window once this one is no longer active: an embedded surface's is the host's.
 			if !windowActive(w.rootWindow()) {
 				w.releaseKeys()
 				w.releaseMouseButtons()
+				w.cancelPan()
 			}
 			if w.kind == driver.SurfacePanel && w.hideOnBlur && w.visible && w.focused && !active {
 				w.visible = false
@@ -489,11 +632,12 @@ func activityCallback(object, pspec, data uintptr) {
 // updateEnvironment reads the environment again and reports it when it
 // changed.
 func (w *window) updateEnvironment() {
-	env := w.environment()
+	env := w.environmentLazy()
 	w.devFrame.record(w, env)
 	if w.engine != nil {
 		w.reportFrameWindow(env)
 	}
+	defer w.followCaptionLook()
 	if env.Equal(w.env) {
 		return
 	}
@@ -590,6 +734,7 @@ func windowStateCallback(window, pspec, data uintptr) {
 		w.showMenuBar()
 	}
 	w.updateEnvironment()
+	w.updatePointerCursor()
 }
 
 // sessionLocale returns the user's locale as a BCP 47 tag, such as

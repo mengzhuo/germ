@@ -3,6 +3,7 @@ package base
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/base/internal/parts"
@@ -185,17 +186,17 @@ func (e segmentEditor) label(s TimeSegment) string {
 
 // text is the time as it shows.
 func (e segmentEditor) text() string {
-	out := ""
+	var out strings.Builder
 	for i, s := range e.segments() {
 		switch {
 		case s == SegmentPeriod:
-			out += " "
+			out.WriteString(" ")
 		case i > 0:
-			out += ":"
+			out.WriteString(":")
 		}
-		out += e.label(s)
+		out.WriteString(e.label(s))
 	}
-	return out
+	return out.String()
 }
 
 func (e segmentEditor) withValue(s TimeSegment, v int) TimeOfDay {

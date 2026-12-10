@@ -26,7 +26,7 @@ type windowPointer struct {
 	tested   bool
 	// An animated image changes the alpha under a still pointer.
 	animatedImage bool
-	videos        map[*apple.Video]struct{} // videos with an alpha threshold
+	videos        map[videoView]struct{} // videos with an alpha threshold
 }
 
 // setPointerEvents makes the window take the pointer as mode says, from now.
@@ -130,7 +130,7 @@ func (s *surface) passUnpaintedAt(loc apple.CGPoint) (objc.ID, bool) {
 func (s *surface) paintedHit(hit objc.ID) bool {
 	stop := s.native.Send(selSuperview)
 	for n := hit; n != 0 && n != stop; n = n.Send(selSuperview) {
-		if v := views[n]; v != nil && driver.Painted(v.kind, &v.style, v.events, v.windowDrag) {
+		if v := views[n]; v != nil && driver.Painted(v.kind, v.viewStyle(), v.events, v.windowDrag) {
 			return true
 		}
 	}

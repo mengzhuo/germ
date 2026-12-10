@@ -235,9 +235,7 @@ const (
 	// EventNotification answers ItemNotificationPermission and
 	// ItemShowNotification Count.
 	EventNotification
-	// EventNotificationPress reports that the user pressed the
-	// notification whose ID is Text, the one that started the app
-	// included.
+	// EventNotificationPress reports that the user pressed the notification whose ID is Text, the one that started the app included, or chose one of its actions: then Data is a *NotificationResponse.
 	EventNotificationPress
 	// EventBiometric answers an ItemBiometricAvailability or
 	// ItemBiometricAuthenticate request: Index is a kind or result.
@@ -304,6 +302,33 @@ const (
 	EventMiniProgramSignIn
 	// EventMediaCommand carries a MediaCommand in Data for publication Count. It has no EventMask bit.
 	EventMediaCommand
+	// EventTrayVisible reports whether tray icon Count can be seen (Finished), as the platform finds it changed: an icon the menu bar has no room for, such as one behind a MacBook's notch, cannot. A platform that never sends it leaves every icon it shows visible. It has no EventMask bit.
+	EventTrayVisible
+	// EventIdleTime answers ItemIdleTime Count. Finished reports availability, and Duration is the time since the user's last input in any app. It has no EventMask bit.
+	EventIdleTime
+	// EventTextCommand carries a platform text-editing command name (such as a Cocoa NSResponder selector like "moveToBeginningOfParagraph:" or "deleteToEndOfParagraph:") in Text for input ID whose InputConfig.ReportTextCommands is set. It has no EventMask bit.
+	EventTextCommand
+	// EventSelectionAction is a custom action chosen from a selection area's native selection menu (Text is the SelectionAction's Name). It has no EventMask bit.
+	EventSelectionAction
+	// EventOverlayArea gives the area the surface's anchored overlays are shown in past its window, in the root view's coordinates: Point its origin and Size its size, the desktops' work area of the window's display, where they show them in popup windows of their own; Index is OverlayAreaNone to keep them in the window, OverlayArea to have the core place them in it, or OverlayPlacedByPlatform to have the core lay them out in Size, place each on its side of its anchor as if nothing were in the way and hear where the platform put it (EventOverlayPlaced), where only the platform knows the screen, as on Wayland. The core marks each overlay so placed ViewProps.BeyondWindow. It names no view and has no EventMask bit.
+	EventOverlayArea
+	// EventOverlayPlaced says where a platform that places overlays itself (OverlayPlacedByPlatform) put overlay ID: Point its origin in the root view, Index the side of its anchor it went on (OverlaySideBottom, ...) and Size its size there, less than the overlay's where the screen had no room for it, which the core then lays it out in. It has no EventMask bit.
+	EventOverlayPlaced
+)
+
+// EventOverlayArea's Index.
+const (
+	OverlayAreaNone = iota
+	OverlayArea
+	OverlayPlacedByPlatform
+)
+
+// The side of its anchor an overlay goes on: ViewProps.OverlaySide and EventOverlayPlaced's Index, as core's Placement.
+const (
+	OverlaySideBottom = iota + 1
+	OverlaySideTop
+	OverlaySideLeft
+	OverlaySideRight
 )
 
 // SharedItem is text or a file copied from an incoming share.
@@ -325,6 +350,17 @@ const EventKeyDown EventKind = EventKey
 
 // EventMouseDown reports a mouse button going down on view ID (Button, Count the consecutive click count, Point in the view, Page in its root view, Modifiers the keys held), or with ID 0 when no view under the pointer hears mouse buttons and the surface asked for held mouse buttons (MountItem.HeldMouseButtons). Its bit in a view's mask means the view hears mouse buttons, going down and coming up (EventMouseUp). An EventMask has no room for another kind, so it shares EventAlert's, an answer that names no view and never carries a Button: a mouse button down always has Button != MouseButtonNone.
 const EventMouseDown EventKind = EventAlert
+
+// EventDragFilesEnd reports that a drag of files out of the app, which a press on view ID started from its ViewProps.DragFiles, ended: Index is the DragOperation the destination took, DragOperationNone when the drag was cancelled or dropped where nothing took the files. Its bit in a view's mask means a drag on the view carries files out. An EventMask has no room for another kind, so it shares EventOpenURL's, an answer that names no view: one with an ID is a drag's end.
+const EventDragFilesEnd EventKind = EventOpenURL
+
+// What the destination of a drag of files out of the app did with them, in EventDragFilesEnd's Index, as core.DragOperation.
+const (
+	DragOperationNone = iota
+	DragOperationCopy
+	DragOperationMove
+	DragOperationLink
+)
 
 // EventVideoPlay reports that the platform played video ID, not the app's Paused. It shares EventMenuClosed's kind as EventVideoPause shares EventImageInfo's.
 const EventVideoPlay EventKind = EventMenuClosed
@@ -362,6 +398,11 @@ type EventMask uint64
 
 // Has reports whether m holds k.
 func (m EventMask) Has(k EventKind) bool { return m&(1<<k) != 0 }
+
+// SelectionGeometry is what a platform measures of a selection area's selection itself, in the area: Range the box of the selected lines and Focus the zero-width caret where the selection ends as the user moved it.
+type SelectionGeometry struct {
+	Range, Focus Bounds
+}
 
 // Event is one report from the platform to the engine.
 type Event struct {
@@ -405,6 +446,14 @@ type Event struct {
 	// document order (EventSelectionChange), nil on a platform that
 	// does not report them.
 	Ranges []SelectedRange
+	// SelectionFocus is where EventSelectionChange's selection ends as
+	// the user moved it, zero when the platform does not report it.
+	SelectionFocus SelectedCaret
+	// SelectionGeometry is the selection's geometry as the platform
+	// measured it, nil to have the core measure it from Ranges and
+	// SelectionFocus.
+	SelectionGeometry *SelectionGeometry
+
 	// Repeat is whether EventKeyDown's key is a held key's auto-repeat.
 	Repeat bool
 	// KeyCode is the physical position of an EventKeyDown or EventKeyUp, named as KeyboardEvent.code. It is empty when the position is unknown.

@@ -79,6 +79,8 @@ func boolFlag(fs *flag.FlagSet, name, usage string) *boolOverride {
 type overrides struct {
 	name, id, version *override[string]
 	buildNumber       *override[int]
+	// plugins are -plugin's flags, a plugin's setting each (parsePluginFlags).
+	plugins *[]string
 }
 
 func bindOverrides(fs *flag.FlagSet) *overrides {
@@ -87,6 +89,7 @@ func bindOverrides(fs *flag.FlagSet) *overrides {
 		id:          stringFlag(fs, "id", "the bundle `id` (default: nsgo.yaml's id)"),
 		version:     stringFlag(fs, "version", "the app `version` (default: nsgo.yaml's version)"),
 		buildNumber: intFlag(fs, "build-number", "the build's `number`, CFBundleVersion and Android's versionCode (default: nsgo.yaml's build_number)"),
+		plugins:     stringListFlag(fs, "plugin", "set a plugin's `name.setting=value` over nsgo.yaml's plugins, as -plugin tsx.limits=default; repeatable"),
 	}
 }
 
@@ -99,6 +102,8 @@ func (o *overrides) apply(p *project) {
 	o.id.replace(&p.ID)
 	o.version.replace(&p.Version)
 	o.buildNumber.replace(&p.BuildNumber)
+	p.pluginFlags = slices.Clone(*o.plugins)
+	p.pluginsResolved = false
 }
 
 // devFlags are nsgo dev's flags; those that name an nsgo.yaml value replace
@@ -123,8 +128,8 @@ type devFlags struct {
 	auto        bool
 	lang        string
 	clip        string
-	limits      limitsFlag
 	layout      layoutFlag
+	services    bool
 }
 
 // layoutFlag is -layout: alone bounds, or what DevTools' layout audit starts showing, joined by commas: bounds, grid and grid=N, N from 4 to 1000000 points (-layout=bounds,grid=4). It holds the parts without spaces, as the dev client reads them (the root package's parseDevLayout).
@@ -161,33 +166,9 @@ func (l *layoutFlag) Set(v string) error {
 	return nil
 }
 
-// limitsFlag is -limits: alone the sandbox's default limits, or limits
-// as tsx.ParseLimits reads them (-limits=nodes=1000,call=500ms).
-type limitsFlag string
-
-func (l *limitsFlag) String() string   { return string(*l) }
-func (l *limitsFlag) IsBoolFlag() bool { return true }
-
-func (l *limitsFlag) Set(v string) error {
-	switch v {
-	case "true":
-		v = "default"
-	case "false":
-		v = ""
-	}
-	for _, kv := range strings.Split(v, ",") {
-		if k, _, _ := strings.Cut(kv, "="); v != "" && v != "default" &&
-			!slices.Contains([]string{"load", "call", "call-total", "stack", "nodes", "timers", "requests", "sounds", "body", "storage", "memory"}, k) {
-			return fmt.Errorf("no limit %q: load, call, call-total, stack, nodes, timers, requests, sounds, body, storage or memory", k)
-		}
-	}
-	*l = limitsFlag(v)
-	return nil
-}
-
 func bindDevFlags(fs *flag.FlagSet) *devFlags {
 	f := &devFlags{overrides: bindOverrides(fs)}
-	f.target = stringFlag(fs, "target", "`target` to use: native, tui, web, ios, ios_simulator, tvos, tvos_simulator, watchos, watchos_simulator, android (a device or emulator), miniprogram_wechat, miniprogram_qq, miniprogram_alipay or miniprogram_douyin (default: nsgo.yaml's dev.target)")
+	f.target = stringFlag(fs, "target", "`target` to use: native, tui, web, ios, ios_simulator, tvos, tvos_simulator, watchos, watchos_simulator, android (a device or emulator), miniprogram_wechat, miniprogram_qq, miniprogram_alipay, miniprogram_douyin, minigame_wechat or minigame_douyin (default: nsgo.yaml's dev.target)")
 	f.hotReload = boolFlag(fs, "hot-reload", "rebuild and restart on changes (default: nsgo.yaml's dev.hot_reload, else true)")
 	fs.BoolVar(&f.fps, "fps", false, "start the app with --nsgo-fps, showing the performance monitor")
 	fs.IntVar(&f.port, "port", 8080, "the dev server's `port`, which serves the web target; the next free one when taken")
@@ -207,8 +188,8 @@ func bindDevFlags(fs *flag.FlagSet) *devFlags {
 	fs.BoolVar(&f.auto, "automation", false, "let agents drive the running app over nsgo mcp, on macOS, Windows, Linux, the web, mini programs and Apple devices and simulators: windows, snapshots, presses, typing, menus, alerts and screenshots")
 	fs.StringVar(&f.lang, "lang", "", "start the app with --nsgo-lang, in this `locale`, as de or zh-Hant, or a pseudo locale: en-XA accents and lengthens its messages, ar-XB mirrors them")
 	fs.StringVar(&f.team, "team", "", "the Apple developer `team` the iOS target signs with (default: the team Xcode last used)")
+	fs.BoolVar(&f.services, "services", true, "start nsgo.yaml's dev.services before the app and give the apps this machine starts dev.env; -services=false runs the app alone")
 	fs.StringVar(&f.clip, "clip", "", "with -target ios or ios_simulator, run nsgo.yaml's App Clip alone, opened from this `url`, in place of the app")
-	fs.Var(&f.limits, "limits", "run a TSX app sandboxed, as tsx.View runs a package: within the default limits, or those given (`load=10s,call=2s,call-total=0,stack=1000,nodes=200000,timers=10000,requests=32,sounds=256,body=67108864,storage=1048576`), and nsgo.yaml's capabilities")
 	return f
 }
 
@@ -216,12 +197,11 @@ func bindDevFlags(fs *flag.FlagSet) *devFlags {
 func (f *devFlags) options() devOptions {
 
 	return devOptions{apply: f.apply, port: f.port, host: f.host, open: f.open, device: f.device, androidHost: f.androidHost, team: f.team, release: f.release, debug: f.debug, trace: f.trace,
-		highlight: f.highlight, devtools: f.devtools, layout: string(f.layout), automation: f.auto, fps: f.fps, lang: f.lang, clip: f.clip, profile: f.profile}
+		highlight: f.highlight, devtools: f.devtools, layout: string(f.layout), automation: f.auto, fps: f.fps, lang: f.lang, clip: f.clip, profile: f.profile, services: f.services}
 }
 
 func (f *devFlags) apply(p *project) {
 	f.overrides.apply(p)
-	p.devLimits = string(f.limits)
 	f.target.replace(&p.Dev.Target)
 	if f.hotReload.set {
 		p.Dev.HotReload = &f.hotReload.value
@@ -241,6 +221,8 @@ type buildFlags struct {
 	jobs    *override[int]
 	channel *override[string]
 	notes   string
+	stream  string
+	rollout time.Duration
 	run     bool
 	embed   bool
 	release bool
@@ -252,7 +234,7 @@ type buildFlags struct {
 
 func bindBuildFlags(fs *flag.FlagSet) *buildFlags {
 	f := &buildFlags{overrides: bindOverrides(fs)}
-	f.targets = stringFlag(fs, "target", "comma-separated `targets`: all for every platform Go and Xcode build, miniprogram for every mini program, or their names; a bare OS such as windows builds both its architectures (default: nsgo.yaml's build.targets)")
+	f.targets = stringFlag(fs, "target", "comma-separated `targets`: all for every platform Go and Xcode build, miniprogram for every mini program, minigame for every mini game, or their names; a bare OS such as windows builds both its architectures (default: nsgo.yaml's build.targets)")
 	f.output = stringFlag(fs, "output", "the `output` directory (default: nsgo.yaml's build.output)")
 	f.ldflags = stringListFlag(fs, "ldflags", "add app linker `flags` to nsgo.yaml's build.ldflags, as go build's -ldflags takes them; repeat for more")
 	f.open = boolFlag(fs, "open", "open the output directory (default: nsgo.yaml's build.open)")
@@ -267,6 +249,8 @@ func bindBuildFlags(fs *flag.FlagSet) *buildFlags {
 	f.jobs = intFlag(fs, "jobs", "how many targets build at once, sharing compile workers across them (default: nsgo.yaml's build.jobs, else half the CPUs)")
 	f.channel = stringFlag(fs, "channel", "the `channel` the packages are handed out through, which decides how they update: direct, store, steam or none (default: nsgo.yaml's updates.channel)")
 	fs.StringVar(&f.notes, "release-notes", "", "a Markdown `file` of the release's notes, which the appcasts carry for the update prompts to show")
+	fs.StringVar(&f.stream, "release-channel", "", "the release `channel`, such as beta, the appcasts offer this release on: only users who opted into it with updater.SetChannel are offered it (default: the default stream)")
+	fs.DurationVar(&f.rollout, "phased-rollout", 0, "roll this release out in seven groups of installations, one more each `interval`, such as 24h, to automatic checks; manual checks get it at once (default: everyone at once)")
 	fs.BoolVar(&f.run, "run", false, "start the package built for this machine: the app, the iPhone's, simulator's or Android device's, or the site served")
 	fs.StringVar(&f.device, "device", "", "the `device` -run starts the package on: an iPhone's name, UDID, serial or ECID, a simulator's name or UDID, or an adb serial or emulator's AVD name (default: the only one connected, or the booted simulator)")
 	fs.StringVar(&f.team, "team", "", "the Apple developer `team` -run signs the iPhone's package with (default: the team Xcode last used)")
@@ -298,6 +282,7 @@ func (f *buildFlags) apply(p *project) {
 	if f.notes != "" {
 		p.updatesNotes, _ = filepath.Abs(f.notes)
 	}
+	p.releaseChannel, p.phasedRollout = f.stream, f.rollout
 	p.Build.LDFlags = append(p.Build.LDFlags, (*f.ldflags)...)
 	p.buildRun, p.buildEmbed, p.buildDynamic = f.run, f.embed, f.dynamic
 	p.buildReleaseTags = f.release

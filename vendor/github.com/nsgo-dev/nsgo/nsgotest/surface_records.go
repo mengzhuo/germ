@@ -33,6 +33,13 @@ type SurfaceConfig struct {
 	PointerEvents                  core.WindowPointerEvents
 	Transparent, NoShadow          bool
 	SkipTaskbar                    bool
+	// ExcludeFromCapture reports a window or a panel opened out of captures (core.WindowOptions.ExcludeFromCapture, core.PanelOptions.ExcludeFromCapture).
+	ExcludeFromCapture bool
+	// Maximized reports a window opened maximized (core.WindowOptions.Maximized).
+	Maximized bool
+	// TitleBar and TitleBarHeight report a window opened with its title bar so (core.WindowOptions.TitleBar, core.WindowOptions.TitleBarHeight).
+	TitleBar       core.TitleBarStyle
+	TitleBarHeight core.Points
 	// Tray and Scene identify an existing tray icon or system scene,
 	// when the surface was opened for one.
 	Tray, Scene uint32
@@ -56,7 +63,7 @@ func surfaceRecord(c *driver.SurfaceConfig) SurfaceConfig {
 		Material: c.Material, Constraints: c.Constraints, HideOnBlur: c.HideOnBlur, NoActivate: c.NoActivate,
 		Dock:          core.PanelDock{Edge: dockEdge(c.Dock.Edge), Display: c.Dock.Display, Margin: c.Dock.Margin},
 		PointerEvents: c.PointerEvents, Transparent: c.Transparent, NoShadow: c.NoShadow, SkipTaskbar: c.SkipTaskbar,
-		Tray: c.Tray, Scene: c.Scene, Workspaces: c.Workspaces, Main: c.Main,
+		ExcludeFromCapture: c.ExcludeFromCapture, Maximized: c.Maximized, TitleBar: c.TitleBar, TitleBarHeight: c.TitleBarHeight, Tray: c.Tray, Scene: c.Scene, Workspaces: c.Workspaces, Main: c.Main,
 	}
 }
 

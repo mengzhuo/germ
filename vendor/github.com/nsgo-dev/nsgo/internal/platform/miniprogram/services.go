@@ -3,6 +3,7 @@
 package miniprogram
 
 import (
+	"errors"
 	"log"
 	"path"
 	"syscall/js"
@@ -32,7 +33,8 @@ func (s *surface) call(name string, opts map[string]any, done func(res js.Value,
 	fail = js.FuncOf(func(_ js.Value, args []js.Value) any { finish(first(args), false); return nil })
 	opts["success"], opts["fail"] = success, fail
 	if fn := s.api.Get(name); fn.Type() != js.TypeFunction {
-		finish(js.Undefined(), false)
+		// done may take mu, which the caller may hold: it runs once the caller is done, as a host's answer does.
+		go finish(js.Undefined(), false)
 		return
 	}
 	s.api.Call(name, opts)
@@ -45,6 +47,21 @@ func first(args []js.Value) js.Value {
 	return js.Undefined()
 }
 
+// hostError is the error a host's failure carries: its errMsg or message, else fallback.
+func hostError(res js.Value, fallback string) error {
+	if res.Type() == js.TypeObject {
+		for _, key := range []string{"errMsg", "message"} {
+			if m := res.Get(key); m.Type() == js.TypeString && m.String() != "" {
+				return errors.New(m.String())
+			}
+		}
+	}
+	if res.Type() == js.TypeString && res.String() != "" {
+		return errors.New(res.String())
+	}
+	return errors.New(fallback)
+}
+
 // service carries out an item no view shows.
 func (s *surface) service(it *driver.MountItem) {
 	switch it.Kind {
@@ -55,7 +72,7 @@ func (s *surface) service(it *driver.MountItem) {
 			s.applyUpdate()
 		}
 	case driver.ItemAlert:
-		s.alert(it.Alert)
+		s.alert(it.Alert())
 	case driver.ItemSetClipboard:
 		s.call("setClipboardData", map[string]any{"data": it.Value}, nil)
 	case driver.ItemDiskSpace:
@@ -73,18 +90,18 @@ func (s *surface) service(it *driver.MountItem) {
 		// the clipboard for the user to paste, as the platforms' own pages do.
 		s.call("setClipboardData", map[string]any{"data": it.Value}, nil)
 		s.engine.Dispatch(driver.Event{Kind: driver.EventOpenURL, Count: it.Count})
-	case driver.ItemPickImages:
-		s.pickImages(*it.Pick, it.Count, "album")
+	case driver.ItemPickImages, driver.ItemPickFiles, driver.ItemOpenFile:
+		if handle, ok := mpFilePickers.Get(); ok {
+			handle(s, it)
+		}
 	case driver.ItemTakePhoto:
-		s.pickImages(*it.Pick, it.Count, "camera")
-	case driver.ItemPickFiles:
-		s.pickFiles(*it.Files, it.Count)
+		if handle, ok := mpCameras.Get(); ok {
+			handle(s, it)
+		}
 	case driver.ItemPickDirectories:
 		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDirectoryPicker})
 	case driver.ItemOpenDirectory, driver.ItemReleaseDirectory:
 		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDirectoryPersistence})
-	case driver.ItemOpenFile:
-		s.openFile(it.Open, it.Count)
 	case driver.ItemRevealFile, driver.ItemTrashFile:
 		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoFileRevealer})
 	case driver.ItemCapture:
@@ -112,46 +129,74 @@ func (s *surface) service(it *driver.MountItem) {
 			s.engine.Dispatch(ev)
 		}
 	case driver.ItemImageInfo:
-		s.imageInfo(it)
+		if handle, ok := mpImageSizes.Get(); ok {
+			handle(s, it)
+		}
 	case driver.ItemKeepImage:
-		s.images.keep(it.Value)
+		if keep, ok := mpImageKeep.Get(); ok {
+			keep(s, it.Value)
+		}
 	case driver.ItemReleaseImage:
-		s.images.release(it.Value)
+		if rel, ok := mpImageRelease.Get(); ok {
+			rel(s, it.Value)
+		}
 	case driver.ItemImageCacheLimit:
-		s.images.setLimit(it.Bytes)
+		if lim, ok := mpImageLimit.Get(); ok {
+			lim(s, it.Bytes)
+		}
 	case driver.ItemAppearance:
 		s.appearance = it.Appearance
 		s.navigationColors()
 	case driver.ItemStatusBar:
-		s.statusBar(it.StatusBar)
+		s.statusBar(it.StatusBar())
 	case driver.ItemSensor:
-		if it.Sensor.Command != driver.SensorStop {
+		if it.Sensor().Command != driver.SensorStop {
 			s.engine.Dispatch(driver.NoSensor(it))
 		}
 	case driver.ItemSpeech:
 		// The environment says it has no speech: the core sends none.
 	case driver.ItemSpeak:
-		s.speak(it)
+		if handle, ok := mpSpeaks.Get(); ok {
+			handle(s, it)
+		}
 	case driver.ItemPermission:
-		if it.Permission != nil {
-			s.permission(it.Count, *it.Permission)
+		if it.Permission() != nil {
+			if handle, ok := mpPermissions.Get(); ok {
+				handle(s, it.Count, *it.Permission())
+			}
 		}
 	case driver.ItemNotificationPermission, driver.ItemShowNotification:
 		// A mini program shows no system notifications: its platforms' subscription messages are sent by a server.
 		s.engine.Dispatch(driver.NoNotification(it))
+	case driver.ItemHaptic:
+		s.call("vibrateShort", map[string]any{"type": hapticType(it.Count)}, nil)
 	case driver.ItemCloseNotification, driver.ItemBadge:
 		// Nothing shows to close, and a mini program has no icon badge.
 	}
+}
+
+// hapticType is the strength wx.vibrateShort plays a haptic at.
+func hapticType(h driver.Haptic) string {
+	switch h {
+	case driver.HapticMedium, driver.HapticSuccess, driver.HapticWarning:
+		return "medium"
+	case driver.HapticHeavy, driver.HapticRigid, driver.HapticError:
+		return "heavy"
+	}
+	return "light"
 }
 
 // alert shows the platform's modal for one or two actions, its action sheet
 // for more or for a sheet. The sheet lists the actions but the cancel
 // one, which its own cancel button is.
 func (s *surface) alert(c *driver.AlertConfig) {
+	// A host may answer within showModal or showActionSheet, called with mu held: the answer takes mu on a goroutine of its own.
 	answer := func(index int) {
-		s.mu.Lock()
-		s.m.answerAlert(c.ID, index)
-		s.mu.Unlock()
+		go func() {
+			s.mu.Lock()
+			defer s.unlock()
+			s.m.answerAlert(c.ID, index)
+		}()
 	}
 	cancel := -1
 	for i, a := range c.Actions {
@@ -321,7 +366,7 @@ func (s *surface) openFile(f *driver.SharedFile, count uint32) {
 	s.call("openDocument", map[string]any{"filePath": f.Path, "showMenu": true}, func(res js.Value, ok bool) {
 		ev := driver.Event{Kind: driver.EventFiles, Count: count, Finished: ok}
 		if !ok {
-			ev.Text = res.Get("errMsg").String()
+			ev.Text = hostError(res, "the document did not open").Error()
 		}
 		s.engine.Dispatch(ev)
 	})
@@ -329,11 +374,15 @@ func (s *surface) openFile(f *driver.SharedFile, count uint32) {
 
 func (s *surface) imageInfo(it *driver.MountItem) {
 	ev := driver.Event{Kind: driver.EventImageInfo, Count: it.Count}
-	s.call("getImageInfo", map[string]any{"src": s.imageURL(it.Image.Source)}, func(res js.Value, ok bool) {
-		if ok {
-			ev.Size = driver.Size{Width: driver.Points(res.Get("width").Float()), Height: driver.Points(res.Get("height").Float())}
+	s.call("getImageInfo", map[string]any{"src": s.imageURL(it.Image().Source)}, func(res js.Value, ok bool) {
+		var w, h js.Value
+		if ok && res.Type() == js.TypeObject {
+			w, h = res.Get("width"), res.Get("height")
+		}
+		if w.Type() == js.TypeNumber && h.Type() == js.TypeNumber {
+			ev.Size = driver.Size{Width: driver.Points(w.Float()), Height: driver.Points(h.Float())}
 		} else {
-			ev.Text = res.Get("errMsg").String()
+			ev.Text = hostError(res, "the image did not load").Error()
 		}
 		s.engine.Dispatch(ev)
 	})

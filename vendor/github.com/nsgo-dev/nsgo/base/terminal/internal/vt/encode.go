@@ -133,6 +133,27 @@ type KeyEncoder struct {
 func NewKeyEncoder() (*KeyEncoder, error) { return &KeyEncoder{}, nil }
 func (e *KeyEncoder) Free()               { *e = KeyEncoder{} }
 
+// KeyEncoderOptions configures a KeyEncoder without a Terminal.
+type KeyEncoderOptions struct {
+	CursorKeyApplication bool
+	KeypadKeyApplication bool
+	ModifyOtherKeys      bool
+	KittyFlags           uint8
+	OptionAsAlt          bool
+}
+
+// SetOptions sets the modes the encoder encodes with.
+func (e *KeyEncoder) SetOptions(o KeyEncoderOptions) {
+	e.modes.ApplicationCursor = o.CursorKeyApplication
+	e.modes.ApplicationKeypad = o.KeypadKeyApplication
+	e.modes.ModifyOtherKeys = 0
+	if o.ModifyOtherKeys {
+		e.modes.ModifyOtherKeys = 1
+	}
+	e.modes.KittyKeyboard = o.KittyFlags
+	e.optionAlt = o.OptionAsAlt
+}
+
 func inputMods(m Mods) govtinput.Modifiers {
 	var out govtinput.Modifiers
 	if m&ModShift != 0 {

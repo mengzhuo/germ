@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -188,9 +190,12 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 	if simulator {
 		target += "_simulator"
 	}
-	// Go's runtime objects target a newer OS than the minimum; the
-	// linker's warning about it is noise.
-	if err := goBuildWith(ctx, p, filepath.Join(app, p.Name), env, buildExtra{target: target}, "-extldflags=-Wl,-w"); err != nil {
+	link, done, err := appleLinkFlags(p, simulator, "-Wl,-w")
+	if err != nil {
+		return "", err
+	}
+	defer done()
+	if err := goBuildWith(ctx, p, filepath.Join(app, p.Name), env, buildExtra{target: target}, link); err != nil {
 		return "", err
 	}
 	stage(ctx, "bundling the app")
@@ -285,6 +290,36 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 		return app, nil
 	}
 	return app, signIOSSimulatorBundle(ctx, p, sys, app, assetPacks)
+}
+
+// simulatedEntitlements are what the simulator grants an app from its
+// executable's __TEXT,__entitlements section, as Xcode's
+// Simulated.xcent: the application identifier, without which the
+// Keychain refuses every read and write (errSecMissingEntitlement). The
+// simulator refuses to launch an app whose ad hoc signature claims it, so
+// it goes in the executable, not the signature (signIOSSimulatorBundle).
+// It has no team prefix, as the simulator needs none, so that items stay
+// readable whichever team, if any, builds the app.
+func (p *project) simulatedEntitlements() map[string]any {
+	return map[string]any{"application-identifier": p.ID}
+}
+
+// appleLinkFlags is the -extldflags of an Apple app's executable with
+// flags, the linker's arguments: Go's runtime objects target a newer OS
+// than the minimum, so callers pass -Wl,-w to silence the linker's
+// warning about it. A simulator build also embeds simulatedEntitlements
+// in the file done removes.
+func appleLinkFlags(p *project, simulator bool, flags ...string) (link string, done func(), err error) {
+	done = func() {}
+	if simulator {
+		path, err := writeEntitlements(p.simulatedEntitlements())
+		if err != nil {
+			return "", nil, err
+		}
+		done = func() { os.Remove(path) }
+		flags = append(flags, "-Wl,-sectcreate,__TEXT,__entitlements,"+path)
+	}
+	return "-extldflags '" + strings.Join(flags, " ") + "'", done, nil
 }
 
 // signIOSSimulatorBundle signs a simulator .app bundle ad hoc with any
@@ -449,9 +484,14 @@ func configureAppleDeviceDev(p *project, sys *appleOS, opts devOptions) error {
 	if opts.server == nil {
 		return nil
 	}
-	// The device reaches the dev server over the LAN.
+	// The device reaches the dev server over the LAN, and dev.env's addresses on this machine at the same address.
 	if lan := opts.server.lanURLs(); len(lan) > 0 {
 		p.devURL, p.devToken = lan[0], opts.server.token
+		host := ""
+		if u, err := neturl.Parse(lan[0]); err == nil {
+			host = u.Hostname()
+		}
+		p.devEnv = devEnvQuery(opts.server.appEnvironment(), host)
 		return nil
 	}
 	if opts.automation {
@@ -677,9 +717,7 @@ func (p *project) xcodeEntitlements(widgets, clip bool) map[string]any {
 	if clip {
 		ents["com.apple.developer.associated-appclip-app-identifiers"] = []any{"$(AppIdentifierPrefix)" + p.AppClip.ID}
 	}
-	for k, v := range p.cloudEntitlements("") {
-		ents[k] = v
-	}
+	maps.Copy(ents, p.cloudEntitlements(""))
 	return ents
 }
 
@@ -737,7 +775,7 @@ type iosDevice struct {
 	Platform      string // "iOS", "tvOS"
 	UDID          string
 	Serial        string
-	ECID          int64
+	ECID          uint64
 	Paired        bool
 	Connected     bool
 	DeveloperMode bool
@@ -762,7 +800,7 @@ type devicectlDevice struct {
 		Platform     string `json:"platform"`
 		UDID         string `json:"udid"`
 		SerialNumber string `json:"serialNumber"`
-		ECID         int64  `json:"ecid"`
+		ECID         uint64 `json:"ecid"`
 	} `json:"hardwareProperties"`
 	ConnectionProperties struct {
 		PairingState string `json:"pairingState"`
@@ -774,7 +812,7 @@ type devicectlDevice struct {
 			Platform     string `json:"platform"`
 			UDID         string `json:"udid"`
 			SerialNumber string `json:"serialNumber"`
-			ECID         int64  `json:"ecid"`
+			ECID         uint64 `json:"ecid"`
 		} `json:"hardware"`
 		State struct {
 			Name                string          `json:"name"`
@@ -826,7 +864,7 @@ func (d devicectlDevice) serial() string {
 	return d.Properties.Hardware.SerialNumber
 }
 
-func (d devicectlDevice) ecid() int64 {
+func (d devicectlDevice) ecid() uint64 {
 	if d.HardwareProperties.ECID != 0 {
 		return d.HardwareProperties.ECID
 	}
@@ -938,6 +976,10 @@ func pickIOSDevice(sys *appleOS, devices []iosDevice, wanted string) (iosDevice,
 
 // withDeveloperMode rejects a device that cannot run development builds.
 func withDeveloperMode(d iosDevice) (iosDevice, error) {
+	// devicectl reports Developer Mode only for a connected device, so a paired one that has dropped off says nothing about it.
+	if !d.DeveloperMode && !d.Connected {
+		return iosDevice{}, fmt.Errorf("%s is paired but not connected: unlock it and connect it by cable or to this Mac's network", d.Name)
+	}
 	if !d.DeveloperMode {
 		return iosDevice{}, fmt.Errorf("developer mode is off on %s: turn it on in Settings > Privacy & Security > Developer Mode", d.Name)
 	}

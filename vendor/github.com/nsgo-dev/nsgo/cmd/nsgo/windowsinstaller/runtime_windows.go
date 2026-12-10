@@ -61,8 +61,7 @@ func Run(m Manifest) int {
 				return errors.New("the uninstaller does not take installation options")
 			}
 			err := temporaryUninstaller(self, filepath.Dir(self), o.silent, o.language)
-			var exit *exec.ExitError
-			if errors.As(err, &exit) {
+			if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 				code = exit.ExitCode()
 				return nil
 			}
@@ -197,22 +196,10 @@ func Run(m Manifest) int {
 		if err != nil {
 			return err
 		}
-		launch := o.relaunch
-		if !o.silent {
-			launch, err = showFinished(shown, w)
-			if err != nil {
-				return err
-			}
-		}
-		if launch {
-			command := exec.Command(filepath.Join(dir, m.Exe))
-			command.Dir = dir
-			if err := command.Start(); err != nil {
-				return err
-			}
-			command.Process.Release()
-		}
-		return nil
+		return finishInstall(o.silent, o.relaunch,
+			func(open func() error) error { return showFinished(shown, w, open) },
+			func(allowForeground bool) error { return startInstalledApp(dir, m.Exe, allowForeground) },
+		)
 	})
 	if errors.Is(err, errCancelled) {
 		return 0
@@ -226,6 +213,23 @@ func Run(m Manifest) int {
 	}
 	return code
 }
+func startInstalledApp(dir, exe string, allowForeground bool) error {
+	command := exec.Command(filepath.Join(dir, exe))
+	command.Dir = dir
+	if err := command.Start(); err != nil {
+		return err
+	}
+	if allowForeground {
+		allow := user32.NewProc("AllowSetForegroundWindow")
+		allowSetForeground(command.Process.Pid, func(id uint32) bool {
+			ok, _, _ := allow.Call(uintptr(id))
+			return ok != 0
+		})
+	}
+	command.Process.Release()
+	return nil
+}
+
 func stopApp(m Manifest, dir string, w dialogWords, silent bool) error {
 	processes, err := installedProcesses(dir)
 	if err != nil {

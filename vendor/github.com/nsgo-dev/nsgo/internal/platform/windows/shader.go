@@ -317,8 +317,9 @@ func (sv *shaderView) render(p *painter, prog *d3dProgram, width, height float32
 	srvs := make([]uintptr, prog.textures)
 	sv.bound = sv.bound[:0]
 	for i := range prog.textures {
+		slot := sv.shader.PictureSlot(i)
 		var px *image.RGBA
-		if !sv.shader.Program.WGSL && i < len(sv.shader.Images) {
+		if slot < 0 && i < len(sv.shader.Images) {
 			px = sv.shader.Images[i].Pixels
 		}
 		if im := sv.pixels[i]; im != nil && px == nil {
@@ -333,14 +334,14 @@ func (sv *shaderView) render(p *painter, prog *d3dProgram, width, height float32
 			}
 			continue
 		}
-		if sv.shader.Program.WGSL {
-			if pic := sv.pictures[i]; pic != nil && pic.srv != nil {
+		if slot >= 0 {
+			if pic := sv.pictures[slot]; pic != nil && pic.srv != nil {
 				srvs[i] = pic.srv.ptr()
 				sv.lanes[3+2*i], sv.lanes[4+2*i] = float64(pic.pw), float64(pic.ph)
 			}
 			continue
 		}
-		if i < len(sv.shader.Images) {
+		if i < len(sv.shader.Images) && !sv.shader.Images[i].Empty() {
 			if im := sv.image(w, g, sv.shader.Images[i]); im != nil {
 				srvs[i] = im.srv.ptr()
 				sv.lanes[3+2*i], sv.lanes[4+2*i] = im.w, im.h
@@ -414,7 +415,7 @@ func (sv *shaderView) pixelImage(g *gfx, ctx *comObject, i int, px *image.RGBA) 
 		mem         uintptr
 		pitch, size uint32
 	}{uintptr(unsafe.Pointer(&px.Pix[0])), uint32(w * 4), 0}
-	im = &pixelImage{d3dImage: d3dImage{w: float64(w), h: float64(h), generation: gfxGeneration}, from: px}
+	im = &pixelImage{w: float64(w), h: float64(h), generation: gfxGeneration, from: px}
 	if failed(g.d3d.call(d3dCreateTexture2D, uintptr(unsafe.Pointer(&desc)), uintptr(unsafe.Pointer(&data)),
 		uintptr(unsafe.Pointer(&im.tex)))) {
 		return nil

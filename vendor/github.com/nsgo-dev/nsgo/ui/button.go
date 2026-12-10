@@ -41,7 +41,9 @@ type Button struct {
 	Variant   ButtonVariant
 	// Color fills it with that color instead.
 	Color func() core.Color
-	Icon  func() *core.SVG
+	// Icon is the leading glyph, which the button follows: a func that reads
+	// signals redraws the glyph when they change.
+	Icon func() *core.SVG
 	// Label is what assistive technology reads, Text when empty: give it
 	// to a button of an icon alone.
 	Label     string
@@ -53,6 +55,8 @@ type Button struct {
 	// assistive technology. BusyLabelFunc supplies the text when set.
 	BusyLabel     string
 	BusyLabelFunc func() string
+	// Shortcut is the keys that press it, such as "mod+enter", shown after its text as the platform writes them, but on touch screens. The text then keeps to one line and ellipsizes before the shortcut does. The app binds the keys.
+	Shortcut string
 	// AutoFocus moves the keyboard focus here once it mounts, as base.Button's.
 	AutoFocus bool
 	// Flex grows it to share a row with its siblings.
@@ -109,7 +113,9 @@ func (b Button) labelBinding() (string, func() string) {
 // which follows the pressable's hover and press: what a popup's trigger
 // takes from a Button.
 func (b Button) parts(cx *core.Scope) (core.Style, func() core.Style, core.Node) {
-	height := b.Size.heightFor(Touch(cx))
+	// A height the app's Style sets keeps the desktop's measures inside it.
+	touch := touchForm(cx) && b.Style.Height == (core.Length{})
+	height := b.Size.heightFor(touch)
 	colors := ColorsOf(cx)
 	fg := colors.Text
 	switch {
@@ -150,23 +156,49 @@ func (b Button) parts(cx *core.Scope) (core.Style, func() core.Style, core.Node)
 		if tint == nil {
 			tint = fg
 		}
-		children = append(children, Icon(b.Icon, glyph, tint))
+		children = append(children, IconOf(b.Icon, glyph, tint))
 	}
-	textStyle := core.Style{FontSize: b.Size.text().FontSize, FontWeight: Regular}.Merge(b.TextStyle)
+	textStyle := core.Style{FontSize: b.Size.text().FontSize, FontWeight: Regular}
+	if touch {
+		// The line the padding goes around, the same on every platform.
+		textStyle.LineHeight = b.Size.text().LineHeight
+	}
+	textStyle = textStyle.Merge(b.TextStyle)
 	labelStyle := func() core.Style { return core.Style{Color: cmp.Or(b.TextStyle.Color, fg())} }
 	hasText := b.Text != "" || b.TextFunc != nil
+	shortcut := hasText && b.Shortcut != "" && !Touch(cx)
 	if hasText || b.Icon == nil {
 		content := core.Text{Content: b.Text, ContentFunc: b.TextFunc, Style: textStyle, StyleFunc: labelStyle}
 		if content.ContentFunc != nil {
 			content.Content = ""
 		}
+		if shortcut {
+			content.MaxLines = 1
+			content.Style = core.Style{FontSize: b.Size.text().FontSize, FontWeight: Regular, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}.Merge(b.TextStyle)
+		}
 		children = append(children, content)
+	}
+	if shortcut {
+		// The shortcut is the label's color, fainter, so it reads on every variant's fill.
+		children = append(children, core.Text{Content: cx.KeyLabel(b.Shortcut), MaxLines: 1, TestID: shortcutTestID(b.TestID),
+			Style:     core.Style{FontSize: b.Size.text().FontSize, FontWeight: Regular, FlexShrink: core.NoShrink},
+			StyleFunc: func() core.Style { return core.Style{Color: Alpha(labelStyle().Color, 0.6)} }})
 	}
 	withBusyLabel := b.Busy != nil && (b.BusyLabel != "" || b.BusyLabelFunc != nil)
 	if b.Busy != nil {
 		children = b.busyContent(children, textStyle, labelStyle, withBusyLabel)
 	}
 	shape := core.Style{Height: core.Pt(height), Padding: core.Symmetric(0, b.Size.inset())}
+	if touch {
+		// For a finger the button grows by its padding, around its line, to
+		// the touch height, an outline's rim inside it, and wider at the sides.
+		var rim core.Points
+		if b.Variant == ButtonOutline && b.Color == nil {
+			rim = 1
+		}
+		line := cmp.Or(textStyle.LineHeight, b.Size.text().LineHeight)
+		shape = core.Style{Padding: core.Symmetric(max(0, (height-line)/2-rim), b.Size.touchInset())}
+	}
 	var minWidth core.Length
 	if !hasText && b.Icon != nil {
 		side := cmp.Or(b.Side, height)
@@ -175,16 +207,19 @@ func (b Button) parts(cx *core.Scope) (core.Style, func() core.Style, core.Node)
 			minWidth, shape.Width = shape.Width, core.Length{}
 		}
 	}
-	style := core.Style{Group: "button", FlexGrow: b.Flex, FlexShrink: b.Flex, CornerRadius: RadiusControl,
+	style := core.Style{Group: "button", FlexGrow: b.Flex, FlexShrink: core.Shrink(b.Flex), CornerRadius: RadiusControl,
 		Height: shape.Height, Width: shape.Width, MinWidth: minWidth, Disabled: &core.Style{Opacity: core.Alpha(0.4)}}.Merge(b.Style)
 	// Only the pressable takes the app's layout style: repeating a percentage width, margin or padding on the face would size or space it twice. The face's corners follow the pressable's, so the focus ring and the fill agree.
 	shape.Height, shape.Width = core.Length{}, core.Length{}
-	shape.FlexGrow, shape.FlexShrink, shape.MinHeight = 1, 1, core.Pt(0)
+	shape.FlexGrow, shape.FlexShrink, shape.MinHeight = 1, core.Shrink(1), core.Pt(0)
+	if shortcut {
+		shape.MinWidth = core.Pt(0)
+	}
 	face := func() core.Style {
 		rest, hover, pressed := fill()
 		s := core.Style{CornerRadius: style.CornerRadius, BorderCurve: core.BorderCurveContinuous,
 			Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 6,
-			Background: rest,
+			Background: rest, Transition: quick,
 			GroupStyle: &core.GroupStyle{Hover: &core.Style{Background: hover}, Active: &core.Style{Background: pressed}, Expanded: &core.Style{Background: hover}}}
 		// Only an outline has a rim.
 		if b.Variant == ButtonOutline && b.Color == nil {
@@ -202,34 +237,10 @@ func (b Button) busyLabel() string {
 	return b.BusyLabel
 }
 
-func (b Button) busyContent(children []core.Node, textStyle core.Style, labelStyle func() core.Style, withLabel bool) []core.Node {
-	row := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 6, FlexShrink: 1}
-	content := core.View{Style: row, Children: children, AccessibilityElementsHidden: b.Busy,
-		StyleFunc: func() core.Style {
-			if b.Busy() {
-				return core.Style{Opacity: core.Alpha(0)}
-			}
-			return core.Style{}
-		}}
-	spinner := Spinner{Size: b.Size.glyph(), Tint: func() core.Color { return labelStyle().Color }}
-	if !withLabel {
-		return []core.Node{content, core.Show{When: b.Busy, Then: func(*core.Scope) core.Node {
-			return core.View{Style: core.Style{Position: core.Absolute, Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0), Left: core.Pt(0),
-				AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}, Children: []core.Node{spinner}}
-		}}}
+// shortcutTestID names a button's shortcut hint after the button, so tests can find and measure it.
+func shortcutTestID(button string) string {
+	if button == "" {
+		return ""
 	}
-	// The two rows share a grid cell so the resting content still sets the
-	// minimum width while the busy label can make the button wider.
-	slot := core.GridLines{Start: core.GridLine(1)}
-	row.GridColumn, row.GridRow = slot, slot
-	content.Style = row
-	busy := core.Show{When: b.Busy, Then: func(*core.Scope) core.Node {
-		return core.View{Style: row, Children: []core.Node{spinner,
-			core.Show{When: func() bool { return b.busyLabel() != "" }, Then: func(*core.Scope) core.Node {
-				return core.Text{ContentFunc: b.busyLabel, Style: textStyle, StyleFunc: labelStyle}
-			}},
-		}}
-	}}
-	return []core.Node{core.View{Style: core.Style{Display: core.DisplayGrid, GridTemplateColumns: "auto", AlignItems: core.AlignCenter,
-		JustifyItems: core.AlignCenter, FlexShrink: 1}, Children: []core.Node{content, busy}}}
+	return button + "-shortcut"
 }

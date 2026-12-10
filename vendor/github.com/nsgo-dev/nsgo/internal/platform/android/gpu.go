@@ -433,6 +433,7 @@ func writeGPUResourceOp(w *writer, op *driver.GPUResourceOp) error {
 
 func writeGPUCopyOp(w *writer, cp *driver.GPUCopyOp) {
 	w.byte(byte(cp.Kind))
+	w.u32(uint32(max(cp.PassIndex, 0)))
 	w.u64(uint64(cp.SrcID))
 	w.u64(uint64(cp.DstID))
 	switch cp.Kind {
@@ -550,6 +551,9 @@ func writeGPUPass(w *writer, pass *driver.GPUPass) {
 			w.u32(c.U2)
 			w.u32(c.U3)
 			w.u32(uint32(c.I0))
+		case driver.GPUCmdDrawIndirect, driver.GPUCmdDrawIndexedIndirect:
+			w.u64(uint64(c.ID))
+			w.u64(c.Offset)
 		}
 	}
 }

@@ -8,6 +8,7 @@
 package i18n
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -42,10 +43,8 @@ func (c *Catalog) Languages() []string {
 func (c *Catalog) Add(lang string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, l := range c.langs {
-		if l == lang {
-			return
-		}
+	if slices.Contains(c.langs, lang) {
+		return
 	}
 	c.langs = append(c.langs, lang)
 	c.matched = nil
@@ -125,7 +124,7 @@ const (
 )
 
 // IsPseudo reports whether lang is a pseudo locale, en-XA or ar-XB.
-func IsPseudo(lang string) bool { return lang == PseudoAccents || lang == PseudoBidi }
+func IsPseudo(lang string) bool { return cldr.IsPseudo(lang) }
 
 // Pseudo transforms s, a message in the source language whose arguments
 // are marked (Arg), as the pseudo locale lang shows it. The code nsgo

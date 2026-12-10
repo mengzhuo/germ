@@ -4,9 +4,11 @@ package windows
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf16"
 	"unsafe"
@@ -104,6 +106,7 @@ func (w *window) editing() bool {
 // setKeymap replaces the keyboard shortcuts, and whether every key or mouse button going down and up on the surface is reported (driver.MountItem.HeldKeys, HeldMouseButtons).
 func (w *window) setKeymap(keys []driver.KeyBinding, held, heldMouse bool) {
 	w.keys, w.heldKeys, w.heldMouse = keys, held, heldMouse
+	w.keyMatcher.SetKeymap(keys)
 }
 
 // heldMouseButton is a mouse button whose down was reported: the view it went to (nil/0 for none) and its click count.
@@ -157,6 +160,7 @@ func (w *window) mouseViewAt(at driver.Point) *view {
 
 // mouseButtonDown reports btn going down at client point at, returning whether a view heard it.
 func (w *window) mouseButtonDown(btn driver.MouseButton, at driver.Point, clicks uint32) bool {
+	w.keyMatcher.Reset()
 	if btn == driver.MouseButtonNone || w.engine == nil {
 		return false
 	}
@@ -339,7 +343,11 @@ func (w *window) keyDown(vk, lParam uintptr) bool {
 		return false
 	}
 	consumed := w.engine.DispatchKeyDown(ev)
-	return consumed && !modifier
+	if consumed && !modifier {
+		w.keyMatcher.Reset()
+		return true
+	}
+	return false
 }
 
 // keyUp reports a key the window recorded going down coming up (driver.EventKeyUp), to the view its down went to wherever the focus is now, with the modifiers still held, which GetKeyState no longer counts the released key among. An up the window recorded no down for (a key pressed in a field, or before the window had the keyboard) is not reported.
@@ -378,6 +386,7 @@ func (w *window) releaseShifts() {
 
 // releaseKeys reports every key the window holds coming up, with no modifiers, as the window loses the keyboard and with it the keys' ups.
 func (w *window) releaseKeys() {
+	w.keyMatcher.Reset()
 	if w.engine == nil {
 		clear(w.keysHeld)
 		return
@@ -419,18 +428,13 @@ func (w *window) shortcut(vk, lParam uintptr) bool {
 		}
 		names = append(names, strings.Join(append(parts, name), "+"))
 	}
-	if id, consumed := driver.FindKey(w.keys, names, w.focusKeyUse(), repeated(lParam)); consumed {
+	if id, consumed := w.keyMatcher.Match(names, w.focusKeyUse(), repeated(lParam), time.Now()); consumed {
 		if id != 0 {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventKey, Count: id})
 		}
 		return true
 	}
-	for _, key := range names {
-		if w.menuShortcut(key) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(names, w.menuShortcut)
 }
 
 func keyDown(vk uintptr) bool {
@@ -462,6 +466,7 @@ var keyNames = map[uintptr]string{
 	0x08: "backspace", 0x09: "tab", 0x0D: "enter", 0x1B: "escape", 0x20: "space",
 	0x21: "pageup", 0x22: "pagedown", 0x23: "end", 0x24: "home",
 	0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down", 0x2E: "delete",
+	vkAdd: "+",
 }
 
 // keyName names a virtual key as core.NormalizeKey does, or "" for the
@@ -497,7 +502,15 @@ func (v *view) PointerChildren(local driver.Point) (driver.Point, []*view) {
 	return v.contentPoint(local), v.children
 }
 
+func (v *view) PointerModal() bool { return v.kind == driver.KindModal }
+
 func (v *view) ScrollbarContains(local driver.Point) bool {
+	if in := v.field; v.kind == driver.KindInput && in != nil && in.multiline() {
+		box := in.paddingBox()
+		local.X -= driver.Points(box.left)
+		local.Y -= driver.Points(box.top)
+		return !in.config.HideIndicator && in.bar().Contains(local)
+	}
 	return v.kind == driver.KindScroll && !v.scroll.HideIndicator && !v.scroll.Behavior.NoScroll && v.bar().Contains(local)
 }
 
@@ -518,12 +531,6 @@ func (v *view) PointerReach(p driver.Point) (local driver.Point, self, children 
 func (v *view) reach(p driver.Point) (self, children bool) {
 	_, self, children = v.PointerReach(p)
 	return self, children
-}
-
-// under reports whether p reaches v or its children.
-func (v *view) under(p driver.Point) bool {
-	self, children := v.reach(p)
-	return !v.style.Hidden && (self || children)
 }
 
 // press reports a click at p, with the modifiers and count of the

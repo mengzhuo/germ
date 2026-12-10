@@ -103,6 +103,13 @@ func (s *surface) tick(stamp time.Duration) {
 		}
 		s.requestGlassPaint()
 	}
+	if s.canvasRecoveryPending {
+		s.canvasRecoveryPending = false
+		if s.doc.Get("visibilityState").String() == "visible" {
+			s.restoreCanvases()
+			dirty = true
+		}
+	}
 	if sh := shaders.Load(); sh != nil {
 		sh.changedShaders(s)
 		if len(s.shading) > 0 || s.hasStaleEffects() {
@@ -151,7 +158,7 @@ func (s *surface) updateStyleTransition(v *view, prev driver.ViewStyle) {
 		delete(s.transitions, v)
 		return
 	}
-	v.styleTr = driver.StartStyleTransition(v.styleTr, prev, v.style, s.clock(), props, v.animated)
+	v.styleTr = driver.StartStyleTransition(v.styleTr, prev, *v.viewStyle(), s.clock(), props, v.animated)
 	if v.styleTr != nil {
 		if s.transitions == nil {
 			s.transitions = map[*view]bool{}
@@ -173,7 +180,7 @@ func (s *surface) stepTransitions(stamp time.Duration) {
 }
 
 func (s *surface) writeAnimatedStyle(v *view, at time.Duration) {
-	base := v.style
+	base := *v.viewStyle()
 	if v.styleTr != nil {
 		var done bool
 		base, done = v.styleTr.At(at)
@@ -292,7 +299,7 @@ func (s *surface) computedBounds(v *view) driver.Bounds {
 
 // moveFrame animates v from where it shows to the item's frame, when the batch animates layout or the item carries a transition. It reports whether it placed v's frame itself (for physics springs driven on rAF).
 func (s *surface) moveFrame(v *view, it *driver.MountItem, lb *layoutBatch) bool {
-	tr := it.Transition
+	tr := it.Transition()
 	if lb != nil && lb.anim.Update != nil && !lb.created[v.id] {
 		tr = lb.anim.Update
 	}

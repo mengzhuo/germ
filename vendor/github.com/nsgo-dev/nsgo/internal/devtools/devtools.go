@@ -11,14 +11,8 @@ import (
 // OverlayTestID is the test ID of DevTools' overlay (core.UpdateHighlights), whose views are DevTools' own, not the app's: the automation's Agent leaves them out of what it lists and finds, as the page's Elements does.
 const OverlayTestID = "nsgo-update-highlights"
 
-// Enabled has core record what DevTools show, and register its trees: nsgo's dev client sets it under nsgo dev -devtools, -automation and -trace, before any graph starts. While it is unset, core records nothing and pays one check where it would.
-var Enabled bool
-
 // MountOverlay, set by nsgo's dev client in nsgodev builds under -devtools, -highlight or -layout, returns the core.Node (core.UpdateHighlights) to mount on each listed surface s as its tree mounts, an optional mounted callback run right after it mounts, and an optional cleanup run when s's root scope disposes, all on s's graph goroutine. Leaving it nil in release builds keeps DevTools' overlay unlinked from core.
 var MountOverlay func(s Surface) (node any, mounted func(), cleanup func())
-
-// ScriptSite, which tsx sets while Enabled, is the line of TSX its JS runs now, through the bundles' source maps; ok is false while none runs. A site that falls in tsx's Go code takes it, so DevTools name the app's TSX rather than the Go that ran it.
-var ScriptSite func() (file string, line int, ok bool)
 
 // Agent is nsgo dev -automation's agent, package nsgotest's, which keeps a model of each surface as a test keeps one of the app it opened, and answers the automation's requests with them. The builds with the nsgoautomation tag link it.
 type Agent interface {
@@ -41,7 +35,7 @@ type Follower interface {
 	Event(ev driver.Event)
 }
 
-// Surface is one surface's tree, as DevTools read and drive it. Every method but ID, Graph and Post, whose answers never change, runs on the surface's graph goroutine: call it through Post.
+// Surface is one surface's tree, as DevTools read and drive it. Every method but ID, Graph, Post and Locale runs on the surface's graph goroutine: call it through Post.
 type Surface interface {
 	// ID numbers the surface within its graph, 0 for the main window's.
 	ID() int
@@ -49,6 +43,8 @@ type Surface interface {
 	Graph() int
 	// Post runs fn on the surface's graph goroutine, from any goroutine.
 	Post(fn func())
+	// Locale is the locale the platform last reported to the surface (core.Environment's Locale), a BCP 47 tag, or "" before it reported one or when it reports none; it is safe to call from any goroutine.
+	Locale() string
 	// Elements returns the surface's views as a tree, from its root view.
 	Elements() Node
 	// Owners returns the graph's owners as a tree, from its root, with the values and computations each holds.

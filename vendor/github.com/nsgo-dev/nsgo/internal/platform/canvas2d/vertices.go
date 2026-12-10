@@ -16,7 +16,7 @@ func (p *Player) vertices(op *driver.DrawOp) {
 	if imgSrc == nil {
 		return
 	}
-	if draw, ok := op.ImageRect(); ok {
+	if draw, ok := p.Drawing.ImageRect(op); ok {
 		p.image(&draw)
 		return
 	}
@@ -28,13 +28,13 @@ func (p *Player) vertices(op *driver.DrawOp) {
 		return
 	}
 	// Without rotation or skew, the raster's pixels are the canvas's, so compositing it copies them rather than resampling them.
-	dst, aligned := canvasmesh.Bounds(op, tex, p.Ratio), false
+	dst, aligned := canvasmesh.Bounds(p.Drawing, op, tex, p.Ratio), false
 	if p.Ctx.Get("getTransform").Type() == js.TypeFunction {
 		m := p.Ctx.Call("getTransform")
 		a, b, c, d := m.Get("a").Float(), m.Get("b").Float(), m.Get("c").Float(), m.Get("d").Float()
-		dst = canvasmesh.Bounds(op, tex, max(math.Hypot(a, b), math.Hypot(c, d)))
+		dst = canvasmesh.Bounds(p.Drawing, op, tex, max(math.Hypot(a, b), math.Hypot(c, d)))
 		if b == 0 && c == 0 {
-			dst, aligned = canvasmesh.Device(op, tex, a, d, m.Get("e").Float(), m.Get("f").Float())
+			dst, aligned = canvasmesh.Device(p.Drawing, op, tex, a, d, m.Get("e").Float(), m.Get("f").Float())
 		}
 	}
 	if dst.Width == 0 {
@@ -42,7 +42,7 @@ func (p *Player) vertices(op *driver.DrawOp) {
 	}
 	pix := image.NewRGBA(image.Rect(0, 0, dst.Width, dst.Height))
 	dst.Pix, dst.Stride = pix.Pix, pix.Stride
-	canvasmesh.Draw(dst, op, tex)
+	canvasmesh.Draw(dst, p.Drawing, op, tex)
 	c := p.MeshCanvas()
 	if !WritePixels(c, pix) {
 		return
@@ -70,7 +70,7 @@ func ReadTexture(canvas, img js.Value, density float64) (tex canvasmesh.Texture)
 	canvas.Set("height", h)
 	ctx := canvas.Call("getContext", "2d")
 	ctx.Call("drawImage", img, 0, 0, w, h)
-	raw := ctx.Call("getImageData", 0, 0, w, h).Get("data")
+	raw := pixelBytes(ctx.Call("getImageData", 0, 0, w, h).Get("data"))
 	data := make([]byte, w*h*4)
 	js.CopyBytesToGo(data, raw)
 	for i := 0; i < len(data); i += 4 {
@@ -106,7 +106,12 @@ func WritePixels(canvas js.Value, pix *image.RGBA) bool {
 		}
 	}
 	data := ctx.Call("createImageData", w, h)
-	js.CopyBytesToJS(data.Get("data"), straight)
+	js.CopyBytesToJS(pixelBytes(data.Get("data")), straight)
 	ctx.Call("putImageData", data, 0, 0)
 	return true
+}
+
+// pixelBytes returns a Uint8Array of this realm over the same memory as data, an ImageData's data. syscall/js copies only to and from this realm's Uint8Array or Uint8ClampedArray, and WeChat DevTools' mini game simulator makes its ImageData in another realm, where that check fails and the copy panics. The view shares data's buffer, so bytes copied into it reach the ImageData.
+func pixelBytes(data js.Value) js.Value {
+	return js.Global().Get("Uint8Array").New(data.Get("buffer"), data.Get("byteOffset"), data.Get("byteLength"))
 }

@@ -216,12 +216,18 @@ func (s *surface) wheelEvent(event objc.ID) bool {
 	case momentum != 0:
 		return s.momentumEvent(momentum, dx, dy, at)
 	case phase == 0:
-		if !objc.Send[bool](event, sel("hasPreciseScrollingDeltas")) {
-			dx, dy = dx*wheelLine, dy*wheelLine // a mouse's lines
-		}
+		dx, dy = wheelPoints(dx, dy, objc.Send[bool](event, sel("hasPreciseScrollingDeltas")))
 		return s.wheelStep(dx, dy, at)
 	}
 	return s.gestureEvent(event, phase, dx, dy, at)
+}
+
+// wheelPoints returns a wheel event's deltas in points: a mouse wheel's lines count wheelLine each, while a trackpad's and a smooth wheel's precise deltas are points already.
+func wheelPoints(dx, dy driver.Points, precise bool) (driver.Points, driver.Points) {
+	if precise {
+		return dx, dy
+	}
+	return dx * wheelLine, dy * wheelLine
 }
 
 // scrollTarget returns the innermost scroll view of the chain that can
@@ -511,15 +517,10 @@ func (s *surface) wheelTaken(event objc.ID) bool {
 		return false
 	}
 	ev := v.pointer(driver.EventWheel, event)
-	// AppKit's deltas move the content, as the event's do. Only touch
-	// surfaces report phases; a wheel's lines count 40 points, as in
-	// browsers.
-	ev.Delta = driver.Point{X: driver.Points(objc.Send[float64](event, sel("scrollingDeltaX"))),
-		Y: driver.Points(objc.Send[float64](event, sel("scrollingDeltaY")))}
+	// AppKit's deltas move the content, as the event's do. Only touch surfaces report phases.
+	ev.Delta.X, ev.Delta.Y = wheelPoints(driver.Points(objc.Send[float64](event, sel("scrollingDeltaX"))),
+		driver.Points(objc.Send[float64](event, sel("scrollingDeltaY"))), objc.Send[bool](event, sel("hasPreciseScrollingDeltas")))
 	ev.Precise = phase != 0 || momentum != 0
-	if !objc.Send[bool](event, sel("hasPreciseScrollingDeltas")) {
-		ev.Delta.X, ev.Delta.Y = ev.Delta.X*40, ev.Delta.Y*40
-	}
 	switch {
 	case phase&phaseMayBegin != 0:
 		return true
@@ -544,14 +545,11 @@ func (s *surface) viewsAt(event objc.ID) []*view {
 	if up == 0 {
 		return nil
 	}
-	loc := objc.Send[apple.CGPoint](event, selLocationInWindow)
+	loc := eventLocation(event)
 	if event.Send(selWindow) == 0 {
 		loc = objc.Send[apple.CGPoint](s.window, sel("convertPointFromScreen:"), loc)
 	}
-	p := objc.Send[apple.CGPoint](up, selConvertPoint, loc, objc.ID(0))
-	rawHit = true
-	hit := s.native.Send(sel("hitTest:"), p)
-	rawHit = false
+	hit := s.hitTestAt(loc, true)
 	var out []*view
 	for n := hit; n != 0 && n != up; n = n.Send(selSuperview) {
 		if v := views[n]; v != nil && v.native == n && int(v.id) < len(s.views) && s.views[v.id] == v {
@@ -567,15 +565,12 @@ func (s *surface) scrollsAt(event objc.ID) []*view {
 	if up == 0 {
 		return nil
 	}
-	loc := objc.Send[apple.CGPoint](event, selLocationInWindow)
+	loc := eventLocation(event)
 	if event.Send(selWindow) == 0 {
 		// A test's wheel event, made in no window, is on the screen.
 		loc = objc.Send[apple.CGPoint](s.window, sel("convertPointFromScreen:"), loc)
 	}
-	p := objc.Send[apple.CGPoint](up, selConvertPoint, loc, objc.ID(0))
-	rawHit = true
-	hit := s.native.Send(sel("hitTest:"), p)
-	rawHit = false
+	hit := s.hitTestAt(loc, true)
 	var out []*view
 	for n := hit; n != 0 && n != up; n = n.Send(selSuperview) {
 		if v := views[n]; v != nil && v.native == n && s.alive(v) {
@@ -595,9 +590,9 @@ func (s *surface) pressScrolls(event objc.ID) bool {
 	if len(scrolls) == 0 {
 		return false
 	}
-	loc := objc.Send[apple.CGPoint](event, selLocationInWindow)
+	loc := eventLocation(event)
 	for _, v := range scrolls {
-		p := objc.Send[apple.CGPoint](v.native, selConvertPoint, loc, objc.ID(0))
+		p := fromWindow(v.native, loc)
 		at := driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)}
 		if v.grabsThumb(at) {
 			s.thumb = &thumbDrag{view: v, from: at}
@@ -615,8 +610,8 @@ func (s *surface) pressScrolls(event objc.ID) bool {
 func (s *surface) dragScrolls(event objc.ID) bool {
 	if d := s.thumb; d != nil {
 		if s.alive(d.view) {
-			loc := objc.Send[apple.CGPoint](event, selLocationInWindow)
-			p := objc.Send[apple.CGPoint](d.view.native, selConvertPoint, loc, objc.ID(0))
+			loc := eventLocation(event)
+			p := fromWindow(d.view.native, loc)
 			d.view.thumbMove(driver.Point{X: driver.Points(p.X) - d.from.X, Y: driver.Points(p.Y) - d.from.Y})
 		}
 		return true

@@ -26,8 +26,9 @@ type Host struct {
 	openURL  func(url string, answer func(handled bool))
 	// queue holds the events sent and not yet delivered: taken by the
 	// running app's next turn, or kept for the next app while none runs.
-	queue []hostEvent
-	app   *hostApp
+	queue  []hostEvent
+	app    *hostApp
+	attach func(*runtime) *hostApp
 }
 
 // Tokens are colors an embedding host themes the app with, by the role
@@ -76,7 +77,11 @@ type hostEvent struct {
 }
 
 // NewHost returns a channel with no parameters or handlers.
-func NewHost() *Host { return &Host{handlers: map[string]func(*HostCall){}} }
+func NewHost() *Host {
+	h := &Host{handlers: map[string]func(*HostCall){}}
+	h.attach = func(rt *runtime) *hostApp { return rt.serve(h) }
+	return h
+}
 
 // SetParams sets the parameters the next app to start reads with
 // Scope.HostParams, fixed for its life. Later requests are events.
@@ -224,16 +229,21 @@ type hostApp struct {
 	h      *Host
 	rt     *runtime
 	params map[string]any
-	// listeners hear events by name; kept are those no listener heard.
+	// listeners hear events by name; kept are those no listener heard; replay is set while a pass delivering kept events is posted.
 	listeners map[string][]*hostListener
 	kept      []hostEvent
+	replay    bool
 	calls     int
 }
 
 type hostListener struct{ fn func(data any) }
 
 // attachHost makes rt the app h serves.
-func (rt *runtime) attachHost(h *Host) { rt.host = rt.serve(h) }
+func (rt *runtime) attachHost(h *Host) {
+	if h != nil && h.attach != nil {
+		rt.host = h.attach(rt)
+	}
+}
 
 // serve makes an app end of h on rt, taking the events kept for it.
 func (rt *runtime) serve(h *Host) *hostApp {
@@ -276,7 +286,7 @@ type hostKey struct{}
 // of the app's host, until the owner is disposed: CallHost, PostHost,
 // OnHostEvent, HostParams and the URLs OpenURL offers h's handler. nil
 // leaves them with no host. A host app gives each view of code it did
-// not write a channel of its own this way (tsx.View).
+// not write a channel of its own this way, as a sandbox host does.
 func (cx *Scope) ProvideHost(h *Host) {
 	o := cx.current()
 	var a *hostApp
@@ -346,10 +356,7 @@ func (cx *Scope) HostParams() map[string]any {
 	return map[string]any{}
 }
 
-// OnHostEvent calls fn with each event of name the embedding host sends
-// (Host.Send), until the current owner is disposed. Events sent before
-// the app had a listener of name are kept for it: the first listener
-// hears them, in order, once the code adding it has run.
+// OnHostEvent calls fn with each event of name the embedding host sends (Host.Send), until the current owner is disposed. Events sent before the app had a listener of name are kept for it: once the turn that adds the first listener of name is over, the listeners of name it has then hear them. Kept events of the names that gained listeners in the same turn are heard in the order the host sent them, across those names, not name by name; a name whose first listener comes in a later turn hears only its own kept events then.
 func (cx *Scope) OnHostEvent(name string, fn func(data any)) {
 	a := cx.hostApp()
 	if a == nil {
@@ -371,26 +378,29 @@ func (cx *Scope) OnHostEvent(name string, fn func(data any)) {
 			delete(a.listeners, name)
 		}
 	})
-	if !first {
+	if !first || a.replay {
 		return
 	}
-	// What was kept for name goes once the turn that added the listener
-	// is over, so listeners added together all hear it.
-	cx.rt.post(func() {
-		var keep []hostEvent
-		var mine []hostEvent
-		for _, ev := range a.kept {
-			if ev.name == name {
-				mine = append(mine, ev)
-			} else {
-				keep = append(keep, ev)
-			}
+	// What was kept goes once the turn that added the listener is over, so listeners added together all hear it, in one pass that keeps the order the host sent it in across names.
+	a.replay = true
+	cx.rt.post(a.replayKept)
+}
+
+// replayKept delivers, in the order they came, the kept events whose name has a listener now; the rest stay kept. A listener one of them adds hears its name's kept events in a later pass.
+func (a *hostApp) replayKept() {
+	a.replay = false
+	var keep, heard []hostEvent
+	for _, ev := range a.kept {
+		if len(a.listeners[ev.name]) > 0 {
+			heard = append(heard, ev)
+		} else {
+			keep = append(keep, ev)
 		}
-		a.kept = keep
-		for _, ev := range mine {
-			a.deliver(ev)
-		}
-	})
+	}
+	a.kept = keep
+	for _, ev := range heard {
+		a.deliver(ev)
+	}
 }
 
 // CallHost calls the embedding host's handler of name with data (any
@@ -409,7 +419,7 @@ func (cx *Scope) CallHostTimeout(name string, data any, timeout time.Duration, d
 	finish := func(result any, err error) {
 		if done != nil {
 			rt.post(func() {
-				if !o.disposed {
+				if !o.Disposed() {
 					rt.run(o, func() { done(result, err) })
 				}
 			})

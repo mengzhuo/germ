@@ -49,6 +49,7 @@ const (
 //	fo id focused            focus or blur a text field
 //	sel id start end         a text field's selection, in UTF-16 units
 //	cv id url                what a canvas drew, as an image
+//	cn id on                 whether a canvas mounts a canvas node its drawing goes on, once it animates or is redrawn again and again, over its last cv
 //	ax id props              its accessibility attributes (null: none)
 //	bk id on                 whether back goes through the app (id 0)
 //
@@ -89,6 +90,10 @@ type host interface {
 	// picture as a URL; "" while an image it draws loads, which paints it
 	// again (repaint).
 	paint(id driver.NodeID, d *driver.Drawing, ops []driver.DrawOp, size driver.Size, scale float64, smooth bool) string
+	// supportsCanvasNodes reports whether a canvas view whose drawing animates or is redrawn again and again mounts a canvas node (op cn) that drawCanvas draws on, in place of paint's pictures.
+	supportsCanvasNodes() bool
+	// drawCanvas draws a canvas's ops on its canvas node as paint would, and reports whether it drew them all: false while its component has not handed the node over (canvasNodeReady) or an image they draw loads, which draws them again (repaint).
+	drawCanvas(id driver.NodeID, d *driver.Drawing, ops []driver.DrawOp, size driver.Size, scale float64, smooth bool) bool
 	// tick asks for a call of mounter.tick at the next frame.
 	tick()
 }
@@ -121,9 +126,12 @@ type view struct {
 	// A scroll view's offset, content size, axis, the scrolls it applied and sticky cells.
 	offset      driver.Point
 	contentSize driver.Size
-	horizontal  bool
-	applied     uint32
-	sticky      []driver.StickyCell
+	// refreshable and refreshing are a scroll view's pull to refresh, as the app last configured it.
+	refreshable, refreshing bool
+	horizontal              bool
+	scrollBehavior          driver.ScrollBehavior
+	applied                 uint32
+	sticky                  []driver.StickyCell
 	// A text field's edits by the user, the value it shows, its configuration and whether the automation selected all of it.
 	edits         uint32
 	value         string
@@ -132,8 +140,13 @@ type view struct {
 	inputReadonly bool
 	maxLength     int
 	selectedAll   bool
-	// A canvas's drawing, an image's state, a video's state.
+	// A canvas's drawing; whether it animates or is redrawn again and again (live), how many times it was redrawn since redrawsSince, whether it mounted a canvas node and whether it shows a picture (cv); an image's state, a video's state.
 	drawing      *driver.Drawing
+	liveCanvas   bool
+	redraws      int
+	redrawsSince time.Time
+	canvasNode   bool
+	picture      bool
 	image        *driver.ImageConfig
 	imageNatural driver.Size
 	pixelImage   *driver.ImageConfig
@@ -142,6 +155,8 @@ type view struct {
 	video        *videoState
 	modal        driver.ModalAnimation
 	shown        bool // a modal was presented
+	// animationStart is when its keyframe animation last started, which a mini game's screen painter runs it from.
+	animationStart time.Duration
 }
 
 // border returns the width of each side of v's border.
@@ -187,6 +202,19 @@ type mounter struct {
 	selHandle       driver.SelectionHandle
 	selHandleActive bool
 	selGrab         driver.Point
+	// scrollTo and focusChanged, when set, take what a render layer would: a mini game scrolls its scroll views and shows the keyboard itself, so the mounter hands it the scrolls the app asks for and the fields it focuses and blurs instead of writing their operations.
+	scrollTo func(v *view, to driver.Point, animated bool)
+	// scrollBy, when set, moves a scroll view by the offset given, carrying what moves it along.
+	scrollBy     func(v *view, by driver.Point)
+	focusChanged func(v *view, focused bool)
+	// scrollChanged, when set, is told of a scroll view whose content size, frame or refreshing changed: a mini game keeps its offset within its scrolling itself, as a render layer would.
+	scrollChanged func(v *view)
+	// clock, when set, is the monotonic time now, which animations and modal entrances mounted between frames start at: a mini game's screen painter runs them, and the last frame's time may be long past.
+	clock func() time.Duration
+	// wallNow is the wall clock, which tells a canvas redrawn again and again from one redrawn now and then (liveCanvasRedraws).
+	wallNow func() time.Time
+	// gl, when set, takes the shader and GPU items a mini game draws through WebGL, and is told of each view deleted; it reports whether it took the item (minigame_gl.go).
+	gl func(v *view, it *driver.MountItem) bool
 }
 
 type modalPresent struct {
@@ -196,8 +224,14 @@ type modalPresent struct {
 	end     time.Duration
 }
 
+// A canvas whose drawing is replaced liveCanvasRedraws times within liveCanvasWindow, about eight frames a second, is redrawn often enough to go on a canvas node where the host has them: below that rate, such as an icon recolored as it is pressed or resized as its layout settles, a picture costs less than a canvas node.
+const (
+	liveCanvasRedraws = 8
+	liveCanvasWindow  = time.Second
+)
+
 func newMounter(h host) *mounter {
-	m := &mounter{h: h, alerts: map[uint32]*driver.AlertConfig{}, repaint: map[driver.NodeID]bool{}, presenting: map[driver.NodeID]modalPresent{}}
+	m := &mounter{h: h, wallNow: time.Now, alerts: map[uint32]*driver.AlertConfig{}, repaint: map[driver.NodeID]bool{}, presenting: map[driver.NodeID]modalPresent{}}
 	m.animator = driver.NewAnimator(h.dispatch)
 	return m
 }
@@ -270,7 +304,7 @@ func (m *mounter) flush() {
 func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.LayoutAnimation) {
 	switch it.Kind {
 	case driver.ItemAnimation:
-		m.animator.Apply(it.Animation)
+		m.animator.Apply(it.Animation())
 		return
 	case driver.ItemCreate:
 		for len(m.views) <= int(it.ID) {
@@ -314,8 +348,8 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 	v := m.view(it.ID)
 	if v == nil {
 		if it.ID == 0 {
-			if it.Kind == driver.ItemAlert && it.Alert != nil {
-				m.alerts[it.Alert.ID] = it.Alert
+			if it.Kind == driver.ItemAlert && it.Alert() != nil {
+				m.alerts[it.Alert().ID] = it.Alert()
 			}
 			m.h.service(it)
 		}
@@ -386,6 +420,9 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		if m.selArea == v {
 			m.selArea = nil
 		}
+		if m.gl != nil {
+			m.gl(v, it)
+		}
 		m.animator.Forget(v.id)
 		delete(m.repaint, v.id)
 		m.touches.forget(v)
@@ -396,7 +433,7 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 	case driver.ItemFrame:
 		resized := v.frame.Size != it.Frame.Size
 		v.frame, v.framed = it.Frame, true
-		tr := it.Transition
+		tr := it.Transition()
 		if lb != nil && lb.Update != nil {
 			tr = lb.Update
 		}
@@ -409,6 +446,9 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 			m.o.op("tr", v.id).str("")
 		}
 		m.sendFrame(v)
+		if resized && v.kind == driver.KindScroll && m.scrollChanged != nil {
+			m.scrollChanged(v)
+		}
 		if resized {
 			// Gradients are resolved against the box.
 			if e := v.style.Effects; e != nil && (len(e.Gradients) > 0 || e.Mask != nil) {
@@ -485,11 +525,11 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		v.layout, _ = it.Text.Layout.(*TextLayout)
 		m.sendText(v)
 	case driver.ItemInput:
-		v.inputConfig = it.Input
-		v.inputDisabled = it.Input.Disabled
-		v.inputReadonly = it.Input.Readonly
-		v.maxLength = it.Input.MaxLength
-		m.sendInput(v, it.Input)
+		v.inputConfig = it.Input()
+		v.inputDisabled = it.Input().Disabled
+		v.inputReadonly = it.Input().Readonly
+		v.maxLength = it.Input().MaxLength
+		m.sendInput(v, it.Input())
 	case driver.ItemInputValue:
 		// A value the app set before the user's latest edit is stale; one
 		// the field shows is not sent again, which would move the caret.
@@ -501,30 +541,55 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		m.o.op("iv", v.id).str(it.Value)
 	case driver.ItemFocus:
 		m.focused = v
+		if m.focusChanged != nil {
+			m.focusChanged(v, true)
+			break
+		}
 		m.o.op("fo", v.id).boolean(true)
 	case driver.ItemBlur:
 		if m.focused == v {
 			m.focused = nil
 		}
+		if m.focusChanged != nil {
+			m.focusChanged(v, false)
+			break
+		}
 		m.o.op("fo", v.id).boolean(false)
 	case driver.ItemSelection:
 		m.o.op("sel", v.id).num(float64(it.Selection.Start)).num(float64(it.Selection.End))
 	case driver.ItemScrollConfig:
-		v.horizontal = it.Scroll.Horizontal
+		v.horizontal = it.Scroll().Horizontal
+		v.scrollBehavior = it.Scroll().Behavior
+		refreshing := v.refreshing
+		v.refreshable, v.refreshing = it.Scroll().Refreshable, it.Scroll().Refreshing
+		if m.scrollChanged != nil && refreshing != v.refreshing {
+			m.scrollChanged(v)
+		}
 		var cfg object
-		cfg.boolean("h", it.Scroll.Horizontal).boolean("hide", it.Scroll.HideIndicator).
-			boolean("rf", it.Scroll.Refreshable).boolean("rt", it.Scroll.Refreshing).
-			boolean("off", it.Scroll.Behavior.NoScroll).boolean("bounce", !it.Scroll.Behavior.NoBounces).
-			boolean("paging", it.Scroll.Behavior.Paging)
+		cfg.boolean("h", it.Scroll().Horizontal).boolean("hide", it.Scroll().HideIndicator).
+			boolean("rf", it.Scroll().Refreshable).boolean("rt", it.Scroll().Refreshing).
+			boolean("off", it.Scroll().Behavior.NoScroll).boolean("bounce", !it.Scroll().Behavior.NoBounces).
+			boolean("paging", it.Scroll().Behavior.Paging)
 		m.o.op("sc", v.id).raw(cfg.bytes())
 	case driver.ItemScrollContent:
 		v.contentSize = it.Size
+		if m.scrollChanged != nil {
+			m.scrollChanged(v)
+		}
 		m.o.op("ss", v.id).pt(it.Size.Width).pt(it.Size.Height)
 	case driver.ItemScrollTo:
 		v.applied++
+		if m.scrollTo != nil {
+			m.scrollTo(v, it.Point, it.Animated)
+			break
+		}
 		m.o.op("so", v.id).pt(it.Point.X).pt(it.Point.Y).boolean(it.Animated)
 	case driver.ItemScrollBy:
 		v.applied++
+		if m.scrollBy != nil {
+			m.scrollBy(v, it.Point)
+			break
+		}
 		to := driver.Point{X: v.offset.X + it.Point.X, Y: v.offset.Y + it.Point.Y}
 		m.o.op("so", v.id).pt(to.X).pt(to.Y).boolean(false)
 	case driver.ItemStickyCells:
@@ -534,19 +599,19 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 				m.animatedStyle(cell)
 			}
 		}
-		v.sticky = it.Sticky
+		v.sticky = it.Sticky()
 		m.stick(v)
 	case driver.ItemImage:
-		if it.Image.Source.Pixels != nil && m.h.supportsPixelImages() {
-			if v.pixelImage == nil || v.pixelImage.Source.Pixels != it.Image.Source.Pixels || v.pixelTint != v.style.TintColor {
+		if it.Image().Source.Pixels != nil && m.h.supportsPixelImages() {
+			if v.pixelImage == nil || v.pixelImage.Source.Pixels != it.Image().Source.Pixels || v.pixelTint != v.style.TintColor {
 				v.pixelTint = v.style.TintColor
-				m.h.imagePixels(v.id, it.Image.Source.Pixels, v.style.TintColor)
+				m.h.imagePixels(v.id, it.Image().Source.Pixels, v.style.TintColor)
 			}
 			if v.pixelImage == nil {
 				m.o.op("im", v.id).str("").str("").str("")
 			}
 			v.image, v.imageNatural = nil, driver.Size{}
-			v.pixelImage = it.Image
+			v.pixelImage = it.Image()
 			m.placePixelImage(v)
 			break
 		}
@@ -555,16 +620,27 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 			m.h.imagePixels(v.id, nil, 0)
 			m.o.op("px", v.id).str("")
 		}
-		if v.image == nil || v.image.Source.Key() != it.Image.Source.Key() {
+		if v.image == nil || v.image.Source.Key() != it.Image().Source.Key() {
 			v.imageNatural = driver.Size{}
 		}
-		v.image = it.Image
+		v.image = it.Image()
 		m.sendImage(v)
 	case driver.ItemVideo:
-		m.setVideo(v, it.Video)
+		m.setVideo(v, it.Video())
 	case driver.ItemVideoSeek:
 		m.seekVideo(v, it.Time)
 	case driver.ItemCanvas:
+		// A drawing that animates, or that replaces one liveCanvasRedraws times within liveCanvasWindow, is drawn again and again: where the host has canvas nodes it goes on one from now on (paint). One redrawn now and then, as an icon is when its color or size changes, stays a picture.
+		if it.Drawing != nil && len(it.Drawing.Slots) > 0 {
+			v.liveCanvas = true
+		} else if it.Drawing != nil && v.drawing != nil && !v.liveCanvas {
+			now := m.wallNow()
+			if v.redraws == 0 || now.Sub(v.redrawsSince) > liveCanvasWindow {
+				v.redraws, v.redrawsSince = 0, now
+			}
+			v.redraws++
+			v.liveCanvas = v.redraws >= liveCanvasRedraws
+		}
 		v.drawing = it.Drawing
 		var slots []driver.DrawSlot
 		if it.Drawing != nil {
@@ -573,15 +649,17 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		m.animator.BindCanvas(v.id, slots)
 		m.paint(v)
 	case driver.ItemModal:
-		v.modal = it.Modal.Animation
+		v.modal = it.Modal().Animation
 	case driver.ItemWeb:
-		if it.Web != nil {
-			m.webViewUnsupported(v, it.Web.Source)
+		if it.Web() != nil {
+			m.webViewUnsupported(v, it.Web().Source)
 		}
 	case driver.ItemWebCommand:
 		switch it.WebCommand {
+		case driver.WebSnapshotPage:
+			m.h.dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoWebSnapshot})
 		case driver.WebLoad:
-			if src, ok := it.Data.(*driver.WebSource); ok && src != nil {
+			if src, ok := it.Data().(*driver.WebSource); ok && src != nil {
 				m.webViewUnsupported(v, *src)
 			}
 		case driver.WebInjectJavaScript:
@@ -597,9 +675,14 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 	case driver.ItemNativeCommand:
 		// Mini programs host no custom native components.
 	case driver.ItemShader:
-		m.send(v, driver.Event{Kind: driver.EventError, Text: noMiniProgramShader, Data: errors.ErrUnsupported})
+		if m.gl == nil || !m.gl(v, it) {
+			m.send(v, driver.Event{Kind: driver.EventError, Text: noMiniProgramShader, Data: errors.ErrUnsupported})
+		}
 	case driver.ItemShaderTransition, driver.ItemShaderInput, driver.ItemGPU:
-		// Mini programs have no GPU shader surface.
+		// Mini programs have no GPU shader surface; a mini game with WebGL takes them.
+		if m.gl != nil {
+			m.gl(v, it)
+		}
 	default:
 		m.h.service(it)
 	}
@@ -968,8 +1051,8 @@ func (m *mounter) present(v *view) {
 		return
 	}
 	p := modalPresent{view: v, dur: anim.Duration()}
-	if m.hasNow {
-		p.started, p.end = true, m.now+p.dur
+	if now, ok := m.startTime(); ok {
+		p.started, p.end = true, now+p.dur
 	}
 	m.presenting[v.id] = p
 	m.startTicking()
@@ -992,6 +1075,7 @@ func (m *mounter) appear(v *view, tr *driver.LayoutTransition) {
 // keyframes runs v's keyframe animation in the render layer, which keeps
 // it going with no work here.
 func (m *mounter) keyframes(v *view) {
+	v.animationStart, _ = m.startTime()
 	a := v.style.Animation
 	d, frames := a.Cycle()
 	if d <= 0 || m.reduce {
@@ -1021,12 +1105,18 @@ func ms(d time.Duration) string { return string(appendNum(nil, float64(d.Millise
 
 func formatPercent(f float32) string { return string(appendNum(nil, float64(f)*100)) + "%" }
 
-// paint draws a canvas's drawing, with its animated arguments, inside
-// its border.
+// paint draws a canvas's drawing, with its animated arguments, inside its border. A canvas drawn once or redrawn now and then, such as an icon, is shown as a picture; one whose drawing animates or is redrawn again and again (liveCanvasRedraws) mounts a canvas node where the host has them and draws each change on it, keeping its last picture under the node until the node has drawn, so a page of icons mounts no canvas nodes and a redrawn canvas sends no pictures.
 func (m *mounter) paint(v *view) {
 	if v.drawing == nil || !v.framed {
 		if v.drawing == nil {
-			m.o.op("cv", v.id).str("")
+			if v.canvasNode {
+				v.canvasNode = false
+				m.o.op("cn", v.id).boolean(false)
+			}
+			if v.picture || !m.h.supportsCanvasNodes() {
+				v.picture = false
+				m.o.op("cv", v.id).str("")
+			}
 		}
 		return
 	}
@@ -1035,13 +1125,48 @@ func (m *mounter) paint(v *view) {
 	if size.Width <= 0 || size.Height <= 0 {
 		return
 	}
+	if v.canvasNode || v.liveCanvas && m.h.supportsCanvasNodes() {
+		if !v.canvasNode {
+			v.canvasNode = true
+			m.o.op("cn", v.id).boolean(true)
+		}
+		if !m.h.drawCanvas(v.id, v.drawing, m.animator.CanvasOps(v.id, v.drawing), size, v.drawing.ResolutionScale(), v.drawing.Smooth()) {
+			m.repaint[v.id] = true
+			return
+		}
+		delete(m.repaint, v.id)
+		if v.picture {
+			v.picture = false
+			m.o.op("cv", v.id).str("")
+		}
+		return
+	}
 	url := m.h.paint(v.id, v.drawing, m.animator.CanvasOps(v.id, v.drawing), size, v.drawing.ResolutionScale(), v.drawing.Smooth())
 	if url == "" {
 		m.repaint[v.id] = true
 		return
 	}
 	delete(m.repaint, v.id)
+	v.picture = true
 	m.o.op("cv", v.id).str(url)
+}
+
+// canvasNodeReady draws canvas id on the canvas node its component has just handed the runtime, which shows nothing until then; a component mounted again, as its view moves, hands over a new one.
+func (m *mounter) canvasNodeReady(id driver.NodeID) {
+	if v := m.view(id); v != nil && v.kind == driver.KindCanvas && v.canvasNode {
+		m.paint(v)
+		m.flush()
+	}
+}
+
+// repaintCanvases paints the canvases among ids again, as repaintWaiting does, with those that waited for an image: an image they drew failed and may load again.
+func (m *mounter) repaintCanvases(ids map[driver.NodeID]bool) {
+	for id := range ids {
+		if v := m.view(id); v != nil && v.kind == driver.KindCanvas {
+			m.repaint[id] = true
+		}
+	}
+	m.repaintWaiting()
 }
 
 // repaintWaiting paints the canvases that waited for an image again.
@@ -1066,6 +1191,7 @@ func (m *mounter) applyAnimated() {
 	})
 	m.animator.ChangedCanvases(func(id driver.NodeID) {
 		if v := m.view(id); v != nil && v.kind == driver.KindCanvas {
+			v.liveCanvas = true
 			m.paint(v)
 		}
 	})
@@ -1108,6 +1234,14 @@ func (m *mounter) startTicking() {
 func (m *mounter) requestFrame() {
 	m.frameWanted = true
 	m.startTicking()
+}
+
+// startTime is when an animation or entrance mounted now starts, and whether it is known: the clock's time where the surface has one, else the last frame's.
+func (m *mounter) startTime() (time.Duration, bool) {
+	if m.clock != nil {
+		return m.clock(), true
+	}
+	return m.now, m.hasNow
 }
 
 // tick runs one frame at now, a monotonic time.

@@ -260,7 +260,7 @@ code 0 means the whole chain works.
 | Component | Version | Licence | Site |
 | --- | --- | --- | --- |
 | [govt](https://github.com/mengzhuo/govt) | v0.7.0 | MIT | https://github.com/mengzhuo/govt |
-| [nsgo](https://github.com/nsgo-dev/nsgo) | v0.4.1-0.20261129123930-40d2b3f67a0f | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
+| [nsgo](https://github.com/nsgo-dev/nsgo) | v0.5.1-nightly.20261208 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.8.0 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
 | [Ghostty](https://ghostty.org) (theme set and format) | bundled | MIT | https://ghostty.org |
 | [Lucide](https://lucide.dev) (icons) | bundled | ISC | https://lucide.dev |

@@ -348,6 +348,7 @@ func (w *window) configure(v *view, in *driver.InputConfig) {
 	// GTK takes the focus from an editor it makes insensitive without its focus controller's leave, so the blur is reported here, after the composition finished above.
 	if in.Disabled && w.focus == v {
 		w.focus = nil
+		w.keyMatcher.Reset()
 		if v.events.Has(driver.EventBlur) {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventBlur, ID: v.id})
 		}
@@ -652,10 +653,10 @@ func (w *window) setText(v *view, text string) {
 	w.updateHint(v)
 }
 
-// updateHint shows a text view's placeholder while its text is empty.
+// updateHint shows a text view's placeholder while its text and IME preedit are empty.
 func (w *window) updateHint(v *view) {
 	if v.hint != 0 {
-		gtkWidgetSetVisible(v.hint, boolInt(v.input.Placeholder != "" && w.editorText(v) == ""))
+		gtkWidgetSetVisible(v.hint, boolInt(shouldShowHint(v.input.Placeholder, w.editorText(v), v.preedit.Active())))
 	}
 }
 
@@ -878,6 +879,7 @@ func (w *window) finishPreedit(v *view) {
 	if value, apply := v.fs.Compose(false, "", w.editorText(v)); apply {
 		w.setText(v, value)
 	}
+	w.updateHint(v)
 }
 
 // preeditCallback follows an input method's preedit: its end applies a
@@ -896,10 +898,12 @@ func preeditCallback(widget uintptr, preedit uintptr, data uintptr) {
 		if value, apply := v.fs.Compose(true, text, w.editorText(v)); apply {
 			w.setText(v, value)
 		}
+		w.updateHint(v)
 	case preeditEnd:
 		if value, apply := v.fs.Compose(false, "", w.editorText(v)); apply {
 			w.setText(v, value)
 		}
+		w.updateHint(v)
 	}
 }
 
@@ -964,6 +968,7 @@ func entryFocusEnterCallback(controller, data uintptr) {
 	}
 	w.setControlFocus(nil)
 	w.focus = v
+	w.keyMatcher.Reset()
 	if v.events.Has(driver.EventFocus) {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventFocus, ID: v.id})
 	}
@@ -979,6 +984,7 @@ func entryFocusLeaveCallback(controller, data uintptr) {
 		return
 	}
 	w.focus = nil
+	w.keyMatcher.Reset()
 	w.finishPreedit(v)
 	if v.events.Has(driver.EventBlur) {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventBlur, ID: v.id})

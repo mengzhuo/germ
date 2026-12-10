@@ -9,8 +9,12 @@ import (
 	"unicode/utf8"
 )
 
-// parseYAML reads a YAML 1.2 (or JSON) document into plain Go values:
-// map[string]any, []any, string, int, float64, bool, or nil.
+// parseYAML reads the YAML a theme or a Tailwind file writes (or JSON)
+// into plain Go values: map[string]any, []any, string, int, float64,
+// bool, or nil. It reads block and flow mappings and sequences, quoted and
+// plain scalars, and comments. It does not read a mapping or sequence on
+// the same line as its '-', a block scalar, or a plain scalar over lines,
+// and reads anchors, aliases and tags as plain strings.
 // It avoids go.yaml.in/yaml/v3 (whose init pulls regexp into every app)
 // and has no package initializer, so apps that never call ParseTheme or
 // ParseTailwind link none of it.
@@ -104,7 +108,7 @@ func (p *yamlParser) skipBlockTrivia() {
 		case '#':
 			p.skipLine()
 		default:
-			// Restore indentation if we started at the beginning of a line.
+			// Rewind a scan that began at the start of a line, so its indentation stays for the caller.
 			if save == 0 || p.src[save-1] == '\n' {
 				p.pos = save
 			}
@@ -216,7 +220,7 @@ func (p *yamlParser) parseValue(minIndent int) (any, error) {
 		p.pos -= indent
 		return p.parseBlockMap(indent)
 	}
-	v, err := p.parseInlineValue(indent)
+	v, err := p.parseInlineValue()
 	if err != nil {
 		return nil, err
 	}
@@ -350,7 +354,7 @@ func (p *yamlParser) parseBlockMap(indent int) (map[string]any, error) {
 			}
 			continue
 		}
-		val, err := p.parseInlineValue(indent)
+		val, err := p.parseInlineValue()
 		if err != nil {
 			return nil, err
 		}
@@ -385,7 +389,7 @@ func (p *yamlParser) parseBlockSeq(indent int) ([]any, error) {
 			out = append(out, val)
 			continue
 		}
-		val, err := p.parseInlineValue(indent)
+		val, err := p.parseInlineValue()
 		if err != nil {
 			return nil, err
 		}
@@ -394,7 +398,7 @@ func (p *yamlParser) parseBlockSeq(indent int) ([]any, error) {
 	return out, nil
 }
 
-func (p *yamlParser) parseInlineValue(parentIndent int) (any, error) {
+func (p *yamlParser) parseInlineValue() (any, error) {
 	switch p.peek() {
 	case '{':
 		v, err := p.parseFlowMap()
@@ -433,7 +437,6 @@ func (p *yamlParser) parseInlineValue(parentIndent int) (any, error) {
 		p.skipInlineCommentAndNewline()
 		return s, nil
 	default:
-		_ = parentIndent
 		start := p.pos
 		for p.pos < len(p.src) && p.src[p.pos] != '\n' && p.src[p.pos] != '\r' {
 			if p.src[p.pos] == '#' && p.pos > start && (p.src[p.pos-1] == ' ' || p.src[p.pos-1] == '\t') {

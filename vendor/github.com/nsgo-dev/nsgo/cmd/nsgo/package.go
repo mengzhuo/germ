@@ -2,11 +2,13 @@ package main
 
 import (
 	"archive/zip"
+	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -27,6 +29,23 @@ func writeIPA(app, dst string) error {
 	return writeZip(app, dst, "Payload/"+filepath.Base(app))
 }
 
+// registerBestDeflate configures zw to use flate.BestCompression for deflated entries.
+func registerBestDeflate(zw *zip.Writer) {
+	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+		return flate.NewWriter(out, flate.BestCompression)
+	})
+}
+
+// zipMethodFor returns zip.Store for extensions that are already compressed and
+// zip.Deflate for everything else.
+func zipMethodFor(name string) uint16 {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".br", ".gz", ".png", ".jpg", ".jpeg", ".webp", ".zip", ".woff2":
+		return zip.Store
+	}
+	return zip.Deflate
+}
+
 // writeZip packs dir as the zip archive at dst, its files under prefix, or
 // at the top without one.
 func writeZip(dir, dst, prefix string) error {
@@ -36,6 +55,7 @@ func writeZip(dir, dst, prefix string) error {
 	}
 	defer f.Close()
 	zw := zip.NewWriter(f)
+	registerBestDeflate(zw)
 	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -59,7 +79,7 @@ func writeZip(dir, dst, prefix string) error {
 			_, err = zw.CreateHeader(h)
 			return err
 		}
-		h.Method = zip.Deflate
+		h.Method = zipMethodFor(name)
 		w, err := zw.CreateHeader(h)
 		if err != nil {
 			return err
@@ -132,6 +152,13 @@ func writeWebManifest(p *project, dir string, icons []webIcon) error {
 	color := appearanceColor(p.Appearance)
 	m := webManifest{ID: p.ID, Name: p.Name, ShortName: p.Name, StartURL: ".", Display: "standalone",
 		BackgroundColor: color, ThemeColor: color, Icons: icons}
+	// An installed app's splash screen is its launch screen.
+	if s := p.LaunchScreen; s != nil && s.Background != "" {
+		m.BackgroundColor = s.Background
+		if p.Appearance == "dark" && s.Dark.Background != "" {
+			m.BackgroundColor = s.Dark.Background
+		}
+	}
 	n, err := p.appNames()
 	if err != nil {
 		return err
@@ -227,6 +254,9 @@ func runnable(target string) bool {
 	if mp, ok := miniProgramPlatformOf(target); ok {
 		return canOpenMiniProgram(mp)
 	}
+	if mg, ok := miniGamePlatformOf(target); ok {
+		return canOpenMiniProgram(mg.miniProgramPlatform())
+	}
 	return false
 }
 
@@ -281,6 +311,9 @@ func runPackage(ctx context.Context, p *project, target, dir string) error {
 	case strings.HasPrefix(target, "miniprogram_"):
 		mp, _ := miniProgramPlatformOf(target)
 		return openMiniProgram(ctx, mp, dir)
+	case strings.HasPrefix(target, "minigame_"):
+		mg, _ := miniGamePlatformOf(target)
+		return openMiniProgram(ctx, mg.miniProgramPlatform(), dir)
 	case strings.HasPrefix(target, "macos_"):
 		return run(ctx, "open", "-n", filepath.Join(dir, p.Name+".app"))
 	case target == "ios" || target == "tvos" || target == "watchos":

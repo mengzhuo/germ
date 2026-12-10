@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nsgo-dev/nsgo/base/locales"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/i18n"
 )
@@ -62,13 +63,16 @@ func (d DateValue) shaped(isRange bool) DateValue {
 	return d
 }
 
-// picked is d after day was pressed: the date, or a range's end from its
-// start, else a new range's start.
+// picked is d after day was pressed: the date, or a range's other end
+// from its start, the ends swapped when day comes first, else a new
+// range's start.
 func (d DateValue) picked(day time.Time) DateValue {
 	switch {
 	case !d.Range:
 		d.Start = day
-	case !d.Start.IsZero() && d.End.IsZero() && !day.Before(d.Start):
+	case !d.Start.IsZero() && d.End.IsZero() && day.Before(d.Start):
+		d.Start, d.End = day, d.Start
+	case !d.Start.IsZero() && d.End.IsZero():
 		d.End = day
 	default:
 		d.Start, d.End = day, time.Time{}
@@ -367,7 +371,8 @@ func (g *calendarGrid) shows(day time.Time) bool {
 }
 
 // stop is the day Tab reaches: the cursor's, else the selected one shown,
-// else today, else the page's first.
+// else today, else the first shown that can be picked, else the page's
+// first.
 func (g *calendarGrid) stop() time.Time {
 	if day := g.cursor.Get(); !day.IsZero() {
 		return day
@@ -380,6 +385,11 @@ func (g *calendarGrid) stop() time.Time {
 		return start
 	case shown(g.today):
 		return g.today
+	}
+	for d := page; d.Before(last); d = d.AddDate(0, 0, 1) {
+		if !g.disabled(d) {
+			return d
+		}
 	}
 	return page
 }
@@ -426,12 +436,12 @@ func (g *calendarGrid) keys(changed func(DateValue)) core.Node {
 }
 
 // grow shares a row equally.
-var calendarGrow = core.Style{FlexGrow: 1, FlexShrink: 1, FlexBasis: core.Pt(0)}
+var calendarGrow = core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), FlexBasis: core.Pt(0)}
 
 var calendarRow = core.Style{Direction: core.Row}
 
 // calendarPickerRow is a row of months or years, which share a body's height.
-var calendarPickerRow = calendarRow.Merge(calendarGrow)
+var calendarPickerRow = core.Style{Direction: core.Row, FlexGrow: 1, FlexShrink: core.Shrink(1), FlexBasis: core.Pt(0)}
 
 // nodes are the header, the body and the keys.
 func (g *calendarGrid) nodes(changed func(DateValue)) []core.Node {
@@ -599,7 +609,14 @@ func (g *calendarGrid) toggle(kind CalendarItemKind) core.Node {
 		return e
 	})
 	return g.item(calendarItem{entry: entry.Get, selected: func() bool { return g.view.Get() == opens },
-		label: func() string { return strconv.Itoa(entry.Get().Value) },
+		label: func() string {
+			e := entry.Get()
+			if month {
+				return locales.CalendarMonthName(g.cx, time.Date(e.Year, time.Month(e.Month), 1, 0, 0, 0, 0, time.UTC))
+			}
+			return strconv.Itoa(e.Value)
+		},
+		content: func() string { return strconv.Itoa(entry.Get().Value) },
 		press: func() {
 			next := opens
 			if g.view.GetUntracked() == opens {
@@ -621,7 +638,11 @@ func (g *calendarGrid) title(offset int) core.Node {
 		return CalendarEntry{Kind: CalendarMonthToggle, Value: int(page.Month()), Year: page.Year(), Month: int(page.Month())}
 	})
 	return g.item(calendarItem{entry: entry.Get, disabled: func() bool { return true },
-		label: func() string { e := entry.Get(); return fmt.Sprintf("%d %d", e.Month, e.Year) }})
+		label: func() string {
+			e := entry.Get()
+			return locales.CalendarMonth(g.cx, time.Date(e.Year, time.Month(e.Month), 1, 0, 0, 0, 0, time.UTC))
+		},
+		content: func() string { e := entry.Get(); return fmt.Sprintf("%d %d", e.Month, e.Year) }})
 }
 
 func (g *calendarGrid) pickerItem(kind CalendarItemKind, at int) core.Node {
@@ -646,7 +667,13 @@ func (g *calendarGrid) pickerItem(kind CalendarItemKind, at int) core.Node {
 			}
 			return g.page.Get().Year() == value()
 		},
-		label: func() string { return strconv.Itoa(value()) },
+		label: func() string {
+			if isMonth {
+				return locales.CalendarMonthName(g.cx, time.Date(g.page.Get().Year(), time.Month(value()), 1, 0, 0, 0, 0, time.UTC))
+			}
+			return strconv.Itoa(value())
+		},
+		content: func() string { return strconv.Itoa(value()) },
 		press: func() {
 			v, p := core.Untracked(g.cx, value), g.page.GetUntracked()
 			if isMonth {
@@ -677,7 +704,10 @@ func (g *calendarGrid) month(cx *core.Scope, offset int, changed func(DateValue)
 	for at := range weekdays {
 		day := (first + at) % 7
 		weekdays[at] = g.item(calendarItem{entry: func() CalendarEntry { return CalendarEntry{Kind: CalendarWeekday, Value: day} },
-			disabled: func() bool { return true }, label: func() string { return strconv.Itoa(day) }, style: calendarGrow})
+			disabled: func() bool { return true }, style: calendarGrow,
+			// 2023 began on a Sunday.
+			label:   func() string { return locales.CalendarWeekdayName(cx, time.Date(2023, 1, 1+day, 0, 0, 0, 0, time.UTC)) },
+			content: func() string { return strconv.Itoa(day) }})
 	}
 	nodes := []core.Node{row(weekdays)}
 	for w := range calendarWeeks {
@@ -718,7 +748,7 @@ func (g *calendarGrid) day(cx *core.Scope, c dayCell, changed func(DateValue)) c
 	date := core.NewMemo(cx, func() time.Time { return c.start.Get().AddDate(0, 0, c.at) })
 	// Not a day of the month around it, which that month shows as its own.
 	own := core.NewMemo(cx, func() bool { return date.Get().Month() == c.page.Get().Month() })
-	label := func() string { return ISODate(date.Get()) }
+	label := func() string { return locales.CalendarDay(cx, date.Get()) }
 	disabled := core.NewMemo(cx, func() bool { return g.disabled(date.Get()) })
 	isStop := core.NewMemo(cx, func() bool { d := date.Get(); return own.Get() && g.litOf(d).Get() == d })
 	// A pick checks every day and changes those it changed only.

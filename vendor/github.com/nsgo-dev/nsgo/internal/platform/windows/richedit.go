@@ -44,12 +44,22 @@ type richEditTimerEntry struct {
 }
 
 // richEditAvailable reports whether this process can host 64-bit windowless RichEdit via msftedit.dll's CreateTextServices. On 32-bit x86, ITextHost and ITextServices use __thiscall (this in ECX), so 32-bit falls back cleanly.
-var richEditAvailable = sync.OnceValue(func() bool {
-	if unsafe.Sizeof(uintptr(0)) != 8 {
-		return false
-	}
-	return createTextServicesProc.Find() == nil
-})
+var (
+	richEditAvailableOnce sync.Once
+	richEditAvailableVal  bool
+)
+
+func richEditAvailable() bool {
+	richEditAvailableOnce.Do(func() {
+		richEditAvailableVal = func() bool {
+			if unsafe.Sizeof(uintptr(0)) != 8 {
+				return false
+			}
+			return createTextServicesProc.Find() == nil
+		}()
+	})
+	return richEditAvailableVal
+}
 
 // richEditHost implements ITextHost and ITextHost2 for one textInput. Its first field MUST be vtbl so its address is a valid COM interface pointer.
 type richEditHost struct {
@@ -67,6 +77,8 @@ type richEditHost struct {
 	width, height float32 // content box size in DIPs
 	yOffset       float32 // single-line vertical centering offset in DIPs
 	activated     bool
+	focused       bool
+	imeActive     bool
 	composing     bool
 
 	// suppressNotify silences re-entrant TxNotify callbacks while NSGo applies programmatic text/selection/config updates to RichEdit.
@@ -185,7 +197,7 @@ func newRichEditHost(in *textInput) *richEditHost {
 	h.ts2 = ts2
 
 	h.suppressNotify++
-	h.applyAllConfig()
+	h.applyAllConfig(true)
 	rc := h.clientRect()
 	h.ts2.call(tsOnTxInPlaceActivate, uintptr(unsafe.Pointer(&rc)))
 	h.activated = true
@@ -204,6 +216,9 @@ func (h *richEditHost) close() {
 	}
 	h.suppressNotify++
 	if h.ts2 != nil {
+		if h.focused {
+			h.focusLose()
+		}
 		if h.activated {
 			h.ts2.call(tsOnTxInPlaceDeactivate)
 			h.activated = false
@@ -271,7 +286,44 @@ func (h *richEditHost) sendMessage(msg uint32, wParam, lParam uintptr) (uintptr,
 	return res, !failed(hr)
 }
 
-func (h *richEditHost) applyAllConfig() {
+// focusGain UI-activates the windowless RichEdit, delivers WM_SETFOCUS so
+// RichEdit claims TSF focus, and activates its IME context when imeEnabled
+// is true. Callers must associate the host HWND's IME context (updateIME)
+// before calling focusGain so ImmAssociateContextEx never steals TSF focus
+// afterward (#3411).
+func (h *richEditHost) focusGain(imeEnabled bool) {
+	if h == nil || h.ts2 == nil || h.focused {
+		return
+	}
+	h.focused = true
+	h.ts2.call(tsOnTxUIActivate)
+	h.sendMessage(wmSetFocus, 0, 0)
+	if imeEnabled {
+		h.sendMessage(wmImeSetContext, 1, iscShowUIAll&^iscShowUIComposit)
+		h.imeActive = true
+	}
+}
+
+// focusLose deactivates the windowless RichEdit's TSF focus, IME context,
+// and UI-active state.
+func (h *richEditHost) focusLose() {
+	if h == nil || h.ts2 == nil {
+		return
+	}
+	h.composing = false
+	if !h.focused {
+		return
+	}
+	h.focused = false
+	h.sendMessage(wmKillFocus, 0, 0)
+	if h.imeActive {
+		h.sendMessage(wmImeSetContext, 0, iscShowUIAll&^iscShowUIComposit)
+		h.imeActive = false
+	}
+	h.ts2.call(tsOnTxUIDeactivate)
+}
+
+func (h *richEditHost) applyAllConfig(initial bool) {
 	if h == nil || h.ts2 == nil || h.in == nil {
 		return
 	}
@@ -281,10 +333,16 @@ func (h *richEditHost) applyAllConfig() {
 	h.yOffset = h.computeYOffset()
 
 	bits := richEditPropertyBits(cfg)
-	allBits := txtBitRichText | txtBitMultiline | txtBitReadOnly | txtBitUsePassword |
+	mask := txtBitMultiline | txtBitReadOnly | txtBitUsePassword |
 		txtBitHideSelection | txtBitSaveSelection | txtBitAutoWordSel | txtBitWordWrap |
 		txtBitAllowBeep | txtBitD2DDWrite
-	h.ts2.call(tsOnTxPropertyBitsChange, uintptr(allBits), uintptr(bits))
+	// Set plain-text mode before seeding the editor. Notifying RichEdit about
+	// its text mode again after it has text can reject the entire update,
+	// including changes to read-only state.
+	if initial {
+		mask |= txtBitRichText
+	}
+	h.ts2.call(tsOnTxPropertyBitsChange, uintptr(mask), uintptr(bits))
 
 	es, esMask := richEditEditStyle(cfg)
 	h.sendMessage(emSetEditStyle, uintptr(es), uintptr(esMask))
@@ -313,7 +371,7 @@ func (h *richEditHost) configure(old, cur driver.InputConfig) {
 	if !old.Style.Equal(cur.Style) || old.Multiline != cur.Multiline || old.Masked != cur.Masked ||
 		old.Readonly != cur.Readonly || old.Disabled != cur.Disabled ||
 		old.MaxLength != cur.MaxLength || old.NoAutoCorrect != cur.NoAutoCorrect {
-		h.applyAllConfig()
+		h.applyAllConfig(false)
 	}
 	h.resize(float32(cur.Content.Size.Width), float32(cur.Content.Size.Height))
 }
@@ -600,6 +658,9 @@ func (h *richEditHost) drawD2D(p *painter, world matrix) bool {
 	in := h.in
 	h.resize(in.width, in.height)
 	h.yOffset = h.computeYOffset()
+	if !textColorPaints(in.config.Style.Color) {
+		return true
+	}
 	c := in.config.Content
 
 	p.realize()
@@ -753,7 +814,7 @@ func reHostTxSetScrollPos(h *richEditHost, fnBar, nPos, fRedraw uintptr) uintptr
 		s := float32(h.scale())
 		old := h.in.scroll
 		h.in.scroll = max(float32(int32(nPos))/s, 0)
-		if h.in.multiline() && h.in.scroll != old && h.in.w != nil && h.in.v != nil {
+		if h.suppressNotify == 0 && h.in.multiline() && h.in.scroll != old && h.in.w != nil && h.in.v != nil {
 			h.in.w.showBar(h.in.v)
 		}
 		if fRedraw != 0 && h.in.w != nil && h.in.v != nil {

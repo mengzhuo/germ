@@ -3,14 +3,10 @@ package core
 // workObserver receives transitions between scopes on the engine goroutine.
 type workObserver struct{ active func(bool) }
 
-// ObserveWork implements tsx's engine-time accounting for this scope and its
-// descendants. active runs on the engine goroutine when owned reactive,
-// mounting, commit or layout work starts or stops. Nested work is counted once;
-// work belonging to another observer or an unobserved scope pauses it.
-// Install it once, before building the scope's views. Disposal removes it.
+// ObserveWork accounts the engine's time to this scope and its descendants, as a sandbox host does to hold code to a budget. active runs on the engine goroutine when owned reactive, mounting, commit or layout work starts or stops. Nested work is counted once; work belonging to another observer or an unobserved scope pauses it. Install it once, before building the scope's views. Disposal removes it.
 func (cx *Scope) ObserveWork(active func(bool)) {
 	cx.rt.check()
-	if cx.work != nil || active == nil || cx.disposed {
+	if cx.work != nil || active == nil || cx.Disposed() {
 		panic("core: invalid work observer")
 	}
 	cx.work = &workObserver{active: active}
@@ -28,10 +24,7 @@ func (cx *Scope) ObserveWork(active func(bool)) {
 	cx.addCleanup(func() { cx.work = nil })
 }
 
-// BeginWork implements tsx's explicit JavaScript-entry spans. It switches
-// engine work to this scope's nearest observer and returns its restore function,
-// or nil when attribution did not change. Call the restore function before
-// running unrelated work. Both calls belong to the engine goroutine.
+// BeginWork marks a span of work entered on the scope's behalf, such as a call into a script runtime. It switches engine work to this scope's nearest observer and returns its restore function, or nil when attribution did not change. Call the restore function before running unrelated work. Both calls belong to the engine goroutine.
 func (cx *Scope) BeginWork() func() {
 	if cx == nil {
 		return nil
@@ -70,7 +63,7 @@ func (rt *runtime) setWork(next *workObserver) {
 
 func (t *Tree) observeLayoutWork() {
 	for _, n := range t.nodes {
-		if n != nil && n.owner != nil {
+		if n != nil && n.owner != nil && n.lstate != nil {
 			n.lstate.SetBeginWork(n.owner.BeginWork)
 		}
 	}

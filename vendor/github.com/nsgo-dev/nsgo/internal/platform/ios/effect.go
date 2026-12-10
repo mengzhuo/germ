@@ -61,8 +61,8 @@ func (s *surface) container(host *view) objc.ID {
 	if host.contentLayer != 0 {
 		host.attachContentLayer(host.contentLayer)
 	}
-	if sl := host.shaderLayer(); sl != nil {
-		host.attachContentLayer(sl.Layer)
+	if sh := shaders.Load(); sh != nil {
+		sh.attachLayer(host)
 	}
 	if host.web != nil {
 		host.web.SetHolder(c)
@@ -102,7 +102,7 @@ func (v *view) holdClip(vs *driver.ViewStyle) bool {
 		v.surface.container(v)
 	}
 	if v.container != 0 {
-		if !v.holderFit || !v.styled || held != v.clipHeld || !apple.SameClipStyle(&v.drawn, vs) {
+		if !v.holderFit || !v.styled || held != v.clipHeld || !apple.SameClipStyle(v.drawnStyle(), vs) {
 			clip := *vs
 			clip.Clip = held
 			v.fitHolder(&clip)

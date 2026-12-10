@@ -326,9 +326,9 @@ func (t *testSurface) Pinch(at driver.Point, scales []float32) error {
 		pinchView := w.gestureView(at, driver.EventPinch)
 		var scrollView *view
 		under := scrollsAt(root, at, nil)
-		for i := len(under) - 1; i >= 0; i-- {
-			if under[i].scroll.Zooms() && !under[i].scroll.NoPinchZoom {
-				scrollView = under[i]
+		for _, u := range slices.Backward(under) {
+			if u.scroll.Zooms() && !u.scroll.NoPinchZoom {
+				scrollView = u
 				break
 			}
 		}
@@ -479,6 +479,7 @@ var virtualKeys = map[string]uintptr{
 	"pagedown": 0x22, "delete": 0x2E,
 	"shift": vkShift, "ctrl": vkControl, "control": vkControl, "mod": vkControl, "alt": vkMenu, "option": vkMenu,
 	"meta": vkLWin, "super": vkLWin, "win": vkLWin,
+	"+": vkAdd,
 }
 
 // keyStroke is a key a test names: its virtual key and the modifiers its chord holds for it.
@@ -490,9 +491,8 @@ type keyStroke struct {
 // parseKey reads a key a test names, a chord's modifiers before it ("mod+shift+k").
 func parseKey(key string) (keyStroke, error) {
 	var k keyStroke
-	parts := strings.Split(strings.ToLower(key), "+")
-	name := parts[len(parts)-1]
-	for _, m := range parts[:len(parts)-1] {
+	modifiers, name := driver.SplitKeyStroke(strings.ToLower(key))
+	for _, m := range modifiers {
 		switch m {
 		case "mod", "ctrl", "control":
 			k.ctrl = true
@@ -687,15 +687,8 @@ func (t *testSurface) strokeCode(code, name string, down bool) error {
 	return err
 }
 
-// Back is Escape, twice in a field, whose first only leaves it.
-func (t *testSurface) Back() error {
-	var editing bool
-	t.onMain(func() { editing = t.w.focusedField() != nil })
-	if editing {
-		t.Key("escape")
-	}
-	return t.Key("escape")
-}
+// Back is Escape, which goes back from a field too.
+func (t *testSurface) Back() error { return t.Key("escape") }
 
 // Answer clicks the button at index of the alert the window draws, or presses Escape for -1, as a user would.
 func (t *testSurface) Answer(id uint32, index int) error {
@@ -751,13 +744,26 @@ func (t *testSurface) Answer(id uint32, index int) error {
 
 // Screenshot copies the window's client area as it composed it.
 func (t *testSurface) Screenshot() ([]byte, error) {
-	var img *image.RGBA
-	var err error
-	t.onMain(func() { img, err = captureClient(t.w.hwnd) })
-	if err != nil {
-		return nil, err
+	type capture struct {
+		img *image.RGBA
+		err error
 	}
-	return encodeCapture(img, nil)
+	// onMain stops waiting once the window closes, maybe while the capture still runs: it hands its result over rather than writing what this reads.
+	ch := make(chan capture, 1)
+	t.onMain(func() {
+		img, err := captureClient(t.w.hwnd)
+		ch <- capture{img, err}
+	})
+	var c capture
+	select {
+	case c = <-ch:
+	default:
+		return nil, testhost.ErrSurfaceClosed
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
+	return encodeCapture(c.img, nil)
 }
 
 func (t *testSurface) PointerDelta(dx, dy float64) {
@@ -793,11 +799,11 @@ func (t *testSurface) Resize(size driver.Size) error {
 	return nil
 }
 
-func (t *testSurface) SetEnvironment(env driver.Environment) error {
+func (t *testSurface) SetEnvironment(pin testhost.EnvironmentPin) error {
 	if t.test == nil {
 		return errors.New("a running app's window follows the system's settings")
 	}
-	t.test.pin.Set(&env)
+	t.test.pin.Set(pin)
 	t.w.engine.Repin()
 	return nil
 }

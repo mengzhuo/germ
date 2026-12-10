@@ -3,14 +3,13 @@
 package windows
 
 import (
-	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"log"
 	"sync"
 	"syscall"
 	"unsafe"
 
+	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
 )
 
@@ -88,7 +87,7 @@ func instanceNames(id, key string) (*uint16, *uint16) {
 	if key != "" {
 		identity += "\x00" + key
 	}
-	digest := sha256.Sum256([]byte(identity))
+	digest := driver.Sum256([]byte(identity))
 	var session uint32
 	processIDToSession.Call(uintptr(syscall.Getpid()), uintptr(unsafe.Pointer(&session)))
 	name := fmt.Sprintf("NSGo-%x", digest[:12])
@@ -96,10 +95,7 @@ func instanceNames(id, key string) (*uint16, *uint16) {
 }
 
 func sendInstance(name *uint16, args launch) bool {
-	payload, err := json.Marshal(args)
-	if err != nil {
-		return false
-	}
+	payload := engine.MarshalLaunchJSON(args.Launch, args.Task)
 	for range 20 {
 		h, _, _ := createFileW.Call(uintptr(unsafe.Pointer(name)), instanceGenericWrite, 0, 0,
 			instanceOpenExisting, 0, 0)
@@ -163,7 +159,11 @@ func receiveInstance(pipe uintptr) (launch, bool) {
 	if ok, _, _ := readFile.Call(pipe, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)), uintptr(unsafe.Pointer(&read)), 0); ok == 0 {
 		return args, false
 	}
-	return args, json.Unmarshal(data[:read], &args) == nil
+	l, task, err := engine.UnmarshalLaunchJSON(data[:read])
+	if err != nil {
+		return args, false
+	}
+	return launch{Launch: l, Task: task}, true
 }
 
 func (i *instance) enqueue(args launch) {

@@ -7,7 +7,7 @@ NSGo is a cross-platform native UI engine with a Go backend, ported from the des
 - Treat NSH's checkout beside the repository (`../nsh`, written `nsh/` in the documents) as read-only reference. Never edit, commit or vendor it. Keep it checked out at the latest release tag, never `main`.
 - Before designing a subsystem, read how NSH does it in `nsh/docs/dev/` and its crate's module docs.
 - Write idiomatic Go. NSH is a reference, not a constraint: keep its behavior and names by default, depart where a design is clearer or easier to maintain, and record why in the owning subject.
-- Keep tests NSGo's own: no test reads NSH's checkout, runs NSH's apps or cases, or holds NSGo to what NSH does. TSX above all grows its own way from here (decided by the user, 2026-11-08).
+- Keep tests NSGo's own: no test reads NSH's checkout, runs NSH's apps or cases, or holds NSGo to what NSH does.
 - Assume only macOS, Xcode and Go on a user's machine. Building every target except the x86_64 emulator's from there must need nothing else: no NDK, Android SDK, JDK, GTK or Windows toolchain.
 - Never hand-write C. Reach system APIs through purego or `syscall`, and use cgo only where Go itself demands it: linking for iOS and x86_64 Android, and the one function an embedded iOS framework exports, which the tool generates.
 - Write Swift only where an Apple API has no other interface: the widget extension and its reload library in `cmd/nsgo/widgets`, and the SwiftUI host of Apple Watch apps in `cmd/nsgo/watch`, as watchOS has no public UIKit, which the tool compiles with Xcode's swiftc and apps never write (decided by the user, 2026-11-09). StoreKit 2's library for in-app purchases in `cmd/nsgo/storekit` is one more, as its products and transactions are Swift's alone, compiled the same way only for apps that set `apple.purchases` ([#353](https://github.com/nsgo-dev/nsgo/issues/353)).
@@ -18,7 +18,8 @@ NSGo is a cross-platform native UI engine with a Go backend, ported from the des
 - When `core` implements another package's API, its exported part names that package in its comment.
 - Write configuration files people edit by hand in YAML, never JSON, including ones ported from NSH's JSON files.
 - Mark unimplemented designs as goals or open questions; never document them as existing behavior.
-- Do nothing implicitly by device: no size, form or behavior that changes on its own for a desktop, a phone or a TV, such as larger controls on desktops and smaller ones on phones. Such changes belong to a component's author: `ui` and apps may make them, `core` and `base` never.
+- Break public APIs whenever that makes them cleaner and simpler, without asking first: a clean, concise API matters more than compatibility, so prefer one way to do a thing over a new field beside an old one. Record each break under `### Breaking` with how to update (decided by the user, 2026-12-02).
+- Do nothing implicitly by device: no size, form or behavior that changes on its own for a desktop, a phone or a TV, such as larger controls on desktops and smaller ones on phones. The app chooses them: `ui`'s touch sizes, small windows' forms and system controls follow only the `ui.SetAdapt` it sets, and `core` and `base` never change a size or form by device; only what a device cannot do, such as hover without a pointer, branches on input ([device differences](docs/architecture/device-differences.md)).
 - Use native views, at MyGo's quality: a component shows the same on every platform. What one platform has natively, such as iOS's Liquid Glass, others imitate the same way rather than drop.
 - Build the web as a desktop app, not a web page: it looks and behaves as NSGo does on macOS, Windows and Linux, never as a site does, such as a pointing hand over buttons.
 
@@ -46,35 +47,36 @@ NSGo is a cross-platform native UI engine with a Go backend, ported from the des
 
 - Do each task in its own Git worktree, never in the main checkout, which other agents may be changing at the same time.
 - Confirm before choosing an answer to an open question in [ARCHITECTURE.md](ARCHITECTURE.md#open-questions).
-- Commit or push only when the user asks.
+- Commit as you go, without being asked, and once a task's checks pass, push its branch and open its pull request without stopping to ask (decided by the user, 2026-12-07).
 - When an agent creates or comments on an issue or pull request, end it with the agent's model, such as `🤖 Claude Opus 5.5`.
 - Bring a branch up to date with another, such as `benchmark` with `main`, by rebasing it onto that branch, never by merging; push the result with `--force-with-lease`.
 
 ## Verification
 
-Run `go tool nsgo check` and `go tool nsgo test` from the repository root, never `go vet`, `go test`, `go build` or `go run` directly; when the tool cannot do something an app or this repository needs, extend the tool. The development setup lives in [Contributing](docs/public/en/contributing.md).
+Run `go tool nsgo check` and `go tool nsgo test` from the repository root, never `go vet`, `go test`, `go build` or `go run` directly; when the tool cannot do something an app or this repository needs, extend the tool. The development setup lives in [Contributing](docs/public/en/contributing.md). The supported Go version, and how it moves, are in [Go versions](docs/go-versions.md).
 
 To vet the platforms a change touches, name them all in one `go tool nsgo check -target a,b -jobs n`, which vets those targets instead of the host, rather than starting several checks, which wait for each other; `check.yml` vets every target.
 
 Run `bun run build` in `website/` when changing the website; it type-checks the site and rebuilds the gallery it embeds.
 
-Every workflow runs on its own: `test.yml` and `codeql.yml`, which test and scan the code, `check.yml`, which builds and vets every target (`go tool nsgo check -target all`) so nothing that breaks the build merges, the website's deployment, pull request triage, labels, `quality.yml`, Dependabot, `android-runtime.yml`, which `tools/changelog release` dispatches to build the Android runtime on main, `release-assets.yml`, which builds a release's prebuilt `nsgo` archives for `release.yml` and for pull requests that change that build, and `release.yml`, which a maintainer runs with a version (`gh workflow run release.yml -f version=X.Y.Z`) and which tags main's tip and publishes its changelog section only once every check and `test.yml` job passes.
+Every workflow runs on its own. The organization's repositories share 20 runners, so a pull request runs about six jobs: `test.yml`'s test on Linux, windows, apple on macOS when the change can affect Apple's targets, and Gallery (web), which also tests the browser backend, beside `check.yml`'s Build and vet, which checks formatting and vets every target but Apple's on Linux (`go tool nsgo check -target all` minus Apple's), so nothing that breaks the build merges; a docs-only one runs only the Linux tests and Build and vet. The merge queue runs those and everything a pull request skips: the Android emulator, the Apple simulators and Apple's vet, the macOS live-window tests, stress loops and performance scenarios, and `quality.yml`, which validates the workflows, the install script, dependencies and backend duplication. `release.yml` runs every `test.yml` job. The rest stay off pull requests: `codeql.yml` scans main's pushes and weekly, `go-versions.yml` certifies the next Go minor, fails on a reachable vulnerability and opens an issue when Go publishes a release the floor must follow, daily, and `cache.yml` saves on main the Go, package and download caches the jobs restore, as a pull request's own caches serve only it. Pull request triage and labels, Dependabot and the website's deployment run as well, as do `android-runtime.yml`, which `tools/changelog release` dispatches to build the Android runtime on main, `release-assets.yml`, which builds a release's prebuilt `nsgo` archives for `release.yml`, `nightly.yml` and pull requests that change that build, `nightly.yml`, which cuts a `vX.Y.(Z+1)-nightly.YYYYMMDD` prerelease from `main` at 00:00 UTC when new commits have landed, and `release.yml`, which a maintainer runs with a version (`gh workflow run release.yml -f version=X.Y.Z`) and which tags main's tip and publishes its changelog section only once every check and `test.yml` job passes.
 
 ## Pull requests
 
 - Run the checks on the commit you push, then fill the `Local CI` block in the template: that commit, the `main` commit it was based on, each command with its exit code, the result, and what a local run cannot cover.
 - Give each command's exit code as `→ N`, on one line or as a nested list; a `pass` with a non-zero exit code is not a valid block.
 - `pr-triage.yml` labels every pull request except a bot's from that block: `local-ci-pass`, `local-ci-fail`, or `local-ci-skipped` when the block declares the checks skipped or is missing, incomplete or names another commit. A maintainer audits a `local-ci-fail` or `local-ci-skipped` pull request before merging it, and a bot comment lists what makes a block invalid.
-- The declaration is a promise, not evidence: required checks still decide the merge, and a local run covers the host only, never the emulator, browser or other-OS jobs.
+- The declaration is a promise, not evidence: required checks still decide the merge, and a local run covers the host only, never the browser or other-OS jobs, nor the emulator and simulators the merge queue runs.
 
 ## Documentation
 
 - Update a document only when a fact its reader needs changes.
 - Avoid secondary labels and descriptions that restate a heading or value; let the layout explain.
 - Keep each document within its budget and written for its reader.
-- Record completed user-visible outcomes as one-clause bullets with references such as `(#12 by @alice)`, merging related ones, in a fragment of their own under [`changelog.d/`](changelog.d/README.md) headed by their type (`### Fixed`), never in `CHANGELOG.md`, which a release fills from the fragments in type order (`go run ./tools/changelog release X.Y.Z`).
+- Record completed user-visible outcomes as one-clause bullets with references such as `(#12 by @alice)`, merging related ones, in a fragment of their own under [`changelog.d/`](changelog.d/README.md) headed by their type (`### Fixed`), and what breaks apps under `### Breaking` with how to update, never in `CHANGELOG.md`, which a release fills from the fragments (`go run ./tools/changelog release X.Y.Z`).
+- In a release's section, which becomes its notes on Releases and opens with its breaking changes, write three to five `### Highlights` bullets in plain words, move the most notable bullets of the closing `More changes` block up under `### Features` and `### Bug fixes`, and leave the rest folded there.
 - Keep only what is not released in `CHANGELOG.md`: once a version's GitHub release is published, remove its section, whose notes then live on [Releases](https://github.com/nsgo-dev/nsgo/releases).
 - Repair documents you touch instead of only appending to them.
 - Keep `docs/public/` and `skills/nsgo/` current with the code: when what an app writes, the tool's commands and flags, testing, packaging or a rule above that app authors share changes, update the public docs and the skill in the same change. The skill, which agents install with `bunx skills add nsgo-dev/nsgo`, holds only what an agent needs to follow and links the docs for the rest; `skills_test.go` checks the names it mentions, and the website generates `llms.txt` from `docs/public/en/`.
-- Keep `README.md` and `README.zh-CN.md` equivalent; everything else, including code comments, is English.
+- Keep `README.md` and `docs/readme/README.zh-CN.md` equivalent; everything else, including code comments, is English.
 - Keep documentation on the code branch and reconcile it during merges.

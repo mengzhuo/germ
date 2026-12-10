@@ -371,15 +371,21 @@ func (c *canvasPlayer) play(op *driver.DrawOp) {
 		}
 	case driver.DrawImage:
 		if !c.transparent() && !c.shaded(op) {
-			c.image(op)
+			if draw, ok := winCanvasImageOp.Get(); ok {
+				draw(c, op)
+			}
 		}
 	case driver.DrawVertices:
 		if !c.transparent() && !c.shaded(op) {
-			c.vertices(op)
+			if draw, ok := winCanvasVerticesOp.Get(); ok {
+				draw(c, op)
+			}
 		}
 	case driver.DrawAtlas:
 		if !c.transparent() && !c.shaded(op) {
-			c.atlas(op)
+			if draw, ok := winCanvasAtlasOp.Get(); ok {
+				draw(c, op)
+			}
 		}
 	case driver.DrawShader:
 		if !c.transparent() {
@@ -1007,9 +1013,15 @@ func (c *canvasPlayer) text(op *driver.DrawOp) {
 			return
 		}
 		defer b.release()
+		options := uintptr(d2dDrawTextEnableColorFont)
+		if op.TextRendering == driver.TextRenderingGeometricPrecision {
+			// The layout measures naturally already; this leaves its
+			// baseline off the pixel grid, where its outline is.
+			options |= d2dDrawTextNoSnap
+		}
 		c.paint(func(dc *comObject, base matrix) {
 			c.setTransform(dc, at.then(base))
-			dc.callPoint(rtDrawTextLayout, 0, 0, layout.ptr(), b.ptr(), d2dDrawTextEnableColorFont)
+			dc.callPoint(rtDrawTextLayout, 0, 0, layout.ptr(), b.ptr(), options)
 		})
 		return
 	}
@@ -1211,6 +1223,9 @@ func (w *window) canvasImage(src driver.ImageSource) *imageSlot {
 				if v != nil && v.shaderView != nil {
 					v.shaderView.dirty = true
 				}
+				if v != nil && v.fx != nil && v.fx.sv != nil {
+					v.fx.sv.dirty = true
+				}
 				if v != nil && v.drawing != nil {
 					v.canvasCache.release()
 				}
@@ -1237,6 +1252,7 @@ func (w *window) canvasImageBytesLimit() int64 {
 }
 
 func (w *window) setCanvasImageCacheLimit(maxBytes int64) {
+	imageload.SetCacheLimit(maxBytes)
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
@@ -1248,10 +1264,14 @@ func (w *window) setCanvasImageCacheLimit(maxBytes int64) {
 		if v != nil && v.shaderView != nil {
 			v.shaderView.images.setLimit(maxBytes, w.isCanvasImageKept)
 		}
+		if v != nil && v.fx != nil && v.fx.sv != nil {
+			v.fx.sv.images.setLimit(maxBytes, w.isCanvasImageKept)
+		}
 	}
 }
 
 func (w *window) keepCanvasImage(key string) {
+	imageload.Keep(w, key)
 	if w.canvasClosed || key == "" {
 		return
 	}
@@ -1262,6 +1282,7 @@ func (w *window) keepCanvasImage(key string) {
 }
 
 func (w *window) releaseCanvasImage(key string) {
+	imageload.Release(w, key)
 	if w.canvasClosed || key == "" {
 		return
 	}
@@ -1278,6 +1299,9 @@ func (w *window) releaseCanvasImage(key string) {
 	for _, v := range w.views {
 		if v != nil && v.shaderView != nil {
 			v.shaderView.images.trim(w.isCanvasImageKept)
+		}
+		if v != nil && v.fx != nil && v.fx.sv != nil {
+			v.fx.sv.images.trim(w.isCanvasImageKept)
 		}
 	}
 }
@@ -1355,7 +1379,8 @@ func pixelCount(p *image.RGBA) int { return p.Rect.Dx() * p.Rect.Dy() }
 func (w *window) canvasFrame(src driver.ImageSource) *imageSlot {
 	for i, s := range w.canvasFrames {
 		if s.src.Pixels == src.Pixels {
-			w.canvasFrames = append(append(w.canvasFrames[:i:i], w.canvasFrames[i+1:]...), s)
+			copy(w.canvasFrames[i:], w.canvasFrames[i+1:])
+			w.canvasFrames[len(w.canvasFrames)-1] = s
 			return s
 		}
 	}

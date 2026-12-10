@@ -11,7 +11,7 @@ import "github.com/nsgo-dev/nsgo/core"
 // (nsgo.SetMainView).
 
 type (
-	// Window is a window or a panel the app opened.
+	// Window is a desktop window or panel, including a root view's main window.
 	Window = core.Window
 	// WindowOptions are a window's title, size, constraints, key and where it takes the pointer.
 	WindowOptions = core.WindowOptions
@@ -31,6 +31,22 @@ type (
 	// TrayOptions are a tray icon's image or view, and what its clicks
 	// show.
 	TrayOptions = core.TrayOptions
+	// NativeHandle is a window's identity on its platform, which Window.NativeHandle returns for system APIs NSGo does not wrap.
+	NativeHandle = core.NativeHandle
+	// NativeHandleKind names the platform handle a NativeHandle holds.
+	NativeHandleKind = core.NativeHandleKind
+)
+
+// The kinds of NativeHandle.
+const (
+	// NativeHandleNone is no handle, as Window.NativeHandle reports false.
+	NativeHandleNone = core.NativeHandleNone
+	// NativeHandleAppKit is a macOS window: Handle is its windowNumber, a CGWindowID, and Object its NSWindow.
+	NativeHandleAppKit = core.NativeHandleAppKit
+	// NativeHandleWin32 is a Windows top-level window: Handle is its HWND.
+	NativeHandleWin32 = core.NativeHandleWin32
+	// NativeHandleX11 is an X11 window: Handle is its XID.
+	NativeHandleX11 = core.NativeHandleX11
 )
 
 const (
@@ -64,7 +80,7 @@ func OpenPanel(cx *core.Scope, opts PanelOptions, content func(cx *core.Scope) c
 // CanDockPanels reports whether PanelOptions.Dock can attach a panel to a display's usable edge; a missing library or protocol on Wayland returns false.
 func CanDockPanels(cx *core.Scope) bool { return cx.Env().CanDockPanels() }
 
-// CurrentWindow returns the window cx is in, nil in the app's own scope.
+// CurrentWindow returns the window cx is in, including a root view's main window. It is nil in a windowless app scope.
 func CurrentWindow(cx *core.Scope) *Window { return cx.CurrentWindow() }
 
 // SetShutdownMode says when the app ends by itself: as its last window
@@ -77,7 +93,23 @@ func SetShutdownMode(cx *core.Scope, mode ShutdownMode) { cx.SetShutdownMode(mod
 // window nsgo.SetMainView opens is main.
 func SetMainWindow(cx *core.Scope, w *Window) { cx.SetMainWindow(w) }
 
-// MainWindow returns the main window, nil once it closed.
+// SetMainWindowFrame opens the main window nsgo.SetMainView opens at f, as nsgo.WindowFrame does, so an app restores the frame it keeps in its storage, which Run's options cannot read, without the window showing at WindowSize and then moving. Call it in the app's function before SetMainView:
+//
+//	frame := core.NewPersisted(app, "window.frame", core.WindowFrame{}, core.PersistOptions{})
+//	desktop.SetMainWindowFrame(app, core.Untracked(app, frame.Get))
+//	nsgo.SetMainView(app, func(cx *core.Scope) core.Node {
+//		cx.Effect(func() {
+//			if f := desktop.Frame(cx); f.Width > 0 {
+//				_ = frame.Set(f)
+//			}
+//		})
+//		return view(cx)
+//	})
+//
+// It takes the frame desktop.Frame reports and opens the window there as desktop.WindowOptions.Frame does: macOS and Windows at its position and size, keeping one whose top edge no screen shows in reach, and Linux at its size, placed as it maps under X11, where Frame reports a position, and where the compositor puts it under Wayland. A frame without a size leaves the window at Run's. It also applies when SetMainView opens the main window again after it closed; a window already open moves with SetWindowFrame. On macOS, while nsgo dev runs, the frame the dev tool keeps for the main window wins. Root views, phones and the web ignore it.
+func SetMainWindowFrame(cx *core.Scope, f WindowFrame) { cx.SetMainWindowFrame(f) }
+
+// MainWindow returns the app's main window, including a root view's main window, or nil if none is open.
 func MainWindow(cx *core.Scope) *Window { return cx.MainWindow() }
 
 // OnReopen runs fn when the user opens the app again while it runs: by
@@ -114,11 +146,7 @@ func OnOpenFiles(cx *core.Scope, fn func(paths []string)) { cx.OnOpenFiles(fn) }
 // OnOpenLinks runs fn with links of the app's own URL schemes, which nsgo.yaml's url_schemes declares and the macOS, Windows and Linux packages register, that the system asks the app to open: clicked in a browser or another app, or opened with open, start or xdg-open. They reach the running app, on Windows and Linux through its one-instance claim, which brings its window to the front if it shows and does not run OnReopen; the link the app launched to open waits for the first handler. On Windows and Linux any link the app is started with arrives, as a development build registers no scheme, so check the scheme; on Windows a launch that names a link opens no files with it, as the shell does not escape a link's quotes. A link carries whatever the page that made it chose, so treat its contents as untrusted input and confirm with the user before acting on it.
 func OnOpenLinks(cx *core.Scope, fn func(links []string)) { cx.OnOpenLinks(fn) }
 
-// NewTray adds a tray icon, which cx keeps: an image, or a
-// view that draws it and may change, a panel its primary click shows
-// under it, and a menu its secondary click shows. Title shows beside
-// either image or view on macOS. Read Tray.ClickBounds in OnClick or
-// Menu to place a custom panel with Window.ShowAt where bounds are available.
+// NewTray adds a tray icon, which cx keeps: an image, or a view that draws it and may change, a panel its primary click shows under it, and a menu its secondary click shows. Title shows beside either image or view on macOS. Read Tray.ClickBounds in OnClick or Menu to place a custom panel with Window.ShowAt where bounds are available. Read Tray.Visible to show another indicator while macOS's menu bar has no room for the icon, as behind a MacBook's notch.
 func NewTray(cx *core.Scope, opts TrayOptions) *Tray { return cx.NewTray(opts) }
 
 // HotKeyState is what the platform answered a global shortcut's registration.

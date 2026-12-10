@@ -27,6 +27,13 @@ type watch struct {
 	// settings are what Intl says of settingsFor's hours and weeks.
 	settingsFor string
 	settings    driver.LocaleSettings
+	// battery is the page's battery once getBattery resolves; known says whether it did.
+	battery       js.Value
+	batteryEvents js.Func
+	batteryLevel  float64
+	batteryCharge bool
+	batteryKnown  bool
+	batteryClosed bool
 }
 
 // rtlLanguages are the languages written right to left.
@@ -104,6 +111,7 @@ func (s *surface) watchChanges() {
 		screen.Call("addEventListener", "change", displayChanged)
 	}
 	s.measureDisplayRate()
+	s.watchBattery()
 	g.Call("addEventListener", "pageshow", w.changed)
 	// Browsers fire no time-zone change event; re-check lightly while the page stays visible.
 	if g.Get("setInterval").Type() == js.TypeFunction {
@@ -145,6 +153,7 @@ func (s *surface) watchChanges() {
 				w.tzTimer = js.Undefined()
 				w.tzTick.Release()
 			}
+			s.stopBattery()
 			s.clearDisplayHolds()
 			s.quit(s.engine.Close)
 		}
@@ -222,6 +231,108 @@ func (s *surface) updateEnv() {
 // motionReduced is the app's reduced motion: the page's, or what a test pins over it.
 func (s *surface) motionReduced() bool { return driver.Pinned(s.env, s.envPin).ReduceMotion }
 
+// watchBattery follows the page's battery, where the browser exposes its status.
+func (s *surface) watchBattery() {
+	navigator := js.Global().Get("navigator")
+	if !navigator.Truthy() || navigator.Get("getBattery").Type() != js.TypeFunction {
+		return
+	}
+	promise := navigator.Call("getBattery")
+	if !promise.Truthy() || promise.Get("then").Type() != js.TypeFunction {
+		return
+	}
+	w := &s.watch
+	read := func() {
+		if w.batteryClosed || !w.battery.Truthy() {
+			return
+		}
+		level, charging := w.battery.Get("level"), w.battery.Get("charging")
+		if level.Type() != js.TypeNumber || charging.Type() != js.TypeBoolean {
+			return
+		}
+		w.batteryLevel = level.Float()
+		w.batteryCharge = charging.Bool()
+		w.batteryKnown = true
+		s.updateEnv()
+	}
+	w.batteryEvents = js.FuncOf(func(js.Value, []js.Value) any {
+		read()
+		return nil
+	})
+	var then, ignore js.Func
+	release := func() {
+		then.Release()
+		ignore.Release()
+	}
+	then = js.FuncOf(func(_ js.Value, args []js.Value) any {
+		defer release()
+		if w.batteryClosed || len(args) == 0 || !args[0].Truthy() {
+			s.stopBattery()
+			return nil
+		}
+		w.battery = args[0]
+		// Privacy extensions such as AdGuard answer with a plain object
+		// that cannot be listened to; its values are still read once.
+		if eventTarget(w.battery) {
+			w.battery.Call("addEventListener", "levelchange", w.batteryEvents)
+			w.battery.Call("addEventListener", "chargingchange", w.batteryEvents)
+		}
+		read()
+		return nil
+	})
+	ignore = js.FuncOf(func(js.Value, []js.Value) any {
+		defer release()
+		s.stopBattery()
+		return nil
+	})
+	promise.Call("then", then, ignore)
+}
+
+// stopBattery removes battery listeners and releases its callback once the page closes or getBattery fails.
+func (s *surface) stopBattery() {
+	w := &s.watch
+	w.batteryClosed = true
+	if w.battery.Truthy() && eventTarget(w.battery) && w.batteryEvents.Truthy() {
+		w.battery.Call("removeEventListener", "levelchange", w.batteryEvents)
+		w.battery.Call("removeEventListener", "chargingchange", w.batteryEvents)
+	}
+	w.battery = js.Undefined()
+	if w.batteryEvents.Truthy() {
+		w.batteryEvents.Release()
+		w.batteryEvents = js.Func{}
+	}
+}
+
+// eventTarget reports whether v can be listened to, as a page's own
+// objects can and a privacy extension's stand-ins may not.
+func eventTarget(v js.Value) bool {
+	return v.Get("addEventListener").Type() == js.TypeFunction && v.Get("removeEventListener").Type() == js.TypeFunction
+}
+
+// webBattery maps a page's battery level and charging flag to a battery.
+func webBattery(level float64, charging, known bool) driver.Battery {
+	if !known {
+		return driver.Battery{}
+	}
+	l := float32(-1)
+	if !math.IsNaN(level) && !math.IsInf(level, 0) && level >= 0 {
+		if level > 1 {
+			level = 1
+		}
+		l = float32(level)
+	}
+	b := driver.Battery{Level: l}
+	switch {
+	case charging && l >= 1:
+		b.State = driver.BatteryFull
+	case charging:
+		b.State = driver.BatteryCharging
+	default:
+		b.State = driver.BatteryUnplugged
+	}
+	return b
+}
+
 // environment reads the page's environment.
 func (s *surface) environment() driver.Environment {
 	g, w := js.Global(), &s.watch
@@ -268,6 +379,7 @@ func (s *surface) environment() driver.Environment {
 		AppleKeyboard:    apple,
 		Idiom:            driver.IdiomPhone,
 		FullScreen:       s.browserFullscreen(),
+		Battery:          webBattery(w.batteryLevel, w.batteryCharge, w.batteryKnown),
 	}
 	if s.whole {
 		env.OpenedURL = g.Get("location").Get("href").String()

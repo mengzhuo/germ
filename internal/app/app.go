@@ -173,7 +173,7 @@ func (a *App) Root(cx *core.Scope) core.Node {
 			core.Dynamic(configureTitleBar),
 			core.Dynamic(a.tabStrip),
 			core.View{
-				Style:    core.Style{Direction: core.Column, Width: core.Pct(100), FlexGrow: 1, FlexShrink: 1},
+				Style:    core.Style{Direction: core.Column, Width: core.Pct(100), FlexGrow: 1, FlexShrink: core.Shrink(1)},
 				Children: []core.Node{core.Dynamic(a.body)},
 			},
 			core.Dynamic(a.settingsOverlay),
@@ -329,7 +329,7 @@ func (a *App) terminalView(tb *tab, term *terminal.Terminal) core.Node {
 		CursorImage:         a.cursorImage(cfg.CursorImage),
 		// Germ is a desktop window: the touch key bar belongs to phones.
 		NoKeyBar: true,
-		Style:    core.Style{Width: core.Pct(100), FlexGrow: 1, FlexShrink: 1},
+		Style:    core.Style{Width: core.Pct(100), FlexGrow: 1, FlexShrink: core.Shrink(1)},
 		Keybinds: []terminal.Keybind{
 			{Key: "ctrl+shift+c", Action: terminal.CopyToClipboard},
 			{Key: "ctrl+shift+v", Action: terminal.PasteFromClipboard},
