@@ -221,6 +221,12 @@ func (in *textInput) ensureRichEdit() *richEditHost {
 	if in == nil {
 		return nil
 	}
+	// An input that hides its caret draws its own composition, as the
+	// terminal's sink does: RichEdit keeps the composition to itself and
+	// the app never sees it.
+	if in.config.HideCaret {
+		return nil
+	}
 	if in.re != nil {
 		return in.re
 	}
