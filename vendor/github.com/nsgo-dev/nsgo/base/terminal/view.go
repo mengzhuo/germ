@@ -264,8 +264,10 @@ type view struct {
 	focused         *core.Signal[bool]
 	cursor          *core.Signal[vt.Cursor]
 	cursorAlpha     *core.AnimatedValue
-	fontSize        *core.Signal[core.Points]
-	gridSize        *core.Signal[[2]int]
+	// blinkOn is whether the cursor blinks now, independent of its place.
+	blinkOn  *core.Signal[bool]
+	fontSize *core.Signal[core.Points]
+	gridSize *core.Signal[[2]int]
 	// content is the scroll layer's height, caret the sink's place.
 	content            *core.Signal[core.Points]
 	caret              *core.Signal[core.Point]
@@ -870,6 +872,9 @@ func (f *frame) paint(size core.Size) {
 		}
 	}
 }
+
+// cursorHold is how long a cursor place lasts before it is drawn there.
+const cursorHold = 60 * time.Millisecond
 
 const (
 	decoStrike   = 10
