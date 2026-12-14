@@ -21,7 +21,7 @@
 
 ```
 $ ./germ.exe -selfcheck
-  emulator  ok    govt v0.7.0 (pure Go) (loaded in 0s)
+  emulator  ok    govt v0.8.0 (pure Go) (loaded in 0s)
   shells    ok    6 found
   [ok]   Bash             ...\bash.exe
          prompt 76ms, echo round trip 78ms, screen 100x30
@@ -103,11 +103,31 @@ $ ./germ.exe -selfcheck
 **验证**：`go test github.com/nsgo-dev/nsgo/base/terminal -run TestGermSynchronizedCursorWaitsForRestore`（帧被拆成多块写入时，第一帧不画状态行光标，restore 后画到新位置，无 restore 时 60 ms 后补画）；
 `go test ./...`、`go vet ./...`、`germ.exe -selfcheck`。
 **开窗人眼确认未测**。
+
 ## 2026-12-08：文字辉光
 
 `glow` 用画布的 `SetShadow`（真高斯模糊）给每段文字画一层同色光晕。开销是**每段一次离屏模糊**，
 不是每个字一次；40 行 × 几段 ≈ 每帧几十次。**未测**：真机 60 Hz 下的帧时间与 GPU 占用，需要在窗口里用
 `glow` 0 / 50 / 100 各跑一段输出再测；目前只验证了绘制路径与配置映射。
+
+## 2026-12-14：govt v0.8.0
+
+0.8.0 增加了 `HistoryRowRef`、`render.FrameBuffer` 和 `KeyEncoder.EncodeTo` 等复用/免拷贝接口，修复了 `render.Diff`
+在只有 `Semantic`/`Protected` 变化时漏标脏行、`Parser.Reset` 重置 OSC 上限、ConPTY 子进程等待与句柄竞态，
+以及 Linux PTY 的行规程；`Terminal.Hyperlinks` 改为共享的不可变快照。解析器、终端和屏幕代码进一步拆成小函数以满足
+圈复杂度门槛。nsgo 适配层不需要改动；新增的 `FrameBuffer`/`EncodeTo` 尚未接入（未测其在本项目里的收益）。
+
+本机复测（amd64；基线是在 `git worktree` 里跑同一提交的 v0.7.0，避免代码切换的误差）：
+
+| 基准 | 0.7.0 | 0.8.0 |
+| --- | --- | --- |
+| 彩色输出（4000 行 / 120 列） | 45.3–46.8 MB/s | 41.1–42.6 MB/s |
+| 整行擦除 | 39.2–40.7 MB/s | 32.2–32.4 MB/s |
+| 80k 行上限回滚滚动 | 38.0–39.0 MB/s | 34.5–35.9 MB/s |
+
+上表是实测回归：写入路径慢了约 8–18%，这轮拆函数没有把分配优化带进 `gbench` 的写入路径。
+复测命令：`go test ./tools/gbench -bench 'ColouredOutput|Erase|Scroll' -count 3`。
+验证：`go vet ./...`、`go test ./...`、`go test github.com/nsgo-dev/nsgo/base/terminal github.com/nsgo-dev/nsgo/base/terminal/internal/vt github.com/mengzhuo/govt`、`germ.exe -selfcheck`。
 
 ## 2026-12-09：govt v0.7.0
 

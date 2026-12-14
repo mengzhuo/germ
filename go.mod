@@ -3,7 +3,7 @@ module github.com/mengzhuo/germ
 go 1.27.4
 
 require (
-	github.com/mengzhuo/govt v0.7.0
+	github.com/mengzhuo/govt v0.8.0
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/nsgo-dev/nsgo v0.5.1-nightly.20261208
 	golang.org/x/sys v0.50.0
