@@ -52,9 +52,10 @@ $ CGO_ENABLED=0 go build ./...        # passes
 ```
 
 > The govt backend is experimental: no Kitty graphics, and state mirroring is not Ghostty's full one. Ghostty is
-> still the source of the theme set and its file format. The vendored govt is stock v0.7.0: the scrollback byte
-> accounting this repository used to patch landed upstream there. One local patch remains: nsgo's frame clock paces
-> ticks at the rate the running animation needs, so a 2 Hz cursor blink no longer keeps a 60 Hz repaint alive.
+> still the source of the theme set and its file format. The vendored govt is v0.7.0 plus `CursorVisibility`
+> callback plumbing, and nsgo carries three local patches: its frame clock paces ticks at the rate the running
+> animation needs, the terminal view draws at most once per display frame, and a synchronized frame that ends just
+> after showing the cursor keeps the last settled cursor until ConPTY delivers the rest of its tail (at most 60 ms).
 > Numbers and method: [docs/performance.md](docs/performance.md).
 
 ## Installation

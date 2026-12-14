@@ -13,22 +13,22 @@ import (
 // Terminal holds the emulator, its scrollback, cursor and modes. Its caller
 // serializes access, as govt.Terminal is not safe for concurrent use.
 type Terminal struct {
-	core        *govt.Terminal
-	effects     Effects
-	defaults    TermColors
-	cellW       int
-	cellH       int
-	scrollback  int
+	core       *govt.Terminal
+	effects    Effects
+	defaults   TermColors
+	cellW      int
+	cellH      int
+	scrollback int
 	// scrollbackRows, when positive, is the row cap and wins over the byte
 	// budget; SetScrollback resets it to zero.
 	scrollbackRows int
-	modeVersion uint64
-	modes       map[Mode]bool
-	defaultMode map[Mode]bool
-	selection   *govtselection.Selection
-	rectSelect  *Selection
-	held        bool
-	promptInput bool
+	modeVersion    uint64
+	modes          map[Mode]bool
+	defaultMode    map[Mode]bool
+	selection      *govtselection.Selection
+	rectSelect     *Selection
+	held           bool
+	promptInput    bool
 	// oscPending holds an OSC 133 sequence split across writes.
 	oscPending []byte
 }
@@ -52,17 +52,24 @@ type ClipboardReply struct {
 // Effects are requests the emulator makes of its embedder while processing
 // output. They run during Terminal.Write and must not call Write.
 type Effects struct {
-	WritePTY      func(p []byte)
-	Bell          func()
-	TitleChanged  func()
-	PwdChanged    func()
-	RenderHold    func(held bool)
-	Clipboard     func(text string, primary bool) bool
-	ClipboardRead func(req ClipboardRead) (reply ClipboardReply, answer ClipboardAnswer)
-	Size          func() (cols, rows, cellWidth, cellHeight int)
-	Dark          func() bool
-	Notify        func(title, body string)
-	Progress      func(state, progress int)
+	WritePTY     func(p []byte)
+	Bell         func()
+	TitleChanged func()
+	PwdChanged   func()
+	RenderHold   func(held bool)
+	// SyncOutput reports every change of synchronized output (mode 2026),
+	// including a change that starts and ends within one Write. RenderHold
+	// reports only the state each Write leaves.
+	SyncOutput func(on bool)
+	// CursorVisibility reports each change of DEC mode 25 while a Write is
+	// parsed.
+	CursorVisibility func(visible bool)
+	Clipboard        func(text string, primary bool) bool
+	ClipboardRead    func(req ClipboardRead) (reply ClipboardReply, answer ClipboardAnswer)
+	Size             func() (cols, rows, cellWidth, cellHeight int)
+	Dark             func() bool
+	Notify           func(title, body string)
+	Progress         func(state, progress int)
 	// SemanticPrompt reports an OSC 133 shell integration boundary.
 	SemanticPrompt func(SemanticPrompt)
 }
@@ -136,6 +143,16 @@ func (t *Terminal) newCore(cols, rows, scrollback int) *govt.Terminal {
 				}
 			},
 			ClipboardQuery: t.clipboardQuery,
+			SynchronizedOutput: func(on bool) {
+				if t.effects.SyncOutput != nil {
+					t.effects.SyncOutput(on)
+				}
+			},
+			CursorVisibility: func(visible bool) {
+				if t.effects.CursorVisibility != nil {
+					t.effects.CursorVisibility(visible)
+				}
+			},
 		},
 	})
 }
@@ -259,6 +276,14 @@ func (t *Terminal) Cursor() (x, y int) {
 	}
 	c := t.core.Cursor()
 	return c.X, c.Y
+}
+
+// CursorVisible reports whether the program shows the cursor.
+func (t *Terminal) CursorVisible() bool {
+	if t == nil || t.core == nil {
+		return false
+	}
+	return t.core.Cursor().Visible
 }
 
 func (t *Terminal) Reset() {

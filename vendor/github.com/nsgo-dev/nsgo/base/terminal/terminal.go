@@ -129,7 +129,23 @@ type Terminal struct {
 	// views draw the render state as it was when it started.
 	held      bool
 	heldSince time.Time
-	theme     *Theme
+	// syncEnded is set while a write ends a synchronized update, including a
+	// frame that started and ended in the same write.
+	syncEnded bool
+	// cursorToggled records a cursor show or hide since the last
+	// synchronized frame ended; ConPTY may put that toggle just before the
+	// frame's start marker, so it spans writes and marker order.
+	// syncEndedToggled is that state for a frame this write ended.
+	cursorToggled    bool
+	syncEndedToggled bool
+	// cursorHold holds back a synchronized frame's cursor show: ConPTY can
+	// split a program's "show cursor" from the move that puts it in place,
+	// and drawing the gap shows the cursor at the old cell. It clears on the
+	// next output or after cursorShowSettle.
+	cursorHold      bool
+	cursorHoldTimer *time.Timer
+	cursorHoldGen   uint64
+	theme           *Theme
 	// mirrors are the terminal's Mirrors, each passing on what programs
 	// copy; asked is the size a view last asked Conn for.
 	mirrors []*Mirror
@@ -157,6 +173,10 @@ type Terminal struct {
 
 // gridSize is the size of the screen in cells and of a cell in pixels.
 type gridSize struct{ cols, rows, cellW, cellH int }
+
+// cursorShowSettle is how long a synchronized frame that ended with the
+// cursor shown waits for the rest of its tail before the cursor is drawn.
+const cursorShowSettle = 60 * time.Millisecond
 
 // events are what a program did while the reader wrote its output, for
 // the callbacks, which run once the lock is released.
@@ -203,16 +223,18 @@ func New(opts Options) (*Terminal, error) {
 	t := &Terminal{opts: opts, done: make(chan struct{}), size: gridSize{80, 24, 8, 16}}
 	var err error
 	t.term, err = vt.NewTerminal(80, 24, vt.Effects{
-		WritePTY:       func(p []byte) { t.in.push(append([]byte(nil), p...)) },
-		Bell:           func() { t.events.bells++ },
-		TitleChanged:   func() { t.events.title = true },
-		PwdChanged:     func() { t.events.dir = true },
-		RenderHold:     t.renderHold,
-		Clipboard:      t.writeClipboard,
-		ClipboardRead:  t.requestClipboard,
-		Size:           func() (int, int, int, int) { return t.size.cols, t.size.rows, t.size.cellW, t.size.cellH },
-		Dark:           func() bool { return t.theme == nil || t.theme.dark() },
-		SemanticPrompt: t.handleSemanticPrompt,
+		WritePTY:         func(p []byte) { t.in.push(append([]byte(nil), p...)) },
+		Bell:             func() { t.events.bells++ },
+		TitleChanged:     func() { t.events.title = true },
+		PwdChanged:       func() { t.events.dir = true },
+		RenderHold:       t.renderHold,
+		SyncOutput:       t.syncOutput,
+		CursorVisibility: t.cursorVisibility,
+		Clipboard:        t.writeClipboard,
+		ClipboardRead:    t.requestClipboard,
+		Size:             func() (int, int, int, int) { return t.size.cols, t.size.rows, t.size.cellW, t.size.cellH },
+		Dark:             func() bool { return t.theme == nil || t.theme.dark() },
+		SemanticPrompt:   t.handleSemanticPrompt,
 	})
 	if err != nil {
 		return nil, err
@@ -415,6 +437,8 @@ func (t *Terminal) write(p []byte) {
 	var ev events
 	var title, dir string
 	var dirChanged bool
+	t.syncEnded = false
+	t.syncEndedToggled = false
 	if t.term != nil {
 		t.term.Write(p)
 		ev, t.events = t.events, events{}
@@ -426,6 +450,11 @@ func (t *Terminal) write(p []byte) {
 				t.lastDir = d
 				dir, dirChanged = d, true
 			}
+		}
+		if runtime.GOOS == "windows" && t.syncEnded && t.syncEndedToggled && t.term.CursorVisible() {
+			t.holdCursorLocked()
+		} else {
+			t.clearCursorHoldLocked()
 		}
 	}
 	t.mu.Unlock()
@@ -585,6 +614,8 @@ func (t *Terminal) Reset() {
 		t.term.SetSelection(nil)
 		t.term.Reset()
 		t.held = false
+		t.cursorToggled, t.syncEndedToggled = false, false
+		t.clearCursorHoldLocked()
 		t.lastDir = fileURLPath(t.term.Pwd())
 		t.syncMarks()
 	}
@@ -763,6 +794,7 @@ func (t *Terminal) Close() error {
 	if t.timer != nil {
 		t.timer.Stop()
 	}
+	t.clearCursorHoldLocked()
 	t.launch = nil
 	src := t.src
 	t.mu.Unlock()
@@ -889,6 +921,51 @@ func (t *Terminal) renderHold(held bool) {
 		t.heldSince = time.Now()
 	}
 	t.held = held
+}
+
+// syncOutput notes each synchronized-output change while a write is parsed;
+// t.mu is held.
+func (t *Terminal) syncOutput(on bool) {
+	if !on {
+		t.syncEnded = true
+		t.syncEndedToggled = t.cursorToggled
+		t.cursorToggled = false
+	}
+}
+
+// cursorVisibility notes each cursor show or hide while a write is parsed;
+// t.mu is held.
+func (t *Terminal) cursorVisibility(bool) {
+	t.cursorToggled = true
+}
+
+// clearCursorHoldLocked stops holding the cursor hidden; t.mu is held.
+func (t *Terminal) clearCursorHoldLocked() {
+	t.cursorHold = false
+	t.cursorHoldGen++
+	if t.cursorHoldTimer != nil {
+		t.cursorHoldTimer.Stop()
+		t.cursorHoldTimer = nil
+	}
+}
+
+// holdCursorLocked holds the last settled cursor until new output or
+// cursorShowSettle; t.mu is held.
+func (t *Terminal) holdCursorLocked() {
+	t.clearCursorHoldLocked()
+	t.cursorHold = true
+	gen := t.cursorHoldGen
+	t.cursorHoldTimer = time.AfterFunc(cursorShowSettle, func() {
+		t.mu.Lock()
+		if t.cursorHoldGen != gen {
+			t.mu.Unlock()
+			return
+		}
+		t.cursorHold = false
+		t.cursorHoldTimer = nil
+		t.mu.Unlock()
+		t.redraw()
+	})
 }
 
 // redraw asks the view for a frame.

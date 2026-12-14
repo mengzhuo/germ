@@ -50,7 +50,7 @@ $ CGO_ENABLED=0 go build ./...        # 通过
 ```
 
 > govt 后端目前为实验性：不支持 Kitty 图形协议，终端状态镜像也不等同于完整的 Ghostty VT 状态镜像。Ghostty 仍用于主题集与主题文件格式。
-> vendor 里的 govt 是原样的 v0.7.0：本仓库此前为回滚字节记账打的补丁已经进了上游。现在只剩一处本地补丁——nsgo 的帧时钟按动画帧率定速，2 Hz 的光标闪烁不再撑起 60 Hz 空转。数据见 [docs/performance.md](docs/performance.md)。
+> vendor 里的 govt 是 v0.7.0 加上 `CursorVisibility` 回调接线；nsgo 有三处本地补丁：帧时钟按动画帧率定速，终端视图每个显示帧至多绘制一次，同步帧在显示光标后结束时先保留上一个稳定光标，等 ConPTY 把帧尾剩下的移动送来（最多等 60 ms）。数据见 [docs/performance.md](docs/performance.md)。
 
 ## 安装
 

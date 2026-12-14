@@ -177,16 +177,31 @@ func (p View) Render(cx *core.Scope) core.Node {
 	v.cellW, v.cellH = 8, 16
 	if v.t != nil {
 		v.bindClipboard()
+		var frameStop func()
 		draw := func() {
 			if !v.pending.Swap(true) {
 				cx.Post(func() {
-					v.pending.Store(false)
-					v.rev.Update(func(n int) int { return n + 1 })
+					if frameStop != nil {
+						return
+					}
+					// One redraw a display frame, with every change since the last
+					// frame in it: xterm.js's render debouncer and the frame loop of
+					// every native terminal. Drawing per PTY write exposed the
+					// half-written states of full-screen programs.
+					frameStop = cx.RequestAnimationFrame(func(time.Time) {
+						frameStop = nil
+						v.pending.Store(false)
+						v.rev.Update(func(n int) int { return n + 1 })
+					})
 				})
 			}
 		}
 		v.t.draw.Store(&draw)
 		cx.Cleanup(func() {
+			if frameStop != nil {
+				frameStop()
+				frameStop = nil
+			}
 			v.t.draw.CompareAndSwap(&draw, nil)
 			v.t.mu.Lock()
 			if v.gesture != nil {
@@ -264,6 +279,10 @@ type view struct {
 	focused         *core.Signal[bool]
 	cursor          *core.Signal[vt.Cursor]
 	cursorAlpha     *core.AnimatedValue
+	// shownCursor is the cursor last drawn outside a held synchronized
+	// frame; while one is held its transient show keeps drawing there.
+	shownCursor      vt.Cursor
+	shownCursorValid bool
 	// blinkOn is whether the cursor blinks now, independent of its place.
 	blinkOn  *core.Signal[bool]
 	fontSize *core.Signal[core.Points]
@@ -633,6 +652,21 @@ func (f *frame) paint(size core.Size) {
 		selection = color(f.colors.Foreground).Faded(0.3)
 	}
 	cur := rs.Cursor()
+	// A synchronized frame that just showed the cursor may still be
+	// followed by ConPTY's split-off move to its real cell; Terminal holds
+	// that show back until the rest arrives. Keep the last cursor the program
+	// settled on drawn in its place: hiding it would blink the cursor off for
+	// the stale frame, and drawing the new one would put it on the old cell.
+	// The screen itself already shows the frame.
+	if v.t.cursorHold {
+		if v.shownCursorValid && v.shownCursor.Visible {
+			cur = v.shownCursor
+		} else {
+			cur.Visible = false
+		}
+	} else if cur.Visible && cur.InView {
+		v.shownCursor, v.shownCursorValid = cur, true
+	}
 	if cur != v.cursor.GetUntracked() {
 		v.cx.Post(func() { v.cursor.Set(cur) })
 	}
@@ -872,9 +906,6 @@ func (f *frame) paint(size core.Size) {
 		}
 	}
 }
-
-// cursorHold is how long a cursor place lasts before it is drawn there.
-const cursorHold = 60 * time.Millisecond
 
 const (
 	decoStrike   = 10

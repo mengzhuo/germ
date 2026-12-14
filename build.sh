@@ -15,7 +15,7 @@ case "$goarch" in
   arm64) arch=arm64 ;;
   *) echo "unsupported Windows architecture: $goarch" >&2; exit 1 ;;
 esac
-pkg="dist/Germ-0.1.0-windows_$arch"
+pkg="dist/Germ-0.3.0-windows_$arch"
 go tool nsgo build -target "windows_$arch" -installers=false
 cp "$pkg/Germ.exe" germ.exe
 echo "built germ.exe ($(du -h germ.exe | cut -f1)) with icon"

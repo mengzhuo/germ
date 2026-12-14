@@ -19,7 +19,7 @@ $arch = switch ($goArch) {
   "arm64" { "arm64" }
   default { throw "unsupported Windows architecture: $goArch" }
 }
-$pkg = "dist/Germ-0.1.0-windows_$arch"
+$pkg = "dist/Germ-0.3.0-windows_$arch"
 go tool nsgo build -target "windows_$arch" -installers=false
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Copy-Item (Join-Path $pkg "Germ.exe") germ.exe -Force

@@ -15,7 +15,7 @@ if not defined ARCH (
   echo unsupported Windows architecture: %GOARCH%
   exit /b 1
 )
-set "PKG=dist\Germ-0.1.0-windows_%ARCH%"
+set "PKG=dist\Germ-0.3.0-windows_%ARCH%"
 go tool nsgo build -target windows_%ARCH% -installers=false
 if errorlevel 1 exit /b 1
 copy /y "%PKG%\Germ.exe" germ.exe >nul

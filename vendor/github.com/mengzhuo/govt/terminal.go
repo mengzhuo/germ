@@ -32,6 +32,8 @@ type Callbacks struct {
 	// SynchronizedOutput is called when mode 2026 changes. The host should
 	// start rendering when on is true and commit the frame when it is false.
 	SynchronizedOutput func(on bool)
+	// CursorVisibility is called when mode 25 changes the cursor's visibility.
+	CursorVisibility func(visible bool)
 }
 
 // Options configures a Terminal.
@@ -735,6 +737,9 @@ func (t *Terminal) setDECMode(mode int, on bool) {
 			t.cb.SynchronizedOutput(on)
 		}
 	case 25: // DECTCEM
+		if t.screen.cursor.Visible != on && t.cb.CursorVisibility != nil {
+			t.cb.CursorVisibility(on)
+		}
 		t.screen.cursor.Visible = on
 	case 47:
 		t.useAltScreen(on, false, false)

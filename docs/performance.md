@@ -83,6 +83,25 @@ $ ./germ.exe -selfcheck
 
 验证：`TestPaintSettled`（并帧窗口的三条分支）、`TestFrameDue`、`go test -count=1 -p 1 ./...`、`germ -selfcheck`。
 端到端的闪烁是否消失需要开窗口人眼确认，标为**未测**。
+
+## 2026-12-14：同步输出帧尾的光标
+
+**症状**：全屏 TUI（Codex、Claude Code 这类）在状态行或正文中间闪出一个光标，位置在输入框与状态行/正文之间跳。
+
+**根因**：Windows ConPTY 会重新排版并再次发送 VT。一个 DEC 2026 帧可以在 `ESC[?25h ESC[?2026l` 处结束，光标显示在该帧最后一次 diff 写到的位置；
+真正的 `ESC[?25l ESC[<y>;<x>H ESC[?25h` 落在下一次 ConPTY 输出里，间隔 17–23 ms（慢机器 ≥42 ms）。
+终端如果每读到一块输出就画一帧，就会把这个中间状态显示 1–2 帧。仅靠 2026 持有帧也挡不住：帧已经完整结束，括号是配对的。
+
+**修复**（vendored nsgo 与 govt 的回调）：
+
+- 终端视图的 redraw 请求合并到 `RequestAnimationFrame`，每个显示帧至多画一次（xterm.js 的 RenderDebouncer 同样按帧合并），不再每个 PTY 块画一帧。
+- govt 增加 `CursorVisibility` 回调；nsgo 记录一帧内是否切换过光标显隐（可跨多次写入）。同步帧结束时若光标处于显示状态且该帧切换过显隐，
+  就进入 cursor hold：下一次输出到达前（或 60 ms 超时后）不采用这个新位置，继续绘制上一个稳定位置的光标；下一块输出一来就解除并采用真实位置。
+  屏幕内容不受影响，只有光标状态被延迟。这层只在 Windows 生效（ConPTY 分块问题）。
+
+**验证**：`go test github.com/nsgo-dev/nsgo/base/terminal -run TestGermSynchronizedCursorWaitsForRestore`（帧被拆成多块写入时，第一帧不画状态行光标，restore 后画到新位置，无 restore 时 60 ms 后补画）；
+`TestGermTerminalRedrawsOnDisplayFrame`（同一帧内两次写入只画最终状态）；`go test ./...`、`go vet ./...`、`germ.exe -selfcheck`。
+**开窗人眼确认未测**。
 ## 2026-12-08：文字辉光
 
 `glow` 用画布的 `SetShadow`（真高斯模糊）给每段文字画一层同色光晕。开销是**每段一次离屏模糊**，
