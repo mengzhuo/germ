@@ -177,31 +177,16 @@ func (p View) Render(cx *core.Scope) core.Node {
 	v.cellW, v.cellH = 8, 16
 	if v.t != nil {
 		v.bindClipboard()
-		var frameStop func()
 		draw := func() {
 			if !v.pending.Swap(true) {
 				cx.Post(func() {
-					if frameStop != nil {
-						return
-					}
-					// One redraw a display frame, with every change since the last
-					// frame in it: xterm.js's render debouncer and the frame loop of
-					// every native terminal. Drawing per PTY write exposed the
-					// half-written states of full-screen programs.
-					frameStop = cx.RequestAnimationFrame(func(time.Time) {
-						frameStop = nil
-						v.pending.Store(false)
-						v.rev.Update(func(n int) int { return n + 1 })
-					})
+					v.pending.Store(false)
+					v.rev.Update(func(n int) int { return n + 1 })
 				})
 			}
 		}
 		v.t.draw.Store(&draw)
 		cx.Cleanup(func() {
-			if frameStop != nil {
-				frameStop()
-				frameStop = nil
-			}
 			v.t.draw.CompareAndSwap(&draw, nil)
 			v.t.mu.Lock()
 			if v.gesture != nil {

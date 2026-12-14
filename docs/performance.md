@@ -94,13 +94,14 @@ $ ./germ.exe -selfcheck
 
 **修复**（vendored nsgo 与 govt 的回调）：
 
-- 终端视图的 redraw 请求合并到 `RequestAnimationFrame`，每个显示帧至多画一次（xterm.js 的 RenderDebouncer 同样按帧合并），不再每个 PTY 块画一帧。
-- govt 增加 `CursorVisibility` 回调；nsgo 记录一帧内是否切换过光标显隐（可跨多次写入）。同步帧结束时若光标处于显示状态且该帧切换过显隐，
+- govt 增加 `CursorVisibility` 回调；nsgo 跨多次写入记录一帧内是否切换过光标显隐。同步帧结束时若光标处于显示状态且该帧切换过显隐，
   就进入 cursor hold：下一次输出到达前（或 60 ms 超时后）不采用这个新位置，继续绘制上一个稳定位置的光标；下一块输出一来就解除并采用真实位置。
-  屏幕内容不受影响，只有光标状态被延迟。这层只在 Windows 生效（ConPTY 分块问题）。
+  屏幕内容仍立即绘制，只有光标位置被延后确认。这层只在 Windows 生效（ConPTY 分块问题）。
+- 没有按显示帧合并终端重绘。试过 `RequestAnimationFrame` 合并（xterm.js 的 RenderDebouncer 风格），
+  但终端输出会多等一帧才被合成；30 Hz 的 `frameRate` 下交互明显变慢，已去掉。光标 hold 本身已经消除闪烁。
 
 **验证**：`go test github.com/nsgo-dev/nsgo/base/terminal -run TestGermSynchronizedCursorWaitsForRestore`（帧被拆成多块写入时，第一帧不画状态行光标，restore 后画到新位置，无 restore 时 60 ms 后补画）；
-`TestGermTerminalRedrawsOnDisplayFrame`（同一帧内两次写入只画最终状态）；`go test ./...`、`go vet ./...`、`germ.exe -selfcheck`。
+`go test ./...`、`go vet ./...`、`germ.exe -selfcheck`。
 **开窗人眼确认未测**。
 ## 2026-12-08：文字辉光
 
