@@ -17,7 +17,7 @@
 | 终端输出吞吐（4000 行彩色 / 120 列 / 10000 行预算） | **42.8–43.5 MB/s**，5 次分配/轮 | `go test ./tools/gbench -bench ColouredOutput -count 3` |
 | 整行擦除吞吐 | **40.2–40.4 MB/s，0 分配** | `go test ./tools/gbench -bench Erase` |
 | 80k 行回滚上限下的输出吞吐 | **36.6–37.2 MB/s**（0.5.1 之前 0.08） | `go test ./tools/gbench -bench Scroll` |
-| 依赖数量 | 4 个间接依赖，无 `runtime/cgo` | `go list -deps .` |
+| 依赖数量 | 无 `runtime/cgo` | `go list -deps .` |
 
 ```
 $ ./germ.exe -selfcheck
@@ -298,9 +298,9 @@ Germ 不用它，因此未修，留作上游问题。
 1. **不自己写 VT 解析器**。govt 已经覆盖 24-bit 色、grapheme、宽字符、备用屏、Kitty 键盘协议、OSC 52 等；
    自己写意味着几万行代码和无数边缘 bug。依赖评估四问：
    - 能否不引入？不能，标准库没有 VT 仿真。
-   - 是否活跃？Ghostty 与 nsgo 都在活跃开发（nsgo v0.4.0）。
-   - 代价多大？2.1 MB DLL，无 cgo，无运行时网络。
-   - 风险如何？MIT / Apache-2.0，API 是稳定 C ABI，nsgo 已封装。
+   - 是否活跃？govt 与 nsgo 都在活跃开发。
+   - 代价多大？govt 是约 400 KB 的纯 Go 源码（v0.8.0 模块 zip 387 KB），无 cgo、无 DLL、无运行时网络。
+   - 风险如何？MIT；API 由本地 vendor 固定，nsgo 的纯 Go 端口已封装。
 2. **不自己写窗口层**。Direct2D 的最小可用封装就是几千行 COM 样板；nsgo 已经做了，且有 `nsgotest` 帮忙做无窗口测试。
 3. **shell 发现只做文件系统判断**，不 `exec` 探测版本：启动路径上不允许多花 200 ms 去问每个候选「--version」。
 4. **标签页状态用一把互斥锁**，不用无锁结构：临界区是一次 slice 追加，锁竞争不是瓶颈，简化带来了可测性（假会话测试）。

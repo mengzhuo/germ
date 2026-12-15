@@ -5,7 +5,7 @@
 
 ## 一、这是什么，以及三条硬约束
 
-Germ 是用 [nsgo](https://github.com/nsgo-dev/nsgo) 写的 Windows 终端：Ghostty 的仿真核心 + ConPTY，
+Germ 是用 [nsgo](https://github.com/nsgo-dev/nsgo) 写的 Windows 终端：govt 的纯 Go 仿真核心 + ConPTY，
 用来替代 Git Bash（MinTTY + MSYS2 bash）。
 
 改代码前请先接受这三条，违反任何一条都会被回退：
@@ -26,23 +26,22 @@ Germ 是用 [nsgo](https://github.com/nsgo-dev/nsgo) 写的 Windows 终端：Gho
 | `powershell -ExecutionPolicy Bypass -File build.ps1` | 想用 PS 时 | 默认策略是 Restricted，不带 Bypass 一定失败 |
 | `go tool nsgo build` | 出安装包 | 写 `dist/`，含 `setup.exe` |
 
-三个构建脚本做同样三件事，改动时请同步：
+三个构建脚本做同样两件事，改动时请同步：
 
 1. `CGO_ENABLED=0` + `-trimpath -s -w`；
 2. 注入应用标识 `-X github.com/nsgo-dev/nsgo/core.appName=Germ` 等四项（与 `nsgo.yaml` 保持一致）。
    缺了它引擎会按 `default` 建数据目录，窗口标题也会变成 `NSGo`；
-3. 把 `ghostty-vt.dll` 复制到 `germ.exe` 旁边：先找 `dist/Germ-*-windows_x64/`，再找 `$(go env GOMODCACHE)` 里 nsgo 模块自带的那份。
 
-**不要给用户手写 `go build -o germ.exe .` 的交付指令**——那样会丢掉 2 和 3。
+**不要给用户手写 `go build -o germ.exe .` 的交付指令**——那样会绕过 nsgo.yaml 的标识、图标与打包。
 
 ## 三、运行与自检（全部不开窗口）
 
 | 命令 | 作用 |
 | --- | --- |
 | `./germ.exe -shells` | 列出发现的 shell，第一个是默认 |
-| `./germ.exe -lib` | 实际使用的仿真器 DLL 路径 + 能否加载 |
+| `./germ.exe -lib` | 仿真器后端（`govt v…` 纯 Go）+ 能否加载 |
 | `./germ.exe -selfcheck` | 起真实 shell、打字、等回显；退出码即结论 |
-| `./germ.exe -themes` | 617 个 Ghostty 主题名（不需要 DLL） |
+| `./germ.exe -themes` | 617 个 Ghostty 主题名 |
 | `./germ.exe -dump-config` | 当前生效的设置 |
 | `./germ.exe -write-config` | 生成配置文件 |
 
@@ -76,7 +75,7 @@ docs/                      architecture / gitbash / performance
 | 层 | 命令 | 说明 |
 | --- | --- | --- |
 | 单元 | `go test ./...` | 配置自愈、发现顺序、映射、标签命名、消息解析 |
-| 菜单端到端 | `NSGO_GHOSTTY_VT=<ghostty-vt.dll> go test ./internal/app -run TestContextMenuOpensAndActs` | nsgotest 无窗口引擎：右键 → 10 项 → 标题刷新仍在 → Escape → 再次打开 → 新建标签页 → `tab-1` 且菜单关闭 |
+| 菜单端到端 | `go test ./internal/app -run TestContextMenuOpensAndActs` | nsgotest 无窗口引擎：右键 → 10 项 → 标题刷新仍在 → Escape → 再次打开 → 新建标签页 → `tab-1` 且菜单关闭 |
 | 圆形菜单 | `go test ./internal/app -run 'TestRadial|TestContextMenuOpensAndActs'` | 几何、四边四角、极端窗口、固定圆心可见弧形（边中半圆、角落四分之一圆）、键盘/鼠标、真实终端生命周期，全部无窗口 |
 | 菜单设置与外部控制 | `go test ./internal/app -run 'TestMenuSettings|TestApplyConfigPatch'` | 大小、隐藏、排序、恢复默认、patch 回读与持久化 |
 | MCP 全链路 | `go test ./internal/mcp -v` | 假会话 + 真实回环连接：12 个工具、设置持久化、坏令牌拒绝、stdio 桥接 |
@@ -84,7 +83,7 @@ docs/                      architecture / gitbash / performance
 
 - UI 断言用 testid：`id:terminal`、`germ-menu-copy`、`tab-0`、`new-tab`。
 - 窗口状态机用 `Options.Open` 注入 `fakeSession`，不启进程、不需要引擎。
-- 需要真实终端视图的 UI 测试会起一个 `cmd.exe`（headless，无窗口）；沙箱里 DLL 不可加载时自动 `t.Skip`。
+- 需要真实终端视图的 UI 测试会起一个 `cmd.exe`（headless，无窗口）；仿真器不可用时自动 `t.Skip`。
 - 像素外观只能人眼验：`go run ./tools/winshot -title Germ -out shot.png`，**只在用户要求时跑**。
 
 ## 六、约定
@@ -97,7 +96,7 @@ docs/                      architecture / gitbash / performance
   → 测试 → README 字段表。菜单相关新字段还必须覆盖 README 完整 JSON 示例、
   `menu_settings_test.go` 和 `remote_test.go`；菜单 ID 必须同时存在于 `config` 默认表和 `menuAction` 注册表。
 - 依赖政策：stdlib → `golang.org/x` → 第三方。新依赖要写清维护度、体积、是否需要 cgo、许可证。
-  能不加就不加。MCP 使用直接依赖 `github.com/modelcontextprotocol/go-sdk v1.8.0`：MCP 官方项目维护，
+  能不加就不加。MCP 使用直接依赖 `github.com/modelcontextprotocol/go-sdk v1.9.0`：MCP 官方项目维护，
   源码模块约 3 MB，纯 Go、不需要 cgo；许可证处于 MIT → Apache-2.0 过渡，以其模块内 `LICENSE` 为准。
 - 性能：**先测量再改**（[go-performance-skills](https://github.com/mengzhuo/go-performance-skills) 的三条铁律）。
   没有数字的"更快"不要提；基线、证据、改动、复测写进 `docs/performance.md`，未测项要标注"未测"。
@@ -106,8 +105,6 @@ docs/                      architecture / gitbash / performance
 
 - **PowerShell 执行策略**：客户端 Windows 默认 Restricted，`powershell -File build.ps1` 会在读取脚本前被拒绝。
   用 `.\build.cmd`，或 `-ExecutionPolicy Bypass`。
-- **`%LocalAppData%` 不可写**（沙箱、漫游配置锁定）：NSGo 会尝试把内置仿真器解压到那里。
-  修法：DLL 放 exe 旁边（构建脚本会做）或设 `NSGO_GHOSTTY_VT`；`germ -lib` 告诉你实际用的是哪个。
 - **裸 `go build` 没有应用标识**：日志里会出现 `mkdir ...\Local\default: Access is denied`，窗口标题变成 `NSGo`。
 - **受限令牌下 MSYS2 的 bash 起不来**：`NtCreateDirectoryObject(...msys-2.0S5...): 0xC0000022` 或
   `couldn't create signal pipe, Win32 error 5`。**先直接用同一个 bash.exe 跑一遍**：
@@ -123,12 +120,12 @@ docs/                      architecture / gitbash / performance
 ```sh
 go vet ./...
 go test ./...
-./germ.exe -lib            # 指向可加载的 DLL
+./germ.exe -lib            # 打印 govt v… 与 loads
 ./germ.exe -selfcheck      # exit 0
 go tool nsgo build         # 打包通过
 ```
 
-外加：README 与实际行为一致；性能数字有出处；目录里没有 `dist/`、`*.exe`、`ghostty-vt.dll`、`.gomodcache`。
+外加：README 与实际行为一致；性能数字有出处；提交里没有 `dist/`、`*.exe`、`.gomodcache`。
 
 ## 九、不要做
 

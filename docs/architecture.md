@@ -36,7 +36,7 @@
 三处「通常要 C」的地方各自有纯 Go 的替代：
 
 1. **窗口与绘制**。nsgo 的 Windows 后端用 `syscall.NewLazyDLL` 调 Direct2D / DirectWrite / COM，没有 C 头文件、没有 `#cgo`。
-2. **终端仿真**。govt v0.5.0 直接以纯 Go 解释 VT 序列并维护屏幕状态，不加载 DLL，也不经过 C ABI。
+2. **终端仿真**。govt v0.8.0 直接以纯 Go 解释 VT 序列并维护屏幕状态，不加载 DLL，也不经过 C ABI。
 3. **伪终端**。`base/terminal/internal/pty/pty_windows.go` 手写 `STARTUPINFOEX`：
    - `CreatePipe` × 2 拿到 in/out 管道
    - `CreatePseudoConsole(size, inR, outW, 0, &hpc)`

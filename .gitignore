@@ -3,7 +3,6 @@
 /germ-test.exe
 /winshot.exe
 /dist/
-/ghostty-vt.dll
 *.exe
 !scripts/*.exe
 
