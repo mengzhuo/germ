@@ -1,10 +1,16 @@
 package windows
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
+	"sync"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
@@ -42,6 +48,12 @@ const (
 	dxgiFmtR16Uint            uint32 = 57
 	dxgiFmtR8Unorm            uint32 = 61
 	dxgiFmtB8G8R8A8Unorm      uint32 = 87
+	dxgiFmtBC1Unorm           uint32 = 71
+	dxgiFmtBC1UnormSRGB       uint32 = 72
+	dxgiFmtBC3Unorm           uint32 = 77
+	dxgiFmtBC3UnormSRGB       uint32 = 78
+	dxgiFmtBC7Unorm           uint32 = 98
+	dxgiFmtBC7UnormSRGB       uint32 = 99
 	dxgiFmtNV12               uint32 = 103
 	dxgiFmtP010               uint32 = 104
 
@@ -348,8 +360,33 @@ func d3d11Features() driver.GPUFeatures {
 		Depth32Float:   true,
 		Anisotropy:     true,
 		// ID3D11Device1::OpenSharedResource1, which every Windows 10 device has.
-		ImportD3D11Shared: true,
-		Texture3D:         true,
+		ImportD3D11Shared:    true,
+		Texture3D:            true,
+		TextureCompressionBC: true,
+	}
+}
+
+// dxgiVendorName maps a PCI vendor ID from DXGI_ADAPTER_DESC to a vendor name.
+func dxgiVendorName(vendorID uint32) string {
+	switch vendorID {
+	case 0:
+		return ""
+	case 0x10DE:
+		return "NVIDIA"
+	case 0x1002, 0x1022:
+		return "AMD"
+	case 0x8086:
+		return "Intel"
+	case 0x1414:
+		return "Microsoft"
+	case 0x5143, 0x4D4F:
+		return "Qualcomm"
+	case 0x13B5:
+		return "ARM"
+	case 0x106B:
+		return "Apple"
+	default:
+		return fmt.Sprintf("0x%04x", vendorID)
 	}
 }
 
@@ -520,6 +557,18 @@ func d3dTextureFormats(f driver.GPUTextureFormat, sampled bool) (texFmt, srvFmt,
 		return dxgiFmtR16G16B16A16Float, dxgiFmtR16G16B16A16Float, dxgiFmtR16G16B16A16Float, dxgiFmtUnknown
 	case driver.GPUFormatRGB10A2Unorm:
 		return dxgiFmtR10G10B10A2Unorm, dxgiFmtR10G10B10A2Unorm, dxgiFmtR10G10B10A2Unorm, dxgiFmtUnknown
+	case driver.GPUFormatBC1RGBAUnorm:
+		return dxgiFmtBC1Unorm, dxgiFmtBC1Unorm, dxgiFmtUnknown, dxgiFmtUnknown
+	case driver.GPUFormatBC1RGBAUnormSRGB:
+		return dxgiFmtBC1UnormSRGB, dxgiFmtBC1UnormSRGB, dxgiFmtUnknown, dxgiFmtUnknown
+	case driver.GPUFormatBC3RGBAUnorm:
+		return dxgiFmtBC3Unorm, dxgiFmtBC3Unorm, dxgiFmtUnknown, dxgiFmtUnknown
+	case driver.GPUFormatBC3RGBAUnormSRGB:
+		return dxgiFmtBC3UnormSRGB, dxgiFmtBC3UnormSRGB, dxgiFmtUnknown, dxgiFmtUnknown
+	case driver.GPUFormatBC7RGBAUnorm:
+		return dxgiFmtBC7Unorm, dxgiFmtBC7Unorm, dxgiFmtUnknown, dxgiFmtUnknown
+	case driver.GPUFormatBC7RGBAUnormSRGB:
+		return dxgiFmtBC7UnormSRGB, dxgiFmtBC7UnormSRGB, dxgiFmtUnknown, dxgiFmtUnknown
 	case driver.GPUFormatDepth32Float, driver.GPUFormatDepth24Plus:
 		if sampled {
 			return dxgiFmtR32Typeless, dxgiFmtR32Float, dxgiFmtUnknown, dxgiFmtD32Float
@@ -1118,12 +1167,200 @@ type d3dCompiledHLSL struct {
 	PSRegisters  []d3dRegisterBinding
 }
 
-// d3dCompilePipelineHLSL compiles a pipeline's vertex and fragment shader IRs into HLSL SM 5.0 sources and per-stage register tables.
+// hlslCompilePipeline wraps hlsl.CompilePipeline so unit tests can count IR translations and assert zero calls on warm CachedArtifacts hits.
+var hlslCompilePipeline = hlsl.CompilePipeline
+
+// d3dCompileFlagsDefault selects D3DCompile's default flags (0 == D3DCOMPILE_OPTIMIZATION_LEVEL1).
+const d3dCompileFlagsDefault uint32 = 0
+
+// d3dHLSLCacheKey computes a deterministic SHA-256 hex digest of (source, entry, target, flags) for process-wide and persistent DXBC bytecode caching (#3718).
+func d3dHLSLCacheKey(src, entry, target string, flags uint32) string {
+	h := sha256.New()
+	var buf [4]byte
+	writeStr := func(s string) {
+		binary.LittleEndian.PutUint32(buf[:], uint32(len(s)))
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write([]byte(s))
+	}
+	binary.LittleEndian.PutUint32(buf[:], flags)
+	_, _ = h.Write(buf[:])
+	writeStr(target)
+	writeStr(entry)
+	writeStr(src)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+type d3dHLSLInflight struct {
+	done chan struct{}
+	bc   []byte
+	diag string
+}
+
+// d3dHLSLCache caches compiled HLSL DXBC bytecode across devices in the same process, deduplicating concurrent compilations of identical shaders and optionally persisting blobs through driver.GPUPipelineBlobCache (#3718, #3828).
+type d3dHLSLCache struct {
+	mu       sync.Mutex
+	entries  map[string][]byte
+	inflight map[string]*d3dHLSLInflight
+}
+
+func newD3DHLSLCache() *d3dHLSLCache {
+	return &d3dHLSLCache{
+		entries:  map[string][]byte{},
+		inflight: map[string]*d3dHLSLInflight{},
+	}
+}
+
+var globalHLSLCache = newD3DHLSLCache()
+
+func (c *d3dHLSLCache) Clear() {
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
+func (c *d3dHLSLCache) Len() int {
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
+}
+
+func (c *d3dHLSLCache) GetOrCompile(
+	src, entry, target string,
+	flags uint32,
+	blobCache driver.GPUPipelineBlobCache,
+	compile func(src, entry, target string, flags uint32) ([]byte, string),
+) ([]byte, string) {
+	if len(src) == 0 {
+		return nil, "empty HLSL source"
+	}
+	key := d3dHLSLCacheKey(src, entry, target, flags)
+
+	c.mu.Lock()
+	if bc, ok := c.entries[key]; ok {
+		c.mu.Unlock()
+		return bc, ""
+	}
+	if in, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		<-in.done
+		return in.bc, in.diag
+	}
+	if blobCache != nil {
+		// Release lock during disk/cache lookup, registering an inflight entry so concurrent callers coalesce.
+		in := &d3dHLSLInflight{done: make(chan struct{})}
+		c.inflight[key] = in
+		c.mu.Unlock()
+
+		var bc []byte
+		var diag string
+		if persisted, ok := blobCache.GetBackendBlob(key, "d3d11_dxbc"); ok && len(persisted) > 0 {
+			bc = persisted
+		} else {
+			bc, diag = compile(src, entry, target, flags)
+			if diag == "" && len(bc) > 0 {
+				_ = blobCache.PutBackendBlob(key, "d3d11_dxbc", bc)
+			}
+		}
+		if diag == "" && len(bc) > 0 {
+			bc = slices.Clone(bc)
+		}
+		c.mu.Lock()
+		if diag == "" && len(bc) > 0 {
+			c.entries[key] = bc
+		}
+		delete(c.inflight, key)
+		in.bc = bc
+		in.diag = diag
+		close(in.done)
+		c.mu.Unlock()
+		return bc, diag
+	}
+	in := &d3dHLSLInflight{done: make(chan struct{})}
+	c.inflight[key] = in
+	c.mu.Unlock()
+
+	bc, diag := compile(src, entry, target, flags)
+	if diag == "" && len(bc) > 0 {
+		bc = slices.Clone(bc)
+	}
+	c.mu.Lock()
+	if diag == "" && len(bc) > 0 {
+		c.entries[key] = bc
+	}
+	delete(c.inflight, key)
+	in.bc = bc
+	in.diag = diag
+	close(in.done)
+	c.mu.Unlock()
+	return bc, diag
+}
+
+// d3dRegistersFromArtifacts copies cached GPUPipelineBindingSlot entries into d3dRegisterBinding.
+func d3dRegistersFromArtifacts(slots []driver.GPUPipelineBindingSlot) []d3dRegisterBinding {
+	if len(slots) == 0 {
+		return nil
+	}
+	out := make([]d3dRegisterBinding, len(slots))
+	for i, s := range slots {
+		out[i] = d3dRegisterBinding{
+			Group:    s.Group,
+			Binding:  s.Binding,
+			Kind:     shaderir.BindingKind(s.Kind),
+			Register: s.Slot,
+		}
+	}
+	return out
+}
+
+// d3dCompiledHLSLFromArtifacts reconstructs d3dCompiledHLSL directly from desc.CachedArtifacts without invoking hlsl.CompilePipeline.
+func d3dCompiledHLSLFromArtifacts(desc *driver.GPUPipelineDesc) (d3dCompiledHLSL, bool) {
+	if desc == nil || desc.CachedArtifacts == nil {
+		return d3dCompiledHLSL{}, false
+	}
+	art := desc.CachedArtifacts
+	if art.HLSLVertexSource == "" || art.HLSLVertexEntry == "" {
+		return d3dCompiledHLSL{}, false
+	}
+	wantPixel := desc.Fragment.IR != nil || (desc.Vertex.IR == nil && art.HLSLPixelSource != "")
+	if wantPixel && (art.HLSLPixelSource == "" || art.HLSLPixelEntry == "") {
+		return d3dCompiledHLSL{}, false
+	}
+	out := d3dCompiledHLSL{
+		VertexSource: art.HLSLVertexSource,
+		VertexEntry:  art.HLSLVertexEntry,
+		VSRegisters:  d3dRegistersFromArtifacts(art.HLSLRegisters),
+	}
+	if desc.Vertex.EntryPoint != "" && desc.Vertex.IR != nil && desc.Vertex.IR.VertexEntry == desc.Vertex.EntryPoint {
+		out.VertexEntry = desc.Vertex.EntryPoint
+	}
+	if !wantPixel {
+		return out, true
+	}
+	out.PixelSource = art.HLSLPixelSource
+	out.PixelEntry = art.HLSLPixelEntry
+	if desc.Vertex.IR != nil && desc.Fragment.IR != nil && desc.Vertex.IR != desc.Fragment.IR {
+		out.PSRegisters = d3dRegistersFromArtifacts(art.HLSLPixelRegisters)
+	} else if len(art.HLSLPixelRegisters) > 0 {
+		out.PSRegisters = d3dRegistersFromArtifacts(art.HLSLPixelRegisters)
+	} else {
+		out.PSRegisters = d3dRegistersFromArtifacts(art.HLSLRegisters)
+	}
+	if desc.Fragment.EntryPoint != "" && desc.Fragment.IR != nil && desc.Fragment.IR.FragmentEntry == desc.Fragment.EntryPoint {
+		out.PixelEntry = desc.Fragment.EntryPoint
+	}
+	return out, true
+}
+
+// d3dCompilePipelineHLSL compiles a pipeline's vertex and fragment shader IRs into HLSL SM 5.0 sources and per-stage register tables, bypassing IR translation whenever desc.CachedArtifacts carries valid HLSL sources.
 func d3dCompilePipelineHLSL(desc *driver.GPUPipelineDesc) (d3dCompiledHLSL, error) {
+	if compiled, ok := d3dCompiledHLSLFromArtifacts(desc); ok {
+		return compiled, nil
+	}
 	if desc == nil || desc.Vertex.IR == nil {
 		return d3dCompiledHLSL{}, errors.New("d3d11: pipeline missing vertex shader IR")
 	}
-	vsOut, err := hlsl.CompilePipeline(desc.Vertex.IR)
+	vsOut, err := hlslCompilePipeline(desc.Vertex.IR)
 	if err != nil {
 		return d3dCompiledHLSL{}, err
 	}
@@ -1146,7 +1383,7 @@ func d3dCompilePipelineHLSL(desc *driver.GPUPipelineDesc) (d3dCompiledHLSL, erro
 		out.PixelEntry = vsOut.PixelEntry
 		out.PSRegisters = d3dRegisters(vsOut.Registers)
 	} else {
-		psOut, err := hlsl.CompilePipeline(desc.Fragment.IR)
+		psOut, err := hlslCompilePipeline(desc.Fragment.IR)
 		if err != nil {
 			return d3dCompiledHLSL{}, err
 		}
@@ -1247,6 +1484,70 @@ type d3dNativeOps interface {
 	DeviceRemovedReason() uint32
 }
 
+const d3dMaxPendingTimingFrames = 16
+
+// d3dTimestampPass pairs one timed render pass's metadata with its start and end D3D11_QUERY_TIMESTAMP handles.
+type d3dTimestampPass struct {
+	label     string
+	passIndex int
+	queryID   driver.GPUID
+	start     d3dReleaser
+	end       d3dReleaser
+}
+
+// d3dTimestampFrame holds the D3D11_QUERY_TIMESTAMP_DISJOINT query and per-pass timestamp pairs recorded for one submitted frame.
+type d3dTimestampFrame struct {
+	disjoint d3dReleaser
+	passes   []d3dTimestampPass
+}
+
+func (f *d3dTimestampFrame) release() {
+	if f == nil {
+		return
+	}
+	for i := range f.passes {
+		if f.passes[i].start != nil {
+			f.passes[i].start.Release()
+			f.passes[i].start = nil
+		}
+		if f.passes[i].end != nil {
+			f.passes[i].end.Release()
+			f.passes[i].end = nil
+		}
+	}
+	f.passes = nil
+	if f.disjoint != nil {
+		f.disjoint.Release()
+		f.disjoint = nil
+	}
+}
+
+// d3dTimestampOps is implemented by d3d11NativeOps (and test fakes) when the Direct3D 11 device supports D3D11_QUERY_TIMESTAMP and D3D11_QUERY_TIMESTAMP_DISJOINT.
+type d3dTimestampOps interface {
+	SupportsTimestampQueries() bool
+	BeginTimestampFrame() (d3dReleaser, error)
+	EndTimestampFrame(disjoint d3dReleaser)
+	WriteTimestamp() (d3dReleaser, error)
+	PollTimestampFrame(f *d3dTimestampFrame, block bool) ([]driver.GPUPassTiming, bool)
+}
+
+// d3dTimestampDuration converts a Direct3D 11 timestamp tick interval at frequency freq (ticks/second) into time.Duration, returning 0 when disjoint or invalid.
+func d3dTimestampDuration(startTicks, endTicks, freq uint64, disjoint bool) time.Duration {
+	if disjoint || freq == 0 || endTicks <= startTicks {
+		return 0
+	}
+	delta := endTicks - startTicks
+	hi, lo := bits.Mul64(delta, 1_000_000_000)
+	if hi >= freq {
+		return time.Duration(math.MaxInt64)
+	}
+	ns, _ := bits.Div64(hi, lo, freq)
+	if ns == 0 {
+		ns = 1
+	}
+	return time.Duration(min(ns, math.MaxInt64))
+}
+
 // d3dGPUController manages one KindGPU view's swapchain, retained resources, generation tracking, device-loss transitions, and GPUEvent emission.
 // d3dSwapInfo is optionally implemented by swap target handles to report the
 // negotiated swapchain pixel format and color space.
@@ -1283,13 +1584,15 @@ type d3dGPUController struct {
 	lost        bool
 	disposed    bool
 
-	swap       d3dReleaser
-	buffers    map[driver.GPUID]*d3dTrackedBuffer
-	textures   map[driver.GPUID]*d3dTrackedTexture
-	samplers   map[driver.GPUID]*d3dTrackedSampler
-	layouts    map[driver.GPUID]*driver.GPUBindGroupLayoutDesc
-	bindGroups map[driver.GPUID]*d3dTrackedBindGroup
-	pipelines  map[driver.GPUID]*d3dTrackedPipeline
+	swap             d3dReleaser
+	buffers          map[driver.GPUID]*d3dTrackedBuffer
+	textures         map[driver.GPUID]*d3dTrackedTexture
+	samplers         map[driver.GPUID]*d3dTrackedSampler
+	layouts          map[driver.GPUID]*driver.GPUBindGroupLayoutDesc
+	bindGroups       map[driver.GPUID]*d3dTrackedBindGroup
+	pipelines        map[driver.GPUID]*d3dTrackedPipeline
+	timestampQueries bool
+	pendingTimings   []*d3dTimestampFrame
 }
 
 func newD3DGPUController(ops d3dNativeOps, emit func(*driver.GPUEvent)) *d3dGPUController {
@@ -1356,6 +1659,18 @@ func (c *d3dGPUController) MountOrResize(pw, ph uint32) bool {
 				surfCS = cs
 			}
 		}
+		var adapter driver.GPUAdapterInfo
+		if p, ok := c.ops.(interface{ AdapterInfo() driver.GPUAdapterInfo }); ok {
+			adapter = p.AdapterInfo()
+		}
+		adapter.API = driver.GPUAPIDirect3D11
+		feats := d3d11Features()
+		if ts, ok := c.ops.(d3dTimestampOps); ok && ts.SupportsTimestampQueries() {
+			c.timestampQueries = true
+			feats.TimestampQueries = true
+		} else {
+			c.timestampQueries = false
+		}
 		c.emitEvent(&driver.GPUEvent{
 			Kind:              driver.GPUEventDeviceReady,
 			Generation:        c.generation,
@@ -1364,7 +1679,8 @@ func (c *d3dGPUController) MountOrResize(pw, ph uint32) bool {
 			SurfaceFormat:     surfFmt,
 			SurfaceColorSpace: surfCS,
 			Limits:            d3d11Limits(),
-			Features:          d3d11Features(),
+			Features:          feats,
+			Adapter:           adapter,
 		})
 	} else if sizeChanged {
 		c.emitEvent(&driver.GPUEvent{
@@ -1422,12 +1738,8 @@ func (c *d3dGPUController) releaseResourcesOnly() {
 		}
 		delete(c.pipelines, id)
 	}
-	for id := range c.bindGroups {
-		delete(c.bindGroups, id)
-	}
-	for id := range c.layouts {
-		delete(c.layouts, id)
-	}
+	clear(c.bindGroups)
+	clear(c.layouts)
 	for id, s := range c.samplers {
 		if s.handle != nil {
 			s.handle.Release()
@@ -1446,10 +1758,52 @@ func (c *d3dGPUController) releaseResourcesOnly() {
 		}
 		delete(c.buffers, id)
 	}
+	for _, tf := range c.pendingTimings {
+		tf.release()
+	}
+	c.pendingTimings = nil
 	if c.swap != nil {
 		c.swap.Release()
 		c.swap = nil
 	}
+}
+
+func (c *d3dGPUController) pollTimings(block bool) {
+	ts, ok := c.ops.(d3dTimestampOps)
+	if !ok || len(c.pendingTimings) == 0 {
+		return
+	}
+	consumed := 0
+	for _, tf := range c.pendingTimings {
+		timings, ready := ts.PollTimestampFrame(tf, block)
+		if !ready {
+			break
+		}
+		tf.release()
+		consumed++
+		if len(timings) > 0 {
+			c.emitEvent(&driver.GPUEvent{
+				Kind:        driver.GPUEventPassTimings,
+				Generation:  c.generation,
+				PassTimings: timings,
+			})
+		}
+	}
+	if consumed > 0 {
+		copy(c.pendingTimings, c.pendingTimings[consumed:])
+		for i := len(c.pendingTimings) - consumed; i < len(c.pendingTimings); i++ {
+			c.pendingTimings[i] = nil
+		}
+		c.pendingTimings = c.pendingTimings[:len(c.pendingTimings)-consumed]
+	}
+}
+
+// FlushTimings flushes and collects any pending GPU timestamp query frames, emitting GPUEventPassTimings for completed non-disjoint frames.
+func (c *d3dGPUController) FlushTimings() {
+	if c.disposed || !c.ready || c.lost {
+		return
+	}
+	c.pollTimings(true)
 }
 
 // Submit executes one off-commit GPUFrame (resource ops, copies, render passes, readbacks, destroys) and reports whether the swapchain was modified.
@@ -1470,6 +1824,8 @@ func (c *d3dGPUController) Submit(frame driver.GPUFrame) (drewSwap bool) {
 		}
 		return false
 	}
+
+	c.pollTimings(false)
 
 	var deferredReadbacks []driver.GPUResourceOp
 	var deferredDestroys []driver.GPUResourceOp
@@ -1508,6 +1864,34 @@ func (c *d3dGPUController) Submit(frame driver.GPUFrame) (drewSwap bool) {
 	defer func() { c.releaseExternal(held) }()
 
 	// Phase 2: copies and render passes interleaved in recorded encoder order.
+	var tsOps d3dTimestampOps
+	var tsFrame *d3dTimestampFrame
+	if c.timestampQueries {
+		if ts, ok := c.ops.(d3dTimestampOps); ok {
+			hasTimedPass := false
+			for _, pass := range frame.Passes {
+				if pass.TimingLabel != "" || pass.TimestampQueryID != 0 {
+					hasTimedPass = true
+					break
+				}
+			}
+			if hasTimedPass {
+				if disjoint, err := ts.BeginTimestampFrame(); err == nil && disjoint != nil {
+					tsOps = ts
+					tsFrame = &d3dTimestampFrame{disjoint: disjoint}
+				}
+			}
+		}
+	}
+	defer func() {
+		if tsFrame != nil {
+			if tsOps != nil && !c.lost {
+				tsOps.EndTimestampFrame(tsFrame.disjoint)
+			}
+			tsFrame.release()
+		}
+	}()
+
 	runCopy := func(cp driver.GPUCopyOp) bool {
 		hr, err := c.ops.ExecuteCopy(cp, lookup)
 		if err != nil {
@@ -1526,22 +1910,61 @@ func (c *d3dGPUController) Submit(frame driver.GPUFrame) (drewSwap bool) {
 				return false
 			}
 		}
+		var startQ d3dReleaser
+		timed := tsFrame != nil && (pass.TimingLabel != "" || pass.TimestampQueryID != 0)
+		if timed {
+			if q, qErr := tsOps.WriteTimestamp(); qErr == nil && q != nil {
+				startQ = q
+			}
+		}
 		sw, hr, err := c.ops.ExecutePass(pass, c.swap, c.pw, c.ph, lookup)
 		if sw {
 			drewSwap = true
 		}
 		if err != nil {
+			if startQ != nil {
+				startQ.Release()
+			}
 			if c.checkDeviceLost(hr, err.Error()) {
 				c.failReadbacks(deferredReadbacks, "GPU device lost")
 				return false
 			}
 			c.emitError(driver.GPUErrorFailed, err.Error())
+			continue
+		}
+		if startQ != nil {
+			if endQ, qErr := tsOps.WriteTimestamp(); qErr == nil && endQ != nil {
+				tsFrame.passes = append(tsFrame.passes, d3dTimestampPass{
+					label:     pass.TimingLabel,
+					passIndex: passIdx,
+					queryID:   pass.TimestampQueryID,
+					start:     startQ,
+					end:       endQ,
+				})
+			} else {
+				startQ.Release()
+			}
 		}
 	}
 	for ; copyIdx < len(frame.Copies); copyIdx++ {
 		if !runCopy(frame.Copies[copyIdx]) {
 			return false
 		}
+	}
+	if tsFrame != nil {
+		tsOps.EndTimestampFrame(tsFrame.disjoint)
+		if len(tsFrame.passes) > 0 {
+			if len(c.pendingTimings) >= d3dMaxPendingTimingFrames {
+				c.pendingTimings[0].release()
+				copy(c.pendingTimings, c.pendingTimings[1:])
+				c.pendingTimings[len(c.pendingTimings)-1] = tsFrame
+			} else {
+				c.pendingTimings = append(c.pendingTimings, tsFrame)
+			}
+		} else {
+			tsFrame.release()
+		}
+		tsFrame = nil
 	}
 
 	// Phase 4: readbacks (after passes so single-frame Pass+ReadTexture works).
@@ -1594,6 +2017,8 @@ func (c *d3dGPUController) Submit(frame driver.GPUFrame) (drewSwap bool) {
 		c.NotifyDeviceLost(reason, fmt.Sprintf("Direct3D 11 device removed (HRESULT 0x%08x)", reason))
 		return false
 	}
+
+	c.pollTimings(false)
 
 	return drewSwap || frame.Present
 }

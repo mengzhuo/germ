@@ -1,11 +1,11 @@
 package core
 
 import (
-	"log"
 	goruntime "runtime"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // Access says what code under a scope may reach (NSH's nsh_core::access): a host gives it to code it did not write, such as a plugin, with Scope.ProvideAccess. Without one, as for an app's own code, everything is allowed. Core checks it where each request is made, whoever makes it, so a Go component showing the code's data is held to it too: images, videos and web views refused show nothing and report OnError, and the services fail as AccessDenied or answer as the system would with nothing there.
@@ -72,6 +72,8 @@ const (
 	AccessSignInWithApple = "signInWithApple"
 	// AccessPurchases is in-app purchases: the store's products, buying them, their transactions and updates.
 	AccessPurchases = "purchases"
+	// AccessAgeRange is the platform's declared age range and supervision signals (RequestAgeRange).
+	AccessAgeRange = "ageRange"
 	// AccessSecrets is the app's secure store (Scope.Secrets), with Resource the service of a refused item.
 	AccessSecrets = "secrets"
 	// AccessPermissions is checking, asking for and opening the settings of the system's permissions, by the permission's key (AccessRequest.Resource), and guiding the user to give them.
@@ -102,6 +104,8 @@ const (
 	AccessCursorPoint = "cursorPoint"
 	// AccessIdleTime is the time since the user's last input in any app (desktop.IdleTime, desktop.CanReadIdleTime and desktop.WatchIdle), as it says whether the user is at the computer.
 	AccessIdleTime = "idleTime"
+	// AccessWatchPointer is observing pointer events across other apps (desktop.WatchPointer and desktop.CanWatchPointer).
+	AccessWatchPointer = "watchPointer"
 )
 
 // AccessInput is AccessRequest.Method for a web view's trusted input, AccessMedia for the devices its pages capture, AccessCookies for writing, listing or clearing the store every web view of the app shares, which a sandbox host grants only on purpose, and AccessRead for reading local media files under AccessFS.
@@ -179,6 +183,7 @@ const (
 	serviceBiometrics         service = "biometrics"
 	serviceSignInWithApple    service = "signInWithApple"
 	servicePurchases          service = "purchases"
+	serviceAgeRange           service = "ageRange"
 	serviceSecrets            service = "secrets"
 	servicePermissions        service = "permissions"
 	serviceHost               service = "host"
@@ -200,6 +205,17 @@ const (
 	serviceDiscovery          service = "serviceDiscovery"
 	serviceCursorPoint        service = "cursorPoint"
 	serviceIdleTime           service = "idleTime"
+	serviceWatchPointer       service = "watchPointer"
+	serviceStore              service = "store"
+	serviceCloudStore         service = "cloudStore"
+	serviceOpenFile           service = "openFile"
+	serviceRevealFile         service = "revealFile"
+	serviceTrashFile          service = "trashFile"
+	serviceShare              service = "share"
+	serviceInstallPackage     service = "installPackage"
+	serviceLaunchAtLogin      service = "launchAtLogin"
+	serviceHotKey             service = "hotKey"
+	serviceTray               service = "tray"
 )
 
 // serviceRule is how core holds a kind of service to Access.
@@ -212,6 +228,8 @@ type serviceRule struct {
 	method string
 	// runtimeOnly says core lets the service through and only a sandbox host's runtime asks Access for it, as a Go component's copy, paste, pickers and microphone act on the user's own input.
 	runtimeOnly bool
+	// unrestrictedOnly says no Access may grant this service: any restricted owner is refused outright with AccessDenied.
+	unrestrictedOnly bool
 }
 
 type accessHooks struct {
@@ -243,6 +261,8 @@ func serviceRuleOf(kind service) (serviceRule, bool) {
 		return serviceRule{permission: AccessSignInWithApple}, true
 	case servicePurchases:
 		return serviceRule{permission: AccessPurchases}, true
+	case serviceAgeRange:
+		return serviceRule{permission: AccessAgeRange}, true
 	case serviceSecrets:
 		return serviceRule{permission: AccessSecrets}, true
 	case servicePermissions:
@@ -285,6 +305,28 @@ func serviceRuleOf(kind service) (serviceRule, bool) {
 		return serviceRule{permission: AccessCursorPoint}, true
 	case serviceIdleTime:
 		return serviceRule{permission: AccessIdleTime}, true
+	case serviceWatchPointer:
+		return serviceRule{permission: AccessWatchPointer}, true
+	case serviceStore:
+		return serviceRule{permission: string(serviceStore), unrestrictedOnly: true}, true
+	case serviceCloudStore:
+		return serviceRule{permission: string(serviceCloudStore), unrestrictedOnly: true}, true
+	case serviceOpenFile:
+		return serviceRule{permission: string(serviceOpenFile), unrestrictedOnly: true}, true
+	case serviceRevealFile:
+		return serviceRule{permission: string(serviceRevealFile), unrestrictedOnly: true}, true
+	case serviceTrashFile:
+		return serviceRule{permission: string(serviceTrashFile), unrestrictedOnly: true}, true
+	case serviceShare:
+		return serviceRule{permission: string(serviceShare), unrestrictedOnly: true}, true
+	case serviceInstallPackage:
+		return serviceRule{permission: string(serviceInstallPackage), unrestrictedOnly: true}, true
+	case serviceLaunchAtLogin:
+		return serviceRule{permission: string(serviceLaunchAtLogin), unrestrictedOnly: true}, true
+	case serviceHotKey:
+		return serviceRule{permission: string(serviceHotKey), unrestrictedOnly: true}, true
+	case serviceTray:
+		return serviceRule{permission: string(serviceTray), unrestrictedOnly: true}, true
 	}
 	return serviceRule{}, false
 }
@@ -318,6 +360,8 @@ func gateScope(o *Scope, kind service, resource string) error {
 	switch {
 	case !ok:
 		return AccessDenied(string(kind), resource)
+	case rule.unrestrictedOnly:
+		return AccessDenied(rule.permission, resource)
 	case rule.runtimeOnly:
 		return nil
 	case rule.source:
@@ -337,7 +381,7 @@ func (cx *Scope) denied(kind service, resource string) bool {
 			cx.rt.refusals = map[service]bool{}
 		}
 		cx.rt.refusals[kind] = true
-		log.Printf("nsgo: %v", err)
+		logging.Warnf("nsgo: %v", err)
 	}
 	return true
 }
@@ -396,9 +440,10 @@ func isURLScheme(s string) bool {
 // exact canonical URL to load: http(s) URLs are canonicalized and checked
 // against permission ("GET"); for media (AccessNetwork), file: URLs and bare
 // absolute local paths are symlink-resolved, checked against AccessFS ("read")
-// and returned as canonical file:/// URLs; bytes (data:, blob:) and bundled
-// assets (asset:) need no grant. Web views (AccessWebView) also allow about:
-// and registered ServeScheme schemes, and never allow local fs.read files.
+// and returned as canonical file:/// URLs; bytes (data:, blob:) and valid
+// bundled assets (asset:) need no grant. Web views (AccessWebView) also allow
+// about: and registered ServeScheme schemes, and never allow local fs.read
+// files.
 func resolveSource(o *Scope, permission, uri string) (string, error) {
 	if o == nil || !o.rt.restricted || o.rt.access == nil || uri == "" {
 		return uri, nil
@@ -420,7 +465,12 @@ func resolveSourceWithAccess(a Access, o *Scope, permission, uri string) (string
 	}
 	if scheme, _, ok := strings.Cut(uri, ":"); ok && isURLScheme(scheme) {
 		switch strings.ToLower(scheme) {
-		case "data", "blob", "asset":
+		case "data", "blob":
+			return uri, nil
+		case "asset":
+			if _, err := driver.ParseAssetURI(uri); err != nil {
+				return "", AccessDenied(permission, uri)
+			}
 			return uri, nil
 		case "about":
 			if permission == AccessWebView {
@@ -554,7 +604,7 @@ func (t *Tree) refuseImage(n *node, src *ImageSource, refused *string, report fu
 }
 
 func (t *Tree) refuseImageImpl(n *node, src *ImageSource, refused *string, report func(error)) {
-	if len(src.Data) > 0 || src.Pixels != nil || src.Offscreen != nil {
+	if len(src.Data) > 0 || src.Compressed != nil || src.Pixels != nil || src.Offscreen != nil {
 		return
 	}
 	t.refuseSource(n, AccessNetwork, &src.URI, refused, report)
@@ -584,7 +634,7 @@ func (t *Tree) refuseImageOwner(owner *Scope, src *ImageSource) {
 }
 
 func (t *Tree) refuseImageOwnerImpl(owner *Scope, src *ImageSource) {
-	if len(src.Data) > 0 || src.Pixels != nil || src.Offscreen != nil {
+	if len(src.Data) > 0 || src.Compressed != nil || src.Pixels != nil || src.Offscreen != nil {
 		return
 	}
 	a := accessOf(owner)

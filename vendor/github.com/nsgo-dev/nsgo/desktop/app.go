@@ -15,7 +15,7 @@ type (
 	Window = core.Window
 	// WindowOptions are a window's title, size, constraints, key and where it takes the pointer.
 	WindowOptions = core.WindowOptions
-	// PanelOptions are a panel's size, whether it takes its content's, whether it hides as it loses the focus, whether it never takes it, whether it draws anything of its own, and where it takes the pointer.
+	// PanelOptions are a panel's size, exact frame, whether it takes its content's, whether it hides as it loses the focus, whether it never takes it, whether it skips show/hide transitions, whether it draws anything of its own, and where it takes the pointer.
 	PanelOptions = core.PanelOptions
 	// PanelDock keeps a panel centered along a display's usable edge.
 	PanelDock = core.PanelDock
@@ -35,6 +35,8 @@ type (
 	NativeHandle = core.NativeHandle
 	// NativeHandleKind names the platform handle a NativeHandle holds.
 	NativeHandleKind = core.NativeHandleKind
+	// WindowCapabilities describes what desktop windows and panels the app opens can do on the current platform and session.
+	WindowCapabilities = core.WindowCapabilities
 )
 
 // The kinds of NativeHandle.
@@ -73,12 +75,19 @@ func OpenWindow(cx *core.Scope, opts WindowOptions, content func(cx *core.Scope)
 // A popup card draws itself on a Transparent panel, which shows nothing around it, sized to it with FitContent, up to Width and Height:
 //
 //	lookup := desktop.OpenPanel(cx, desktop.PanelOptions{Width: 380, Height: 520, FitContent: true, Transparent: true, HideOnBlur: true}, Card)
+//
+// An overlay that must cover a display or sit at exact screen coordinates sets PanelOptions.Frame (with Move: true), and NoAnimation to appear without a show/hide fade:
+//
+//	overlay := desktop.OpenPanel(cx, desktop.PanelOptions{Frame: desktop.WindowFrame{X: b.Origin.X, Y: b.Origin.Y, Move: true, Width: b.Size.Width, Height: b.Size.Height}, Transparent: true, NoAnimation: true}, Picker)
 func OpenPanel(cx *core.Scope, opts PanelOptions, content func(cx *core.Scope) core.Node) *Window {
 	return cx.OpenPanel(opts, content)
 }
 
 // CanDockPanels reports whether PanelOptions.Dock can attach a panel to a display's usable edge; a missing library or protocol on Wayland returns false.
 func CanDockPanels(cx *core.Scope) bool { return cx.Env().CanDockPanels() }
+
+// Capabilities reports what windows and panels this app opens can do on the current platform and session, tracked: whether they can be placed at screen coordinates, change stacking level, open transparent, be excluded from screen captures, skip the taskbar, show on every workspace or dock to a display edge. Unlike CanPlaceWindows, CanSetWindowLevel, CanMakeWindowsTransparent, CanSkipTaskbar, CanExcludeWindowsFromCapture and CanSetWindowWorkspaces, which answer for the scope's own window, Capabilities answers from startup in the app's own scope and in a tray icon's scope before any window opens, and follows session changes such as an X11 compositing manager starting or stopping. It is zero in an embedded view, a simulated web build and on targets without desktop windows. Tests set it with nsgotest.Environment(core.Environment{WindowCapabilities: ...}).
+func Capabilities(cx *core.Scope) WindowCapabilities { return cx.Env().WindowCapabilities() }
 
 // CurrentWindow returns the window cx is in, including a root view's main window. It is nil in a windowless app scope.
 func CurrentWindow(cx *core.Scope) *Window { return cx.CurrentWindow() }
@@ -117,7 +126,7 @@ func MainWindow(cx *core.Scope) *Window { return cx.MainWindow() }
 // handler the main window shows and takes the focus.
 func OnReopen(cx *core.Scope, fn func()) { cx.OnReopen(fn) }
 
-// OnQuitRequest runs fn when the user chooses Quit, when closing a window would end the desktop app (after OnClosing), or when the system ends the session. Handlers run newest first and may cancel or defer a user quit. Check QuitRequest.Forced before asking the user for a decision. core.Scope.Quit and Restart quit without asking.
+// OnQuitRequest runs fn when the user chooses Quit, when closing a window would end the desktop app (after OnClosing), when the system ends the session, or when NSGo's Windows setup or uninstaller closes the app. Handlers run newest first and may cancel or defer a user quit. Check QuitRequest.Forced before asking the user for a decision. core.Scope.Quit and Restart quit without asking.
 //
 //	desktop.OnQuitRequest(cx, func(q *desktop.QuitRequest) {
 //		if q.Forced() || !dirty.Get() {
@@ -174,7 +183,7 @@ func RegisterHotKey(cx *core.Scope, key string, fn func()) *HotKey { return cx.R
 // it hidden.
 func SetDockVisible(cx *core.Scope, on bool) { cx.SetDockVisible(on) }
 
-// AddRecentFile records path as a document the user opened, which the system offers again: in the Dock menu and File › Open Recent on macOS, for the types nsgo.yaml's file_types declares, and in the Recent category of the Jump List on Windows, for the types the app is registered to open. Linux records it in the desktop's recently used files under the app's ID, respecting GTK's history setting. Choosing one reaches OnOpenFiles. Elsewhere it does nothing.
+// AddRecentFile records path as a document the user opened, which the system offers again: in the Dock menu and File › Open Recent on macOS, for the types nsgo.yaml's file_types declares (add an entry with folders: true so macOS keeps folders), and in the Recent category of the Jump List on Windows, for the types the app is registered to open (Windows shows folders in the Jump List only for apps registered for them, which NSGo's installer does not register). Linux records both files and folders in the desktop's recently used files under the app's ID, respecting GTK's history setting. Choosing one reaches OnOpenFiles. Elsewhere it does nothing.
 func AddRecentFile(cx *core.Scope, path string) { cx.AddRecentFile(path) }
 
 // ClearRecentFiles forgets the documents AddRecentFile recorded, the app's alone.

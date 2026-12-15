@@ -136,6 +136,10 @@ func basicTypeString(t shaderir.BasicType) string {
 		return "uint3"
 	case shaderir.UVec4:
 		return "uint4"
+	case shaderir.AtomicInt:
+		return "atomic_int"
+	case shaderir.AtomicUint:
+		return "atomic_uint"
 	case shaderir.Array:
 		return "?(array)"
 	case shaderir.Struct:
@@ -203,6 +207,13 @@ func builtinFuncString(f shaderir.BuiltinFunc) string {
 		return "as_type_uint"
 	case shaderir.IntBitsToFloat, shaderir.UintBitsToFloat:
 		return "as_type_float"
+	case shaderir.DfdxCoarse, shaderir.DfdxFine:
+		// Metal has no fine or coarse derivatives.
+		return "dfdx"
+	case shaderir.DfdyCoarse, shaderir.DfdyFine:
+		return "dfdy"
+	case shaderir.FwidthCoarse, shaderir.FwidthFine:
+		return "fwidth"
 	}
 	return string(f)
 }

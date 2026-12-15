@@ -4,7 +4,6 @@ package apple
 
 import (
 	"math"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"structs"
@@ -249,13 +248,14 @@ func (v *Video) applyGravity() {
 }
 
 // locate finds source: "asset:" paths under root, a URL when it has a
-// scheme, else a file path. ok is false when there is no root.
+// scheme, else a file path. ok is false when there is no root or the asset path escapes root.
 func locate(source, root string) (url, path string, ok bool) {
-	if p, isAsset := strings.CutPrefix(source, "asset:"); isAsset {
-		if root == "" {
+	if driver.HasSchemePrefix(source, "asset") {
+		p, err := driver.ResolveAssetPath(root, source)
+		if err != nil {
 			return "", "", false
 		}
-		return "", filepath.Join(root, filepath.FromSlash(strings.TrimLeft(p, "/"))), true
+		return "", p, true
 	}
 	if strings.Contains(source, "://") {
 		return source, "", true
@@ -549,10 +549,25 @@ func (v *Video) show() {
 	v.shown = shown
 }
 
-// clearPlayerLayer keeps an AVPlayerLayer non-opaque with no background so HEVC with alpha composites over views behind it.
+var playerActions objc.ID
+
+func playerLayerActions() objc.ID {
+	if playerActions == 0 {
+		null := objc.ID(Class("NSNull")).Send(sel("null"))
+		dict := objc.ID(Class("NSMutableDictionary")).Send(sel("new"))
+		for _, k := range []string{"bounds", "position", "frame", "contents", "sublayers", "hidden", "videoGravity", "sublayerTransform"} {
+			dict.Send(sel("setObject:forKey:"), null, NSString(k))
+		}
+		playerActions = dict
+	}
+	return playerActions
+}
+
+// clearPlayerLayer keeps an AVPlayerLayer non-opaque with no background so HEVC with alpha composites over views behind it, and disables Core Animation's implicit resize animations.
 func clearPlayerLayer(layer objc.ID) {
 	layer.Send(sel("setOpaque:"), false)
 	layer.Send(sel("setBackgroundColor:"), objc.ID(0))
+	layer.Send(sel("setActions:"), playerLayerActions())
 }
 
 // attach shows an iOS player in a layer, or in an
@@ -629,14 +644,26 @@ func fill(holder, view objc.ID) {
 	holder.Send(sel("addSubview:"), view)
 }
 
-// Layout keeps an iOS player layer at the view's size.
+// Layout keeps the player view and layer locked to holder's bounds without implicit animation.
 func (v *Video) Layout() {
 	v.layoutPiPVideo()
 	if v.pipLayer != 0 {
 		WithoutAnimation(func() { v.pipLayer.Send(sel("setFrame:"), objc.Send[CGRect](v.pipHost, sel("bounds"))) })
 	}
-	if runtime.GOOS == "ios" && v.layer != 0 {
-		WithoutAnimation(func() { v.layer.Send(sel("setFrame:"), objc.Send[CGRect](v.holder, sel("bounds"))) })
+	if runtime.GOOS == "ios" {
+		if v.layer != 0 {
+			WithoutAnimation(func() { v.layer.Send(sel("setFrame:"), objc.Send[CGRect](v.holder, sel("bounds"))) })
+		}
+		return
+	}
+	if v.shown != 0 && v.holder != 0 {
+		WithoutAnimation(func() {
+			bounds := objc.Send[CGRect](v.holder, sel("bounds"))
+			v.shown.Send(sel("setFrame:"), bounds)
+			if v.layer != 0 {
+				v.layer.Send(sel("setFrame:"), bounds)
+			}
+		})
 	}
 }
 

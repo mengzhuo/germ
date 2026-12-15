@@ -30,6 +30,7 @@ var (
 	gBytesNew                                 func(data unsafe.Pointer, size uintptr) uintptr
 	gdkTextureNewFromBytes                    func(bytes uintptr, err uintptr) uintptr
 	gdkClipboardSetTexture                    func(clip, texture uintptr)
+	gdkClipboardGetContent                    func(clip uintptr) uintptr
 	gtkURILauncherNew                         func(uri *byte) uintptr
 	gtkURILauncherLaunch                      func(launcher, parent, cancellable, callback, data uintptr)
 	gtkURILauncherLaunchFinish                func(launcher, result, err uintptr) int32
@@ -90,6 +91,7 @@ func bindSystem() {
 	gtk(&gtkGetMinorVersion, "gtk_get_minor_version")
 	gtk(&gdkTextureNewFromBytes, "gdk_texture_new_from_bytes")
 	gtk(&gdkClipboardSetTexture, "gdk_clipboard_set_texture")
+	gtk(&gdkClipboardGetContent, "gdk_clipboard_get_content")
 	gtk(&gtkURILauncherNew, "gtk_uri_launcher_new")
 	gtk(&gtkURILauncherLaunch, "gtk_uri_launcher_launch")
 	gtk(&gtkURILauncherLaunchFinish, "gtk_uri_launcher_launch_finish")
@@ -156,7 +158,7 @@ const gTypeString = 16 << 2
 func (w *window) readClipboard(it *driver.MountItem) {
 	ev := driver.Event{Kind: driver.EventClipboard, Count: it.Count}
 	answer := func() {
-		if !w.closing {
+		if !w.closing.Load() {
 			w.engine.Dispatch(ev)
 		}
 	}
@@ -255,13 +257,13 @@ func setClipboardFiles(paths []string) error {
 		copied = append(append(copied, '\n'), fileURL(path)...)
 	}
 	var value gValue
-	gValueInit(uintptr(unsafe.Pointer(&value)), gdkFileListGetType())
-	gValueTakeBoxed(uintptr(unsafe.Pointer(&value)), gdkFileListNewFromArray(&files[0], uintptr(len(files))))
+	gValueInit(&value, gdkFileListGetType())
+	gValueTakeBoxed(&value, gdkFileListNewFromArray(&files[0], uintptr(len(files))))
 	for _, f := range files {
 		gObjectUnref(f)
 	}
-	list := gdkContentProviderNewForValue(uintptr(unsafe.Pointer(&value)))
-	gValueUnset(uintptr(unsafe.Pointer(&value)))
+	list := gdkContentProviderNewForValue(&value)
+	gValueUnset(&value)
 	b := gBytesNew(unsafe.Pointer(&copied[0]), uintptr(len(copied)))
 	gnome := gdkContentProviderNewForBytes(cstr("x-special/gnome-copied-files"), b)
 	gBytesUnref(b)
@@ -292,7 +294,7 @@ func (w *window) launchURI(u string, answer func(ok bool)) {
 	gtkURILauncherLaunch(launcher, w.toplevel(), 0, cbAsync, async(func(source, result uintptr) {
 		ok := gtkURILauncherLaunchFinish(source, result, 0) != 0
 		gObjectUnref(source)
-		if !w.closing {
+		if !w.closing.Load() {
 			answer(ok)
 		}
 	}))
@@ -327,7 +329,7 @@ func (w *window) openFile(f driver.SharedFile, id uint32) {
 				gErrorFree(gerr)
 			}
 		}
-		if !w.closing {
+		if !w.closing.Load() {
 			w.engine.Dispatch(ev)
 		}
 	}))
@@ -350,7 +352,7 @@ func (w *window) revealFile(f driver.SharedFile, id uint32) {
 		if err := dialogError(gerr); err != nil {
 			ev.Text = err.Error()
 		}
-		if !w.closing {
+		if !w.closing.Load() {
 			w.engine.Dispatch(ev)
 		}
 	}))
@@ -375,7 +377,7 @@ func (w *window) trashFile(f driver.SharedFile, id uint32) {
 	} else if !ok {
 		ev.Text = "GTK could not move " + f.Path + " to the Trash"
 	}
-	if !w.closing {
+	if !w.closing.Load() {
 		w.engine.Dispatch(ev)
 	}
 }
@@ -389,6 +391,12 @@ func (w *window) pickImages(r driver.PickRequest, id uint32) {
 		})
 		return
 	}
+	w.withFileChooser(func(why string) {
+		w.engine.Dispatch(driver.Event{Kind: driver.EventPick, Count: id, Text: why})
+	}, func() { w.showPickImages(r, id) }, nil)
+}
+
+func (w *window) showPickImages(r driver.PickRequest, id uint32) {
 	dialog := gtkFileDialogNew()
 	if dialog == 0 {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventPick, Count: id})
@@ -412,6 +420,18 @@ func (w *window) pickImages(r driver.PickRequest, id uint32) {
 // pickFiles shows GtkFileDialog for the files r offers and answers with
 // their paths.
 func (w *window) pickFiles(r driver.FilesRequest, id uint32) {
+	if t := w.opts.test; t != nil && t.options.PickFiles != nil {
+		t.options.PickFiles(r, func(files []driver.File) {
+			w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: files})
+		})
+		return
+	}
+	w.withFileChooser(func(why string) {
+		w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: why})
+	}, func() { w.showPickFiles(r, id) }, nil)
+}
+
+func (w *window) showPickFiles(r driver.FilesRequest, id uint32) {
 	dialog := gtkFileDialogNew()
 	if dialog == 0 {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: "no file dialog"})
@@ -452,6 +472,18 @@ func (w *window) pickFiles(r driver.FilesRequest, id uint32) {
 // pickDirectories shows GtkFileDialog for folders and answers with
 // their paths.
 func (w *window) pickDirectories(r driver.DirectoriesRequest, id uint32) {
+	if t := w.opts.test; t != nil && t.options.PickDirectories != nil {
+		t.options.PickDirectories(r, func(dirs []driver.Directory) {
+			w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: dirs})
+		})
+		return
+	}
+	w.withFileChooser(func(why string) {
+		w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: why})
+	}, func() { w.showPickDirectories(r, id) }, func() { w.portalPickDirectories(r, id) })
+}
+
+func (w *window) showPickDirectories(r driver.DirectoriesRequest, id uint32) {
 	dialog := gtkFileDialogNew()
 	if dialog == 0 {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: "no file dialog"})
@@ -521,6 +553,12 @@ func dialogStartFolder(start string) uintptr {
 // showSaveFile shows GtkFileDialog's save dialog suggesting r's name, then
 // writes the file where the user chose off the main thread.
 func (w *window) showSaveFile(r driver.SaveRequest, id uint32) {
+	w.withFileChooser(func(why string) {
+		w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: why})
+	}, func() { w.showSaveDialog(r, id) }, func() { w.portalSaveFile(r, id) })
+}
+
+func (w *window) showSaveDialog(r driver.SaveRequest, id uint32) {
 	ev := driver.Event{Kind: driver.EventFiles, Count: id}
 	dialog := gtkFileDialogNew()
 	if dialog == 0 {
@@ -695,12 +733,14 @@ func popoverClosedCallback(popover, data uintptr) {
 			w.restoreMenuFocus()
 		}
 	}
-	w.post(func() {
+	if !w.post(func() {
 		gtkWidgetUnparent(popover)
-		if !w.closing && id != 0 {
+		if !w.closing.Load() && id != 0 {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventMenuClosed, Count: id})
 		}
-	})
+	}) {
+		gtkWidgetUnparent(popover)
+	}
 }
 
 // colorScheme reports whether GTK has gtk-interface-color-scheme, 4.20
@@ -743,8 +783,12 @@ func (w *window) setAppearance(a driver.Appearance) {
 	default:
 		gObjectSetBool(settings, cstr(name), boolInt(a == driver.AppearanceDark), 0)
 	}
-	if w.shownDark() != dark && w.menuBar != 0 && menuHasTemplateIcon(w.chrome.menu) {
-		w.showMenuBar()
+	if w.shownDark() != dark {
+		if w.menuBar != 0 && menuHasTemplateIcon(w.chrome.menu) {
+			w.showMenuBar()
+		}
+		w.refreshMaterial()
+		w.followCaptionLook()
 	}
 }
 
@@ -776,6 +820,11 @@ func (w *window) setFrame(f driver.WindowFrame) {
 	}
 	gtkWindowSetDefaultSize(w.win, width, height)
 	if f.Move {
+		if w.kind == driver.SurfacePanel {
+			w.panelFramed = true
+			w.panelOrigin = driver.Point{X: f.X, Y: f.Y}
+			w.anchorBounds, w.panelSide, w.panelAlign = driver.Bounds{}, driver.WindowPlaceDefault, driver.WindowAlignCenter
+		}
 		w.setFramePosition(driver.Point{X: f.X, Y: f.Y})
 	}
 }

@@ -19,15 +19,18 @@ import (
 type (
 	widget           = projectcfg.Widget
 	licensePolicy    = projectcfg.LicensePolicy
+	licenseNotice    = projectcfg.LicenseNotice
 	launchScreen     = projectcfg.LaunchScreen
 	launchAppearance = projectcfg.LaunchAppearance
 	icons            = projectcfg.Icons
 	androidIcon      = projectcfg.AndroidIcon
+	androidChannel   = projectcfg.AndroidChannel
 	cloudConfig      = projectcfg.CloudConfig
 	privacySettings  = projectcfg.PrivacySettings
 	fileType         = projectcfg.FileType
 	command          = projectcfg.Command
 	widgetKind       = projectcfg.WidgetKind
+	widgetParameter  = projectcfg.WidgetParameter
 	liveActivities   = projectcfg.LiveActivities
 	appClip          = projectcfg.AppClip
 	storeCompliance  = projectcfg.StoreCompliance
@@ -51,6 +54,12 @@ type project struct {
 	// Release strips symbols and debug information for the smallest
 	// binaries; nsgo build sets it, nsgo dev does not.
 	Release bool `yaml:"-"`
+	// keepSymbols preserves ELF symbol tables and DWARF on a Release build
+	// when producing unstripped native debug symbols for Google Play.
+	keepSymbols bool
+	// coreFeatures is what the release build scanned the app's packages to
+	// use, nil when it did not scan them, as when the app has plugins.
+	coreFeatures *coreFeatureUsage
 	// idDefault records that nsgo.yaml gave no id, so it follows the name.
 	idDefault bool
 	// devURL is the dev server's address for targets that pass the app no environment, and devToken the run's token for it, which the build gives the app in a file it adds (devTokenFile).
@@ -80,10 +89,16 @@ type project struct {
 	buildRun, buildEmbed bool
 	// buildReleaseTags selects the release source variant, independently of Release's packaging settings.
 	buildReleaseTags bool
+	// buildPanel embeds the in-app DevTools debug panel into nsgo build packages (-panel).
+	buildPanel bool
 	// buildAll records that the targets were given as all.
 	buildAll               bool
 	buildDynamic           bool
 	buildDevice, buildTeam string
+	// androidChannel is build's -android-channel flag ("all", a single name, or comma-separated names).
+	androidChannel string
+	// androidExtraExcludes adds per-channel exclude_resources during channel APK packaging.
+	androidExtraExcludes []string
 	// updatesPublic is Updates.Key's decoded public key, and updatesRepo the
 	// GitHub repository the feed is in without an explicit Updates.Feed.
 	updatesPublic ed25519.PublicKey
@@ -145,6 +160,13 @@ type project struct {
 	// rebuilds when no Go imports, embeds or manifests changed.
 	devListedPackages []licensePackage
 	devListedKey      string
+	// devGoFingerprint fingerprints Go sources, module files, catalogs, nsgo.yaml
+	// and //go:embed inputs for the current dev build so asset-only changes can
+	// update runtime resources without recompiling Go.
+	devGoFingerprint string
+	// devBuildMode records how the session built the current dev cycle:
+	// "full", "go-inplace", "go-staged" or "assets-only".
+	devBuildMode string
 }
 
 // openOutput reports whether nsgo build opens its output directory.
@@ -236,13 +258,33 @@ func (p *project) appLdflags() string {
 	return strings.Join(p.Build.LDFlags, " ")
 }
 
+// embedsDevPanel reports whether this build injects package devtools into the
+// app's main package to mount the in-app debug panel.
+func (p *project) embedsDevPanel() bool {
+	if p.testBinary {
+		return false
+	}
+	if p.devClient {
+		return !p.Release && p.Dev.Panel
+	}
+	return p.buildPanel
+}
+
 // corePath is package core's, which holds the app's identity (core.App).
 const corePath = "github.com/nsgo-dev/nsgo/core"
 
-// identityLdflags are the -X flags building nsgo.yaml's name, ID, version and build number into core.App, which the app and its commands take.
+// identityLdflags are the -X flags building nsgo.yaml's name, ID, version, build number and url_schemes into core, which the app and its commands take.
 func (p *project) identityLdflags() string {
-	return strings.Join([]string{xflag(corePath+".appName", p.Name), xflag(corePath+".appID", p.ID),
-		xflag(corePath+".appVersion", p.Version), xflag(corePath+".appBuild", p.BundleVersion())}, " ")
+	flags := []string{
+		xflag(corePath+".appName", p.Name),
+		xflag(corePath+".appID", p.ID),
+		xflag(corePath+".appVersion", p.Version),
+		xflag(corePath+".appBuild", p.BundleVersion()),
+	}
+	if len(p.URLSchemes) > 0 {
+		flags = append(flags, xflag(corePath+".appURLSchemes", strings.Join(p.URLSchemes, ",")))
+	}
+	return strings.Join(flags, " ")
 }
 
 // ldflags builds nsgo.yaml's name, ID, version and build number into
@@ -281,7 +323,11 @@ func (p *project) ldflags(extra ...string) string {
 		flags += fmt.Sprintf(" -X %s.devLayout=%s", devPkg, p.devLayout)
 	}
 	if p.Release {
-		flags += fmt.Sprintf(" -X %s.appRelease=1 -s -w", corePath)
+		if p.keepSymbols {
+			flags += fmt.Sprintf(" -X %s.appRelease=1", corePath)
+		} else {
+			flags += fmt.Sprintf(" -X %s.appRelease=1 -s -w", corePath)
+		}
 	} else if p.devClient && !p.devDebug {
 		// Omit DWARF in ordinary dev builds for faster linking; pclntab still
 		// keeps Go stack traces, line numbers, DevTools sites and pprof intact.

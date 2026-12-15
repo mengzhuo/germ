@@ -10,6 +10,8 @@ import (
 	"io"
 	"math"
 	"net/url"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +26,9 @@ import (
 
 // maxMessage is the largest payload Java's reader takes (Protocol.MAX_MESSAGE_SIZE); it ends the process on a longer one as on a corrupt pipe, so the writer refuses it instead.
 const maxMessage = 64 << 20
+
+// webProcessGoneDomain is the domain WebNode.java reports a web view's renderer process being gone under (WebNode.GONE_DOMAIN).
+const webProcessGoneDomain = "android.webkit.RenderProcessGoneDetail"
 
 // checkMessage reports an error for a message of kind whose payload is n bytes, more than Java reads.
 func checkMessage(kind byte, n int) error {
@@ -137,12 +142,16 @@ func writeLayoutTransition(w *writer, tr *driver.LayoutTransition) {
 // writeKeyframes writes the steps that Keyframes.read loads and eases between.
 func writeKeyframes(w *writer, a driver.KeyframeAnimation) {
 	d, frames := a.Cycle()
+	if len(frames) > 255 {
+		last := frames[len(frames)-1]
+		frames = append(frames[:254:254], last)
+	}
 	w.u32(uint32(max(d.Milliseconds(), 0)))
 	w.u32(uint32(max(a.Delay.Milliseconds(), 0)))
 	w.u32(uint32(max(a.Iterations, 0)))
 	w.byte(byte(len(frames)))
 	for _, k := range frames {
-		w.floats(k.Offset, k.Opacity, k.Scale, k.Rotate, k.TranslateY, k.Easing.X1, k.Easing.Y1, k.Easing.X2, k.Easing.Y2)
+		w.floats(k.Offset, k.Opacity, k.Scale, k.Rotate, k.TranslateX, k.TranslateY, k.Easing.X1, k.Easing.Y1, k.Easing.X2, k.Easing.Y2)
 	}
 }
 
@@ -298,6 +307,8 @@ const (
 	surfaceEnded  = 2
 	surfaceDetach = 3
 	surfaceResync = 4
+	// surfaceAttach registers or reattaches a surface with its 64-bit generation, initial size and environment.
+	surfaceAttach = 5
 )
 
 // What writeWindow sends of an overlay's ItemWindow, as Protocol.java's WINDOW_*: the commands an overlay takes, and windowNone for the rest, which it ignores.
@@ -385,6 +396,10 @@ func writeStyle(w *writer, t *driver.TextStyle, prepareSurface bool) {
 
 // writeViewProps writes a view's props as NsgoView.props reads it.
 func writeViewProps(w *writer, p *driver.ViewProps) {
+	writeViewPropsWith(w, p, false)
+}
+
+func writeViewPropsWith(w *writer, p *driver.ViewProps, sendScrollTarget bool) {
 	role := p.Role
 	if role == driver.RoleAlertDialog {
 		// The runtime knows a dialog, which names its pane alike.
@@ -445,6 +460,9 @@ func writeViewProps(w *writer, p *driver.ViewProps) {
 		w.u32(uint32(id))
 	}
 	w.u32(uint32(max(p.Level, 0)))
+	if sendScrollTarget {
+		w.u32(uint32(p.ScrollTarget))
+	}
 }
 
 // forcedLanguage returns the BCP 47 tag to apply as Android 13's per-app
@@ -472,6 +490,29 @@ func writeDirection(w *writer, it *driver.MountItem) {
 		w.str(s)
 	}
 	w.str(forcedLanguage(it))
+}
+
+// writeAlert writes ItemAlert as NsgoView.alert reads it. When Actions is
+// empty (for example from a direct driver.AlertConfig that bypassed
+// core.ShowAlert), it supplies a localized dismissal action in lang and marks
+// the alert cancelable so Android never presents a buttonless modal dialog.
+func writeAlert(w *writer, a *driver.AlertConfig, lang string) {
+	w.u32(a.ID)
+	w.str(a.Title)
+	w.str(a.Message)
+	actions := a.Actions
+	cancelable := a.Cancelable
+	if len(actions) == 0 {
+		actions = []driver.AlertAction{{Label: locales.In(lang).Ok(), Role: driver.AlertDefault}}
+		cancelable = true
+	}
+	w.u32(uint32(len(actions)))
+	for _, act := range actions {
+		w.str(act.Label)
+		w.byte(byte(act.Role))
+	}
+	w.flags(a.Sheet)
+	w.flags(cancelable)
 }
 
 // writePermission writes ItemPermission as NsgoView.apply reads it: the request's count, its command (PermissionCheck, ...) and the permission's key.
@@ -578,7 +619,19 @@ func readResize(r *reader) (driver.Size, driver.Geometry, *driver.Environment) {
 
 // readEnvironment reads the environment NsgoView.environment writes.
 func readEnvironment(r *reader) driver.Environment {
-	env, _, _ := readEnvironmentCapabilities(r)
+	env, third, _ := readEnvironmentCapabilities(r)
+	fifth := readFifthCapabilities(r)
+	env.NowPlaying = nowPlayingSupported(third, fifth)
+	env.AgeRange = ageSignalsSupported(third, fifth)
+	env.HardwareKeyboard = fifth&capHardwareKeyboard != 0
+	env.InterfaceOrientation = readInterfaceOrientation(r)
+	readAccessibilityFlags(r, &env)
+	env.OtherAudioPlaying = readAudioEnvironmentTail(r)
+	sixth := readSixthCapabilities(r)
+	env.WideColor = sixth&capWideColor != 0
+	env.Purchases = purchasesSupported(third, sixth)
+	readSeventhCapabilities(r)
+	env.DynamicColors = readDynamicColors(r)
 	return env
 }
 
@@ -629,17 +682,228 @@ const capWebSubresources = 2
 // capNowPlaying is the fifth capability byte's bit for a runtime that reads extNowPlaying and publishes through a MediaSession (Protocol.CAP_NOW_PLAYING): one built before it leaves the bit clear and reports Env.CanShowNowPlaying false.
 const capNowPlaying = 4
 
+// capAgeSignals is the fifth capability byte's bit for a runtime that reads extAgeSignals with Play's Age Signals SDK on the classpath (Protocol.CAP_AGE_SIGNALS): one built before it or without the SDK leaves the bit clear and reports Env.CanRequestAgeRange false.
+const capAgeSignals = 8
+
+// capAttest is the fifth capability byte's bit for a runtime that reads extAttest and has Play Integrity on the classpath with android.play_integrity_project configured (Protocol.CAP_ATTEST): one built before it leaves the bit clear so Go never sends extAttest to it.
+const capAttest = 16
+
+// capTrimMemory is the fifth capability byte's bit for a runtime that reads extTrimMemory (Protocol.CAP_TRIM_MEMORY).
+const capTrimMemory = 32
+
+// capHardwareKeyboard is the fifth capability byte's bit for a device whose
+// Configuration reports an attached, unhidden QWERTY keyboard
+// (Protocol.CAP_HARDWARE_KEYBOARD): one built before it leaves the bit clear
+// and reports Env.HardwareKeyboard false.
+const capHardwareKeyboard = 64
+
+// capAudioEvents is the fifth capability byte's bit for a runtime that reads extAudioObserve and reports audio interruptions, route changes, other-app audio and player pause reasons (Protocol.CAP_AUDIO_EVENTS).
+const capAudioEvents = 128
+
+// readAudioEnvironmentTail reads the optional trailing byte after the accessibility preferences byte that reports AudioManager.isMusicActive (OtherAudioPlaying).
+func readAudioEnvironmentTail(r *reader) bool {
+	if len(r.buf) > 0 {
+		return r.byte() != 0
+	}
+	return false
+}
+
+// capCompressedETC2 and capCompressedASTC are the sixth capability byte's bits for a runtime that uploads NSGC compressed canvas textures natively on OpenGL ES 3.0 (Protocol.CAP_COMPRESSED_ETC2, Protocol.CAP_COMPRESSED_ASTC); older runtimes receive CPU-decoded PNGs instead.
+// capWideColor is the sixth capability byte's bit for a device whose screen reports wide color gamut support (Configuration.isScreenWideColorGamut, Protocol.CAP_WIDE_COLOR).
+// capScrollTarget is the sixth capability byte's bit for a runtime that reads ViewProps.ScrollTarget after Level and forwards touch drags on Group to the target scroll view (Protocol.CAP_SCROLL_TARGET).
+// capImageStill is the sixth capability byte's bit for a runtime that reads bit 1 of ITEM_IMAGE's flags byte as ImageConfig.Still and decodes only frame 0 when set (Protocol.CAP_IMAGE_STILL).
+// capDeviceCredential is the sixth capability byte's bit for a runtime that reads the trailing flags byte on ITEM_BIOMETRIC_AVAILABILITY (device-credential availability) and ITEM_BIOMETRIC_AUTHENTICATE (allow device credential fallback) (Protocol.CAP_DEVICE_CREDENTIAL).
+// capHeaderSearch is the sixth capability byte's bit for a runtime that reads bit 1 of ITEM_SCREEN's second flags byte and the trailing header search configuration for Header.java's expandable Material SearchView (Protocol.CAP_HEADER_SEARCH).
+// capPurchases is the sixth capability byte's bit for an embedded runtime with an NsgoBillingBridge registered that reads extPurchase (Protocol.CAP_PURCHASES).
+const (
+	capCompressedETC2   = 1
+	capCompressedASTC   = 2
+	capWideColor        = 4
+	capScrollTarget     = 8
+	capImageStill       = 16
+	capDeviceCredential = 32
+	capHeaderSearch     = 64
+	capPurchases        = 128
+)
+
+// filterDeviceCredentials keeps device-credential availability requests from a
+// legacy runtime that does not advertise capDeviceCredential, answering false
+// locally so the wire format stays backward-compatible.
+func filterDeviceCredentials(capable bool, b *driver.MountBatch, dispatch func(driver.Event)) *driver.MountBatch {
+	deviceCredAvail := func(it driver.MountItem) bool {
+		return it.Kind == driver.ItemBiometricAvailability && it.On
+	}
+	if capable || !slices.ContainsFunc(b.Items, deviceCredAvail) {
+		return b
+	}
+	for _, it := range b.Items {
+		if deviceCredAvail(it) {
+			dispatch(driver.Event{Kind: driver.EventBiometric, Count: it.Count, Index: driver.BiometricNone})
+		}
+	}
+	out := *b
+	out.Items = slices.DeleteFunc(slices.Clone(b.Items), deviceCredAvail)
+	return &out
+}
+
+// writeBiometricAvailability encodes ItemBiometricAvailability's body. Older
+// runtimes without capDeviceCredential read only Count (4 bytes).
+func writeBiometricAvailability(w *writer, count uint32, deviceCredential, sendDeviceCredential bool) {
+	w.u32(count)
+	if sendDeviceCredential {
+		w.flags(deviceCredential)
+	}
+}
+
+// writeBiometricAuthenticate encodes ItemBiometricAuthenticate's body. Older
+// runtimes without capDeviceCredential read only Count and reason.
+func writeBiometricAuthenticate(w *writer, count uint32, reason string, allowDeviceCredential, sendDeviceCredential bool) {
+	w.u32(count)
+	w.str(reason)
+	if sendDeviceCredential {
+		w.flags(allowDeviceCredential)
+	}
+}
+
+// writeHeaderFont keeps zero fields for the native header's defaults.
+func writeHeaderFont(w *writer, f driver.Font) {
+	w.str(firstFamily(f.Family))
+	w.points(f.Size)
+	w.u16(uint16(f.Weight))
+	w.flags(f.Italic)
+}
+
+// writeScreenConfig encodes an ItemScreen payload as Header.java's configure
+// reads it. Older runtimes without capHeaderSearch do not read the trailing
+// search fields, so bit 1 of the second flags byte and the search payload are
+// written only when sendHeaderSearch is true and c.Search is non-nil.
+func writeScreenConfig(w *writer, c *driver.ScreenConfig, sendHeaderSearch bool) {
+	w.str(c.Title)
+	w.flags(c.HeaderHidden, c.HeaderTransparent, c.LargeTitle, c.CanGoBack, c.BackHidden, c.NoPopOnSwipe, c.NoPopOnBack, c.RightWithLargeTitle)
+	hasSearch := sendHeaderSearch && c.Search != nil
+	// The first byte is full: a second carries the flags added since.
+	w.flags(c.TitleFills, hasSearch)
+	w.str(c.BackTitle)
+	w.u32(uint32(c.Background))
+	w.u32(uint32(c.TitleColor))
+	w.u32(uint32(c.TintColor))
+	w.u32(uint32(c.Left))
+	w.u32(uint32(c.Right))
+	w.u32(uint32(c.TitleView))
+	w.points(c.HeaderHeight)
+	writeHeaderFont(w, c.TitleFont)
+	writeHeaderFont(w, c.LargeTitleFont)
+	if hasSearch {
+		sc := c.Search
+		w.str(sc.Text)
+		w.str(sc.Placeholder)
+		w.flags(sc.HideWhenScrolling)
+		w.u32(uint32(len(sc.Scopes)))
+		for _, title := range sc.Scopes {
+			w.str(title)
+		}
+		w.u32(uint32(sc.SelectedScope))
+		w.str(sc.TestID)
+	}
+}
+
+// writeImageFlags writes the ITEM_IMAGE flags byte. Older runtimes read this
+// byte with DataInputStream.readBoolean() as nearest-neighbor sampling, so bit 1
+// (Still) is only set when the runtime advertises capImageStill.
+func writeImageFlags(w *writer, c *driver.ImageConfig, sendImageStill bool) {
+	w.flags(c.Sampling == driver.ImageSamplingNearest, sendImageStill && c.Still)
+}
+
+// readSixthCapabilities reads the sixth capability byte after the trailing audio state byte; older runtimes leave it absent and read as 0.
+func readSixthCapabilities(r *reader) byte {
+	if len(r.buf) > 0 {
+		return r.byte()
+	}
+	return 0
+}
+
+// capFolderWrite is the seventh capability byte's bit for a runtime that writes into picked document trees: folderCreate, folderOpenWrite, folderWrite, folderRename and folderDelete on msgFolder, pickDirWrite on ItemPickDirectories, and a picked or reopened folder's writable flag (Protocol.CAP_FOLDER_WRITE). One built before it would read those ops as stateless reads, so Go writes only when this bit is set.
+const capFolderWrite = 1
+
+// readSeventhCapabilities reads the seventh capability byte, which follows the sixth, whose bits are all taken, and comes before the dynamic colors (readDynamicColors); older runtimes leave it absent and read as 0. Its bits: capFolderWrite.
+func readSeventhCapabilities(r *reader) byte {
+	if len(r.buf) > 0 {
+		return r.byte()
+	}
+	return 0
+}
+
 // nowPlayingSupported reports whether a runtime with these third and fifth capability bytes publishes Now Playing: it reads extNowPlaying, an extended message, only when it also reads extended messages.
 func nowPlayingSupported(third, fifth byte) bool {
 	return fifth&capNowPlaying != 0 && third&capExtendedMessages != 0
 }
 
-// readFifthCapabilities reads the fifth capability byte, which ends the environment after the fourth, whose bits are all taken; a runtime built before it, which ends at the fourth, reads as having none of its bits. Its bits: capWebSnapshot, capWebSubresources and capNowPlaying.
+// ageSignalsSupported reports whether a runtime with these third and fifth capability bytes answers extAgeSignals.
+func ageSignalsSupported(third, fifth byte) bool {
+	return fifth&capAgeSignals != 0 && third&capExtendedMessages != 0
+}
+
+// purchasesSupported reports whether an embedded runtime with these third and sixth capability bytes has a billing bridge and reads extPurchase.
+func purchasesSupported(third, sixth byte) bool {
+	return sixth&capPurchases != 0 && third&capExtendedMessages != 0
+}
+
+// attestSupported reports whether a runtime with these third and fifth capability bytes handles Play Integrity attestation over extAttest.
+func attestSupported(third, fifth byte) bool {
+	return fifth&capAttest != 0 && third&capExtendedMessages != 0
+}
+
+// trimMemorySupported reports whether a runtime with these third and fifth capability bytes reads extTrimMemory.
+func trimMemorySupported(third, fifth byte) bool {
+	return fifth&capTrimMemory != 0 && third&capExtendedMessages != 0
+}
+
+// readMemoryPressure reads a msgMemoryPressure payload: one MemoryPressure byte.
+func readMemoryPressure(r *reader) (driver.MemoryPressure, bool) {
+	if len(r.buf) == 0 {
+		return 0, false
+	}
+	level := driver.MemoryPressure(r.byte())
+	if level == driver.MemoryPressureWarning || level == driver.MemoryPressureCritical {
+		return level, true
+	}
+	return 0, false
+}
+
+// readFifthCapabilities reads the fifth capability byte, which ends the environment after the fourth, whose bits are all taken; a runtime built before it, which ends at the fourth, reads as having none of its bits. Its bits: capWebSnapshot, capWebSubresources, capNowPlaying, capAgeSignals, capAttest, capTrimMemory and capHardwareKeyboard.
 func readFifthCapabilities(r *reader) byte {
 	if len(r.buf) > 0 {
 		return r.byte()
 	}
 	return 0
+}
+
+// readInterfaceOrientation reads the interface orientation byte appended after
+// the fifth capability byte; an older runtime that ends at the fifth byte
+// reports 0.
+func readInterfaceOrientation(r *reader) driver.Orientation {
+	if len(r.buf) == 0 {
+		return 0
+	}
+	return driver.SingleOrientation(driver.Orientation(r.byte()))
+}
+
+// Accessibility preference bits following the interface orientation byte (Protocol.A11Y_*).
+const (
+	a11yCaptions      = 1
+	a11yMonoAudio     = 2
+	a11ySwitchControl = 4
+)
+
+// readAccessibilityFlags reads the optional accessibility preferences byte following interface orientation; older runtimes leave it out.
+func readAccessibilityFlags(r *reader, env *driver.Environment) {
+	if len(r.buf) == 0 {
+		return
+	}
+	flags := r.byte()
+	env.Captions = flags&a11yCaptions != 0
+	env.MonoAudio = flags&a11yMonoAudio != 0
+	env.SwitchControl = flags&a11ySwitchControl != 0
 }
 
 // capFolderHandles is the fourth capability byte's bit for a runtime that keeps opened document descriptors across folder reads (Protocol.CAP_FOLDER_HANDLES): an older runtime treats every folder op other than folderList as a stateless folderRead, so Go opens handles only when this bit is set.
@@ -651,6 +915,9 @@ const capFolderPersist = 32
 // pickDirPersist is bit 31 of ItemPickDirectories's limit word requesting a persistable SAF read grant (Protocol.PICK_DIR_PERSIST); older runtimes ignore the limit word.
 const pickDirPersist = 1 << 31
 
+// pickDirWrite is bit 30 of ItemPickDirectories's limit word asking for a grant that writes, persisted for writing too with pickDirPersist (Protocol.PICK_DIR_WRITE); older runtimes ignore it.
+const pickDirWrite = 1 << 30
+
 // capFetchNoRedirect is the fourth capability byte's bit for a runtime that honors fetchNoRedirect in Downloads.java without following HTTP redirects (Protocol.CAP_FETCH_NO_REDIRECT): without it, Go refuses checked image fetches rather than letting HttpURLConnection follow redirects unchecked.
 const capFetchNoRedirect = 64
 
@@ -660,12 +927,13 @@ const capDataSync = 128
 // readEnvironmentCapabilities reads the environment as readEnvironment does, with the third and fourth capability bytes, which say what the runtime itself can do (cap* bits) rather than the device, so they stay out of driver.Environment.
 func readEnvironmentCapabilities(r *reader) (driver.Environment, byte, byte) {
 	env := driver.Environment{
-		OS:             driver.OSAndroid,
-		HasWebView:     true,
-		SafeArea:       driver.Edges{Top: r.points(), Right: r.points(), Bottom: r.points(), Left: r.points()},
-		KeyboardHeight: r.points(),
-		FontScale:      r.float(),
-		PixelRatio:     r.float(),
+		OS:                  driver.OSAndroid,
+		HasWebView:          true,
+		WebViewCapabilities: driver.WebViewCapabilities{FilterNavigation: true},
+		SafeArea:            driver.Edges{Top: r.points(), Right: r.points(), Bottom: r.points(), Left: r.points()},
+		KeyboardHeight:      r.points(),
+		FontScale:           r.float(),
+		PixelRatio:          r.float(),
 
 		// The runtime's alarms show them, its receiver setting them again after a reboot.
 		ScheduledNotifications: true,
@@ -764,6 +1032,7 @@ func readEnvironmentCapabilities(r *reader) (driver.Environment, byte, byte) {
 	if len(r.buf) > 0 {
 		fourth = r.byte()
 	}
+	env.InstallChannel = readInstallChannel()
 	return env, third, fourth
 }
 
@@ -852,6 +1121,8 @@ func readEvent(r *reader) (uint32, driver.Event, string) {
 	if ev.Kind == driver.EventPan {
 		// A pan's page point comes in the pointer's page slot.
 		ev.PagePosition = ev.Page
+		ev.ScreenPosition = ev.Page
+		ev.PointerKind = driver.PointerTouch
 	}
 	if ev.Kind == driver.EventScreenInsets {
 		// A screen's insets come in the point (top, right) and size (bottom, left) slots.
@@ -861,7 +1132,11 @@ func readEvent(r *reader) (uint32, driver.Event, string) {
 	mods := r.byte()
 	ev.Modifiers = driver.Modifiers{Control: mods&1 != 0, Alt: mods&2 != 0, Shift: mods&4 != 0, Platform: mods&8 != 0}
 	ev.Button = driver.MouseButton(r.byte())
-	if ev.Kind == driver.EventError && ev.Navigation != nil && data != "" {
+	if ev.Kind == driver.EventError && ev.Navigation != nil && data == webProcessGoneDomain {
+		// A web view whose renderer process is gone carries why in text, "crashed" or "killed", and RenderProcessGoneDetail.didCrash in index.
+		gone := driver.WebProcessGoneEvent(ev.Navigation.URL, data, ev.Index, ev.Text)
+		ev.Text, ev.Data, ev.Index, data = gone.Text, gone.Data, 0, ""
+	} else if ev.Kind == driver.EventError && ev.Navigation != nil && data != "" {
 		// A web view's platform failure carries its domain in data and its code in index.
 		ev.Data, ev.Index, data = &driver.WebFailure{Domain: data, Code: ev.Index}, 0, ""
 	}
@@ -877,6 +1152,17 @@ func readEvent(r *reader) (uint32, driver.Event, string) {
 		ev.CanvasNode, ev.HasValue, ev.Finished, data = data, ev.Finished, false, ""
 	}
 	return from, ev, data
+}
+
+// readEventWithGeneration reads a msgEvent like readEvent and, when present,
+// the trailing 64-bit attachment generation written by protocol v2 runtimes.
+func readEventWithGeneration(r *reader) (uint32, driver.Event, string, uint64) {
+	from, ev, data := readEvent(r)
+	var gen uint64
+	if len(r.buf) >= 8 {
+		gen = r.u64()
+	}
+	return from, ev, data, gen
 }
 
 // notificationActionsJSON is a notification's actions as Notifications.show reads and a scheduled one keeps them, "" for none.
@@ -1049,6 +1335,82 @@ func readPaste(text, data string) *driver.PasteEvent {
 	return p
 }
 
+// readPicked reads the files an EventPick carries in its data, one per
+// line: the name, the MIME type, the width, the height, the time it was
+// last changed in milliseconds and the bytes in base64. When maxFiles > 0,
+// any extra records beyond the number of URIs picked are dropped.
+func readPicked(data string, maxFiles int) []driver.PickedFile {
+	var files []driver.PickedFile
+	for line := range strings.SplitSeq(data, "\n") {
+		if maxFiles > 0 && len(files) >= maxFiles {
+			break
+		}
+		f := strings.Split(line, "\t")
+		if len(f) != 6 {
+			continue
+		}
+		b, err := base64.StdEncoding.DecodeString(f[5])
+		if err != nil {
+			continue
+		}
+		w, _ := strconv.Atoi(f[2])
+		h, _ := strconv.Atoi(f[3])
+		file := driver.PickedFile{Name: f[0], MIME: f[1], Data: b, Size: driver.Size{Width: driver.Points(w), Height: driver.Points(h)}}
+		if ms, _ := strconv.ParseInt(f[4], 10, 64); ms > 0 {
+			file.Modified = time.UnixMilli(ms)
+		}
+		files = append(files, file)
+	}
+	return files
+}
+
+// pickedCachePath verifies that p names a file directly inside Java's pick
+// cache (<cacheDir>/nsgo-files/pick*/*) and returns its cleaned POSIX path.
+func pickedCachePath(cacheDir, p string) (string, bool) {
+	if cacheDir == "" || p == "" || strings.ContainsAny(p, "\x00\r\n\t") || strings.ContainsAny(cacheDir, "\x00\r\n\t") {
+		return "", false
+	}
+	if !path.IsAbs(cacheDir) || !path.IsAbs(p) {
+		return "", false
+	}
+	base := path.Join(path.Clean(cacheDir), "nsgo-files")
+	clean := path.Clean(p)
+	prefix := base + "/"
+	if !strings.HasPrefix(clean, prefix) {
+		return "", false
+	}
+	rel := strings.TrimPrefix(clean, prefix)
+	sub, name, ok := strings.Cut(rel, "/")
+	if !ok || !strings.HasPrefix(sub, "pick") || name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+		return "", false
+	}
+	return clean, true
+}
+
+// readFiles reads the files an EventFiles carries in its data, one per
+// line: the name, the MIME type and the path of the copy Java made. Any
+// record whose path lies outside <cacheDir>/nsgo-files/pick* is dropped,
+// and when maxFiles > 0 any extra lines beyond the picked URI count are
+// dropped.
+func readFiles(data, cacheDir string, maxFiles int) []driver.File {
+	var files []driver.File
+	for line := range strings.SplitSeq(data, "\n") {
+		if maxFiles > 0 && len(files) >= maxFiles {
+			break
+		}
+		f := strings.Split(line, "\t")
+		if len(f) != 3 {
+			continue
+		}
+		clean, ok := pickedCachePath(cacheDir, f[2])
+		if !ok {
+			continue
+		}
+		files = append(files, driver.File{Name: f[0], MIME: f[1], Path: clean, Temporary: true})
+	}
+	return files
+}
+
 // writeWebConfig encodes an ItemWeb's fields in the order WebNode.configure reads them.
 func writeWebConfig(w *writer, c *driver.WebConfig) {
 	w.str(c.Source.Src)
@@ -1073,6 +1435,15 @@ func writeWebConfig(w *writer, c *driver.WebConfig) {
 	if p := c.Subresources; p != nil {
 		w.str(strings.Join(p.Hosts, " "))
 		w.str(strings.Join(p.Schemes, " "))
+	}
+}
+
+// writeWebConfigWith encodes an ItemWeb's fields and, when sendCheckpoint is
+// true (protocol feature featNativeCheckpoint), appends the opt-in checkpoint flags.
+func writeWebConfigWith(w *writer, c *driver.WebConfig, sendCheckpoint bool) {
+	writeWebConfig(w, c)
+	if sendCheckpoint {
+		w.flags(c.PreserveState)
 	}
 }
 

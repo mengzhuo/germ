@@ -3,6 +3,7 @@
 package gamepad
 
 import (
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -358,15 +359,12 @@ func (a *appleSource) Watch(onChange func()) func() {
 		}
 	}
 	block.Release()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			for _, tok := range tokens {
-				center.Send(selRemoveObserver, tok)
-				tok.Send(selRelease)
-			}
-		})
-	}
+	return sync.OnceFunc(func() {
+		for _, tok := range tokens {
+			center.Send(selRemoveObserver, tok)
+			tok.Send(selRelease)
+		}
+	})
 }
 
 func (a *appleSource) findCtrlLocked(id int) objc.ID {
@@ -391,6 +389,8 @@ func (a *appleSource) Rumble(id int, lowFreq, highFreq float32, duration time.Du
 
 	var pool objc.ID
 	if nsClassPool != 0 {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 		pool = objc.ID(nsClassPool).Send(selAlloc).Send(selInit)
 		defer pool.Send(selDrain)
 	}
@@ -417,10 +417,7 @@ func (a *appleSource) Rumble(id int, lowFreq, highFreq float32, duration time.Du
 		}
 		return
 	}
-	intensity := lowFreq
-	if highFreq > intensity {
-		intensity = highFreq
-	}
+	intensity := max(lowFreq, highFreq)
 	sharpness := float32(0.5)
 	if sum := lowFreq + highFreq; sum > 0 {
 		sharpness = highFreq / sum
@@ -556,6 +553,7 @@ func readGCController(id int, ctrl objc.ID) driver.GamepadState {
 		Name:      name,
 		Family:    driver.GamepadFamily(family),
 		CanRumble: canRumble,
+		Mapped:    true,
 	}
 
 	if ext != 0 {

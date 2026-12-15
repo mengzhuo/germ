@@ -4,11 +4,13 @@ package miniprogram
 
 import (
 	"errors"
-	"log"
+	"fmt"
 	"path"
+	"strings"
 	"syscall/js"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // Services are the mini program's own: alerts and action sheets are the
@@ -75,6 +77,8 @@ func (s *surface) service(it *driver.MountItem) {
 		s.alert(it.Alert())
 	case driver.ItemSetClipboard:
 		s.call("setClipboardData", map[string]any{"data": it.Value}, nil)
+	case driver.ItemClearClipboard:
+		// Reading the clipboard to see whether it still holds the text shows the host's notice, so an expiry leaves it (roadmap).
 	case driver.ItemDiskSpace:
 		s.engine.Dispatch(driver.DiskSpaceEvent(it.Count, driver.DiskSpace{}, driver.ErrDiskSpaceUnavailable))
 	case driver.ItemReadClipboard:
@@ -147,6 +151,8 @@ func (s *surface) service(it *driver.MountItem) {
 	case driver.ItemAppearance:
 		s.appearance = it.Appearance
 		s.navigationColors()
+	case driver.ItemDirection:
+		s.language = it.Language
 	case driver.ItemStatusBar:
 		s.statusBar(it.StatusBar())
 	case driver.ItemSensor:
@@ -206,7 +212,7 @@ func (s *surface) alert(c *driver.AlertConfig) {
 	}
 	actions := c.Actions
 	if len(actions) == 0 {
-		actions = []driver.AlertAction{{Label: "OK"}}
+		actions = []driver.AlertAction{{Label: driver.AlertDismissLabel(s.language)}}
 	}
 	if c.Sheet || len(actions) > 2 {
 		var labels []any
@@ -374,18 +380,34 @@ func (s *surface) openFile(f *driver.SharedFile, count uint32) {
 
 func (s *surface) imageInfo(it *driver.MountItem) {
 	ev := driver.Event{Kind: driver.EventImageInfo, Count: it.Count}
-	s.call("getImageInfo", map[string]any{"src": s.imageURL(it.Image().Source)}, func(res js.Value, ok bool) {
-		var w, h js.Value
-		if ok && res.Type() == js.TypeObject {
-			w, h = res.Get("width"), res.Get("height")
+	src := it.Image().Source
+	fetch := func() {
+		s.call("getImageInfo", map[string]any{"src": s.imageURL(src)}, func(res js.Value, ok bool) {
+			var w, h js.Value
+			if ok && res.Type() == js.TypeObject {
+				w, h = res.Get("width"), res.Get("height")
+			}
+			if w.Type() == js.TypeNumber && h.Type() == js.TypeNumber {
+				ev.Size = driver.Size{Width: driver.Points(w.Float()), Height: driver.Points(h.Float())}
+			} else {
+				ev.Text = hostError(res, "the image did not load").Error()
+			}
+			s.engine.Dispatch(ev)
+		})
+	}
+	if asset, ok := assetRelPath(src); ok && s.assetNeed != nil {
+		if !s.assetNeed(asset, func(err error) {
+			if err != nil {
+				ev.Text = err.Error()
+				s.engine.Dispatch(ev)
+				return
+			}
+			fetch()
+		}) {
+			return
 		}
-		if w.Type() == js.TypeNumber && h.Type() == js.TypeNumber {
-			ev.Size = driver.Size{Width: driver.Points(w.Float()), Height: driver.Points(h.Float())}
-		} else {
-			ev.Text = hostError(res, "the image did not load").Error()
-		}
-		s.engine.Dispatch(ev)
-	})
+	}
+	fetch()
 }
 
 // statusBar sets the navigation bar's text, which the status bar takes.
@@ -430,17 +452,62 @@ type storage struct {
 	prefix string
 }
 
+var _ driver.StorageBackendWithErrors = (*storage)(nil)
+
+func jsStorageErrorString(e js.Error) string {
+	v := e.Value
+	if v.Type() == js.TypeObject && !v.IsNull() {
+		if msg := v.Get("errMsg"); msg.Type() == js.TypeString && msg.String() != "" {
+			return msg.String()
+		}
+		if msg := v.Get("message"); msg.Type() == js.TypeString && msg.String() != "" {
+			return msg.String()
+		}
+		if ts := v.Get("toString"); ts.Type() == js.TypeFunction {
+			if s := v.Call("toString").String(); s != "" && s != "[object Object]" {
+				return s
+			}
+		}
+	}
+	if v.Type() == js.TypeString {
+		return v.String()
+	}
+	return e.Error()
+}
+
+func storagePanicError(op string, r any) error {
+	switch e := r.(type) {
+	case js.Error:
+		return fmt.Errorf("miniprogram storage %s: %s", op, jsStorageErrorString(e))
+	case *js.ValueError:
+		return fmt.Errorf("miniprogram storage %s: %w", op, e)
+	default:
+		panic(r)
+	}
+}
+
 func (st *storage) Load() (entries map[string]string, err error) {
-	entries = map[string]string{}
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("nsgo: the app's storage could not be read: %v", r)
+			err = storagePanicError("load", r)
+			entries = nil
 		}
 	}()
-	keys := st.api.Call("getStorageInfoSync").Get("keys")
+	if !st.api.Truthy() {
+		return nil, errors.New("miniprogram storage load: host API unavailable")
+	}
+	info := st.api.Call("getStorageInfoSync")
+	if !info.Truthy() {
+		return nil, errors.New("miniprogram storage load: getStorageInfoSync returned empty")
+	}
+	keys := info.Get("keys")
+	entries = map[string]string{}
+	if !keys.Truthy() {
+		return entries, nil
+	}
 	for i := range keys.Length() {
 		k := keys.Index(i).String()
-		if len(k) >= len(st.prefix) && k[:len(st.prefix)] == st.prefix {
+		if strings.HasPrefix(k, st.prefix) {
 			if v := st.api.Call("getStorageSync", k); v.Type() == js.TypeString {
 				entries[k[len(st.prefix):]] = v.String()
 			}
@@ -450,23 +517,39 @@ func (st *storage) Load() (entries map[string]string, err error) {
 }
 
 func (st *storage) Write(c driver.StorageChange) {
+	if err := st.WriteErr(c); err != nil {
+		logging.Errorf("nsgo: the app's storage could not be written: %v", err)
+	}
+}
+
+func (st *storage) WriteErr(c driver.StorageChange) (err error) {
 	defer func() {
-		// Past the mini program's 10 MB the entries stay in memory.
 		if r := recover(); r != nil {
-			log.Printf("nsgo: the app's storage could not be written: %v", r)
+			err = storagePanicError("write", r)
 		}
 	}()
+	if !st.api.Truthy() {
+		return errors.New("miniprogram storage write: host API unavailable")
+	}
 	switch c.Op {
 	case driver.StorageSet:
 		st.api.Call("setStorageSync", st.prefix+c.Key, c.Value)
 	case driver.StorageRemove:
 		st.api.Call("removeStorageSync", st.prefix+c.Key)
 	case driver.StorageClear:
-		keys := st.api.Call("getStorageInfoSync").Get("keys")
+		info := st.api.Call("getStorageInfoSync")
+		if !info.Truthy() {
+			return errors.New("miniprogram storage write: getStorageInfoSync returned empty")
+		}
+		keys := info.Get("keys")
+		if !keys.Truthy() {
+			return nil
+		}
 		for i := range keys.Length() {
-			if k := keys.Index(i).String(); len(k) >= len(st.prefix) && k[:len(st.prefix)] == st.prefix {
+			if k := keys.Index(i).String(); strings.HasPrefix(k, st.prefix) {
 				st.api.Call("removeStorageSync", k)
 			}
 		}
 	}
+	return nil
 }

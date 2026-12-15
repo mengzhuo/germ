@@ -3,13 +3,12 @@
 package linux
 
 import (
-	"log"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 	"github.com/nsgo-dev/nsgo/internal/platform/videoalpha"
 	"github.com/nsgo-dev/nsgo/internal/platform/videoplay"
@@ -54,7 +53,7 @@ func (w *window) configureVideo(v *view, c *driver.VideoConfig) {
 		w.showVideo(v)
 	}
 	if vd.player == nil && c.Rate != 1 && vd.stream != 0 {
-		rateWarned.Do(func() { log.Print("nsgo: Video Rate is not supported on Linux: it plays at 1×") })
+		rateWarned.Do(func() { logging.Warnf("nsgo: Video Rate is not supported on Linux: it plays at 1×") })
 	}
 	if s := vd.stream; s != 0 {
 		gtkMediaStreamSetMuted(s, boolInt(c.Muted))
@@ -109,10 +108,13 @@ func contentFit(m driver.ResizeMode) int32 {
 }
 
 // videoFile resolves a media source to a GFile: "asset:" paths in the app's
-// resources, URIs and file paths.
+// resources, URIs and file paths. Returns 0 for an invalid or escaping asset path.
 func videoFile(source string) uintptr {
-	if path, ok := strings.CutPrefix(source, "asset:"); ok {
-		path = filepath.Join(imageload.ResourceRoot, filepath.FromSlash(strings.TrimLeft(path, "/")))
+	if driver.HasSchemePrefix(source, "asset") {
+		path, err := driver.ResolveAssetPath(imageload.ResourceRoot, source)
+		if err != nil {
+			return 0
+		}
 		return gFileNewForPath(cstr(path))
 	}
 	if strings.HasPrefix(source, "file:") || strings.Contains(source, "://") {
@@ -134,14 +136,19 @@ func (w *window) openVideo(v *view) {
 	alpha := videoalpha.Source(source, imageload.ResourceRoot)
 	if msg := alphaRefused(alpha); msg != "" {
 		vd.failed = true
-		log.Printf("nsgo: video %s: %s", source, msg)
+		logging.Errorf("nsgo: video %s: %s", source, msg)
 		w.report(v, driver.Event{Kind: driver.EventError, ID: v.id, Text: source + ": " + msg, Index: driver.VideoErrorAlphaUnsupported})
 		return
 	}
+	file := videoFile(source)
+	if file == 0 {
+		vd.failed = true
+		w.report(v, driver.Event{Kind: driver.EventError, ID: v.id, Text: source + ": cannot resolve the video's location"})
+		return
+	}
+	defer gObjectUnref(file)
 	vd.alpha = alpha != videoalpha.None
 	w.report(v, driver.Event{Kind: driver.EventLoadStart, ID: v.id})
-	file := videoFile(source)
-	defer gObjectUnref(file)
 	var headers *driver.VideoHeaders
 	if videoHTTPSource(source) {
 		headers = vd.config.Headers
@@ -152,6 +159,13 @@ func (w *window) openVideo(v *view) {
 	} else if headers.Len() > 0 {
 		vd.failed = true
 		w.report(v, driver.Event{Kind: driver.EventError, ID: v.id, Text: "Video.Headers requires GstPlay and the GStreamer scaletempo filter on Linux."})
+		return
+	} else if gtkMediaUsesGST() && gstLacks("playbin3") {
+		// GTK's GStreamer backend builds a GstPlay as it creates the stream, which aborts the process through g_error without playbin3.
+		const msg = "GStreamer has no playbin3 element to play videos with"
+		vd.failed = true
+		logging.Errorf("nsgo: video %s: %s", source, msg)
+		w.report(v, driver.Event{Kind: driver.EventError, ID: v.id, Text: source + ": " + msg, Index: driver.VideoErrorNoPlayer})
 		return
 	} else {
 		vd.stream = gtkMediaFileNewForFile(file)
@@ -168,6 +182,7 @@ func (w *window) openVideo(v *view) {
 // closeStream stops and drops v's stream.
 func (w *window) closeStream(v *view) {
 	vd := v.video
+	w.stopProgress(vd)
 	if vd.stream == 0 {
 		return
 	}
@@ -381,7 +396,7 @@ func videoErrorCallback(stream, pspec uintptr, data uintptr) {
 	// Nothing plays: no progress, and the app hears it stopped.
 	gtkMediaStreamSetPlaying(stream, 0)
 	msg := mediaError(goString((*gError)(cPointer(e)).message))
-	log.Printf("nsgo: video %s: %s", vd.config.Source, msg)
+	logging.Errorf("nsgo: video %s: %s", vd.config.Source, msg)
 	w.videoBuffer(v, false)
 	w.report(v, driver.Event{Kind: driver.EventError, ID: v.id, Text: msg})
 }
@@ -415,7 +430,7 @@ func videoProgressCallback(data uintptr) int32 {
 		return 0 // G_SOURCE_REMOVE
 	}
 	w, v := t.(videoTimer).w, t.(videoTimer).v
-	if w.closing || v.deleted || v.video == nil {
+	if w.closing.Load() || v.deleted || v.video == nil {
 		return 0
 	}
 	if s := v.video.stream; s != 0 && gtkMediaStreamGetPlaying(s) != 0 && gtkMediaStreamIsPrepared(s) != 0 {

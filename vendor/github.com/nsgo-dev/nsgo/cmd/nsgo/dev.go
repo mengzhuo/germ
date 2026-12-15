@@ -148,6 +148,7 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 	}
 	defer srv.close()
 	srv.dir = appProject.Dir
+	srv.setTarget(p.Dev.Target)
 	opts.server = srv
 	if opts.services {
 		srv.setAppEnv(devServiceEnv(p.Dev.Env))
@@ -181,9 +182,12 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 		defer s.close()
 	}
 
-	stop := func() {}
-	defer func() { stop() }()
+	proc := devRunningProcess{stop: func() {}}
+	defer func() { proc.stop() }()
 	header(p.Name, p.Version, "dev "+p.Dev.Target)
+	if p.Dev.Target == "android" {
+		warnAndroidRuntimeDrift(ctx, p)
+	}
 	if opts.devtools {
 		url := srv.pageURL(srv.url(), "/_nsgo/devtools/")
 		note("DevTools %s", link(url))
@@ -191,11 +195,13 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 			srv.open(url, p.cache("dev"))
 		}
 	}
-	var exited chan error
 	first, started, hinted := true, false, false
+	reloadCycle := 0
+	trigger := devReloadTrigger{kind: "initial", detectedAt: time.Now(), settledAt: time.Now()}
 	var prevGraph *devGraphSnapshot
 	headerCache := map[fileStatKey]string{}
 	for {
+		buildBegan := time.Now()
 		progress := begin("building %s", p.Dev.Target)
 		if opts.hub != nil {
 			opts.hub.setBuilding(true)
@@ -264,6 +270,7 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 			}
 			dirs, watched = p.pluginWatches(ctx, dirs)
 		}
+		goFP := scan(dirs) + embedMatches(globs)
 		scanBuild := func() string {
 			files := scan(dirs) + embedMatches(globs)
 			if s.watch != nil {
@@ -271,7 +278,12 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 			}
 			return files
 		}
-		fingerprint := scanBuild()
+		fingerprint := goFP
+		if s.watch != nil {
+			fingerprint += s.watch(p)
+		}
+		p.devGoFingerprint = goFP
+		p.devBuildMode = ""
 		err = catalogErr
 		if opts.debugger != nil {
 			opts.debugger.buildDir = ""
@@ -281,6 +293,11 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 		}
 		if err == nil {
 			err = s.build(ctx, p)
+		}
+		buildDur := time.Since(buildBegan)
+		buildMode := p.devBuildMode
+		if buildMode == "" {
+			buildMode = "full"
 		}
 		if err == nil {
 			if reusedGraph {
@@ -299,6 +316,7 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 		if opts.hub != nil {
 			opts.hub.setBuilding(false)
 		}
+		detectDur := max(trigger.settledAt.Sub(trigger.detectedAt), 0)
 		switch {
 		case ctx.Err() != nil:
 			progress.fail()
@@ -308,78 +326,115 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 			return err
 		case err != nil:
 			progress.fail()
+			counts := srv.stateCounts()
+			if started {
+				reloadCycle++
+			}
+			srv.recordReload(devReloadMetrics{
+				Cycle:           reloadCycle,
+				Trigger:         trigger.kind,
+				Target:          p.Dev.Target,
+				BuildMode:       buildMode,
+				GraphReused:     reusedGraph,
+				Outcome:         "build-error",
+				DetectMs:        detectDur.Milliseconds(),
+				BuildMs:         buildDur.Milliseconds(),
+				TotalMs:         time.Since(trigger.detectedAt).Milliseconds(),
+				StateKeys:       counts.Total,
+				WindowStateKeys: counts.Window,
+				NavStateKeys:    counts.Nav,
+				KeptStateKeys:   counts.Kept,
+			})
 			srv.send("error", strings.TrimSpace(err.Error()))
 			report(err)
 			detail("waiting for changes")
 		default:
 			progress.done(fmt.Sprintf("built %s", p.Dev.Target), "")
 			reloadNow := started
+			if reloadNow {
+				reloadCycle++
+			}
+			var handoffDur time.Duration
 			if reloadNow && p.Dev.Target != "web" && !opts.release {
-				// Ask the running app to flush any pending DevKeep / Nav state
-				// before restarting so the next process restores the latest state.
+				// Ask the running app to flush any pending DevKeep / Nav / window
+				// state before restarting so the next process restores the latest state.
+				handoffStart := time.Now()
 				srv.prepareHandoff(ctx, 300*time.Millisecond)
+				handoffDur = time.Since(handoffStart)
 			}
-			oldStop := stop
 			overlap := reloadNow && s.overlap
-			if !overlap {
-				oldStop()
-				oldStop = func() {}
-			}
-			stop, exited = func() {}, nil
-			var readyCh <-chan struct{}
-			var endReady func()
-			if overlap {
-				_, readyCh, endReady = srv.beginReady()
-			}
+			readsBefore := srv.stateReadCount()
 			// The web target only serves unless -automation starts its own browser; the others start an app, which may boot, install and launch on a device first.
 			var starting *Step
 			if p.Dev.Target != "web" || (opts.automation && !started) {
 				starting = begin("starting the app")
 			}
-			if next, err := s.start(ctx, p); err != nil {
-				if endReady != nil {
-					endReady()
-				}
-				oldStop()
+			ho := handoffDevProcess(ctx, proc, overlap, 2*time.Second, srv.beginReady, func(ctx context.Context) (app, error) {
+				return s.start(ctx, p)
+			})
+			proc = ho.proc
+			started = ho.started
+			if ho.err != nil {
 				if starting != nil {
 					starting.fail()
 				}
-				if opts.debugger != nil {
-					return err
+				if opts.debugger != nil && !ho.rolledBack {
+					return ho.err
 				}
-				fail("run failed: %v", err)
+				if ho.rolledBack {
+					srv.send("error", strings.TrimSpace(ho.err.Error()))
+					fail("reload failed (kept previous run): %v", ho.err)
+				} else {
+					fail("run failed: %v", ho.err)
+				}
 			} else {
 				if starting != nil {
 					starting.done("started the app", "")
 				}
-				stop = next.stop
-				if next.wait != nil {
-					exited = make(chan error, 1)
-					go func(wait func(context.Context) error, done chan error) { done <- wait(ctx) }(next.wait, exited)
-				}
-				if overlap {
-					waitOverlapReady(ctx, readyCh, exited, 2*time.Second)
-					endReady()
-					oldStop()
-				}
-				started = true
 				if !hinted && p.hotReload() {
 					detail("watching for changes · Control+C stops")
 					hinted = true
 				}
+				srv.send("ok", "")
+				if reloadNow {
+					srv.send("reload", "")
+				}
+				// What editors read, such as a TSX app's types, which a Go
+				// build may have registered more of.
+				p.pluginsBuilt(ctx)
 			}
-			srv.send("ok", "")
+			counts := srv.stateCounts()
+			metrics := devReloadMetrics{
+				Cycle:           reloadCycle,
+				Trigger:         trigger.kind,
+				Target:          p.Dev.Target,
+				BuildMode:       buildMode,
+				GraphReused:     reusedGraph,
+				Overlap:         overlap,
+				Outcome:         ho.outcome,
+				DetectMs:        detectDur.Milliseconds(),
+				BuildMs:         buildDur.Milliseconds(),
+				HandoffMs:       handoffDur.Milliseconds(),
+				StartMs:         ho.startDur.Milliseconds(),
+				ReadyMs:         ho.readyDur.Milliseconds(),
+				TotalMs:         time.Since(trigger.detectedAt).Milliseconds(),
+				StateKeys:       counts.Total,
+				WindowStateKeys: counts.Window,
+				NavStateKeys:    counts.Nav,
+				KeptStateKeys:   counts.Kept,
+				StateRestored:   srv.lastRestoredStateCount(readsBefore),
+			}
+			srv.recordReload(metrics)
 			if reloadNow {
-				srv.send("reload", "")
+				detail("%s", formatReloadSummary(metrics))
 			}
-			// What editors read, such as a TSX app's types, which a Go
-			// build may have registered more of.
-			p.pluginsBuilt(ctx)
 		}
 		first = false
-		if reason := waitForChange(ctx, p, srv, scanBuild, watched, fingerprint, exited); reason != nil {
+		nextTrigger, reason := waitForChange(ctx, p, srv, scanBuild, watched, fingerprint, proc.exited)
+		if reason != nil {
 			return *reason
 		}
+		trigger = nextTrigger
 		// The flags and the rest of nsgo.yaml may have changed too.
 		loadNext := func() (*project, error) { return load(p.Dir) }
 		if opts.preview != nil {
@@ -464,13 +519,13 @@ func (o devOptions) appFlags() []string {
 	return flags
 }
 
-// waitForChange returns nil once dev should build again: a reload asked
-// for, or with hot reload a watched file changed. It returns the error
-// dev ends with when the run is over: ctx done, or the app exited.
+// waitForChange returns a reload trigger and a nil error once dev should build
+// again: a reload asked for, or with hot reload a watched file changed. It
+// returns the error dev ends with when the run is over: ctx done, or the app exited.
 //
 // A change of the files a plugin reloads alone builds no Go: the plugin
 // gives the running apps what changed (reloadPlugin).
-func waitForChange(ctx context.Context, p *project, srv *devServer, scanBuild func() string, watched []*watchedPlugin, fingerprint string, exited chan error) *error {
+func waitForChange(ctx context.Context, p *project, srv *devServer, scanBuild func() string, watched []*watchedPlugin, fingerprint string, exited chan error) (devReloadTrigger, *error) {
 	tick := time.NewTicker(75 * time.Millisecond)
 	defer tick.Stop()
 	last := make([]string, len(watched))
@@ -481,19 +536,21 @@ func waitForChange(ctx context.Context, p *project, srv *devServer, scanBuild fu
 		select {
 		case <-ctx.Done():
 			var none error
-			return &none
+			return devReloadTrigger{}, &none
 		case <-srv.reloads:
-			return nil
+			now := time.Now()
+			return devReloadTrigger{kind: "manual", detectedAt: now, settledAt: now}, nil
 		case err := <-exited:
-			return &err
+			return devReloadTrigger{}, &err
 		case <-tick.C:
 			if !p.hotReload() {
 				continue
 			}
 			if scanBuild() != fingerprint {
+				detected := time.Now()
 				// Let the editor finish writing.
 				time.Sleep(25 * time.Millisecond)
-				return nil
+				return devReloadTrigger{kind: "file", detectedAt: detected, settledAt: time.Now()}, nil
 			}
 			for i, w := range watched {
 				if now := scan(w.files); now != last[i] {
@@ -543,13 +600,20 @@ type devServer struct {
 	profile *devProfile
 	// hub relays nsgo dev -automation's requests over the app's DevTools stream, nil without -automation.
 	hub *automationHub
-	// state keeps dev-only serializable values (core.DevKeep and base.NewNav) across restarts of this dev session.
-	state map[string]json.RawMessage
+	// state keeps dev-only serializable values (core.DevKeep, base.NewNav and window snapshots) across restarts of this dev session.
+	state            map[string]json.RawMessage
+	stateReads       int
+	stateWrites      int
+	lastStateRestore int
 	// handoffs and readies synchronize restart state flushes and first-frame overlap readiness.
 	handoffs map[string]chan struct{}
 	readies  map[string]chan struct{}
 	nextID   uint64
 	readyID  string
+	// target, lastReload and reloadHistory record edit-to-visible latency metrics for /_nsgo/metrics.
+	target        string
+	lastReload    *devReloadMetrics
+	reloadHistory []devReloadMetrics
 	// opened are the files open wrote, which close removes.
 	opened []string
 	// appEnv is dev.env as NAME=value, which the apps dev starts on this machine get; it changes with nsgo.yaml.
@@ -612,6 +676,7 @@ func startDevServer(host string, port int) (*devServer, error) {
 	s.handle("/_nsgo/state", s.serveState)
 	s.handle("/_nsgo/handoff", s.serveHandoff)
 	s.handle("/_nsgo/ready", s.serveReady)
+	s.handle("/_nsgo/metrics", s.serveMetrics)
 	s.serveDevTools()
 	s.handle("/_nsgo/plugin/", s.servePluginFile)
 	s.handle("/_nsgo/reload", func(w http.ResponseWriter, r *http.Request) {
@@ -622,11 +687,7 @@ func startDevServer(host string, port int) (*devServer, error) {
 		s.reload()
 	})
 	// A traced app's commits, printed as the app's output is.
-	s.handle("/_nsgo/trace", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "POST a trace", http.StatusMethodNotAllowed)
-			return
-		}
+	s.handle("POST /_nsgo/trace", func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(&appConsole, r.Body)
 	})
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -841,6 +902,9 @@ func (s *devServer) servePluginFile(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, content)
 }
 
+// devStateLimit is the most one /_nsgo/state POST may carry, as the app's devStateLimit (internal/dev/state.go), which posts larger state in several.
+const devStateLimit = 4 << 20
+
 // serveState keeps dev-only serializable values (core.DevKeep and base.NewNav)
 // in memory for the life of this nsgo dev session.
 func (s *devServer) serveState(w http.ResponseWriter, r *http.Request) {
@@ -851,12 +915,18 @@ func (s *devServer) serveState(w http.ResponseWriter, r *http.Request) {
 		for k, v := range s.state {
 			snap[k] = append(json.RawMessage(nil), v...)
 		}
+		s.stateReads++
+		s.lastStateRestore = len(snap)
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(snap)
 	case http.MethodPost:
 		var incoming map[string]json.RawMessage
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&incoming); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, devStateLimit)).Decode(&incoming); err != nil {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+				http.Error(w, fmt.Sprintf("state over %d bytes", devStateLimit), http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "invalid state JSON", http.StatusBadRequest)
 			return
 		}
@@ -870,10 +940,24 @@ func (s *devServer) serveState(w http.ResponseWriter, r *http.Request) {
 			}
 			s.state[k] = append(json.RawMessage(nil), v...)
 		}
+		s.stateWrites++
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	case http.MethodDelete:
+		var keys []string
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&keys); err != nil {
+			http.Error(w, "invalid state JSON", http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		for _, k := range keys {
+			delete(s.state, k)
+		}
+		s.stateWrites++
 		s.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	default:
-		http.Error(w, "GET or POST state", http.StatusMethodNotAllowed)
+		http.Error(w, "GET, POST or DELETE state", http.StatusMethodNotAllowed)
 	}
 }
 
@@ -967,19 +1051,23 @@ func (s *devServer) currentReadyID() string {
 
 // waitOverlapReady waits until the new process signals first-frame readiness,
 // exits early, or timeout/ctx expires. Any early exit error is put back on
-// exited so waitForChange observes it.
-func waitOverlapReady(ctx context.Context, ready <-chan struct{}, exited chan error, timeout time.Duration) {
+// exited so the caller can roll back or report it.
+func waitOverlapReady(ctx context.Context, ready <-chan struct{}, exited chan error, timeout time.Duration) overlapResult {
 	if ready == nil {
-		return
+		return overlapReady
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case <-ready:
+		return overlapReady
 	case err := <-exited:
 		exited <- err
+		return overlapEarlyExit
 	case <-timer.C:
+		return overlapTimeout
 	case <-ctx.Done():
+		return overlapCanceled
 	}
 }
 
@@ -1209,9 +1297,9 @@ type devGraphSnapshot struct {
 
 func devProjectMeta(p *project) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%q\x00%q\x00%q\x00%q\x00%q\x00%q\x00%t\x00%t\x00%t\x00",
+	fmt.Fprintf(&b, "%q\x00%q\x00%q\x00%q\x00%q\x00%q\x00%t\x00%t\x00%t\x00%t\x00",
 		p.Dir, p.Dev.Target, p.I18n.Dir, p.I18n.Source, p.I18n.Coverage,
-		strings.Join(p.Build.Tags, ","), p.Release, p.devDebug, p.devAutomation)
+		strings.Join(p.Build.Tags, ","), p.Release, p.devDebug, p.devAutomation, hasCatalogs(p.I18n.Dir))
 	if data, err := os.ReadFile(filepath.Join(p.Dir, "nsgo.yaml")); err == nil {
 		sum := sha256.Sum256(data)
 		b.WriteString(hex.EncodeToString(sum[:]))
@@ -1319,13 +1407,6 @@ func (g *devGraphSnapshot) canReuse(p *project, opts devOptions, s session, head
 	if embedMatches(g.globs) != g.embedFP {
 		return false
 	}
-	tw := ""
-	if s.watch != nil {
-		tw = s.watch(p)
-	}
-	if tw != g.targetWatch {
-		return false
-	}
 	cur := scanFileStats(g.dirs)
 	if len(cur) != len(g.fileStats) {
 		return false
@@ -1401,38 +1482,39 @@ func macSession(opts devOptions) session {
 			return err
 		},
 		start: func(ctx context.Context, p *project) (app, error) {
-			dir := opts.desktopBuildDir(p, "macos")
+			dir := bundle.currentDir()
+			bundle.retain(dir)
 			bin := filepath.Join(dir, p.Name+".app", "Contents", "MacOS", p.Name)
-			return startDesktopDev(p, opts, dir, bin)
+			a, err := startDesktopDev(p, opts, dir, bin)
+			if err != nil {
+				bundle.release(dir)
+				return app{}, err
+			}
+			stop := a.stop
+			a.stop = func() {
+				stop()
+				bundle.release(dir)
+			}
+			return a, nil
 		},
 		watch:   macBundleInputs,
+		close:   bundle.close,
 		overlap: !opts.release && opts.debugger == nil && !opts.automation,
 	}
 }
 
-// windowsSession builds the app as a Windows executable and runs it in
-// the foreground.
+// windowsSession builds the app as a Windows executable in versioned staging
+// directories so the running executable stays unlocked during rebuilds and
+// ready-gated process overlap handoff.
 func windowsSession(opts devOptions) session {
-	var built string
+	var (
+		stage windowsDevStage
+		built string
+	)
 	return session{
 		build: func(ctx context.Context, p *project) error {
-			dir := opts.desktopBuildDir(p, "windows")
-			if opts.debugger == nil {
-				// The running Windows app has the previous executable open.
-				var err error
-				dir, err = os.MkdirTemp(opts.nativeDir, "app-")
-				if err != nil {
-					return err
-				}
-			} else {
-				// A debugged build reuses the project build directory; start it empty so no stale files remain.
-				os.RemoveAll(dir)
-				if err := os.MkdirAll(dir, 0o755); err != nil {
-					return err
-				}
-			}
-			if err := buildWindows(ctx, p, dir, runtime.GOARCH); err != nil {
-				os.RemoveAll(dir)
+			dir, _, err := stage.build(ctx, p, opts, runtime.GOARCH)
+			if err != nil {
 				return err
 			}
 			built = dir
@@ -1440,83 +1522,93 @@ func windowsSession(opts devOptions) session {
 		},
 		start: func(ctx context.Context, p *project) (app, error) {
 			dir := built
+			stage.claimDir(dir)
 			bin := filepath.Join(dir, p.Name+".exe")
 			a, err := startDesktopDev(p, opts, dir, bin)
 			if err != nil {
-				os.RemoveAll(dir)
+				stage.retireDir(dir)
 				return app{}, err
 			}
 			if opts.debugger == nil {
 				stop := a.stop
 				a.stop = func() {
 					stop()
-					os.RemoveAll(dir)
+					stage.retireDir(dir)
 				}
 			}
 			return a, nil
 		},
+		watch:   windowsWatchInputs,
+		close:   stage.close,
+		overlap: !opts.release && opts.debugger == nil && !opts.automation,
 	}
 }
 
 // linuxSession builds the app as a Linux executable and runs it in the
-// foreground.
+// foreground. Go-only edits swap the binary atomically to a new inode,
+// asset-only edits sync runtime resources without recompiling Go, and ordinary
+// dev restarts overlap the old and new processes until first-frame readiness.
 func linuxSession(opts devOptions) session {
+	var stage linuxDevStage
 	return session{
 		build: func(ctx context.Context, p *project) error {
 			dir := opts.desktopBuildDir(p, "linux")
-			os.RemoveAll(dir)
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return err
-			}
-			return buildLinux(ctx, p, dir, runtime.GOARCH)
+			_, err := stage.build(ctx, p, dir, runtime.GOARCH)
+			return err
 		},
 		start: func(ctx context.Context, p *project) (app, error) {
 			dir := opts.desktopBuildDir(p, "linux")
 			bin := filepath.Join(dir, p.Name)
-			return startDesktopDev(p, opts, dir, bin)
+			a, err := startDesktopDev(p, opts, dir, bin)
+			if err != nil {
+				return app{}, err
+			}
+			stop := a.stop
+			a.stop = func() {
+				stop()
+				stage.cleanupRetired()
+			}
+			return a, nil
 		},
+		watch:   linuxWatchInputs,
+		close:   stage.cleanupRetired,
+		overlap: !opts.release && opts.debugger == nil && !opts.automation,
 	}
 }
 
 // webSession serves the build from the dev server, whose page shows a failed build and loads each new one. Under -automation it opens its own headless browser over the DevTools protocol instead of the user's.
 func webSession(opts devOptions) session {
+	s := webDevBuildSession(opts)
 	if opts.automation {
-		return webAutomationSession(opts)
+		return webAutomationSession(opts, s)
 	}
 	var once sync.Once
-	return session{
-		build: func(ctx context.Context, p *project) error {
-			// The browser runs on this machine, so dev.env's addresses serve as they are.
-			p.devEnv = devEnvQuery(opts.server.appEnvironment(), "")
-			return buildWeb(ctx, p, p.cache("dev", "web"), true)
-		},
-		start: func(ctx context.Context, p *project) (app, error) {
-			once.Do(func() {
-				opts.server.serve(p.cache("dev", "web"))
-				query := webQuery(opts.appFlags())
-				base := opts.server.url()
-				if opts.server.addr.IP.IsUnspecified() {
-					base = opts.server.urlAt("localhost")
+	s.start = func(ctx context.Context, p *project) (app, error) {
+		once.Do(func() {
+			query := webQuery(opts.appFlags())
+			base := opts.server.url()
+			if opts.server.addr.IP.IsUnspecified() {
+				base = opts.server.urlAt("localhost")
+			}
+			url := opts.server.pageURL(base, "/"+query)
+			note("%s", link(url))
+			for _, lan := range opts.server.lanURLs() {
+				if lan == base {
+					continue
 				}
-				url := opts.server.pageURL(base, "/"+query)
-				note("%s", link(url))
-				for _, lan := range opts.server.lanURLs() {
-					if lan == base {
-						continue
-					}
-					detail("%s", link(opts.server.pageURL(lan, "/"+query)))
-				}
-				if opts.open {
-					opts.server.open(url, p.cache("dev"))
-				}
-			})
-			return app{stop: func() {}}, nil
-		},
+				detail("%s", link(opts.server.pageURL(lan, "/"+query)))
+			}
+			if opts.open {
+				opts.server.open(url, p.cache("dev"))
+			}
+		})
+		return app{stop: func() {}}, nil
 	}
+	return s
 }
 
 // webAutomationSession builds the web target and opens it in a headless browser over the DevTools protocol with the nsgoTest binding installed, forwarding console output to appConsole and keeping the browser across rebuilds.
-func webAutomationSession(opts devOptions) session {
+func webAutomationSession(opts devOptions, s session) session {
 	var (
 		mu          sync.Mutex
 		browser     *cdp
@@ -1534,63 +1626,61 @@ func webAutomationSession(opts devOptions) session {
 			b.close()
 		}
 	}
-	return session{
-		build: func(ctx context.Context, p *project) error {
-			p.devEnv = devEnvQuery(opts.server.appEnvironment(), "")
-			return buildWeb(ctx, p, p.cache("dev", "web"), true)
-		},
-		start: func(ctx context.Context, p *project) (app, error) {
-			opts.server.serve(p.cache("dev", "web"))
-			mu.Lock()
-			b := browser
-			mu.Unlock()
-			if b == nil {
-				query := webQuery(opts.appFlags())
-				base := opts.server.url()
-				if opts.server.addr.IP.IsUnspecified() {
-					base = opts.server.urlAt("localhost")
-				}
-				url := opts.server.pageURL(base, "/"+query)
-				note("%s", link(url))
-				var err error
-				b, err = startBrowser(ctx)
-				if err != nil {
-					return app{}, err
-				}
-				_, cleanup, err := openWebAutomation(b, url, &appConsole)
-				if err != nil {
-					b.close()
-					return app{}, err
-				}
-				mu.Lock()
-				browser = b
-				cleanupPage = cleanup
-				mu.Unlock()
+	s.start = func(ctx context.Context, p *project) (app, error) {
+		mu.Lock()
+		b := browser
+		mu.Unlock()
+		if b == nil {
+			query := webQuery(opts.appFlags())
+			base := opts.server.url()
+			if opts.server.addr.IP.IsUnspecified() {
+				base = opts.server.urlAt("localhost")
 			}
-			cancelWait := make(chan struct{})
-			var stopOnce sync.Once
-			return app{
-				stop: func() { stopOnce.Do(func() { close(cancelWait) }) },
-				wait: func(ctx context.Context) error {
-					select {
-					case <-cancelWait:
+			url := opts.server.pageURL(base, "/"+query)
+			note("%s", link(url))
+			var err error
+			b, err = startBrowser(ctx)
+			if err != nil {
+				return app{}, err
+			}
+			_, cleanup, err := openWebAutomation(b, url, &appConsole)
+			if err != nil {
+				b.close()
+				return app{}, err
+			}
+			mu.Lock()
+			browser = b
+			cleanupPage = cleanup
+			mu.Unlock()
+		}
+		cancelWait := make(chan struct{})
+		var stopOnce sync.Once
+		return app{
+			stop: func() { stopOnce.Do(func() { close(cancelWait) }) },
+			wait: func(ctx context.Context) error {
+				select {
+				case <-cancelWait:
+					return nil
+				case <-ctx.Done():
+					return nil
+				case <-b.done:
+					if ctx.Err() != nil {
 						return nil
-					case <-ctx.Done():
-						return nil
-					case <-b.done:
-						if ctx.Err() != nil {
-							return nil
-						}
-						if b.exitErr != nil {
-							return fmt.Errorf("the automation browser exited: %w", b.exitErr)
-						}
-						return errors.New("the automation browser exited")
 					}
-				},
-			}, nil
-		},
-		close: closeBrowser,
+					if b.exitErr != nil {
+						return fmt.Errorf("the automation browser exited: %w", b.exitErr)
+					}
+					return errors.New("the automation browser exited")
+				}
+			},
+		}, nil
 	}
+	closeBuild := s.close
+	s.close = func() {
+		closeBrowser()
+		closeBuild()
+	}
+	return s
 }
 
 // webQuery passes the engine's flags in the page's query, which nsgo.js
@@ -1638,39 +1728,35 @@ func startProcessIn(dir string, env []string, name string, args ...string) (stop
 		waitErr = cmd.Wait()
 		close(done)
 	}()
-	var once sync.Once
 	var stopped atomic.Bool
-	stop = func() {
-		once.Do(func() {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			stopped.Store(true)
-			if runtime.GOOS == "windows" {
-				// Ask the app's windows to close, so it saves and exits;
-				// a process without one is killed below.
-				exec.Command("taskkill", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
-			} else {
-				cmd.Process.Signal(os.Interrupt)
-			}
-			select {
-			case <-done:
-			case <-time.After(2 * time.Second):
-				cmd.Process.Kill()
-				<-done
-			}
-		})
-	}
+	stop = sync.OnceFunc(func() {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		stopped.Store(true)
+		if runtime.GOOS == "windows" {
+			// Ask the app's windows to close, so it saves and exits;
+			// a process without one is killed below.
+			exec.Command("taskkill", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+		} else {
+			cmd.Process.Signal(os.Interrupt)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			cmd.Process.Kill()
+			<-done
+		}
+	})
 	wait = func(ctx context.Context) error {
 		select {
 		case <-done:
 			if stopped.Load() {
 				return nil
 			}
-			var exit *exec.ExitError
-			if errors.As(waitErr, &exit) && exit.ExitCode() < 0 {
+			if exit, ok := errors.AsType[*exec.ExitError](waitErr); ok && exit.ExitCode() < 0 {
 				return nil
 			}
 			return waitErr

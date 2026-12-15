@@ -30,6 +30,8 @@ import (
 // testTimeout bounds one test's run on a target.
 const testTimeout = 3 * time.Minute
 
+const offscreenHostHint = "test: -offscreen requires a TestMain that calls nsgotest.Main or nsgotest.MainFunc from an NSGo version supporting -offscreen"
+
 // targetRunner runs one test of the built package on a target: the test
 // binary with args, its environment holding env, writing what it prints
 // to out. It returns the process's exit code.
@@ -38,11 +40,11 @@ type targetRunner struct {
 	close func()
 	// timesFromStart reports that run holds the test to -timeout itself, from the moment the test host starts, so the context it gets carries no deadline.
 	timesFromStart bool
-	// fetch, when set, copies a file a test host wrote on the target, named relative to its home, as a screenshot it saved to a file rather than printing it (screenshotFileDirEnv).
+	// fetch, when set, copies a file a test host wrote on the target, named relative to its container root, as a screenshot it saved to a file rather than printing it (screenshotFileDirEnv).
 	fetch func(file string) ([]byte, error)
 }
 
-// screenshotFileDirEnv names the directory, relative to the test host's home, nsgotest saves its screenshots to as files, printing only where it put each, for a target whose console drops a burst of output, as devicectl's does for an iPhone: https://github.com/nsgo-dev/nsgo/issues/3390.
+// screenshotFileDirEnv names the directory, relative to the test host's container root, nsgotest saves its screenshots to as files, printing only where it put each, for a target whose console drops a burst of output, as devicectl's does for an iPhone and logcat's does for Android: https://github.com/nsgo-dev/nsgo/issues/3390, https://github.com/nsgo-dev/nsgo/issues/3449.
 const screenshotFileDirEnv = "NSGO_TEST_SCREENSHOT_DIR"
 
 // targetDeviceLostError stops a target run once when the device disappears; a transient test-level failure remains attached to that test instead.
@@ -77,20 +79,25 @@ func runTargetTests(ctx context.Context, p *project, opts testOptions) error {
 		}
 	}
 	if len(names) == 0 {
+		// Still write the -junit report, an empty one, as -count=0 does: a caller reading it must not find it missing.
 		plain("no tests match")
-		return nil
+		return (&testRun{out: os.Stderr}).finish(opts, nil)
 	}
-	hosted, err := linksPlatform(ctx, p, opts.target)
+	links, err := testLinks(ctx, p, opts.target)
 	if err != nil {
 		return err
 	}
-	if needsTestHost(opts.target) || opts.activate {
+	hosted := links.platform
+	if needsTestHost(opts.target) || opts.activate || opts.offscreen {
 		funcs, err := testFuncs(ctx, p, opts.target)
 		if err != nil {
 			return err
 		}
 		if err := testHostError(opts.target, hosted, slices.Contains(funcs, "TestMain")); err != nil {
 			return err
+		}
+		if opts.offscreen && !links.nsgotest {
+			return errors.New(offscreenHostHint)
 		}
 	}
 	p.testBinary = true
@@ -102,6 +109,9 @@ func runTargetTests(ctx context.Context, p *project, opts testOptions) error {
 	}
 	progress.done(fmt.Sprintf("built the tests for %s", opts.target), "")
 	defer runner.close()
+	if !hosted {
+		warn("%s", targetHeadlessWarning(testPackageName(p), opts.target))
+	}
 	shots := opts.screenshots
 	if shots == "" {
 		shots = filepath.Join(p.Dir, ".nsgo", "test", "screenshots", opts.target)
@@ -111,7 +121,7 @@ func runTargetTests(ctx context.Context, p *project, opts testOptions) error {
 			return err
 		}
 	}
-	r := &testRun{running: map[string]*testResult{}, packages: map[string]*testResult{}, trace: opts.trace, out: os.Stderr}
+	r := &testRun{running: map[string]*testResult{}, packages: map[string]*testResult{}, trace: opts.trace, verbose: opts.verbose, out: os.Stderr}
 	savedPaths := map[string]bool{}
 	repeated := hosted && (flags.count > 1 || len(flags.cpus) > 1)
 	// A package that links no platform, as a library's, runs headless in the target's runtime, the web's engine say, but for the targets needsTestHost names, which refused it above.
@@ -128,6 +138,20 @@ func runTargetTests(ctx context.Context, p *project, opts testOptions) error {
 	if opts.fps {
 		env = append(env, "NSGO_TEST_FPS=1")
 	}
+	var events *targetJSON
+	if opts.jsonOutput {
+		events = newTargetJSON(testPackageName(p), os.Stdout)
+	}
+	// finish ends the -json stream with the package's result before the summary.
+	finish := func() error {
+		if events != nil {
+			failed := slices.ContainsFunc(r.results, func(t *testResult) bool { return t.Status == "fail" })
+			if err := events.finish(failed); err != nil {
+				return err
+			}
+		}
+		return r.finish(opts, nil)
+	}
 	depth := runDepth(opts.run)
 tests:
 	for _, name := range names {
@@ -142,21 +166,36 @@ tests:
 			}
 			started := time.Now()
 			args := append(targetTestArgs(name, opts.run, opts.target, opts.timeout), execution...)
+			if opts.offscreen {
+				// Only the macOS host consumes this flag. Even a package with
+				// its own TestMain must not silently run ordinary tests.
+				args = append([]string{"-nsgo.offscreen"}, args...)
+			}
 			code, err := runner.run(tctx, args, env, w)
 			timedOut := errors.Is(tctx.Err(), context.DeadlineExceeded)
 			cancel()
 			if _, ok := errors.AsType[*targetDeviceLostError](err); ok {
 				// The tests that ran still get their summary and JUnit report; the rest did not run.
-				return errors.Join(err, r.finish(opts, nil))
+				return errors.Join(err, finish())
 			}
 			if timedOut {
 				code, err = -1, timeoutError(opts.timeout)
 			} else if ctx.Err() != nil {
 				return ctx.Err()
+			} else if opts.offscreen && code == 2 && bytes.HasPrefix(out.Bytes(), []byte("flag provided but not defined: -nsgo.offscreen\n")) {
+				// The package linked nsgotest but bypassed the host, or
+				// linked an older one. Replace Go's test flag usage text.
+				out.Reset()
+				out.WriteString(offscreenHostHint + "\n")
 			}
 			dir := shots
 			if repeated {
 				dir = filepath.Join(shots, fmt.Sprintf("run-%d", iteration))
+			}
+			if events != nil {
+				if err := events.convert(ctx, out.String()); err != nil {
+					return err
+				}
 			}
 			t, saved := targetResult(name, depth, out.String(), code, err, dir, savedPaths, runner.fetch)
 			if t.Elapsed == 0 {
@@ -176,7 +215,7 @@ tests:
 			}
 		}
 	}
-	return r.finish(opts, nil)
+	return finish()
 }
 
 // withTargetFailFast enables fail-fast both between target test invocations and inside the test process itself, so library repetitions and sibling subtests stop at the first failure too.
@@ -198,7 +237,8 @@ func needsTestHost(target string) bool {
 	return target == "android" || target == "ios" || target == "tui"
 }
 
-// testHostError says why a package's tests cannot run on a target that needs the test host, or with -activate, before the tool builds them: they do not link it, through github.com/nsgo-dev/nsgo, or declare no TestMain to start it from.
+// testHostError explains before building why a target or flag requiring
+// the test host cannot run a package without the platform or TestMain.
 func testHostError(target string, hosted, testMain bool) error {
 	switch {
 	case !hosted:
@@ -207,6 +247,25 @@ func testHostError(target string, hosted, testMain bool) error {
 		return fmt.Errorf("test: -target %s runs the tests in NSGo's test host, which needs the main thread: add func TestMain(m *testing.M) { nsgotest.Main(m) }", target)
 	}
 	return nil
+}
+
+// targetHeadlessWarning says that pkg's tests run headless on target because
+// they do not link NSGo's test host, and names the blank import that links it.
+func targetHeadlessWarning(pkg, target string) string {
+	return fmt.Sprintf("%s runs headless on %s because its tests do not link NSGo's test host: import _ %q in a test file", pkg, target, nsgoModule)
+}
+
+// testPackageName returns the Go import path of p's package, falling back to
+// its relative directory when p is outside a Go module.
+func testPackageName(p *project) string {
+	dir := p.Dir
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if path, err := importPathOf(dir); err == nil && path != "" {
+		return path
+	}
+	return rel(p.Dir)
 }
 
 // traceWriter passes a test's trace lines on as they come: the batches
@@ -232,16 +291,29 @@ func (t traceWriter) Write(b []byte) (int, error) {
 
 // linksPlatform reports whether the package's tests link the platform's test host, as target builds them, or this machine for "": through NSGo's root package, or a backend that registers the host itself, whose own tests cannot import the root package that imports them.
 func linksPlatform(ctx context.Context, p *project, target string) (bool, error) {
+	links, err := testLinks(ctx, p, target)
+	return links.platform, err
+}
+
+type hostLinks struct{ platform, nsgotest bool }
+
+// A backend's own tests can link the platform and have a TestMain
+// without using nsgotest at all. They cannot opt into offscreen windows.
+func testLinks(ctx context.Context, p *project, target string) (hostLinks, error) {
 	out, err := goListFor(ctx, p, target, "-test", "-deps", "-f", "{{.ImportPath}}")
 	if err != nil {
-		return false, err
+		return hostLinks{}, err
 	}
+	var links hostLinks
 	for dep := range strings.FieldsSeq(string(out)) {
 		if dep == "github.com/nsgo-dev/nsgo" || slices.Contains(hostBackends, dep) {
-			return true, nil
+			links.platform = true
+		}
+		if dep == "github.com/nsgo-dev/nsgo/nsgotest" {
+			links.nsgotest = true
 		}
 	}
-	return false, nil
+	return links, nil
 }
 
 // hostBackends are the backends that register their platform's test host
@@ -263,11 +335,12 @@ var hostBackends = []string{
 func goListFor(ctx context.Context, p *project, target string, args ...string) ([]byte, error) {
 	var env []string
 	if target != "" {
-		goos, _, _ := strings.Cut(target, "_")
+		goos, arch, _ := strings.Cut(target, "_")
 		switch goos {
 		case "ios", "tvos", "watchos":
 			// Listing files needs only the target's build context, not its SDK or compiler, so the test host check runs before the tool looks for Xcode.
-			env = []string{"GOOS=ios", "GOARCH=arm64", "CGO_ENABLED=1"}
+			goarch, _ := appleArch(runtime.GOARCH, arch == "simulator")
+			env = []string{"GOOS=ios", "GOARCH=" + goarch, "CGO_ENABLED=1"}
 		case "android":
 			env = []string{"GOOS=android", "GOARCH=arm64", "CGO_ENABLED=0"}
 		default:

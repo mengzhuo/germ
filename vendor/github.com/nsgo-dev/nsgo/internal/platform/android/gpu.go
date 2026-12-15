@@ -1,9 +1,11 @@
 package android
 
 import (
+	"bytes"
 	"fmt"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/shaderir"
 	"github.com/nsgo-dev/nsgo/internal/shaderir/glsl"
 )
 
@@ -26,17 +28,72 @@ func writeGPUViewConfig(w *writer, c *driver.GPUViewConfig) {
 	w.u32(uint32(max(cfg.SampleCount, 1)))
 }
 
-// compileGPUPipeline compiles a GPUPipelineDesc's shaderir stages into GLSL ES 3.00 vertex and fragment sources plus flattened uniform block slots and combined sampler pairs for Android's GpuView.java.
+// glslCompilePipeline wraps glsl.CompilePipeline so unit tests can count IR translations and assert zero calls on warm CachedArtifacts hits.
+var glslCompilePipeline = glsl.CompilePipeline
+
+// compiledGLESFromArtifacts reconstructs glsl.PipelineSource directly from desc.CachedArtifacts without invoking glsl.CompilePipeline.
+func compiledGLESFromArtifacts(desc *driver.GPUPipelineDesc) (glsl.PipelineSource, bool) {
+	if desc == nil || desc.CachedArtifacts == nil {
+		return glsl.PipelineSource{}, false
+	}
+	art := desc.CachedArtifacts
+	if art.GLESVertexSource == "" {
+		return glsl.PipelineSource{}, false
+	}
+	wantFrag := desc.Fragment.IR != nil || (desc.Vertex.IR == nil && art.GLESFragmentSource != "")
+	if wantFrag && art.GLESFragmentSource == "" {
+		return glsl.PipelineSource{}, false
+	}
+	out := glsl.PipelineSource{
+		VertexSource: art.GLESVertexSource,
+	}
+	if wantFrag {
+		out.FragmentSource = art.GLESFragmentSource
+	}
+	if len(art.GLESUniformBlocks) > 0 {
+		out.UniformBlocks = make([]glsl.UniformBlockSlot, len(art.GLESUniformBlocks))
+		for i, u := range art.GLESUniformBlocks {
+			out.UniformBlocks[i] = glsl.UniformBlockSlot{
+				Group:     u.Group,
+				Binding:   u.Binding,
+				BlockName: u.BlockName,
+				Slot:      u.Slot,
+			}
+		}
+	}
+	if len(art.GLESSamplerPairs) > 0 {
+		out.SamplerPairs = make([]glsl.SamplerPair, len(art.GLESSamplerPairs))
+		for i, sp := range art.GLESSamplerPairs {
+			out.SamplerPairs[i] = glsl.SamplerPair{
+				Name:           sp.Name,
+				Unit:           sp.Unit,
+				TextureGroup:   sp.TextureGroup,
+				TextureBinding: sp.TextureBinding,
+				SamplerGroup:   sp.SamplerGroup,
+				SamplerBinding: sp.SamplerBinding,
+				HasSampler:     sp.HasSampler,
+				TextureType:    shaderir.BasicType(sp.TextureType),
+				Comparison:     sp.Comparison,
+			}
+		}
+	}
+	return out, true
+}
+
+// compileGPUPipeline compiles a GPUPipelineDesc's shaderir stages into GLSL ES 3.00 vertex and fragment sources plus flattened uniform block slots and combined sampler pairs for Android's GpuView.java, bypassing IR translation whenever desc.CachedArtifacts carries valid GLSL ES 3.00 sources.
 func compileGPUPipeline(desc *driver.GPUPipelineDesc) (glsl.PipelineSource, error) {
 	if desc == nil {
 		return glsl.PipelineSource{}, fmt.Errorf("android gpu: nil pipeline descriptor")
+	}
+	if compiled, ok := compiledGLESFromArtifacts(desc); ok {
+		return compiled, nil
 	}
 	if desc.Vertex.IR == nil {
 		return glsl.PipelineSource{}, fmt.Errorf("android gpu: pipeline missing vertex shader IR")
 	}
 	// Common case: single WGSL module containing both @vertex and @fragment.
 	if desc.Fragment.IR == nil || desc.Fragment.IR == desc.Vertex.IR {
-		src, err := glsl.CompilePipeline(desc.Vertex.IR, glsl.GLSLVersionES300)
+		src, err := glslCompilePipeline(desc.Vertex.IR, glsl.GLSLVersionES300)
 		if err != nil {
 			return glsl.PipelineSource{}, fmt.Errorf("android gpu: compile GLSL ES 3.00: %w", err)
 		}
@@ -47,11 +104,11 @@ func compileGPUPipeline(desc *driver.GPUPipelineDesc) (glsl.PipelineSource, erro
 	}
 
 	// Separate vertex and fragment shaderir programs: compile each and merge their uniform block and combined-sampler binding tables deterministically.
-	vs, err := glsl.CompilePipeline(desc.Vertex.IR, glsl.GLSLVersionES300)
+	vs, err := glslCompilePipeline(desc.Vertex.IR, glsl.GLSLVersionES300)
 	if err != nil {
 		return glsl.PipelineSource{}, fmt.Errorf("android gpu: compile vertex GLSL ES 3.00: %w", err)
 	}
-	fs, err := glsl.CompilePipeline(desc.Fragment.IR, glsl.GLSLVersionES300)
+	fs, err := glslCompilePipeline(desc.Fragment.IR, glsl.GLSLVersionES300)
 	if err != nil {
 		return glsl.PipelineSource{}, fmt.Errorf("android gpu: compile fragment GLSL ES 3.00: %w", err)
 	}
@@ -221,6 +278,10 @@ func opPayloadSize(op driver.GPUResourceOp) int {
 		}
 	case driver.GPUOpWriteBuffer, driver.GPUOpWriteTexture:
 		n += len(op.Data)
+	case driver.GPUOpCreateTextureFromSource:
+		if op.TextureSource != nil {
+			n += len(op.TextureSource.Source.Data) + len(op.TextureSource.Source.URI)
+		}
 	}
 	return n
 }
@@ -425,6 +486,25 @@ func writeGPUResourceOp(w *writer, op *driver.GPUResourceOp) error {
 		w.u32(op.ReadbackRegion.Y)
 		w.u32(op.ReadbackRegion.Width)
 		w.u32(op.ReadbackRegion.Height)
+	case driver.GPUOpCreateTextureFromSource:
+		var ts driver.GPUTextureSourceDesc
+		if op.TextureSource != nil {
+			ts = *op.TextureSource
+		}
+		assetPath := ""
+		if len(ts.Source.Data) == 0 && driver.HasSchemePrefix(ts.Source.URI, "asset") {
+			if p, err := driver.ParseAssetURI(ts.Source.URI); err == nil {
+				assetPath = p
+			}
+		}
+		w.u64(ts.RequestID)
+		w.byte(byte(ts.Format))
+		w.u32(uint32(ts.Usage))
+		w.u32(ts.MipLevels)
+		w.flags(ts.GenerateMipmaps, ts.AlphaMode == driver.GPUAlphaStraight)
+		w.str(assetPath)
+		w.u32(uint32(len(ts.Source.Data)))
+		w.buf = append(w.buf, ts.Source.Data...)
 	default:
 		return fmt.Errorf("android gpu: unknown resource op %d", op.Kind)
 	}
@@ -568,6 +648,8 @@ func readGPUEvent(r *reader) (uint32, driver.Event) {
 	}
 	switch ge.Kind {
 	case driver.GPUEventDeviceReady:
+		// GpuView.java renders with OpenGL ES.
+		ge.Adapter.API = driver.GPUAPIOpenGLES
 		ge.Width = int(r.u32())
 		ge.Height = int(r.u32())
 		ge.SurfaceFormat = driver.GPUTextureFormat(r.byte())
@@ -582,17 +664,27 @@ func readGPUEvent(r *reader) (uint32, driver.Event) {
 		}
 		feats := r.byte()
 		ge.Features = driver.GPUFeatures{
-			StorageBuffers: feats&1 != 0,
-			Compute:        feats&2 != 0,
-			MSAA4x:         feats&4 != 0,
-			Depth32Float:   feats&8 != 0,
-			Anisotropy:     feats&16 != 0,
-			Texture3D:      feats&32 != 0,
+			StorageBuffers:         feats&1 != 0,
+			Compute:                feats&2 != 0,
+			MSAA4x:                 feats&4 != 0,
+			Depth32Float:           feats&8 != 0,
+			Anisotropy:             feats&16 != 0,
+			Texture3D:              feats&32 != 0,
+			TextureCompressionETC2: feats&64 != 0,
+			TextureCompressionASTC: feats&128 != 0,
 		}
 		if len(r.buf) >= 4 {
 			ge.Limits.MaxTextureDimension3D = r.u32()
 		} else if ge.Features.Texture3D {
 			ge.Limits.MaxTextureDimension3D = 256
+		}
+		if len(r.buf) > 0 {
+			ge.Adapter.Vendor = r.str()
+			ge.Adapter.Description = r.str()
+		}
+		if len(r.buf) >= 1 {
+			feats2 := r.byte()
+			ge.Features.TextureCompressionBC = feats2&1 != 0
 		}
 	case driver.GPUEventResize:
 		ge.Width = int(r.u32())
@@ -608,8 +700,17 @@ func readGPUEvent(r *reader) (uint32, driver.Event) {
 		ge.Message = r.str()
 		pix := r.bytes()
 		if len(pix) > 0 {
-			ge.Pixels = append([]byte(nil), pix...)
+			ge.Pixels = bytes.Clone(pix)
 		}
+	case driver.GPUEventTextureSource:
+		ge.RequestID = r.u64()
+		ge.TextureID = driver.GPUID(r.u64())
+		ge.Width = int(r.u32())
+		ge.Height = int(r.u32())
+		ge.MipLevels = r.u32()
+		ge.ErrorCode = driver.GPUErrorCode(r.byte())
+		ge.ImageError = r.str()
+		ge.Message = r.str()
 	}
 	return surfID, driver.Event{
 		Kind: driver.EventGPU,

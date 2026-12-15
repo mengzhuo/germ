@@ -37,6 +37,10 @@ type input struct {
 	applying, clipping, lineBreak bool
 	// hardwareReturn keeps a physical Return's unhandled UIKit edit from being matched again as an unmodified software-keyboard action.
 	hardwareReturn bool
+	// caretDrag is a floating cursor reported as EventCaretDrag, begun at
+	// caretFrom and last at caretAt.
+	caretDrag          bool
+	caretFrom, caretAt apple.CGPoint
 	// Multiline scrolling: scrollApplied counts ItemScrollTo commands applied; lastScroll* deduplicate scrollViewDidScroll: notifications.
 	scrollApplied     uint32
 	lastScroll        driver.Point
@@ -88,10 +92,14 @@ func registerInput() {
 	}}
 	deleteBackward := objc.MethodDef{Cmd: sel("deleteBackward"), Fn: func(self objc.ID, cmd objc.SEL) {
 		in := inputOf(self)
-		empty := in != nil && in.text() == ""
+		empty := false
+		if in != nil {
+			r, ok := in.selection()
+			empty = in.text() == "" || ok && r == (driver.TextRange{})
+		}
 		apple.Super(self, cmd)
-		// Deleting in an empty field changes nothing, so no delegate call
-		// reports it.
+		// Deleting at the start of the field changes nothing, so no
+		// delegate call reports it.
 		if empty {
 			in.fs.Key("Backspace")
 		}
@@ -142,10 +150,11 @@ func registerInput() {
 	returnEnd := objc.MethodDef{Cmd: sel("pressesEnded:withEvent:"), Fn: pressesEnded}
 	returnCancel := objc.MethodDef{Cmd: sel("pressesCancelled:withEvent:"), Fn: pressesEnded}
 	editorKeys := objc.MethodDef{Cmd: sel("keyCommands"), Fn: editorKeyCommands}
+	floating := floatingCursorMethods()
 	textCmdAction := objc.MethodDef{Cmd: sel("nsgoTextCommand:"), Fn: invokeEditorTextCommand}
 	classField = register("NsgoField", apple.Class("UITextField"), nil,
-		append(append([]objc.MethodDef{caretRect, deleteBackward, editorPress, returnEnd, returnCancel, editorKeys, textCmdAction}, pasteMethods()...), editorAccess()...))
-	classTextView = register("NsgoTextView", apple.Class("UITextView"), nil, append(append(pasteMethods(), editorAccess()...), caretRect, deleteBackward, editorPress, returnEnd, returnCancel, editorKeys, textCmdAction,
+		append(append(append([]objc.MethodDef{caretRect, deleteBackward, editorPress, returnEnd, returnCancel, editorKeys, textCmdAction}, pasteMethods()...), editorAccess()...), floating...))
+	classTextView = register("NsgoTextView", apple.Class("UITextView"), nil, append(append(append(pasteMethods(), editorAccess()...), floating...), caretRect, deleteBackward, editorPress, returnEnd, returnCancel, editorKeys, textCmdAction,
 		objc.MethodDef{Cmd: sel("nsgoInsertLineBreak:"), Fn: func(self objc.ID, _ objc.SEL, _ objc.ID) {
 			if in := inputOf(self); in != nil {
 				in.lineBreak = true
@@ -222,6 +231,48 @@ func invokeEditorTextCommand(self objc.ID, _ objc.SEL, sender objc.ID) {
 	chars := apple.GoString(sender.Send(sel("input")))
 	flags := objc.Send[uint](sender, sel("modifierFlags"))
 	in.dispatchTextCommand(chars, 0, flags, true)
+}
+
+// floatingCursorMethods report the floating cursor of a held space bar,
+// or of two fingers on an iPad's keyboard, as EventCaretDrag on an input
+// with ReportCaretDrag, leaving the field's selection; a drag that begins
+// while an input method composes moves it as UIKit does.
+func floatingCursorMethods() []objc.MethodDef {
+	drag := func(in *input, phase driver.GesturePhase, p apple.CGPoint) {
+		in.caretAt = p
+		at := driver.Point{X: driver.Points(p.X - in.caretFrom.X), Y: driver.Points(p.Y - in.caretFrom.Y)}
+		in.fs.Dispatch(driver.Event{Kind: driver.EventCaretDrag, ID: in.fs.ID, Phase: phase, Point: at})
+	}
+	return []objc.MethodDef{
+		{Cmd: sel("beginFloatingCursorAtPoint:"), Fn: func(self objc.ID, cmd objc.SEL, p apple.CGPoint) {
+			in := inputOf(self)
+			if in == nil || !in.fs.Config.ReportCaretDrag {
+				apple.Super(self, cmd, p)
+				return
+			}
+			if _, composing := in.markedText(); composing {
+				apple.Super(self, cmd, p)
+				return
+			}
+			in.caretDrag, in.caretFrom = true, p
+			drag(in, driver.GestureBegan, p)
+		}},
+		{Cmd: sel("updateFloatingCursorAtPoint:"), Fn: func(self objc.ID, cmd objc.SEL, p apple.CGPoint) {
+			if in := inputOf(self); in != nil && in.caretDrag {
+				drag(in, driver.GestureChanged, p)
+				return
+			}
+			apple.Super(self, cmd, p)
+		}},
+		{Cmd: sel("endFloatingCursor"), Fn: func(self objc.ID, cmd objc.SEL) {
+			if in := inputOf(self); in != nil && in.caretDrag {
+				in.caretDrag = false
+				drag(in, driver.GestureEnded, in.caretAt)
+				return
+			}
+			apple.Super(self, cmd)
+		}},
+	}
 }
 
 func (in *input) canPerformTextCommand(sender objc.ID) bool {
@@ -514,10 +565,12 @@ func (in *input) selectionMoved() {
 	if in == nil || in.applying || !in.focused {
 		return
 	}
-	if in.text() == in.fs.Known() {
-		marked, composing := in.markedText()
-		in.compose(composing, marked)
+	// UIKit moves the caret of an edit (textFieldDidChangeSelection:, textViewDidChangeSelection:) before it reports the edit's text (EditingChanged, textViewDidChange:). Reported in that order, the selection would be in text the engine does not know yet, and an editor that maps it onto its document, as the rich editor's sink does, would place it in the wrong text. The edit goes first: changed reports the selection after it.
+	if in.text() != in.fs.Known() {
+		return
 	}
+	marked, composing := in.markedText()
+	in.compose(composing, marked)
 	if r, ok := in.selection(); ok && in.fs.Events.Has(driver.EventSelectionChange) {
 		in.fs.Selected(r)
 	}
@@ -922,8 +975,8 @@ func (v *view) configure(c *driver.InputConfig) {
 		contentType = apple.NSString("")
 	}
 	f.Send(sel("setTextContentType:"), contentType)
-	if c.Caret() != 0 {
-		f.Send(sel("setTintColor:"), uiColor(c.Caret()))
+	if tint := inputTintColor(*c); tint != 0 {
+		f.Send(sel("setTintColor:"), uiColor(tint))
 	} else {
 		f.Send(sel("setTintColor:"), objc.ID(0))
 	}

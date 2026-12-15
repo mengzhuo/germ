@@ -5,7 +5,6 @@ package windows
 import (
 	"encoding/binary"
 	"fmt"
-	"log"
 	"math/bits"
 	"os"
 	"runtime"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // Unpackaged desktop toasts are activated through a COM local server. The Start menu shortcut names the activator CLSID; the shell starts the app with LocalServer32 after it has exited and calls INotificationActivationCallback. The installer and LocalServer32 start the app with the --nsgo- launch flags, which leave os.Args before main (flags.go): --nsgo-register-toast and --nsgo-unregister-toast arrive as Options, and --nsgo-toast-activation only takes away the -Embedding COM appends.
@@ -66,9 +66,7 @@ type propVariant struct {
 // toastActivatorCLSID is stable for an app ID and does not need to be
 // stored in the package. Version 5 UUID bits keep the value a valid CLSID.
 func toastActivatorCLSID(id string) guid {
-	if id == "" {
-		id = "dev.nsgo.app"
-	}
+	id = toastAppID(id)
 	h := sha1Sum([]byte("nsgo-toast-activator:" + id))
 	h[6] = h[6]&0x0f | 0x50
 	h[8] = h[8]&0x3f | 0x80
@@ -146,7 +144,7 @@ func setUserRegistryString(path, name, value string) error {
 		return syscall.Errno(r)
 	}
 	defer syscall.RegCloseKey(key)
-	v := syscall.StringToUTF16(value)
+	v := utf16Terminated(value)
 	var valueName *uint16
 	if name != "" {
 		valueName = wide(name)
@@ -164,23 +162,22 @@ func deleteUserRegistryTree(path string) {
 }
 
 func registerToastActivator(id string) {
-	if id == "" {
-		id = "dev.nsgo.app"
-	}
+	id = toastAppID(id)
 	// Packaged apps declare their activator in the package manifest and must
 	// not create a per-user LocalServer32 registration.
-	var n uint32
-	if r, _, _ := getCurrentPackageFullName.Call(uintptr(unsafe.Pointer(&n)), 0); r != 15700 {
+	if isPackagedApp() {
 		return
 	}
 	clsid := toastActivatorCLSID(id)
 	exe, err := os.Executable()
 	if err != nil {
+		logging.Errorf("nsgo: toast activator %s: executable path: %v", id, err)
 		return
 	}
 	command := fmt.Sprintf(`"%s" --nsgo-toast-activation`, exe)
 	path := `Software\Classes\CLSID\` + formatGUID(clsid) + `\LocalServer32`
 	if err := setUserRegistryString(path, "", command); err != nil {
+		logging.Errorf("nsgo: toast activator %s: LocalServer32: %v", id, err)
 		return
 	}
 	factory := newToastClassFactory()
@@ -188,6 +185,7 @@ func registerToastActivator(id string) {
 	hr, _, _ := coRegisterClassObject.Call(uintptr(unsafe.Pointer(&clsid)), factory.ptr(), clsctxLocalServer, regclsMultipleUse,
 		uintptr(unsafe.Pointer(&cookie)))
 	if failed(hr) {
+		logging.Errorf("%v", hresultError("nsgo: toast activator CoRegisterClassObject", hr))
 		factory.release()
 		return
 	}
@@ -222,14 +220,32 @@ var toastClassFactoryVtbl = [5]uintptr{
 	syscall.NewCallback(toastClassFactoryLock),
 }
 
+var toastFactories struct {
+	sync.Mutex
+	items map[*toastClassFactory]struct{}
+}
+
 func newToastClassFactory() *toastClassFactory {
 	f := &toastClassFactory{vtbl: &toastClassFactoryVtbl}
 	f.refs.Store(1)
+	toastFactories.Lock()
+	if toastFactories.items == nil {
+		toastFactories.items = map[*toastClassFactory]struct{}{}
+	}
+	toastFactories.items[f] = struct{}{}
+	toastFactories.Unlock()
 	return f
 }
 func (f *toastClassFactory) ptr() uintptr { return uintptr(unsafe.Pointer(f)) }
 func (f *toastClassFactory) release()     { toastClassFactoryRelease(f) }
 func toastClassFactoryQueryInterface(f *toastClassFactory, iid *guid, out *unsafe.Pointer) uintptr {
+	if out == nil {
+		return ePointer
+	}
+	if iid == nil {
+		*out = nil
+		return ePointer
+	}
 	if *iid != iidUnknown && *iid != iidClassFactory {
 		*out = nil
 		return eNoInterface
@@ -238,9 +254,25 @@ func toastClassFactoryQueryInterface(f *toastClassFactory, iid *guid, out *unsaf
 	toastClassFactoryAddRef(f)
 	return sOK
 }
-func toastClassFactoryAddRef(f *toastClassFactory) uintptr { return uintptr(f.refs.Add(1)) }
+func toastClassFactoryAddRef(f *toastClassFactory) uintptr {
+	toastFactories.Lock()
+	n := f.refs.Add(1)
+	if n == 1 {
+		if toastFactories.items == nil {
+			toastFactories.items = map[*toastClassFactory]struct{}{}
+		}
+		toastFactories.items[f] = struct{}{}
+	}
+	toastFactories.Unlock()
+	return uintptr(n)
+}
 func toastClassFactoryRelease(f *toastClassFactory) uintptr {
+	toastFactories.Lock()
 	n := f.refs.Add(-1)
+	if n <= 0 {
+		delete(toastFactories.items, f)
+	}
+	toastFactories.Unlock()
 	return uintptr(n)
 }
 func toastClassFactoryCreate(f *toastClassFactory, outer uintptr, iid *guid, out *unsafe.Pointer) uintptr {
@@ -413,24 +445,20 @@ func dispatchToastActivation(ev driver.Event) {
 
 // unregisterToast removes the current user's activator registration and AppUserModelID of the app, as the uninstaller runs it with --nsgo-unregister-toast.
 func unregisterToast(id string) {
-	if id == "" {
-		id = "dev.nsgo.app"
-	}
+	id = toastAppID(id)
 	deleteUserRegistryTree(`Software\Classes\CLSID\` + formatGUID(toastActivatorCLSID(id)))
 	deleteUserRegistryTree(`Software\Classes\AppUserModelId\` + id)
 }
 
 // setToastActivatorShortcut stamps the shortcut at path with the app's AppUserModelID and toast activator, as the installer runs it with --nsgo-register-toast once it made the Start menu shortcut.
 func setToastActivatorShortcut(path, id string) {
-	if id == "" {
-		id = "dev.nsgo.app"
-	}
+	id = toastAppID(id)
 	clsid := toastActivatorCLSID(id)
 	var link *comObject
 	hr, _, _ := coCreateInstance.Call(uintptr(unsafe.Pointer(&clsidShellLink)), 0, clsctxInprocServer,
 		uintptr(unsafe.Pointer(&iidShellLink)), uintptr(unsafe.Pointer(&link)))
 	if failed(hr) || link == nil {
-		log.Printf("nsgo: toast shortcut %s: CoCreateInstance(ShellLink): %#x", path, uint32(hr))
+		logging.Errorf("nsgo: toast shortcut %s: CoCreateInstance(ShellLink): %#x", path, uint32(hr))
 		return
 	}
 	defer link.release()
@@ -439,7 +467,7 @@ func setToastActivatorShortcut(path, id string) {
 	if persist == nil || store == nil {
 		persist.release()
 		store.release()
-		log.Printf("nsgo: toast shortcut %s: the shell link has no IPersistFile or IPropertyStore", path)
+		logging.Errorf("nsgo: toast shortcut %s: the shell link has no IPersistFile or IPropertyStore", path)
 		return
 	}
 	defer persist.release()
@@ -447,10 +475,10 @@ func setToastActivatorShortcut(path, id string) {
 	file := wide(path)
 	// Loaded with STGM_READ, the link's property store refuses SetValue and Commit with STG_E_ACCESSDENIED, and Save then writes the shortcut back unchanged.
 	if hr := persist.call(persistFileLoad, uintptr(unsafe.Pointer(file)), stgmReadWrite); failed(hr) {
-		log.Printf("nsgo: toast shortcut %s: IPersistFile::Load: %#x", path, uint32(hr))
+		logging.Errorf("nsgo: toast shortcut %s: IPersistFile::Load: %#x", path, uint32(hr))
 		return
 	}
-	appID := syscall.StringToUTF16(id)
+	appID := utf16Terminated(id)
 	appIDVariant := propVariant{vt: 31, value: unsafe.Pointer(&appID[0])} // VT_LPWSTR
 	clsidVariant := propVariant{vt: 72, value: unsafe.Pointer(&clsid)}    // VT_CLSID
 	step, hr := "SetValue(AppUserModel.ID)", store.call(propertyStoreSetValue, uintptr(unsafe.Pointer(&pkeyAppUserModelID)), uintptr(unsafe.Pointer(&appIDVariant)))
@@ -469,6 +497,6 @@ func setToastActivatorShortcut(path, id string) {
 	runtime.KeepAlive(appID)
 	runtime.KeepAlive(&clsid)
 	if failed(hr) {
-		log.Printf("nsgo: toast shortcut %s: %s: %#x", path, step, uint32(hr))
+		logging.Errorf("nsgo: toast shortcut %s: %s: %#x", path, step, uint32(hr))
 	}
 }

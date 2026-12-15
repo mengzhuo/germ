@@ -9,7 +9,7 @@
 const goExec = require('./wasm_exec.js')
 const config = require('./config.js')
 const { globalOf, apiOf } = require('./api.js')
-const { instantiate, osOf, deviceModelOf, followNetwork, goGlobal, TextEncoder, TextDecoder } = require('./runtime.js')
+const { instantiate, osOf, deviceModelOf, followNetwork, goGlobal, errorText, resourcePackages, primarySplitImports, initSplitChunks, TextEncoder, TextDecoder } = require('./runtime.js')
 const signin = require('./signin.js')
 const hostAPIs = require('./host.js')
 const { updateManager } = require('./updates.js')
@@ -101,51 +101,6 @@ function gameHost(platform = config.platform || 'wechat') {
 function globalCrypto() {
   /* global crypto */
   return typeof crypto !== 'undefined' ? crypto : undefined
-}
-
-/** The text of a host's failure: its errMsg, an Error's message, or the value itself. */
-function errorText(err) {
-  return String((err && (err.errMsg || err.message)) || err)
-}
-
-/**
- * The resource subpackages nsgo.yaml's minigame.subpackages lays out (config.subpackages, config.assets: the subpackage each moved resource is in, by its path under resources/): where an asset: path's file is, and each subpackage loaded once whoever asks, from preload before Go starts or from Go's first read of one of its files. A load that fails is forgotten, so the next read tries again.
- */
-function resourcePackages(host, subpackages = [], assets = {}) {
-  const byName = {}
-  for (const s of subpackages) byName[s.name] = s
-  const loads = {}
-  const loaded = new Set()
-  const folder = (path) => {
-    const s = byName[assets[path]]
-    return s ? s.root + 'resources/' : 'resources/'
-  }
-  const load = (name, onProgress) => {
-    if (!loads[name]) {
-      loads[name] = host.loadSubpackage(name, onProgress).then(
-        () => {
-          loaded.add(name)
-        },
-        (err) => {
-          delete loads[name]
-          throw err
-        },
-      )
-    }
-    return loads[name]
-  }
-  return {
-    load,
-    /** The package path of an asset: path's file. */
-    path: (path) => folder(path) + path,
-    /** The folders to read an asset: path from, with and without a leading slash, as hosts differ. */
-    roots: (path) => ['/' + folder(path), folder(path)],
-    /** The subpackage to load before an asset: path can be read, or null. */
-    pending: (path) => {
-      const name = assets[path]
-      return name && byName[name] && !loaded.has(name) ? name : null
-    },
-  }
 }
 
 /** The loader's colors from config.loader (nsgo.yaml's launch_screen), else the system's appearance: the background, and the bar in the color legible on it. */
@@ -321,9 +276,18 @@ function start(host = gameHost()) {
   const packages = resourcePackages(host, config.subpackages, config.assets)
   const device = host.device()
   sizeScreen(host.screen, device)
+  let chunkLoader = null
   const bridge = {
     // Set by Go: event(name, id, ...).
     event: null,
+    chunkReady: (name) => (chunkLoader ? chunkLoader.ready(name) : true),
+    loadChunk(name, done) {
+      if (!chunkLoader) return done(null)
+      chunkLoader.load(name).then(
+        () => done(null),
+        (err) => done(errorText(err)),
+      )
+    },
     api: host.api,
     canSignIn: signin.available(config.platform, host.api),
     signIn: (options) => signin.signIn(config.platform, host.api, options),
@@ -413,11 +377,15 @@ function start(host = gameHost()) {
         ),
       )
     })
-    .then(() => host.instantiate(config.wasm, go.importObject))
+    .then(() => host.instantiate(config.wasm, config.wasmChunks ? primarySplitImports(go.importObject, config.wasmChunks) : go.importObject))
     .then((result) => {
-      polyfills.install(g, host)
-      go.run(result.instance || result).catch((err) => console.error('nsgo: the game stopped', err))
-      return started
+      const instance = result.instance || result
+      return initSplitChunks(config.wasmChunks, host, packages, go.importObject, instance).then((loader) => {
+        chunkLoader = loader
+        polyfills.install(g, host)
+        go.run(instance).catch((err) => console.error('nsgo: the game stopped', err))
+        return started
+      })
     })
     .then(() => {
       const touch = (phase) => (e) => send('gtouch', 0, phase, fingers(e.changedTouches), fingers(e.touches))
@@ -433,6 +401,15 @@ function start(host = gameHost()) {
       host.on('onKeyboardInput', keyboard('kbinput'))
       host.on('onKeyboardConfirm', keyboard('kbconfirm'))
       host.on('onKeyboardComplete', keyboard('kbcomplete'))
+      // Physical keyboard events (PC/Mac WeChat and DevTools' simulator): register only when the host API offers them.
+      const key = (name) => (e) => {
+        if (!e) return
+        send(name, 0, String(e.key || ''), String(e.code || ''), Number(e.timeStamp) || 0)
+      }
+      const keyDown = host.api && typeof host.api.onKeyDown === 'function' ? key('keydown') : null
+      const keyUp = host.api && typeof host.api.onKeyUp === 'function' ? key('keyup') : null
+      if (keyDown) host.on('onKeyDown', keyDown)
+      if (keyUp) host.on('onKeyUp', keyUp)
       host.on('onWindowResize', () => {
         sizeScreen(host.screen, host.device())
         send('device', 0)
@@ -443,6 +420,8 @@ function start(host = gameHost()) {
       return {
         stop() {
           unfollowNetwork()
+          if (keyDown && typeof host.api.offKeyDown === 'function') host.api.offKeyDown(keyDown)
+          if (keyUp && typeof host.api.offKeyUp === 'function') host.api.offKeyUp(keyUp)
           stopped = true
           if (typeof bridge.closeUpdates === 'function') bridge.closeUpdates()
           if (seeding) seeding.stop()

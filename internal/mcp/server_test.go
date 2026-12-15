@@ -29,10 +29,11 @@ type fakeSession struct {
 	closed bool
 }
 
-func (f *fakeSession) Send(p []byte) {
+func (f *fakeSession) Send(p []byte) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sent = append(f.sent, append([]byte(nil), p...))
+	return true
 }
 
 func (f *fakeSession) Text() string { return f.text }

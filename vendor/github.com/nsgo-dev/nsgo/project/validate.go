@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
+	"math"
 	"mime"
 	"net"
 	"net/url"
@@ -31,13 +33,21 @@ const (
 
 var (
 	assetPackName     = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+	packageSlugFormat = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*[a-z0-9]$`)
 	extensionPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	utiPattern        = regexp.MustCompile(`^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$`)
 	mimePattern       = regexp.MustCompile(`^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$`)
 	schemePattern     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*$`)
 	domainPattern     = regexp.MustCompile(`^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$`)
 	widgetKindPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-	appGroupPattern   = regexp.MustCompile(`^group\.[A-Za-z0-9][A-Za-z0-9.-]*$`)
+	// widgetParameterPattern matches package widget's, which names an options file after the parameter.
+	widgetParameterPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,31}$`)
+	appGroupPattern        = regexp.MustCompile(`^group\.[A-Za-z0-9][A-Za-z0-9.-]*$`)
+	webLocalePattern       = regexp.MustCompile(`^[A-Za-z]{2,3}(?:_[A-Za-z]{4})?(?:_(?:[A-Za-z]{2}|[0-9]{3}))?$`)
+	keychainGroupPart      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9][A-Za-z0-9_-]*)*$`)
+	appleTeamPrefix        = regexp.MustCompile(`^[A-Z0-9]{10}\.`)
+
+	webImageExts = []string{".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 	widgetFamilies = []string{"small", "medium", "large", "extra_large", "circular", "rectangular", "inline"}
 
@@ -126,6 +136,28 @@ func ValidTag(tag string) bool {
 	return true
 }
 
+// Linux package formats, as linux.packages names them.
+const (
+	LinuxPackageDeb      = "deb"
+	LinuxPackageArch     = "arch"
+	LinuxPackageAppImage = "appimage"
+)
+
+var linuxPackageFormats = []string{LinuxPackageDeb, LinuxPackageArch, LinuxPackageAppImage}
+
+// ValidateLinuxPackages checks linux.packages: a known format once each.
+func ValidateLinuxPackages(packages []string) error {
+	for i, format := range packages {
+		if !slices.Contains(linuxPackageFormats, format) {
+			return fmt.Errorf("entry %d, %q, is not a Linux package format; use %s", i+1, format, strings.Join(linuxPackageFormats, ", "))
+		}
+		if slices.Index(packages, format) < i {
+			return fmt.Errorf("names %q twice", format)
+		}
+	}
+	return nil
+}
+
 // ValidateAppImageUpdate checks an AppImage update locator string.
 func ValidateAppImageUpdate(info string) error {
 	if info == "" {
@@ -152,6 +184,22 @@ func ValidateAppImageUpdate(info string) error {
 	default:
 		return errors.New("transport must be zsync or gh-releases-zsync")
 	}
+}
+
+// ValidateLinuxMaintainer rejects control characters in the maintainer
+// value deb control and .PKGINFO write raw on their own line, and in
+// name, which the packages write as Description and pkgdesc and fall
+// back to as maintainer. Named by field, a line break would add fields
+// to the packages' metadata, as a line break in a dependency entry
+// would. Tab is exempt: both formats read it as whitespace inside the
+// value. U+2028 and U+2029 count as line breaks here.
+func ValidateLinuxMaintainer(field, maintainer string) error {
+	if strings.IndexFunc(maintainer, func(r rune) bool {
+		return (unicode.IsControl(r) && r != '\t') || r == '\u2028' || r == '\u2029'
+	}) >= 0 {
+		return fmt.Errorf("%s %q contains a control character, which would add fields to the packages' metadata", field, maintainer)
+	}
+	return nil
 }
 
 // ValidateLinuxDeps rejects blank entries and line breaks in Linux package
@@ -294,6 +342,168 @@ func (c *Config) validateLicenses() error {
 			return fmt.Errorf("licenses.allow needs exact module paths, got %q", module)
 		}
 	}
+	for i := range c.Licenses.Notices {
+		notice := &c.Licenses.Notices[i]
+		if _, err := ValidateLicenseNotice(c.Dir, *notice); err != nil {
+			return fmt.Errorf("licenses.notices[%d]: %w", i, err)
+		}
+		if notice.Path != "" {
+			notice.Path = path.Clean(notice.Path)
+		}
+		notice.Name = strings.TrimSpace(notice.Name)
+		notice.License = strings.TrimSpace(notice.License)
+		notice.Author = strings.TrimSpace(notice.Author)
+		notice.Source = strings.TrimSpace(notice.Source)
+	}
+	return nil
+}
+
+// ValidateLicenseNotice checks one licenses.notices entry. When notice.Path is
+// non-empty and dir is non-empty, it resolves the path inside dir, verifies
+// that it names an existing regular file, refuses symlinks that escape dir,
+// and returns the resolved path on disk.
+func ValidateLicenseNotice(dir string, notice LicenseNotice) (string, error) {
+	for _, field := range []struct{ name, value string }{
+		{"name", notice.Name},
+		{"license", notice.License},
+		{"author", notice.Author},
+		{"source", notice.Source},
+	} {
+		if strings.ContainsAny(field.value, "\x00\r\n") {
+			return "", fmt.Errorf("%s contains a NUL or line break", field.name)
+		}
+	}
+	if strings.ContainsRune(notice.Text, '\x00') {
+		return "", errors.New("text contains a NUL byte")
+	}
+	name := strings.TrimSpace(notice.Name)
+	license := strings.TrimSpace(notice.License)
+	author := strings.TrimSpace(notice.Author)
+	source := strings.TrimSpace(notice.Source)
+	rawPath := notice.Path
+	if rawPath == "" && name == "" {
+		return "", errors.New("set path for a notice file, or name and license for a structured notice")
+	}
+	if name == "" && (license != "" || author != "" || source != "" || strings.TrimSpace(notice.Text) != "") {
+		return "", errors.New("name is required when license, author, source or text is set")
+	}
+	if name != "" && license == "" {
+		return "", fmt.Errorf("license is required for %q", name)
+	}
+	if rawPath == "" {
+		return "", nil
+	}
+	if strings.TrimSpace(rawPath) != rawPath || strings.ContainsAny(rawPath, "\\\x00\r\n") || !filepath.IsLocal(rawPath) || filepath.Clean(rawPath) == "." {
+		return "", fmt.Errorf("path %q must be a file path inside the project", rawPath)
+	}
+	if dir == "" {
+		return "", nil
+	}
+	full := filepath.Join(dir, filepath.FromSlash(rawPath))
+	info, err := os.Stat(full)
+	if err != nil {
+		return "", fmt.Errorf("path %q: %w", rawPath, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("path %q is a directory; want a file", rawPath)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("path %q must be a regular file", rawPath)
+	}
+	realRoot, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", fmt.Errorf("path %q: %w", rawPath, err)
+	}
+	realFile, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return "", fmt.Errorf("path %q: %w", rawPath, err)
+	}
+	relPath, err := filepath.Rel(realRoot, realFile)
+	if err != nil || !filepath.IsLocal(relPath) {
+		return "", fmt.Errorf("path %q resolves outside the project", rawPath)
+	}
+	return realFile, nil
+}
+
+// ValidateWebURL checks that raw is empty or an absolute http or https URL
+// suitable for canonical and Open Graph links.
+func ValidateWebURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if strings.Contains(raw, "\\") || strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return fmt.Errorf("web.url %q must be an absolute http or https URL", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.Fragment != "" {
+		return fmt.Errorf("web.url %q must be an absolute http or https URL", raw)
+	}
+	return nil
+}
+
+// ValidateWebLocale checks that raw is empty or an Open Graph locale such as
+// en_US or zh_CN.
+func ValidateWebLocale(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if !webLocalePattern.MatchString(raw) {
+		return fmt.Errorf("web.locale %q must be an Open Graph locale such as en_US or zh_CN", raw)
+	}
+	return nil
+}
+
+func (c *Config) validateWeb() error {
+	if dir := c.Web.Public; dir != "" && (!filepath.IsLocal(dir) || filepath.Clean(dir) == ".") {
+		return fmt.Errorf("web.public %q must name a directory inside the project", dir)
+	}
+	switch c.Web.Storage {
+	case "", "localstorage", "indexeddb":
+	default:
+		return fmt.Errorf("web.storage is %q; use localstorage or indexeddb", c.Web.Storage)
+	}
+	if err := ValidateWebURL(c.Web.URL); err != nil {
+		return err
+	}
+	if err := ValidateWebLocale(c.Web.Locale); err != nil {
+		return err
+	}
+	if c.Web.Image != "" {
+		c.Web.Image = c.Resolve(c.Web.Image)
+		info, err := os.Stat(c.Web.Image)
+		if err != nil {
+			return fmt.Errorf("web.image: %w", err)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("web.image: %s is a directory", rel(c.Web.Image))
+		}
+		if ext := strings.ToLower(filepath.Ext(c.Web.Image)); !slices.Contains(webImageExts, ext) {
+			return fmt.Errorf("web.image: %s is not %s", rel(c.Web.Image), strings.Join(webImageExts, ", "))
+		}
+	}
+	if err := c.validateWebHead(); err != nil {
+		return err
+	}
+	if err := c.validateWebOffline(); err != nil {
+		return err
+	}
+	return nil
+}
+
+var preflightRulePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+func (c *Config) validateCompliance() error {
+	for rule, reason := range c.Compliance.GooglePlay.Acknowledged {
+		if !preflightRulePattern.MatchString(rule) {
+			return fmt.Errorf("compliance.google_play.acknowledged has invalid rule ID %q", rule)
+		}
+		if strings.TrimSpace(reason) == "" {
+			return fmt.Errorf("compliance.google_play.acknowledged.%s needs a reason", rule)
+		}
+		if strings.ContainsAny(reason, "\r\n") {
+			return fmt.Errorf("compliance.google_play.acknowledged.%s reason must be a single line", rule)
+		}
+	}
 	return nil
 }
 
@@ -342,24 +552,40 @@ func (c *Config) validateFileTypes() error {
 	for i := range c.FileTypes {
 		f := &c.FileTypes[i]
 		key := fmt.Sprintf("file_types[%d]", i)
-		if f.Name == "" {
-			return fmt.Errorf("%s.name is required", key)
-		}
-		if len(f.Extensions) == 0 {
-			return fmt.Errorf("%s.extensions is required", key)
-		}
-		for _, ext := range f.Extensions {
-			if !extensionPattern.MatchString(ext) {
-				return fmt.Errorf("%s.extensions: %q is not an extension; write flow, not .flow", key, ext)
+		if f.Folders {
+			if f.Name == "" {
+				f.Name = "Folder"
+			}
+			if len(f.Extensions) > 0 {
+				return fmt.Errorf("%s: folders cannot also list extensions", key)
+			}
+			if len(f.Conforms) > 0 {
+				return fmt.Errorf("%s: folders uses public.folder and cannot set conforms", key)
+			}
+			if f.ID != "" && f.ID != "public.folder" {
+				return fmt.Errorf("%s.id %q: folders uses public.folder", key, f.ID)
+			}
+			f.ID = "public.folder"
+		} else {
+			if f.Name == "" {
+				return fmt.Errorf("%s.name is required", key)
+			}
+			if len(f.Extensions) == 0 {
+				return fmt.Errorf("%s.extensions is required", key)
+			}
+			for _, ext := range f.Extensions {
+				if !extensionPattern.MatchString(ext) {
+					return fmt.Errorf("%s.extensions: %q is not an extension; write flow, not .flow", key, ext)
+				}
+			}
+			if f.ID == "" {
+				f.ID = c.ID + "." + strings.ToLower(f.Extensions[0])
 			}
 		}
 		for _, m := range f.MIME {
 			if !mimePattern.MatchString(m) {
 				return fmt.Errorf("%s.mime: %q is not a media type, as video/mp4", key, m)
 			}
-		}
-		if f.ID == "" {
-			f.ID = c.ID + "." + strings.ToLower(f.Extensions[0])
 		}
 		if !utiPattern.MatchString(f.ID) {
 			return fmt.Errorf("%s.id %q is not a type identifier, as com.example.app.doc", key, f.ID)
@@ -414,6 +640,15 @@ func (c *Config) validateURLSchemes() error {
 	return nil
 }
 
+func (c *Config) validateBeforeUninstall() error {
+	for i, arg := range c.Windows.BeforeUninstall {
+		if strings.TrimSpace(arg) == "" || strings.ContainsRune(arg, 0) {
+			return fmt.Errorf("windows.before_uninstall entry %d is blank; list the arguments the uninstaller runs the app with, such as [--restore]", i+1)
+		}
+	}
+	return nil
+}
+
 func (c *Config) validateAppLinks() error {
 	seen := map[string]bool{}
 	for i, raw := range c.AppLinks {
@@ -435,6 +670,102 @@ func (c *Config) validateAppLinks() error {
 	return nil
 }
 
+var shortcutRefusedSchemes = map[string]bool{
+	"javascript": true, "vbscript": true, "data": true, "blob": true,
+	"file": true, "about": true, "asset": true, "search-ms": true,
+	"search": true, "ms-msdt": true, "ms-officecmd": true,
+}
+
+func (c *Config) validateShortcuts() error {
+	if len(c.Shortcuts) == 0 {
+		return nil
+	}
+	if _, ok := c.Apple.Info["UIApplicationShortcutItems"]; ok {
+		return errors.New("shortcuts and apple.info.UIApplicationShortcutItems both declare iOS static shortcuts")
+	}
+	seen := map[string]bool{}
+	for i := range c.Shortcuts {
+		id := c.Shortcuts[i].ID
+		if id == "" {
+			continue
+		}
+		if !widgetKindPattern.MatchString(id) {
+			return fmt.Errorf("shortcuts[%d].id %q must use letters, digits, '.', '_' and '-', up to 64 characters", i, id)
+		}
+		if seen[id] {
+			return fmt.Errorf("shortcuts[%d]: the id %q is listed twice", i, id)
+		}
+		seen[id] = true
+	}
+	nextAuto := 1
+	for i := range c.Shortcuts {
+		s := &c.Shortcuts[i]
+		key := fmt.Sprintf("shortcuts[%d]", i)
+		if s.ID == "" {
+			for {
+				candidate := fmt.Sprintf("shortcut_%d", nextAuto)
+				nextAuto++
+				if !seen[candidate] {
+					s.ID = candidate
+					seen[candidate] = true
+					break
+				}
+			}
+		}
+		if strings.TrimSpace(s.Title) == "" || strings.ContainsAny(s.Title, "\x00\r\n") {
+			return fmt.Errorf("%s.title is required and must be a single line", key)
+		}
+		if strings.ContainsAny(s.Subtitle, "\x00\r\n") {
+			return fmt.Errorf("%s.subtitle must be a single line", key)
+		}
+		if strings.IndexFunc(s.Icon, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+			return fmt.Errorf("%s.icon %q must not contain spaces or control characters", key, s.Icon)
+		}
+		if err := validateShortcutLink(s.Link); err != nil {
+			return fmt.Errorf("%s.link: %w", key, err)
+		}
+	}
+	return nil
+}
+
+func validateShortcutLink(raw string) error {
+	if raw == "" {
+		return errors.New("is required")
+	}
+	if len(raw) > 16<<10 {
+		return errors.New("exceeds 16 KiB")
+	}
+	if strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return fmt.Errorf("%q must not contain spaces or control characters", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		return fmt.Errorf("%q must be a URL with a scheme", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if shortcutRefusedSchemes[scheme] {
+		return fmt.Errorf("scheme %q is not allowed", scheme)
+	}
+	if (scheme == "http" || scheme == "https") && u.Host == "" {
+		return fmt.Errorf("%q must include a host", raw)
+	}
+	return nil
+}
+
+func (c *Config) validatePackage() error {
+	if c.Package == "" {
+		return nil
+	}
+	if !packageSlugFormat.MatchString(c.Package) || strings.Contains(c.Package, "--") {
+		return fmt.Errorf("package %q must be at least two lowercase ASCII letters, digits or single hyphens, starting and ending with a letter or digit", c.Package)
+	}
+	base := strings.ToUpper(c.Package)
+	if slices.Contains([]string{"CON", "PRN", "AUX", "NUL", "UNINSTALL", "APPRUN"}, base) || len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && base[3] >= '1' && base[3] <= '9' {
+		return fmt.Errorf("package %q is a reserved name", c.Package)
+	}
+	return nil
+}
+
 func (c *Config) validateCommands() error {
 	pkgSlug := c.PackageSlug()
 	for i, cmd := range c.Commands {
@@ -447,6 +778,9 @@ func (c *Config) validateCommands() error {
 		}
 		for _, taken := range []string{c.Name, pkgSlug, "Uninstall", "AppRun"} {
 			if strings.EqualFold(cmd.Name, taken) {
+				if strings.EqualFold(taken, pkgSlug) && !strings.EqualFold(c.Name, taken) {
+					return fmt.Errorf("commands: %s is the name of the app's own %s; name the command another way or set package in nsgo.yaml", cmd.Name, takenFile(c.Name, pkgSlug, taken))
+				}
 				return fmt.Errorf("commands: %s is the name of the app's own %s; name the command another way", cmd.Name, takenFile(c.Name, pkgSlug, taken))
 			}
 		}
@@ -563,6 +897,21 @@ func (c *Config) validateAndroidShareTypes() error {
 	return nil
 }
 
+func (c *Config) validateAndroidPlayGames() error {
+	id := strings.TrimSpace(c.Android.PlayGames.ServerClientID)
+	if id == "" {
+		c.Android.PlayGames.ServerClientID = ""
+		return nil
+	}
+	for _, r := range id {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("android.play_games.server_client_id: %q must not contain spaces or control characters", id)
+		}
+	}
+	c.Android.PlayGames.ServerClientID = id
+	return nil
+}
+
 func (c *Config) validateIOSShareTypes() error {
 	seen := map[string]bool{}
 	for _, uti := range c.Apple.ShareTypes {
@@ -586,9 +935,13 @@ func (c *Config) validateIOSShareTypes() error {
 }
 
 func (c *Config) validateWidgets() error {
+	// A WidgetBundle holds ten widgets: Live Activities take one, and the kinds with parameters one more together, as their configurable forms of iOS 17 and macOS 14 share a block of their own.
 	limit := maxWidgets
 	if c.LiveActivities.Enabled {
-		limit = maxWidgets - 1
+		limit--
+	}
+	if slices.ContainsFunc(c.Widgets, func(w WidgetKind) bool { return len(w.Parameters) > 0 }) {
+		limit--
 	}
 	if len(c.Widgets) > limit {
 		return fmt.Errorf("widgets lists %d kinds, more than the %d a widget extension holds", len(c.Widgets), limit)
@@ -607,9 +960,49 @@ func (c *Config) validateWidgets() error {
 				return fmt.Errorf("widgets[%d].families: %q is none of %s", i, f, strings.Join(widgetFamilies, ", "))
 			}
 		}
+		params := map[string]bool{}
+		for j, p := range w.Parameters {
+			if !widgetParameterPattern.MatchString(p.Name) {
+				return fmt.Errorf("widgets[%d].parameters[%d].name %q is not a parameter name: a letter, then letters, digits and '_', up to 32", i, j, p.Name)
+			}
+			if params[p.Name] {
+				return fmt.Errorf("widgets[%d].parameters: %q is listed twice", i, p.Name)
+			}
+			params[p.Name] = true
+		}
 	}
 	if g := c.Apple.AppGroup; g != "" && !appGroupPattern.MatchString(g) {
 		return fmt.Errorf("apple.app_group %q is not an app group, as group.com.example.app", g)
+	}
+	if s := c.Apple.ServicesID; s != "" {
+		if !utiPattern.MatchString(s) {
+			return fmt.Errorf("apple.services_id %q is not a reverse-DNS identifier, as %s.web", s, c.ID)
+		}
+		if s == c.ID {
+			return fmt.Errorf("apple.services_id %q must differ from the app's bundle ID", s)
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateKeychainAccessGroups() error {
+	seen := make(map[string]bool, len(c.Apple.KeychainAccessGroups))
+	for i, raw := range c.Apple.KeychainAccessGroups {
+		if raw == "" || strings.ContainsAny(raw, " \t\r\n\x00") {
+			return fmt.Errorf("apple.keychain_access_groups[%d]: %q is not a keychain access group", i, raw)
+		}
+		trimmed, hasVar := strings.CutPrefix(raw, "$(AppIdentifierPrefix)")
+		suffix := trimmed
+		if !hasVar && appleTeamPrefix.MatchString(trimmed) {
+			suffix = trimmed[11:]
+		}
+		if suffix != "*" && !keychainGroupPart.MatchString(suffix) {
+			return fmt.Errorf("apple.keychain_access_groups[%d]: %q is not a keychain access group, as dev.example.shared or ABCDE12345.dev.example.shared", i, raw)
+		}
+		if seen[trimmed] {
+			return fmt.Errorf("apple.keychain_access_groups[%d]: %q is listed twice", i, raw)
+		}
+		seen[trimmed] = true
 	}
 	return nil
 }
@@ -660,6 +1053,62 @@ func (c *Config) validateQuickLook() error {
 	return nil
 }
 
+func (c *Config) validateKeyboard() error {
+	kb := c.Keyboard
+	if kb == nil {
+		return nil
+	}
+	if kb.Main == "" || strings.HasPrefix(kb.Main, "-") || strings.Contains(kb.Main, "...") || strings.ContainsAny(kb.Main, " \t\r\n") {
+		return fmt.Errorf("keyboard.main %q is not one Go package's path", kb.Main)
+	}
+	if kb.ID == "" {
+		kb.ID = c.ID + ".keyboard"
+	}
+	if !strings.HasPrefix(kb.ID, c.ID+".") || !utiPattern.MatchString(kb.ID) {
+		return fmt.Errorf("keyboard.id %q is not under the app's ID, as %s.keyboard", kb.ID, c.ID)
+	}
+	if len(c.Widgets) > 0 && kb.ID == c.ID+".widgets" {
+		return fmt.Errorf("keyboard.id %q collides with the widget extension's bundle ID", kb.ID)
+	}
+	if len(c.Apple.ShareTypes) > 0 && kb.ID == c.ID+".share" {
+		return fmt.Errorf("keyboard.id %q collides with the share extension's bundle ID", kb.ID)
+	}
+	if c.QuickLook != nil && kb.ID == c.QuickLook.ID {
+		return fmt.Errorf("keyboard.id %q collides with the QuickLook preview extension's bundle ID", kb.ID)
+	}
+	if c.QuickLookThumbnail != nil && kb.ID == c.QuickLookThumbnail.ID {
+		return fmt.Errorf("keyboard.id %q collides with the QuickLook thumbnail extension's bundle ID", kb.ID)
+	}
+	if c.AppClip != nil && kb.ID == c.AppClip.ID {
+		return fmt.Errorf("keyboard.id %q collides with the App Clip's bundle ID", kb.ID)
+	}
+	if kb.Name == "" {
+		kb.Name = c.Name
+	}
+	if strings.ContainsAny(kb.Name, "\r\n") {
+		return fmt.Errorf("keyboard.name %q must be a single line", kb.Name)
+	}
+	if kb.Language == "" {
+		kb.Language = "mul"
+	}
+	if strings.ContainsAny(kb.Language, " \t\r\n<>\"&") {
+		return fmt.Errorf("keyboard.language %q is not a valid language tag", kb.Language)
+	}
+	if kb.Layout == "" {
+		kb.Layout = "default"
+	}
+	if strings.ContainsAny(kb.Layout, " \t\r\n<>\"&") {
+		return fmt.Errorf("keyboard.layout %q is not a valid keyboard layout name", kb.Layout)
+	}
+	if strings.ContainsAny(kb.Symbol, "\r\n") {
+		return fmt.Errorf("keyboard.symbol %q must be a single line", kb.Symbol)
+	}
+	if strings.ContainsAny(kb.Description, "\r\n") {
+		return fmt.Errorf("keyboard.description must be a single line")
+	}
+	return nil
+}
+
 // validateQuickLookExtension checks the QuickLook extension of nsgo.yaml's
 // key, whose bundle ID is <app id>.<suffix> by default.
 func (c *Config) validateQuickLookExtension(ql *QuickLook, key, suffix string) error {
@@ -680,6 +1129,9 @@ func (c *Config) validateQuickLookExtension(ql *QuickLook, key, suffix string) e
 	}
 	if len(ql.Types) == 0 {
 		for _, f := range c.FileTypes {
+			if f.Folders {
+				continue
+			}
 			ql.Types = append(ql.Types, f.ID)
 		}
 	}
@@ -695,6 +1147,11 @@ func (c *Config) validateQuickLookExtension(ql *QuickLook, key, suffix string) e
 			return fmt.Errorf("%s.types[%d]: the type %q is listed twice", key, i, uti)
 		}
 		seen[uti] = true
+	}
+	for i, pattern := range ql.Resources {
+		if err := validateGlobPattern(pattern, "fonts/**"); err != nil {
+			return fmt.Errorf("%s.resources[%d] %q: %w", key, i, pattern, err)
+		}
 	}
 	return nil
 }
@@ -742,6 +1199,18 @@ func (c *Config) validateCloud() error {
 	return nil
 }
 
+func (c *Config) validateAttest() error {
+	switch c.Apple.AppAttest {
+	case "", "development", "production":
+	default:
+		return fmt.Errorf("apple.app_attest must be \"development\" or \"production\", not %q", c.Apple.AppAttest)
+	}
+	if c.Android.PlayIntegrityProject < 0 {
+		return fmt.Errorf("android.play_integrity_project must be a positive Google Cloud project number, not %d", c.Android.PlayIntegrityProject)
+	}
+	return nil
+}
+
 func (c *Config) validateUpdates() error {
 	u := &c.Updates
 	if err := ValidateChannel(u.Channel); err != nil {
@@ -771,6 +1240,34 @@ func (c *Config) validateUpdates() error {
 	}
 	if !strings.HasSuffix(u.Feed, "/") {
 		u.Feed += "/"
+	}
+	return nil
+}
+
+func (c *Config) validateStore() error {
+	if p := strings.TrimSpace(c.Store.AppStore.Platform); p != "" {
+		switch strings.ToLower(p) {
+		case "ios", "macos", "tvos", "visionos":
+			c.Store.AppStore.Platform = strings.ToLower(p)
+		default:
+			return fmt.Errorf("store.app_store.platform %q is invalid; use ios, macos, tvos or visionos", p)
+		}
+	}
+	if track := strings.TrimSpace(c.Store.GooglePlay.Track); track != "" {
+		if strings.ContainsAny(track, "/ \t\n\r") {
+			return fmt.Errorf("store.google_play.track %q contains invalid characters", track)
+		}
+		c.Store.GooglePlay.Track = track
+	}
+	if f := c.Store.GooglePlay.Rollout; f != nil {
+		if !(*f > 0 && *f < 1) {
+			return fmt.Errorf("store.google_play.rollout %g must be strictly between 0 and 1", *f)
+		}
+	}
+	if pr := c.Store.GooglePlay.InAppUpdatePriority; pr != nil {
+		if *pr < 0 || *pr > 5 {
+			return fmt.Errorf("store.google_play.in_app_update_priority %d must be between 0 and 5", *pr)
+		}
 	}
 	return nil
 }
@@ -1132,43 +1629,43 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// miniGameSubpackageName is a subpackage's name in nsgo.yaml's minigame.subpackages, which names its folder and its game.json entry.
-var miniGameSubpackageName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+// subpackageName is a subpackage's name in nsgo.yaml's miniprogram.subpackages or minigame.subpackages, which names its folder and its manifest entry.
+var subpackageName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
-// reservedMiniGameSubpackage is the subpackage the build puts the module in.
-const reservedMiniGameSubpackage = "nsgo-app"
+// reservedSubpackage is the subpackage the build puts the module in.
+const reservedSubpackage = "nsgo-app"
 
-// validateMiniGameSubpackages refuses minigame.subpackages whose names are not valid or repeat, whose resources are empty, outside resources/ or not valid patterns, and two subpackages that name the same files where that shows without the files: the same path, one path in another's folder, or a pattern that takes another's path. The build refuses a file two patterns take when it lays the files out.
-func validateMiniGameSubpackages(subs []MiniGameSubpackage) error {
+// validateSubpackages refuses miniprogram.subpackages or minigame.subpackages whose names are not valid or repeat, whose resources are empty, outside resources/ or not valid patterns, and two subpackages that name the same files where that shows without the files: the same path, one path in another's folder, or a pattern that takes another's path. The build refuses a file two patterns take when it lays the files out.
+func validateSubpackages(key string, subs []Subpackage) error {
 	type owned struct{ sub, pattern string }
 	var all []owned
 	names := map[string]string{}
 	for i, s := range subs {
-		if !miniGameSubpackageName.MatchString(s.Name) {
-			return fmt.Errorf("minigame.subpackages[%d]: name %q must be letters, digits, _ and -, starting with a letter or digit, at most 64 characters", i, s.Name)
+		if !subpackageName.MatchString(s.Name) {
+			return fmt.Errorf("%s[%d]: name %q must be letters, digits, _ and -, starting with a letter or digit, at most 64 characters", key, i, s.Name)
 		}
-		if strings.EqualFold(s.Name, reservedMiniGameSubpackage) {
-			return fmt.Errorf("minigame.subpackages[%d]: name %q is the module's own subpackage", i, s.Name)
+		if strings.EqualFold(s.Name, reservedSubpackage) {
+			return fmt.Errorf("%s[%d]: name %q is the module's own subpackage", key, i, s.Name)
 		}
 		// Folder names may not differ only in case: macOS and Windows file systems would merge them.
 		if prev, ok := names[strings.ToLower(s.Name)]; ok {
-			return fmt.Errorf("minigame.subpackages: %q and %q name the same subpackage", prev, s.Name)
+			return fmt.Errorf("%s: %q and %q name the same subpackage", key, prev, s.Name)
 		}
 		names[strings.ToLower(s.Name)] = s.Name
 		if len(s.Resources) == 0 {
-			return fmt.Errorf("minigame.subpackages %s: resources is empty; list the files, folders or patterns under resources/ it holds", s.Name)
+			return fmt.Errorf("%s %s: resources is empty; list the files, folders or patterns under resources/ it holds", key, s.Name)
 		}
 		seen := map[string]bool{}
 		for _, entry := range s.Resources {
 			pattern := strings.TrimSuffix(entry, "/")
 			if pattern == "." || pattern == "" || !fs.ValidPath(pattern) || strings.ContainsAny(pattern, "\\:\x00\r\n") {
-				return fmt.Errorf("minigame.subpackages %s: resources entry %q must be a path under resources/ with forward slashes, without .. or a leading /", s.Name, entry)
+				return fmt.Errorf("%s %s: resources entry %q must be a path under resources/ with forward slashes, without .. or a leading /", key, s.Name, entry)
 			}
 			if _, err := path.Match(pattern, ""); err != nil {
-				return fmt.Errorf("minigame.subpackages %s: resources entry %q is not a valid pattern: %v", s.Name, entry, err)
+				return fmt.Errorf("%s %s: resources entry %q is not a valid pattern: %v", key, s.Name, entry, err)
 			}
 			if seen[pattern] {
-				return fmt.Errorf("minigame.subpackages %s: resources lists %q twice", s.Name, entry)
+				return fmt.Errorf("%s %s: resources lists %q twice", key, s.Name, entry)
 			}
 			seen[pattern] = true
 			all = append(all, owned{s.Name, pattern})
@@ -1179,20 +1676,229 @@ func validateMiniGameSubpackages(subs []MiniGameSubpackage) error {
 			if a.sub == b.sub {
 				continue
 			}
-			if miniGamePatternsOverlap(a.pattern, b.pattern) || miniGamePatternsOverlap(b.pattern, a.pattern) {
-				return fmt.Errorf("minigame.subpackages: %s's %q and %s's %q take the same files; a resource goes in one subpackage", a.sub, a.pattern, b.sub, b.pattern)
+			if subpackagePatternsOverlap(a.pattern, b.pattern) || subpackagePatternsOverlap(b.pattern, a.pattern) {
+				return fmt.Errorf("%s: %s's %q and %s's %q take the same files; a resource goes in one subpackage", key, a.sub, a.pattern, b.sub, b.pattern)
 			}
 		}
 	}
 	return nil
 }
 
-// miniGamePatternsOverlap reports whether a takes b's files where that shows from the patterns alone: b is a path a takes, or a is a path in folder b. Two patterns that both take some file show only against the files.
-func miniGamePatternsOverlap(a, b string) bool {
-	if !hasMiniGameGlob(b) && MatchMiniGameResource(a, b) {
+// subpackagePatternsOverlap reports whether a takes b's files where that shows from the patterns alone: b is a path a takes, or a is a path in folder b. Two patterns that both take some file show only against the files.
+func subpackagePatternsOverlap(a, b string) bool {
+	if !hasSubpackageGlob(b) && MatchSubpackageResource(a, b) {
 		return true
 	}
-	return !hasMiniGameGlob(b) && strings.HasPrefix(a, b+"/")
+	return !hasSubpackageGlob(b) && strings.HasPrefix(a, b+"/")
 }
 
-func hasMiniGameGlob(s string) bool { return strings.ContainsAny(s, "*?[") }
+func hasSubpackageGlob(s string) bool { return strings.ContainsAny(s, "*?[") }
+
+func (c *Config) validateWasm() error {
+	switch c.Wasm.Split {
+	case "", "auto", "always", "off":
+	default:
+		return fmt.Errorf("wasm.split is %q; use auto, always or off", c.Wasm.Split)
+	}
+	switch c.Wasm.Mode {
+	case "", "shared", "memregs", "data":
+	default:
+		return fmt.Errorf("wasm.mode is %q; use shared, memregs or data", c.Wasm.Mode)
+	}
+	if c.Wasm.MaxChunkBytes < 0 {
+		return fmt.Errorf("wasm.max_chunk_bytes (%d) must be non-negative", c.Wasm.MaxChunkBytes)
+	}
+	if c.Wasm.MaxChunkBytes > 0 && c.Wasm.MaxChunkBytes < 64<<10 {
+		return fmt.Errorf("wasm.max_chunk_bytes (%d) must be at least 65536 bytes", c.Wasm.MaxChunkBytes)
+	}
+	seen := map[string]string{}
+	for i, ch := range c.Wasm.Chunks {
+		if !subpackageName.MatchString(ch.Name) {
+			return fmt.Errorf("wasm.chunks[%d]: name %q must be letters, digits, _ and -, starting with a letter or digit, at most 64 characters", i, ch.Name)
+		}
+		lower := strings.ToLower(ch.Name)
+		if prev, ok := seen[lower]; ok {
+			return fmt.Errorf("wasm.chunks: %q and %q name the same chunk", prev, ch.Name)
+		}
+		seen[lower] = ch.Name
+		if len(ch.Packages) == 0 && len(ch.Symbols) == 0 {
+			return fmt.Errorf("wasm.chunks %s: list at least one entry in packages or symbols", ch.Name)
+		}
+		for _, p := range ch.Packages {
+			if strings.TrimSpace(p) == "" {
+				return fmt.Errorf("wasm.chunks %s: packages contains an empty entry", ch.Name)
+			}
+		}
+		for _, s := range ch.Symbols {
+			if strings.TrimSpace(s) == "" {
+				return fmt.Errorf("wasm.chunks %s: symbols contains an empty entry", ch.Name)
+			}
+		}
+		if ch.Subpackage != "" && !subpackageName.MatchString(ch.Subpackage) {
+			return fmt.Errorf("wasm.chunks %s: subpackage %q is not a valid subpackage name", ch.Name, ch.Subpackage)
+		}
+	}
+	return nil
+}
+
+var steamDepotTargets = []string{
+	"macos_universal", "macos_arm64", "macos_x64",
+	"windows_x64", "windows_arm64",
+	"linux_x64", "linux_arm64",
+}
+
+func (c *Config) validateSteam() error {
+	if len(c.Steam.Depots) == 0 {
+		return nil
+	}
+	byDepot := make(map[uint32]string, len(c.Steam.Depots))
+	for _, target := range slices.Sorted(maps.Keys(c.Steam.Depots)) {
+		if !slices.Contains(steamDepotTargets, target) {
+			return fmt.Errorf("steam.depots.%s: %q is not a desktop target; use %s", target, target, strings.Join(steamDepotTargets, ", "))
+		}
+		id := c.Steam.Depots[target]
+		if id == 0 {
+			return fmt.Errorf("steam.depots.%s: depot ID must be positive", target)
+		}
+		if prev, dup := byDepot[id]; dup {
+			return fmt.Errorf("steam.depots: %s and %s both use depot %d", prev, target, id)
+		}
+		byDepot[id] = target
+	}
+	return nil
+}
+
+const (
+	androidRuntimeMinSDK    = 28
+	androidDefaultTargetSDK = 36
+)
+
+// androidChannelName is a valid channel key in nsgo.yaml's android.channels.
+var androidChannelName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
+// validateAndroidChannels checks android.channels names and per-channel overrides.
+func (c *Config) validateAndroidChannels() error {
+	if len(c.Android.Channels) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(c.Android.Channels))
+	for name := range c.Android.Channels {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if !androidChannelName.MatchString(name) {
+			return fmt.Errorf("android.channels.%s: channel name must be lowercase letters, digits, _ and -, starting with a letter or digit, at most 64 characters", name)
+		}
+		if name == "all" {
+			return fmt.Errorf("android.channels.all: %q is reserved for selecting every configured channel", name)
+		}
+		ch := c.Android.Channels[name]
+		if ch.MinSDK < 0 || (ch.MinSDK > 0 && ch.MinSDK < androidRuntimeMinSDK) {
+			return fmt.Errorf("android.channels.%s.min_sdk: %d is below the Android runtime floor %d", name, ch.MinSDK, androidRuntimeMinSDK)
+		}
+		if ch.TargetSDK < 0 {
+			return fmt.Errorf("android.channels.%s.target_sdk: must be positive", name)
+		}
+		effectiveTarget := c.Android.TargetSDK
+		if ch.TargetSDK > 0 {
+			effectiveTarget = ch.TargetSDK
+		}
+		if effectiveTarget == 0 {
+			effectiveTarget = androidDefaultTargetSDK
+		}
+		if ch.MinSDK > effectiveTarget {
+			return fmt.Errorf("android.channels.%s.min_sdk: %d exceeds target_sdk %d", name, ch.MinSDK, effectiveTarget)
+		}
+		for _, entry := range ch.ExcludeResources {
+			trimmed := strings.TrimSuffix(entry, "/")
+			if trimmed == "" || trimmed == "." || !fs.ValidPath(trimmed) || strings.ContainsAny(trimmed, "\\:\x00\r\n") {
+				return fmt.Errorf("android.channels.%s.exclude_resources: %q must be a relative path under resources/ with forward slashes", name, entry)
+			}
+		}
+		if strings.ContainsAny(ch.AppID, "\x00\r\n") {
+			return fmt.Errorf("android.channels.%s.app_id: contains a NUL or line break", name)
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateTestFlight() error {
+	tf := &c.Apple.TestFlight
+	seenGroups := make(map[string]bool, len(tf.Groups))
+	for i, raw := range tf.Groups {
+		g := strings.TrimSpace(raw)
+		if g == "" {
+			return fmt.Errorf("apple.testflight.groups[%d] must not be empty", i)
+		}
+		key := strings.ToLower(g)
+		if seenGroups[key] {
+			return fmt.Errorf("apple.testflight.groups repeats %q", g)
+		}
+		seenGroups[key] = true
+		tf.Groups[i] = g
+	}
+	seenTesters := make(map[string]bool, len(tf.Testers))
+	for i, raw := range tf.Testers {
+		email := strings.TrimSpace(raw)
+		if !validSimpleEmail(email) {
+			return fmt.Errorf("apple.testflight.testers[%d]: %q is not a valid email address", i, raw)
+		}
+		key := strings.ToLower(email)
+		if seenTesters[key] {
+			return fmt.Errorf("apple.testflight.testers repeats %q", email)
+		}
+		seenTesters[key] = true
+		tf.Testers[i] = email
+	}
+	if tf.File != "" {
+		tf.File = c.Resolve(strings.TrimSpace(tf.File))
+	}
+	if tf.FeedbackEmail != "" {
+		tf.FeedbackEmail = strings.TrimSpace(tf.FeedbackEmail)
+		if !validSimpleEmail(tf.FeedbackEmail) {
+			return fmt.Errorf("apple.testflight.feedback_email: %q is not a valid email address", tf.FeedbackEmail)
+		}
+	}
+	if tf.Review.ContactEmail != "" {
+		tf.Review.ContactEmail = strings.TrimSpace(tf.Review.ContactEmail)
+		if !validSimpleEmail(tf.Review.ContactEmail) {
+			return fmt.Errorf("apple.testflight.review.contact_email: %q is not a valid email address", tf.Review.ContactEmail)
+		}
+	}
+	return nil
+}
+
+func validSimpleEmail(s string) bool {
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	local, domain, ok := strings.Cut(s, "@")
+	return ok && local != "" && domain != "" && strings.Contains(domain, ".") && !strings.Contains(domain, "@")
+}
+
+func (c *Config) validateStoreVitals() error {
+	v := c.Store.Vitals
+	for _, rate := range []struct {
+		name  string
+		value *float64
+	}{
+		{"store.vitals.crash_rate", v.CrashRate},
+		{"store.vitals.anr_rate", v.ANRRate},
+	} {
+		if rate.value == nil {
+			continue
+		}
+		f := *rate.value
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f >= 1 {
+			return fmt.Errorf("%s must be a fraction in [0, 1) (e.g. 0.02 for 2%%)", rate.name)
+		}
+	}
+	if v.MaxCrashes != nil && *v.MaxCrashes < 0 {
+		return errors.New("store.vitals.max_crashes must be zero or positive")
+	}
+	if v.MaxRegressions != nil && *v.MaxRegressions < 0 {
+		return errors.New("store.vitals.max_regressions must be zero or positive")
+	}
+	return nil
+}

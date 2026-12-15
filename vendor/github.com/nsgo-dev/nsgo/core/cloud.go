@@ -14,6 +14,8 @@ var (
 	ErrCloudNotFound = errors.New("cloud: not found")
 	// ErrCloudConflict reports that a cloud file or key has conflicting local and remote versions that must be resolved.
 	ErrCloudConflict = errors.New("cloud: conflict")
+	// ErrCloudDownloading reports that a cloud file exists in the cloud container but has not been downloaded to this device yet; a download has been started and the caller should retry later rather than treat the file as missing.
+	ErrCloudDownloading = errors.New("cloud: downloading")
 )
 
 // CloudConflictError describes a conflict between local and remote versions of a cloud key or file. It unwraps to ErrCloudConflict.
@@ -91,5 +93,27 @@ type CloudStore interface {
 	OnConflict(resolve func(CloudConflict)) (stop func())
 }
 
-// CloudStore returns the per-app cloud storage backend passed in RootOptions.Cloud, or nil when the app uses the platform backend. It is core's part of package cloud, which apps use.
-func (cx *Scope) CloudStore() CloudStore { return cx.rt.cloud }
+// deniedCloudStore is returned by CloudStore to restricted scopes so neither
+// the app's RootOptions.Cloud store nor the native platform backend can be
+// reached.
+type deniedCloudStore struct{ err error }
+
+func (deniedCloudStore) Available() bool                            { return false }
+func (d deniedCloudStore) Get(string) ([]byte, error)               { return nil, d.err }
+func (d deniedCloudStore) Set(string, []byte) error                 { return d.err }
+func (d deniedCloudStore) Delete(string) error                      { return d.err }
+func (d deniedCloudStore) Keys() ([]string, error)                  { return nil, d.err }
+func (d deniedCloudStore) ReadFile(string) ([]byte, error)          { return nil, d.err }
+func (d deniedCloudStore) WriteFile(string, []byte) error           { return d.err }
+func (d deniedCloudStore) DeleteFile(string) error                  { return d.err }
+func (d deniedCloudStore) ListFiles() ([]string, error)             { return nil, d.err }
+func (deniedCloudStore) WatchChanges(func(CloudChangeEvent)) func() { return func() {} }
+func (deniedCloudStore) OnConflict(func(CloudConflict)) func()      { return func() {} }
+
+// CloudStore returns the per-app cloud storage backend passed in RootOptions.Cloud, or nil when the app uses the platform backend. It is core's part of package cloud, which apps use. Restricted scopes get a store whose operations fail with AccessDenied.
+func (cx *Scope) CloudStore() CloudStore {
+	if err := cx.gate(serviceCloudStore, ""); err != nil {
+		return deniedCloudStore{err: err}
+	}
+	return cx.rt.cloud
+}

@@ -1,10 +1,14 @@
 package linux
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 	"slices"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/shaderir"
 	"github.com/nsgo-dev/nsgo/internal/shaderir/glsl"
 )
 
@@ -89,6 +93,18 @@ const (
 	gpuGLRGB10A2           = 0x8059
 	gpuGLSRGB8Alpha8       = 0x8C43
 	gpuGLRGBA16F           = 0x881A
+	gpuGLCompressedDXT1    = 0x83F1
+	gpuGLCompressedSDXT1   = 0x8C4D
+	gpuGLCompressedDXT5    = 0x83F3
+	gpuGLCompressedSDXT5   = 0x8C4F
+	gpuGLCompressedBPTC    = 0x8E8C
+	gpuGLCompressedSBPTC   = 0x8E8D
+	gpuGLCompressedETC2RGB = 0x9274
+	gpuGLCompressedSETC2R  = 0x9275
+	gpuGLCompressedETC2A   = 0x9278
+	gpuGLCompressedSETC2A  = 0x9279
+	gpuGLCompressedASTC4   = 0x93B0
+	gpuGLCompressedSASTC4  = 0x93D0
 	gpuGLDepthComponent24  = 0x81A6
 	gpuGLDepth24Stencil8   = 0x88F0
 	gpuGLDepthComponent32F = 0x8CAC
@@ -159,9 +175,23 @@ const (
 	gpuGLMax3DTextureSize         = 0x8073
 	gpuGLMajorVersion             = 0x821B
 	gpuGLMinorVersion             = 0x821C
+	gpuGLNumExtensions            = 0x821D
+	gpuGLExtensions               = 0x1F03
 	gpuGLMaxVertexAttribs         = 0x8869
 	gpuGLMaxUniformBlockSize      = 0x8A30
 	gpuGLUniformBufferOffsetAlign = 0x8A34
+
+	// Timer queries (OpenGL 3.3 Core GL_TIME_ELAPSED / GLES EXT_disjoint_timer_query).
+	gpuGLQueryCounterBits     = 0x8864
+	gpuGLQueryResult          = 0x8866
+	gpuGLQueryResultAvailable = 0x8867
+	gpuGLTimeElapsed          = 0x88BF
+	gpuGLGPUDisjoint          = 0x8FBB
+
+	// Program binaries (OpenGL 4.1+ / GL_ARB_get_program_binary / OpenGL ES 3.0).
+	gpuGLProgramBinaryLength          = 0x8741
+	gpuGLNumProgramBinaryFormats      = 0x87FE
+	gpuGLProgramBinaryRetrievableHint = 0x8257
 )
 
 // glAPI abstracts OpenGL 3.3 Core / OpenGL ES 3.0 entry points so the full GPU command interpreter, resource manager, and state machine are unit-testable on any host while gpu.go wires it directly to libepoxy through purego on Linux.
@@ -217,6 +247,10 @@ type glAPI interface {
 	TexImage3D(target uint32, level, internalFormat, width, height, depth, border int32, format, typ uint32, data []byte)
 	TexSubImage3D(target uint32, level, x, y, z, width, height, depth int32, format, typ uint32, data []byte)
 	TexSubImage3DOffset(target uint32, level, x, y, z, width, height, depth int32, format, typ uint32, offset uintptr)
+	CompressedTexImage2D(target uint32, level int32, internalFormat uint32, width, height, border, imageSize int32, data []byte)
+	CompressedTexSubImage2D(target uint32, level, x, y, width, height int32, format uint32, imageSize int32, data []byte)
+	CompressedTexImage3D(target uint32, level int32, internalFormat uint32, width, height, depth, border, imageSize int32, data []byte)
+	CompressedTexSubImage3D(target uint32, level, x, y, z, width, height, depth int32, format uint32, imageSize int32, data []byte)
 	TexParameteri(target, pname uint32, param int32)
 	// EGLImageTargetTexture2D is glEGLImageTargetTexture2DOES, binding an EGLImage to the bound texture (gpu_gl_external.go).
 	EGLImageTargetTexture2D(target uint32, image uintptr)
@@ -273,6 +307,38 @@ type glAPI interface {
 	// Queries.
 	GetIntegerv(pname uint32) int32
 	GetError() uint32
+}
+
+// glTimerAPI is optionally implemented by glAPI providers that expose OpenGL 3.3 Core GL_TIME_ELAPSED or GLES EXT_disjoint_timer_query.
+type glTimerAPI interface {
+	SupportsTimerQueries() (supported, hasDisjoint bool)
+	GenQuery() uint32
+	DeleteQuery(id uint32)
+	BeginQuery(target, id uint32)
+	EndQuery(target uint32)
+	QueryResultAvailable(id uint32) bool
+	QueryResultUI64(id uint32) uint64
+}
+
+// glProgramBinaryAPI is optionally implemented by glAPI providers that support OpenGL 4.1+ / ARB_get_program_binary / OpenGL ES 3.0 program binaries.
+type glProgramBinaryAPI interface {
+	SupportsProgramBinary() bool
+	ProgramBinaryHint(prog uint32)
+	ProgramBinary(prog uint32, binaryFormat uint32, data []byte)
+	GetProgramBinary(prog uint32) (binaryFormat uint32, data []byte, ok bool)
+}
+
+const glMaxPendingTimingFrames = 16
+
+type glPendingTimingPass struct {
+	label     string
+	passIndex int
+	queryID   driver.GPUID
+	glQuery   uint32
+}
+
+type glPendingTimingFrame struct {
+	passes []glPendingTimingPass
 }
 
 type glGPUBuffer struct {
@@ -369,10 +435,15 @@ type glGPUContext struct {
 	readFBO             uint32
 	drawFBO             uint32
 	lastOffscreenColors int
+
+	hasDisjoint      bool
+	pendingTimings   []glPendingTimingFrame
+	completedTimings [][]driver.GPUPassTiming
 }
 
 func newGLGPUContext(gl glAPI, es bool, generation uint32, limits driver.GPULimits, features driver.GPUFeatures) *glGPUContext {
 	hasIndirect := true
+	hasDisjoint := false
 	if gl != nil {
 		major := gl.GetIntegerv(gpuGLMajorVersion)
 		minor := gl.GetIntegerv(gpuGLMinorVersion)
@@ -383,12 +454,19 @@ func newGLGPUContext(gl glAPI, es bool, generation uint32, limits driver.GPULimi
 				hasIndirect = major >= 4
 			}
 		}
+		if timer, ok := gl.(glTimerAPI); ok {
+			if supported, disjoint := timer.SupportsTimerQueries(); supported {
+				features.TimestampQueries = true
+				hasDisjoint = disjoint
+			}
+		}
 	}
 	return &glGPUContext{
 		gl:              gl,
 		es:              es,
 		hasBaseVertex:   !es,
 		hasDrawIndirect: hasIndirect,
+		hasDisjoint:     hasDisjoint,
 		generation:      generation,
 		limits:          limits,
 		features:        features,
@@ -462,11 +540,88 @@ func (c *glGPUContext) destroyAll() {
 		c.gl.DeleteFramebuffer(c.drawFBO)
 		c.drawFBO = 0
 	}
+	if timer, ok := c.gl.(glTimerAPI); ok {
+		for _, pf := range c.pendingTimings {
+			for _, p := range pf.passes {
+				if p.glQuery != 0 {
+					timer.DeleteQuery(p.glQuery)
+				}
+			}
+		}
+	}
+	c.pendingTimings = nil
+	c.completedTimings = nil
 	c.lastOffscreenColors = 0
+}
+
+// drainTimings collects completed pending timing frames (non-blocking unless force is true, used after glFinish) and returns all ready batches in submission order.
+func (c *glGPUContext) drainTimings(force bool) [][]driver.GPUPassTiming {
+	c.pollTimings(force)
+	if len(c.completedTimings) == 0 {
+		return nil
+	}
+	out := c.completedTimings
+	c.completedTimings = nil
+	return out
+}
+
+func (c *glGPUContext) pollTimings(force bool) {
+	if c == nil || len(c.pendingTimings) == 0 {
+		return
+	}
+	timer, ok := c.gl.(glTimerAPI)
+	if !ok {
+		c.pendingTimings = nil
+		return
+	}
+	consumed := 0
+	var disjoint bool
+	for _, pf := range c.pendingTimings {
+		if !force {
+			ready := true
+			for _, p := range pf.passes {
+				if !timer.QueryResultAvailable(p.glQuery) {
+					ready = false
+					break
+				}
+			}
+			if !ready {
+				break
+			}
+		}
+		if c.hasDisjoint && c.gl.GetIntegerv(gpuGLGPUDisjoint) != 0 {
+			disjoint = true
+		}
+		var batch []driver.GPUPassTiming
+		if !disjoint {
+			batch = make([]driver.GPUPassTiming, 0, len(pf.passes))
+		}
+		for _, p := range pf.passes {
+			if !disjoint {
+				ns := min(timer.QueryResultUI64(p.glQuery), math.MaxInt64)
+				batch = append(batch, driver.GPUPassTiming{
+					Label:     p.label,
+					PassIndex: p.passIndex,
+					QueryID:   p.queryID,
+					Duration:  time.Duration(ns),
+				})
+			}
+			timer.DeleteQuery(p.glQuery)
+		}
+		consumed++
+		if len(batch) > 0 {
+			c.completedTimings = append(c.completedTimings, batch)
+		}
+	}
+	if consumed > 0 {
+		copy(c.pendingTimings, c.pendingTimings[consumed:])
+		c.pendingTimings = c.pendingTimings[:len(c.pendingTimings)-consumed]
+	}
 }
 
 // executeFrame runs one submitted driver.GPUFrame against the active GL context: non-readback resource ops -> interleaved copy ops and render passes in recorded order -> readbacks.
 func (c *glGPUContext) executeFrame(frame driver.GPUFrame, defaultFBO uint32, surfaceW, surfaceH int32) ([]glGPUReadback, []glGPUError) {
+	c.pollTimings(false)
 	var (
 		readbacks   []glGPUReadback
 		errs        []glGPUError
@@ -481,6 +636,19 @@ func (c *glGPUContext) executeFrame(frame driver.GPUFrame, defaultFBO uint32, su
 			errs = append(errs, *err)
 		}
 	}
+	var (
+		timer      glTimerAPI
+		timedFrame []glPendingTimingPass
+	)
+	if c.features.TimestampQueries {
+		if t, ok := c.gl.(glTimerAPI); ok {
+			timer = t
+			if c.hasDisjoint && len(c.pendingTimings) == 0 {
+				// Clear sticky disjoint flag before beginning a fresh timed frame.
+				_ = c.gl.GetIntegerv(gpuGLGPUDisjoint)
+			}
+		}
+	}
 	copyIdx := 0
 	for passIdx, pass := range frame.Passes {
 		for ; copyIdx < len(frame.Copies) && frame.Copies[copyIdx].PassIndex <= passIdx; copyIdx++ {
@@ -488,8 +656,42 @@ func (c *glGPUContext) executeFrame(frame driver.GPUFrame, defaultFBO uint32, su
 				errs = append(errs, *err)
 			}
 		}
-		if err := c.execPass(pass, defaultFBO, surfaceW, surfaceH); err != nil {
-			errs = append(errs, *err)
+		var q uint32
+		if timer != nil && (pass.TimingLabel != "" || pass.TimestampQueryID != 0) {
+			q = timer.GenQuery()
+			if q != 0 {
+				timer.BeginQuery(gpuGLTimeElapsed, q)
+			}
+		}
+		passErr := c.execPass(pass, defaultFBO, surfaceW, surfaceH)
+		if q != 0 {
+			timer.EndQuery(gpuGLTimeElapsed)
+			if passErr == nil {
+				timedFrame = append(timedFrame, glPendingTimingPass{
+					label:     pass.TimingLabel,
+					passIndex: passIdx,
+					queryID:   pass.TimestampQueryID,
+					glQuery:   q,
+				})
+			} else {
+				timer.DeleteQuery(q)
+			}
+		}
+		if passErr != nil {
+			errs = append(errs, *passErr)
+		}
+	}
+	if len(timedFrame) > 0 {
+		if len(c.pendingTimings) >= glMaxPendingTimingFrames {
+			if timer != nil {
+				for _, p := range c.pendingTimings[0].passes {
+					timer.DeleteQuery(p.glQuery)
+				}
+			}
+			copy(c.pendingTimings, c.pendingTimings[1:])
+			c.pendingTimings[len(c.pendingTimings)-1] = glPendingTimingFrame{passes: timedFrame}
+		} else {
+			c.pendingTimings = append(c.pendingTimings, glPendingTimingFrame{passes: timedFrame})
 		}
 	}
 	for ; copyIdx < len(frame.Copies); copyIdx++ {
@@ -500,6 +702,7 @@ func (c *glGPUContext) executeFrame(frame driver.GPUFrame, defaultFBO uint32, su
 	for _, rop := range pendingRead {
 		readbacks = append(readbacks, c.execReadback(rop, defaultFBO, surfaceW, surfaceH))
 	}
+	c.pollTimings(false)
 	// Restore clean default framebuffer, VAO/program, and mask/scissor state for GTK.
 	c.gl.BindVertexArray(0)
 	c.gl.UseProgram(0)
@@ -692,6 +895,30 @@ func glTextureFormatInfo(f driver.GPUTextureFormat) (internalFmt int32, pixelFmt
 		return gpuGLRGBA16F, gpuGLRGBA, gpuGLHalfFloat, false, true
 	case driver.GPUFormatRGB10A2Unorm:
 		return gpuGLRGB10A2, gpuGLRGBA, gpuGLUnsignedInt2101010R, false, true
+	case driver.GPUFormatBC1RGBAUnorm:
+		return gpuGLCompressedDXT1, 0, 0, false, true
+	case driver.GPUFormatBC1RGBAUnormSRGB:
+		return gpuGLCompressedSDXT1, 0, 0, false, true
+	case driver.GPUFormatBC3RGBAUnorm:
+		return gpuGLCompressedDXT5, 0, 0, false, true
+	case driver.GPUFormatBC3RGBAUnormSRGB:
+		return gpuGLCompressedSDXT5, 0, 0, false, true
+	case driver.GPUFormatBC7RGBAUnorm:
+		return gpuGLCompressedBPTC, 0, 0, false, true
+	case driver.GPUFormatBC7RGBAUnormSRGB:
+		return gpuGLCompressedSBPTC, 0, 0, false, true
+	case driver.GPUFormatETC2RGB8Unorm:
+		return gpuGLCompressedETC2RGB, 0, 0, false, true
+	case driver.GPUFormatETC2RGB8UnormSRGB:
+		return gpuGLCompressedSETC2R, 0, 0, false, true
+	case driver.GPUFormatETC2RGBA8Unorm:
+		return gpuGLCompressedETC2A, 0, 0, false, true
+	case driver.GPUFormatETC2RGBA8UnormSRGB:
+		return gpuGLCompressedSETC2A, 0, 0, false, true
+	case driver.GPUFormatASTC4x4Unorm:
+		return gpuGLCompressedASTC4, 0, 0, false, true
+	case driver.GPUFormatASTC4x4UnormSRGB:
+		return gpuGLCompressedSASTC4, 0, 0, false, true
 	case driver.GPUFormatDepth24Plus:
 		return gpuGLDepthComponent24, gpuGLDepthComponent, gpuGLUnsignedInt, false, true
 	case driver.GPUFormatDepth24PlusStencil8:
@@ -736,9 +963,24 @@ func (c *glGPUContext) createTexture(id driver.GPUID, desc *driver.GPUTextureDes
 	if desc.Dimension == driver.GPUDimCube || desc.Dimension == driver.GPUDim3D {
 		c.gl.TexParameteri(target, gpuGLTextureWrapR, gpuGLClampToEdge)
 	}
+	compressed := desc.Format.IsCompressed()
 	for level := range mipLevels {
 		w := max(desc.Width>>level, 1)
 		h := max(desc.Height>>level, 1)
+		if compressed {
+			lvlSize := int32(desc.Format.ByteSize(w, h))
+			switch desc.Dimension {
+			case driver.GPUDimCube:
+				for face := range uint32(6) {
+					c.gl.CompressedTexImage2D(gpuGLTextureCubeMapPosX+face, int32(level), uint32(internalFmt), int32(w), int32(h), 0, lvlSize, nil)
+				}
+			case driver.GPUDim2DArray:
+				c.gl.CompressedTexImage3D(gpuGLTexture2DArray, int32(level), uint32(internalFmt), int32(w), int32(h), int32(layers), 0, lvlSize*int32(layers), nil)
+			default:
+				c.gl.CompressedTexImage2D(gpuGLTexture2D, int32(level), uint32(internalFmt), int32(w), int32(h), 0, lvlSize, nil)
+			}
+			continue
+		}
 		switch desc.Dimension {
 		case driver.GPUDimCube:
 			for face := range uint32(6) {
@@ -856,13 +1098,64 @@ func (c *glGPUContext) writeTexture(id driver.GPUID, dst driver.GPUTextureCopy, 
 	if t.eglImage != 0 {
 		return &glGPUError{code: driver.GPUErrorInvalidDescriptor, message: fmt.Sprintf("texture %d is imported and cannot be written", id)}
 	}
-	_, pixelFmt, pixelType, _, ok := glTextureFormatInfo(t.format)
+	internalFmt, pixelFmt, pixelType, _, ok := glTextureFormatInfo(t.format)
 	if !ok {
 		return &glGPUError{code: driver.GPUErrorInvalidDescriptor, message: fmt.Sprintf("unsupported texture format %d", t.format)}
 	}
 	mipW := max(t.width>>dst.MipLevel, 1)
 	mipH := max(t.height>>dst.MipLevel, 1)
 	if dst.OriginX >= mipW || dst.OriginY >= mipH {
+		return nil
+	}
+	if t.format.IsCompressed() {
+		if layout.Offset >= uint64(len(data)) {
+			return nil
+		}
+		src := data[layout.Offset:]
+		bw, bh := t.format.BlockSize()
+		bpb := t.format.BytesPerBlock()
+		if bw == 0 || bh == 0 || bpb == 0 {
+			return nil
+		}
+		uploadW := mipW - dst.OriginX
+		uploadH := mipH - dst.OriginY
+		if layout.RowsPerImage > 0 && layout.RowsPerImage*bh < uploadH {
+			uploadH = layout.RowsPerImage * bh
+		}
+		blocksX := (uploadW + bw - 1) / bw
+		bpr := layout.BytesPerRow
+		if bpr == 0 {
+			bpr = blocksX * bpb
+		} else if bpr < blocksX*bpb {
+			blocksX = bpr / bpb
+			uploadW = min(blocksX*bw, uploadW)
+		}
+		minRow := blocksX * bpb
+		if blocksX == 0 || uint64(len(src)) < uint64(minRow) {
+			return nil
+		}
+		maxBlocksY := (uploadH + bh - 1) / bh
+		availBlocksY := min(uint32((uint64(len(src))-uint64(minRow))/uint64(bpr))+1, maxBlocksY)
+		if availBlocksY == 0 {
+			return nil
+		}
+		uploadH = min(availBlocksY*bh, uploadH)
+		packed, err := driver.PackCompressedBlocks(t.format, uploadW, uploadH, driver.GPUDataLayout{BytesPerRow: bpr}, src)
+		if err != nil || len(packed) == 0 {
+			return nil
+		}
+		c.gl.BindTexture(t.target, t.glID)
+		switch t.dim {
+		case driver.GPUDimCube:
+			face := gpuGLTextureCubeMapPosX + min(dst.ArrayLayer, 5)
+			c.gl.CompressedTexSubImage2D(face, int32(dst.MipLevel), int32(dst.OriginX), int32(dst.OriginY), int32(uploadW), int32(uploadH), uint32(internalFmt), int32(len(packed)), packed)
+		case driver.GPUDim2DArray:
+			c.gl.CompressedTexSubImage3D(gpuGLTexture2DArray, int32(dst.MipLevel), int32(dst.OriginX), int32(dst.OriginY), int32(dst.ArrayLayer), int32(uploadW), int32(uploadH), 1, uint32(internalFmt), int32(len(packed)), packed)
+		default:
+			c.gl.CompressedTexSubImage2D(gpuGLTexture2D, int32(dst.MipLevel), int32(dst.OriginX), int32(dst.OriginY), int32(uploadW), int32(uploadH), uint32(internalFmt), int32(len(packed)), packed)
+		}
+		c.gl.BindTexture(t.target, 0)
+		t.rendered = false
 		return nil
 	}
 	uploadW := mipW - dst.OriginX
@@ -1023,19 +1316,90 @@ func (c *glGPUContext) createSampler(id driver.GPUID, desc *driver.GPUSamplerDes
 	return nil
 }
 
-// compilePipelineGLSL emits GLSL 3.30 Core or GLSL ES 3.00 sources and binding tables from desc, handling both single-module and separate VS/FS modules.
+// glslCompilePipeline wraps glsl.CompilePipeline so unit tests can count IR translations and assert zero calls on warm CachedArtifacts hits.
+var glslCompilePipeline = glsl.CompilePipeline
+
+// compiledGLSLFromArtifacts reconstructs glsl.PipelineSource directly from desc.CachedArtifacts without invoking glsl.CompilePipeline.
+func compiledGLSLFromArtifacts(desc *driver.GPUPipelineDesc, version glsl.GLSLVersion) (glsl.PipelineSource, bool) {
+	if desc == nil || desc.CachedArtifacts == nil {
+		return glsl.PipelineSource{}, false
+	}
+	art := desc.CachedArtifacts
+	var (
+		vsSrc, fsSrc string
+		ubs          []driver.GPUPipelineUniformBlock
+		sps          []driver.GPUPipelineSamplerPair
+	)
+	if version == glsl.GLSLVersionES300 {
+		vsSrc = art.GLESVertexSource
+		fsSrc = art.GLESFragmentSource
+		ubs = art.GLESUniformBlocks
+		sps = art.GLESSamplerPairs
+	} else {
+		vsSrc = art.GLSLVertexSource
+		fsSrc = art.GLSLFragmentSource
+		ubs = art.GLSLUniformBlocks
+		sps = art.GLSLSamplerPairs
+	}
+	if vsSrc == "" {
+		return glsl.PipelineSource{}, false
+	}
+	wantFrag := desc.Fragment.IR != nil || (desc.Vertex.IR == nil && fsSrc != "")
+	if wantFrag && fsSrc == "" {
+		return glsl.PipelineSource{}, false
+	}
+	out := glsl.PipelineSource{
+		VertexSource: vsSrc,
+	}
+	if wantFrag {
+		out.FragmentSource = fsSrc
+	}
+	if len(ubs) > 0 {
+		out.UniformBlocks = make([]glsl.UniformBlockSlot, len(ubs))
+		for i, u := range ubs {
+			out.UniformBlocks[i] = glsl.UniformBlockSlot{
+				Group:     u.Group,
+				Binding:   u.Binding,
+				BlockName: u.BlockName,
+				Slot:      u.Slot,
+			}
+		}
+	}
+	if len(sps) > 0 {
+		out.SamplerPairs = make([]glsl.SamplerPair, len(sps))
+		for i, sp := range sps {
+			out.SamplerPairs[i] = glsl.SamplerPair{
+				Name:           sp.Name,
+				Unit:           sp.Unit,
+				TextureGroup:   sp.TextureGroup,
+				TextureBinding: sp.TextureBinding,
+				SamplerGroup:   sp.SamplerGroup,
+				SamplerBinding: sp.SamplerBinding,
+				HasSampler:     sp.HasSampler,
+				TextureType:    shaderir.BasicType(sp.TextureType),
+				Comparison:     sp.Comparison,
+			}
+		}
+	}
+	return out, true
+}
+
+// compilePipelineGLSL emits GLSL 3.30 Core or GLSL ES 3.00 sources and binding tables from desc, bypassing IR translation whenever desc.CachedArtifacts carries valid sources for version.
 func compilePipelineGLSL(desc *driver.GPUPipelineDesc, version glsl.GLSLVersion) (glsl.PipelineSource, error) {
+	if compiled, ok := compiledGLSLFromArtifacts(desc, version); ok {
+		return compiled, nil
+	}
 	if desc == nil || desc.Vertex.IR == nil {
 		return glsl.PipelineSource{}, fmt.Errorf("pipeline missing vertex shader IR")
 	}
 	if desc.Fragment.IR == nil || desc.Fragment.IR == desc.Vertex.IR {
-		return glsl.CompilePipeline(desc.Vertex.IR, version)
+		return glslCompilePipeline(desc.Vertex.IR, version)
 	}
-	vs, err := glsl.CompilePipeline(desc.Vertex.IR, version)
+	vs, err := glslCompilePipeline(desc.Vertex.IR, version)
 	if err != nil {
 		return glsl.PipelineSource{}, err
 	}
-	fs, err := glsl.CompilePipeline(desc.Fragment.IR, version)
+	fs, err := glslCompilePipeline(desc.Fragment.IR, version)
 	if err != nil {
 		return glsl.PipelineSource{}, err
 	}
@@ -1073,8 +1437,10 @@ func (c *glGPUContext) createPipeline(id driver.GPUID, desc *driver.GPUPipelineD
 		return &glGPUError{code: driver.GPUErrorInvalidDescriptor, message: "nil pipeline descriptor"}
 	}
 	ver := glsl.GLSLVersionDefault
+	binBackend := "gl_progbin"
 	if c.es {
 		ver = glsl.GLSLVersionES300
+		binBackend = "gles_progbin"
 	}
 	compiled, err := compilePipelineGLSL(desc, ver)
 	if err != nil {
@@ -1083,48 +1449,86 @@ func (c *glGPUContext) createPipeline(id driver.GPUID, desc *driver.GPUPipelineD
 	if compiled.VertexSource == "" {
 		return &glGPUError{code: driver.GPUErrorShaderCompile, message: "empty vertex shader source"}
 	}
-	fragSrc := compiled.FragmentSource
-	if fragSrc == "" {
-		// Depth-only pass fallback fragment shader.
-		if c.es {
-			fragSrc = "#version 300 es\nprecision highp float;\nvoid main() {}\n"
-		} else {
-			fragSrc = "#version 330 core\nvoid main() {}\n"
+
+	var (
+		prog         uint32
+		binAPI       glProgramBinaryAPI
+		canProgBin   bool
+		loadedBinary bool
+	)
+	if desc.BlobCache != nil && desc.CacheKey != "" {
+		if api, ok := c.gl.(glProgramBinaryAPI); ok && api.SupportsProgramBinary() {
+			binAPI = api
+			canProgBin = true
+			if raw, hit := desc.BlobCache.GetBackendBlob(desc.CacheKey, binBackend); hit && len(raw) > 4 {
+				binFmt := binary.LittleEndian.Uint32(raw[:4])
+				cand := c.gl.CreateProgram()
+				binAPI.ProgramBinary(cand, binFmt, raw[4:])
+				if c.gl.GetProgramiv(cand, gpuGLLinkStatus) != 0 {
+					prog = cand
+					loadedBinary = true
+				} else {
+					c.gl.DeleteProgram(cand)
+				}
+			}
 		}
 	}
 
-	compileStage := func(kind uint32, src string) (uint32, string) {
-		sh := c.gl.CreateShader(kind)
-		c.gl.ShaderSource(sh, src)
-		c.gl.CompileShader(sh)
-		if c.gl.GetShaderiv(sh, gpuGLCompileStatus) == 0 {
-			info := c.gl.GetShaderInfoLog(sh)
-			c.gl.DeleteShader(sh)
-			return 0, info
+	if prog == 0 {
+		fragSrc := compiled.FragmentSource
+		if fragSrc == "" {
+			// Depth-only pass fallback fragment shader.
+			if c.es {
+				fragSrc = "#version 300 es\nprecision highp float;\nvoid main() {}\n"
+			} else {
+				fragSrc = "#version 330 core\nvoid main() {}\n"
+			}
 		}
-		return sh, ""
-	}
 
-	vs, vsErr := compileStage(gpuGLVertexShader, compiled.VertexSource)
-	if vs == 0 {
-		return &glGPUError{code: driver.GPUErrorShaderCompile, message: fmt.Sprintf("vertex shader compile failed: %s", vsErr)}
-	}
-	fs, fsErr := compileStage(gpuGLFragmentShader, fragSrc)
-	if fs == 0 {
+		compileStage := func(kind uint32, src string) (uint32, string) {
+			sh := c.gl.CreateShader(kind)
+			c.gl.ShaderSource(sh, src)
+			c.gl.CompileShader(sh)
+			if c.gl.GetShaderiv(sh, gpuGLCompileStatus) == 0 {
+				info := c.gl.GetShaderInfoLog(sh)
+				c.gl.DeleteShader(sh)
+				return 0, info
+			}
+			return sh, ""
+		}
+
+		vs, vsErr := compileStage(gpuGLVertexShader, compiled.VertexSource)
+		if vs == 0 {
+			return &glGPUError{code: driver.GPUErrorShaderCompile, message: fmt.Sprintf("vertex shader compile failed: %s", vsErr)}
+		}
+		fs, fsErr := compileStage(gpuGLFragmentShader, fragSrc)
+		if fs == 0 {
+			c.gl.DeleteShader(vs)
+			return &glGPUError{code: driver.GPUErrorShaderCompile, message: fmt.Sprintf("fragment shader compile failed: %s", fsErr)}
+		}
+
+		prog = c.gl.CreateProgram()
+		if canProgBin {
+			binAPI.ProgramBinaryHint(prog)
+		}
+		c.gl.AttachShader(prog, vs)
+		c.gl.AttachShader(prog, fs)
+		c.gl.LinkProgram(prog)
 		c.gl.DeleteShader(vs)
-		return &glGPUError{code: driver.GPUErrorShaderCompile, message: fmt.Sprintf("fragment shader compile failed: %s", fsErr)}
-	}
-
-	prog := c.gl.CreateProgram()
-	c.gl.AttachShader(prog, vs)
-	c.gl.AttachShader(prog, fs)
-	c.gl.LinkProgram(prog)
-	c.gl.DeleteShader(vs)
-	c.gl.DeleteShader(fs)
-	if c.gl.GetProgramiv(prog, gpuGLLinkStatus) == 0 {
-		info := c.gl.GetProgramInfoLog(prog)
-		c.gl.DeleteProgram(prog)
-		return &glGPUError{code: driver.GPUErrorShaderCompile, message: fmt.Sprintf("program link failed: %s", info)}
+		c.gl.DeleteShader(fs)
+		if c.gl.GetProgramiv(prog, gpuGLLinkStatus) == 0 {
+			info := c.gl.GetProgramInfoLog(prog)
+			c.gl.DeleteProgram(prog)
+			return &glGPUError{code: driver.GPUErrorShaderCompile, message: fmt.Sprintf("program link failed: %s", info)}
+		}
+		if canProgBin && !loadedBinary {
+			if binFmt, data, ok := binAPI.GetProgramBinary(prog); ok && len(data) > 0 {
+				payload := make([]byte, 4+len(data))
+				binary.LittleEndian.PutUint32(payload[:4], binFmt)
+				copy(payload[4:], data)
+				_ = desc.BlobCache.PutBackendBlob(desc.CacheKey, binBackend, payload)
+			}
+		}
 	}
 
 	// Bind uniform block indices to flattened slots and combined sampler uniforms to texture units.
@@ -1863,7 +2267,7 @@ func flipRowsRGBA(pixels []byte, width, height int) {
 		return
 	}
 	tmp := make([]byte, stride)
-	for y := 0; y < height/2; y++ {
+	for y := range height / 2 {
 		top := y * stride
 		bot := (height - 1 - y) * stride
 		copy(tmp, pixels[top:top+stride])
@@ -1916,14 +2320,43 @@ func (c *glGPUContext) execReadback(op driver.GPUResourceOp, defaultFBO uint32, 
 		return glGPUReadback{id: op.ReadbackID}
 	}
 
-	pixels := make([]byte, int(w*h*4))
 	c.gl.PixelStorei(gpuGLPackAlignment, 1)
 	c.gl.PixelStorei(gpuGLPackRowLength, 0)
 	glY := int32(reg.Y)
 	if flipY {
 		glY = glFlipYRect(int32(reg.Y), int32(h), int32(targetH))
 	}
-	c.gl.ReadPixels(int32(reg.X), glY, int32(w), int32(h), gpuGLRGBA, gpuGLUnsignedByte, pixels)
+	// The software GPU's layout: float formats as the format stores them, which OpenGL ES reads back only as RGBA floats, so they are read so and encoded; RGB10A2Unorm packed as GL_UNSIGNED_INT_2_10_10_10_REV stores it, which OpenGL ES also allows; the rest as 8-bit RGBA.
+	var format driver.GPUTextureFormat
+	if !op.ReadbackSurface {
+		format = c.textures[op.ID].format
+	}
+	var pixels []byte
+	switch format {
+	case driver.GPUFormatRGBA16Float, driver.GPUFormatRGBA32Float, driver.GPUFormatR32Float, driver.GPUFormatRG11B10Float:
+		floats := make([]byte, int(w*h*16))
+		c.gl.ReadPixels(int32(reg.X), glY, int32(w), int32(h), gpuGLRGBA, gpuGLFloat, floats)
+		bpp := driver.GPUReadbackBytesPerPixel(format)
+		pixels = make([]byte, int(w*h)*bpp)
+		for i := range int(w * h) {
+			src := i
+			if flipY {
+				src = (int(h)-1-i/int(w))*int(w) + i%int(w)
+			}
+			var px [4]float32
+			for ch := range px {
+				px[ch] = math.Float32frombits(binary.LittleEndian.Uint32(floats[src*16+ch*4:]))
+			}
+			driver.EncodeGPUReadbackPixel(pixels[i*bpp:(i+1)*bpp], format, px)
+		}
+		flipY = false
+	case driver.GPUFormatRGB10A2Unorm:
+		pixels = make([]byte, int(w*h*4))
+		c.gl.ReadPixels(int32(reg.X), glY, int32(w), int32(h), gpuGLRGBA, gpuGLUnsignedInt2101010R, pixels)
+	default:
+		pixels = make([]byte, int(w*h*4))
+		c.gl.ReadPixels(int32(reg.X), glY, int32(w), int32(h), gpuGLRGBA, gpuGLUnsignedByte, pixels)
+	}
 	c.gl.BindFramebuffer(gpuGLReadFramebuffer, defaultFBO)
 	if flipY {
 		flipRowsRGBA(pixels, int(w), int(h))

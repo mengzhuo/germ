@@ -4,12 +4,12 @@ package web
 
 import (
 	goimage "image"
-	"log"
 	"strconv"
 	"syscall/js"
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/canvas2d"
 	"github.com/nsgo-dev/nsgo/internal/platform/canvasshade"
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
@@ -247,6 +247,25 @@ func (s *surface) canvasTexture(g *canvasGL, v *view, src driver.ImageSource) (g
 		g.pixels[px] = &shadePixels{glTexture: t, used: g.pass}
 		return t, density, true
 	}
+	if comp, cerr := resolveCompressed(src); comp != nil || cerr != nil {
+		if cerr != nil {
+			return glTexture{}, 0, false
+		}
+		key := src.Key()
+		density := float64(src.Density())
+		if src.Size.Width > 0 {
+			density = float64(comp.Width) / float64(src.Size.Width)
+		}
+		if t, ok := g.textures.get(key); ok {
+			return t, density, true
+		}
+		t, bytes, ok := uploadCompressedGL(gl, comp)
+		if !ok {
+			return glTexture{}, 0, false
+		}
+		g.textures.put(key, t, bytes)
+		return t, density, true
+	}
 	im := s.loadImage(src, v)
 	if !im.loaded {
 		return glTexture{}, 0, false
@@ -300,6 +319,21 @@ func (g *canvasGL) dropPixels() {
 	g.textures.endPass()
 }
 
+func (g *canvasGL) release() {
+	if g == nil || g.gl.IsNull() || g.gl.IsUndefined() {
+		return
+	}
+	for px, t := range g.pixels {
+		g.gl.Call("deleteTexture", t.tex)
+		delete(g.pixels, px)
+	}
+	g.textures.clear()
+	if lose := g.gl.Call("getExtension", "WEBGL_lose_context"); lose.Truthy() {
+		lose.Call("loseContext")
+	}
+	g.gl = js.Null()
+}
+
 // link translates p for canvas passes and links it; a program that fails
 // has a null prog.
 func (g *canvasGL) link(p *driver.ShaderProgram) *canvasProgram {
@@ -313,7 +347,7 @@ func (g *canvasGL) link(p *driver.ShaderProgram) *canvasProgram {
 		gl.Call("shaderSource", sh, src)
 		gl.Call("compileShader", sh)
 		if !gl.Call("getShaderParameter", sh, gl.Get("COMPILE_STATUS")).Truthy() {
-			log.Printf("nsgo: canvas shader: WebGL: %s", gl.Call("getShaderInfoLog", sh).String())
+			logging.Errorf("nsgo: canvas shader: WebGL: %s", gl.Call("getShaderInfoLog", sh).String())
 			gl.Call("deleteShader", sh)
 			return js.Null()
 		}
@@ -333,7 +367,7 @@ func (g *canvasGL) link(p *driver.ShaderProgram) *canvasProgram {
 	gl.Call("deleteShader", vs)
 	gl.Call("deleteShader", fs)
 	if !gl.Call("getProgramParameter", prog, gl.Get("LINK_STATUS")).Truthy() {
-		log.Printf("nsgo: canvas shader: WebGL: %s", gl.Call("getProgramInfoLog", prog).String())
+		logging.Errorf("nsgo: canvas shader: WebGL: %s", gl.Call("getProgramInfoLog", prog).String())
 		gl.Call("deleteProgram", prog)
 		return cp
 	}

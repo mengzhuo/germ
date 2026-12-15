@@ -7,7 +7,7 @@
 
 | 指标 | 值 | 怎么测的 |
 | --- | --- | --- |
-| 打包体积（x64） | 20.9 MB，单个 `Germ.exe`（govt 后端不再附带 `ghostty-vt.dll`） | `go tool nsgo build -target windows_x64` + `ls -l dist/` |
+| 打包体积（x64） | 19.3 MB，单个 `Germ.exe`（govt 后端不再附带 `ghostty-vt.dll`） | `go tool nsgo build -target windows_x64` + `ls -l dist/` |
 | 体积构成 | `.rdata` 10.2 MiB、`.text` 9.0 MiB、`.data` 1.2 MiB，其余 0.5 MiB | `debug/pe` 读 dist 产物 |
 | 体积预算 | Go 运行时 1.6 MB；MCP SDK（含 net/http、crypto/tls）6.1 MB；nsgo + 终端 + 业务 13.2 MB | 空 main 与只引 MCP SDK 的 main 各构建一次，差值与上表相减 |
 | 开发构建 `germ.exe` | 24.7 MB（未裁剪调试信息） | `go build -o germ.exe .` |
@@ -128,6 +128,23 @@ $ ./germ.exe -selfcheck
 上表是实测回归：写入路径慢了约 8–18%，这轮拆函数没有把分配优化带进 `gbench` 的写入路径。
 复测命令：`go test ./tools/gbench -bench 'ColouredOutput|Erase|Scroll' -count 3`。
 验证：`go vet ./...`、`go test ./...`、`go test github.com/nsgo-dev/nsgo/base/terminal github.com/nsgo-dev/nsgo/base/terminal/internal/vt github.com/mengzhuo/govt`、`germ.exe -selfcheck`。
+
+## 2026-12-15：nsgo v0.6.1-nightly.20261213
+
+新 nightly 带来行缓存渲染、带选项的搜索（大小写、正则、整词）、终端行缓存与帧时钟的动画定速
+（`frameclock.go` 的 `animationFramePace`）、`Terminal.Send` 的输入背压返回值、同步提交的呈现序号、
+in-band resize 模式与 Kitty 图形动画钩子。Go 下限升到 1.27.5。
+纯 Go 端口的适配：`Terminal.Send` 改为返回是否入队，Germ 的 `Session` 接口与测试桩同步；
+`vt.Terminal` 补上 `AnimationTick`（无 Kitty 动画，恒 false）和 `ModeInBandResize` 常量，
+这两个上游特性在纯 Go 端口仍是空实现（未测）。vendored nsgo 仍带本地补丁：纯 Go 终端后端、
+`frameRate` 上限、输出突发合并、同步帧光标 hold 和 resize 后重绘；旧的 `frameDue` 由上游帧时钟的
+动画定速取代并删除，配置的帧率上限保留在 `frameclock.go`，测试改为 `TestFrameRateDue`。
+
+本机实测（amd64，`build.cmd`）：单个 `Germ.exe` 19.3 MB（更新前 18.3 MB）；
+`germ.exe -selfcheck` 的 cmd 会话：prompt 77ms、echo round-trip 27ms。
+验证：`go vet ./...`、`go test ./...`、
+`go test github.com/nsgo-dev/nsgo/base/terminal github.com/nsgo-dev/nsgo/base/terminal/internal/vt github.com/nsgo-dev/nsgo/internal/platform/windows github.com/mengzhuo/govt`、
+`germ.exe -selfcheck`。**开窗口的帧时间与 CPU 数字未测**（需要窗口采样）。
 
 ## 2026-12-09：govt v0.7.0
 

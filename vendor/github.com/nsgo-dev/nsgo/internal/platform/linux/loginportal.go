@@ -4,12 +4,12 @@ package linux
 
 import (
 	"errors"
-	"log"
 	"os"
 	"sync"
 	"sync/atomic"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 const backgroundPortal = "org.freedesktop.portal.Background"
@@ -79,7 +79,7 @@ func (c *portalLogin) next() {
 	for len(c.commands) > 0 && !c.commands[0].set {
 		r := c.commands[0]
 		c.commands = c.commands[1:]
-		if !r.owner.closing && r.owner.engine != nil {
+		if !r.owner.closing.Load() && r.owner.engine != nil {
 			r.owner.engine.Dispatch(driver.Event{Kind: driver.EventLaunchAtLogin, Count: r.id, Finished: c.known && c.enabled})
 		}
 	}
@@ -90,6 +90,7 @@ func (c *portalLogin) next() {
 	c.serial++
 	serial := c.serial
 	r := c.commands[0]
+	ensureLoginPortalCallbacks()
 	bindPermissions()
 	bindSession()
 	appID := currentLinuxSandbox(c.root.opts.ID).appID
@@ -103,7 +104,7 @@ func (c *portalLogin) next() {
 		if c.closed.Load() {
 			return
 		}
-		portalQueue() <- func() {
+		portalQueue().enqueue(func() {
 			if c.closed.Load() {
 				return
 			}
@@ -132,7 +133,7 @@ func (c *portalLogin) next() {
 				if c.watch == 0 {
 					c.watch = gDBusConnectionSignalSubscribe(bus, cstr("org.freedesktop.DBus"), cstr("org.freedesktop.DBus"), cstr("NameOwnerChanged"), cstr("/org/freedesktop/DBus"), cstr(portalDesktopName), 0, cbLoginPortalOwner, c.root.handle, 0)
 				}
-				portalQueue() <- func() {
+				portalQueue().enqueue(func() {
 					if c.closed.Load() {
 						return
 					}
@@ -167,11 +168,11 @@ func (c *portalLogin) next() {
 							c.finish(serial, errors.New("could not subscribe to the Background portal"))
 						}
 					})
-				}
+				})
 			})
-		}
+		})
 	}
-	if r.owner == nil || r.owner.closing {
+	if r.owner == nil || r.owner.closing.Load() {
 		send("")
 		return
 	}
@@ -181,6 +182,7 @@ func (c *portalLogin) next() {
 }
 
 func (c *portalLogin) subscribe() {
+	ensureLoginPortalCallbacks()
 	c.sub = gDBusConnectionSignalSubscribe(c.bus, cstr(portalDesktopName), cstr(portalRequestIface), cstr("Response"),
 		cstr(c.path), nil, 0, cbLoginPortalResponse, c.root.handle, 0)
 }
@@ -202,7 +204,7 @@ func (c *portalLogin) finish(serial uint64, err error) {
 	}
 	c.sub, c.path = 0, ""
 	if err != nil {
-		log.Printf("nsgo: launch at login: %v", err)
+		logging.Errorf("nsgo: launch at login: %v", err)
 	}
 	c.commands = c.commands[1:]
 	c.busy = false

@@ -40,8 +40,9 @@ type finger struct {
 	pressed         bool    // press heard PressDown
 	cancelled       bool    // it moved away from press
 	mode            dragMode
-	view            *View                   // the pan's or scroll view's
-	id              int                     // its Touch.ID: 0 for Drag's, as a mouse's
+	view            *View // the pan's or scroll view's
+	id              int   // its Touch.ID: 0 for Drag's, as a mouse's
+	pointer         driver.PointerKind
 	t0              time.Duration           // when it went down, which reports count from
 	downAt          time.Time               // when it went down, on the clock
 	from            driver.Point            // the scroll view's offset when it took the drag
@@ -114,7 +115,7 @@ func (a *App) drag(v *View, start driver.Point, path []driver.Point) {
 		return
 	}
 	a.inputBy(driver.ModalityPointer)
-	f := &finger{start: start, at: start, last: start, reporting: a.listensToTouches(), downAt: a.Clock.Now()}
+	f := &finger{start: start, at: start, last: start, reporting: a.listensToTouches(), pointer: a.defaultPanPointer(), downAt: a.Clock.Now()}
 	for p := a.viewAt(start, func(*View) bool { return true }); p != nil; p = p.Parent {
 		f.chain = append(f.chain, p)
 	}
@@ -135,7 +136,7 @@ func (a *App) drag(v *View, start driver.Point, path []driver.Point) {
 			a.pressIn(f)
 		}
 	}
-	for f.elapsed+driver.FrameInterval <= landing {
+	for f.elapsed+a.frameInterval() <= landing {
 		a.frame(f)
 	}
 	a.pressIn(f)
@@ -179,7 +180,7 @@ func (a *App) Touch(selector string, at driver.Point) *Finger {
 	start := v.pagePoint(at)
 	a.inputBy(driver.ModalityPointer)
 	a.nextFingerID++
-	f := &finger{start: start, at: start, last: start, reporting: a.listensToTouches(), id: a.nextFingerID, downAt: a.Clock.Now(),
+	f := &finger{start: start, at: start, last: start, reporting: a.listensToTouches(), id: a.nextFingerID, pointer: driver.PointerTouch, downAt: a.Clock.Now(),
 		t0: a.Clock.Now().Sub(a.start)}
 	for p := a.viewAt(start, func(*View) bool { return true }); p != nil; p = p.Parent {
 		f.chain = append(f.chain, p)
@@ -335,8 +336,9 @@ func (a *App) dropFinger(f *finger) {
 
 // frame takes one display frame of a gesture.
 func (a *App) frame(f *finger) {
-	a.elapse(driver.FrameInterval)
-	f.elapsed += driver.FrameInterval
+	interval := a.frameInterval()
+	a.elapse(interval)
+	f.elapsed += interval
 }
 
 func (a *App) pressIn(f *finger) {
@@ -441,16 +443,48 @@ func (v *View) scrollEnd() driver.Points {
 	return max(v.Content.Height*v.contentScale()-v.Frame.Size.Height, 0) + in.Bottom
 }
 
+func (a *App) screenPoint(page driver.Point) driver.Point {
+	if a.env != nil && a.env.WindowFrame.Move {
+		return driver.Point{X: a.env.WindowFrame.X + page.X, Y: a.env.WindowFrame.Y + page.Y}
+	}
+	return page
+}
+
+func (a *App) defaultPanPointer() driver.PointerKind {
+	if a.env != nil {
+		if a.env.Pointer == driver.PointerFine {
+			return driver.PointerMouse
+		}
+		if a.env.Pointer == driver.PointerCoarse {
+			return driver.PointerTouch
+		}
+		if a.env.Idiom == driver.IdiomDesktop || a.env.Idiom == driver.IdiomMac {
+			return driver.PointerMouse
+		}
+	}
+	return driver.PointerTouch
+}
+
 func (a *App) pan(f *finger, phase driver.GesturePhase, t driver.Point) {
-	ev := driver.Event{Kind: driver.EventPan, ID: f.view.ID, Phase: phase, Point: t, Position: f.view.localPoint(f.at), PagePosition: f.at, Velocity: f.velocity()}
+	ev := driver.Event{
+		Kind:           driver.EventPan,
+		ID:             f.view.ID,
+		Phase:          phase,
+		Point:          t,
+		Position:       f.view.localPoint(f.at),
+		PagePosition:   f.at,
+		ScreenPosition: a.screenPoint(f.at),
+		Velocity:       f.velocity(a.frameInterval()),
+		PointerKind:    f.pointer,
+	}
 	// A platform moves bound values before it reports the move.
 	a.anim.Gesture(&ev)
 	a.dispatch(ev)
 }
 
 // velocity is the finger's, in points per second, over its last frame.
-func (f *finger) velocity() driver.Point {
-	s := driver.Points(driver.FrameInterval.Seconds())
+func (f *finger) velocity(frame time.Duration) driver.Point {
+	s := driver.Points(frame.Seconds())
 	return driver.Point{X: (f.at.X - f.last.X) / s, Y: (f.at.Y - f.last.Y) / s}
 }
 
@@ -840,6 +874,13 @@ func (a *App) BlurWindow() {
 			delete(a.heldButtons, b)
 			if h.reported && h.tree != nil {
 				h.tree.Dispatch(driver.Event{Kind: driver.EventMouseUp, ID: h.id, Button: b})
+			}
+		}
+	}
+	if a.owner != nil && a.tree != nil {
+		if s := a.owner.surfaceModels[a.tree.ID()]; s != nil && s.config.Kind == SurfacePanel && s.config.HideOnBlur && !s.config.NoActivate {
+			if w := a.tree.Window(); w != nil && core.Untracked(a.root, w.Visible) {
+				a.tree.Dispatch(driver.Event{Kind: driver.EventWindowHidden})
 			}
 		}
 	}
@@ -1233,6 +1274,61 @@ func (a *App) Scroll(selector string, distance driver.Points) {
 	}
 	a.scrollEvent(v, driver.EventScrollDragEnd)
 	a.settle(v)
+	a.done()
+}
+
+// Fling swipes the scroll view selector names along its axis (positive
+// distance scrolls toward larger offsets, negative toward zero) and lifts
+// while moving so touch targets enter native fling momentum without waiting
+// for the glide to come to rest. Callers can advance briefly and issue another
+// Fling in the opposite direction to test mid-fling braking and reversal. On
+// targets without SwipeSurface it falls back to Scroll; headless runs drive
+// DragScroll momentum.
+func (a *App) Fling(selector string, distance driver.Points) {
+	a.t.Helper()
+	a.step("fling(%s, %v)", selector, distance)
+	if math.Abs(float64(distance)) < 0.5 {
+		a.t.Fatalf("nsgotest: fling(%q, %v): distance must be non-zero", selector, distance)
+	}
+	isScroll := func(v *View) bool {
+		return v.Kind == KindScroll || v.Kind == KindInput && v.Input.Multiline
+	}
+	v := a.pick(selector, "scroll view", func(m *View) (*View, bool) {
+		t := m.upTo(isScroll)
+		if t == nil {
+			t = m.downTo(isScroll)
+		}
+		return t, t != nil && !t.Scroll.Behavior.NoScroll
+	})
+	if a.target != nil {
+		if a.target.fling(v, distance) {
+			return
+		}
+		start := v.Offset.Y
+		if v.Scroll.Horizontal {
+			start = v.Offset.X
+		}
+		to := min(max(start+distance, 0), v.scrollEnd())
+		if math.Abs(float64(to-start)) >= 0.5 {
+			a.target.scroll(v, to-start)
+			a.done()
+		}
+		return
+	}
+	start := v.Offset
+	dragDist := min(max(distance/4, -200), 200)
+	off := start
+	if v.Scroll.Horizontal {
+		off.X = min(max(start.X+dragDist, 0), v.scrollEnd())
+	} else {
+		off.Y = min(max(start.Y+dragDist, 0), v.scrollEnd())
+	}
+	const flingVelocity float32 = 2500
+	vel := flingVelocity
+	if distance < 0 {
+		vel = -flingVelocity
+	}
+	a.DragScroll(selector, off, vel)
 	a.done()
 }
 

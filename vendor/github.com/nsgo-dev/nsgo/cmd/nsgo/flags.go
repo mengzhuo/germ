@@ -125,6 +125,7 @@ type devFlags struct {
 	profile     devProfileOptions
 	highlight   bool
 	devtools    bool
+	panel       *boolOverride
 	auto        bool
 	lang        string
 	clip        string
@@ -184,6 +185,7 @@ func bindDevFlags(fs *flag.FlagSet) *devFlags {
 	fs.StringVar(&f.profile.output, "profile-output", "", "the local profile file (default: .nsgo/profiles/cpu.pprof, heap.pprof or execution.trace)")
 	fs.BoolVar(&f.highlight, "highlight", false, "outline for a moment each view a commit of the running app changed")
 	fs.BoolVar(&f.devtools, "devtools", false, "open DevTools in the browser: the running app's views, state, profiler and a test recorder")
+	f.panel = boolFlag(fs, "panel", "embed the in-app DevTools debug panel in the running app (default: nsgo.yaml's dev.panel)")
 	fs.Var(&f.layout, "layout", "show DevTools' layout audit over the running app: alone every view's boxes, or what follows = joined by commas, bounds, grid (8 points) and grid=N, as -layout=bounds,grid=4")
 	fs.BoolVar(&f.auto, "automation", false, "let agents drive the running app over nsgo mcp, on macOS, Windows, Linux, the web, mini programs and Apple devices and simulators: windows, snapshots, presses, typing, menus, alerts and screenshots")
 	fs.StringVar(&f.lang, "lang", "", "start the app with --nsgo-lang, in this `locale`, as de or zh-Hant, or a pseudo locale: en-XA accents and lengthens its messages, ar-XB mirrors them")
@@ -206,30 +208,33 @@ func (f *devFlags) apply(p *project) {
 	if f.hotReload.set {
 		p.Dev.HotReload = &f.hotReload.value
 	}
+	f.panel.replace(&p.Dev.Panel)
 }
 
 // buildFlags are nsgo build's flags; those that name an nsgo.yaml value
 // replace it when the user gives them.
 type buildFlags struct {
 	*overrides
-	targets *override[string]
-	output  *override[string]
-	ldflags *[]string
-	open    *boolOverride
-	install *boolOverride
-	skip    *override[[]string]
-	jobs    *override[int]
-	channel *override[string]
-	notes   string
-	stream  string
-	rollout time.Duration
-	run     bool
-	embed   bool
-	release bool
-	dynamic bool
-	device  string
-	team    string
-	sign    signFlags
+	targets        *override[string]
+	output         *override[string]
+	ldflags        *[]string
+	open           *boolOverride
+	install        *boolOverride
+	skip           *override[[]string]
+	jobs           *override[int]
+	channel        *override[string]
+	androidChannel string
+	notes          string
+	stream         string
+	rollout        time.Duration
+	run            bool
+	embed          bool
+	release        bool
+	panel          bool
+	dynamic        bool
+	device         string
+	team           string
+	sign           signFlags
 }
 
 func bindBuildFlags(fs *flag.FlagSet) *buildFlags {
@@ -248,6 +253,7 @@ func bindBuildFlags(fs *flag.FlagSet) *buildFlags {
 	})
 	f.jobs = intFlag(fs, "jobs", "how many targets build at once, sharing compile workers across them (default: nsgo.yaml's build.jobs, else half the CPUs)")
 	f.channel = stringFlag(fs, "channel", "the `channel` the packages are handed out through, which decides how they update: direct, store, steam or none (default: nsgo.yaml's updates.channel)")
+	fs.StringVar(&f.androidChannel, "android-channel", "", "build signed Android APKs for configured android.channels `names` (comma-separated, or all)")
 	fs.StringVar(&f.notes, "release-notes", "", "a Markdown `file` of the release's notes, which the appcasts carry for the update prompts to show")
 	fs.StringVar(&f.stream, "release-channel", "", "the release `channel`, such as beta, the appcasts offer this release on: only users who opted into it with updater.SetChannel are offered it (default: the default stream)")
 	fs.DurationVar(&f.rollout, "phased-rollout", 0, "roll this release out in seven groups of installations, one more each `interval`, such as 24h, to automatic checks; manual checks get it at once (default: everyone at once)")
@@ -256,6 +262,7 @@ func bindBuildFlags(fs *flag.FlagSet) *buildFlags {
 	fs.StringVar(&f.team, "team", "", "the Apple developer `team` -run signs the iPhone's package with (default: the team Xcode last used)")
 	fs.BoolVar(&f.embed, "embed", false, "package the app for iOS, tvOS and Android apps of their own to embed: an XCFramework and an AAR")
 	fs.BoolVar(&f.release, "release", false, "add nsgo.yaml's build.release_tags (also added for store and steam builds)")
+	fs.BoolVar(&f.panel, "panel", false, "embed the in-app DevTools debug panel in the built package (adds the nsgodevtools build tag)")
 	fs.BoolVar(&f.dynamic, "dynamic", false, "with -embed, make the XCFramework of dynamic frameworks, which the host embeds, in place of static libraries")
 	f.sign.bind(fs)
 	return f
@@ -279,6 +286,7 @@ func (f *buildFlags) apply(p *project) {
 	f.skip.replace(&p.Build.SkipInstallers)
 	f.jobs.replace(&p.Build.Jobs)
 	f.channel.replace(&p.Updates.Channel)
+	p.androidChannel = f.androidChannel
 	if f.notes != "" {
 		p.updatesNotes, _ = filepath.Abs(f.notes)
 	}
@@ -286,6 +294,7 @@ func (f *buildFlags) apply(p *project) {
 	p.Build.LDFlags = append(p.Build.LDFlags, (*f.ldflags)...)
 	p.buildRun, p.buildEmbed, p.buildDynamic = f.run, f.embed, f.dynamic
 	p.buildReleaseTags = f.release
+	p.buildPanel = f.panel
 	p.buildDevice, p.buildTeam = f.device, f.team
 	f.sign.apply(p)
 }

@@ -53,9 +53,9 @@ $ CGO_ENABLED=0 go build ./...        # passes
 
 > The govt backend is experimental: no Kitty graphics, and state mirroring is not Ghostty's full one. Ghostty is
 > still the source of the theme set and its file format. The vendored govt is v0.8.0 plus `CursorVisibility`
-> callback plumbing, and nsgo carries two local patches: its frame clock paces ticks at the rate the running
-> animation needs, and a synchronized frame that ends just after showing the cursor keeps the last settled cursor
-> until ConPTY delivers the rest of its tail (at most 60 ms).
+> callback plumbing, and nsgo carries the pure-Go terminal backend plus local patches for the configured
+> frame-rate cap, burst coalescing, and keeping the last settled cursor when a synchronized frame ends just after
+> showing it until ConPTY delivers the rest of its tail (at most 60 ms).
 > Numbers and method: [docs/performance.md](docs/performance.md).
 
 ## Installation
@@ -72,7 +72,7 @@ The result is a single `germ.exe` beside the repository: no installer, no DLL, n
 
 ## Quick start
 
-Go 1.27.3+ and any shell you want to run (Git for Windows, MSYS2 or PowerShell).
+Go 1.27.5+ and any shell you want to run (Git for Windows, MSYS2 or PowerShell).
 
 ```powershell
 git clone <this repo> germ; cd germ
@@ -261,7 +261,7 @@ code 0 means the whole chain works.
 | Component | Version | Licence | Site |
 | --- | --- | --- | --- |
 | [govt](https://github.com/mengzhuo/govt) | v0.8.0 | MIT | https://github.com/mengzhuo/govt |
-| [nsgo](https://github.com/nsgo-dev/nsgo) | v0.5.1-nightly.20261208 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
+| [nsgo](https://github.com/nsgo-dev/nsgo) | v0.6.1-nightly.20261213 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.8.0 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
 | [Ghostty](https://ghostty.org) (theme set and format) | bundled | MIT | https://ghostty.org |
 | [Lucide](https://lucide.dev) (icons) | bundled | ISC | https://lucide.dev |

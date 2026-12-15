@@ -4,6 +4,7 @@ package linux
 
 import (
 	"cmp"
+	"slices"
 	"strings"
 	"sync"
 	"unsafe"
@@ -398,10 +399,10 @@ func (w *window) updateAccess(v *view) bool {
 		if prop := accEnums.propLevel; prop >= 0 {
 			if n.level > 0 {
 				var val gValue
-				gValueInit(uintptr(unsafe.Pointer(&val)), gTypeInt)
+				gValueInit(&val, gTypeInt)
 				gValueSetInt(&val, int32(n.level))
 				gtkAccessibleUpdatePropertyValue(acc, 1, &prop, &val)
-				gValueUnset(uintptr(unsafe.Pointer(&val)))
+				gValueUnset(&val)
 			} else {
 				gtkAccessibleResetProperty(acc, prop)
 			}
@@ -415,10 +416,10 @@ func (w *window) updateAccess(v *view) bool {
 		if prop := accEnums.propMultiSel; prop >= 0 {
 			if n.multiSelectable {
 				var val gValue
-				gValueInit(uintptr(unsafe.Pointer(&val)), gTypeBoolean)
+				gValueInit(&val, gTypeBoolean)
 				gValueSetBoolean(&val, 1)
 				gtkAccessibleUpdatePropertyValue(acc, 1, &prop, &val)
-				gValueUnset(uintptr(unsafe.Pointer(&val)))
+				gValueUnset(&val)
 			} else {
 				gtkAccessibleResetProperty(acc, prop)
 			}
@@ -436,10 +437,10 @@ func (w *window) updateAccess(v *view) bool {
 				continue
 			}
 			var val gValue
-			gValueInit(uintptr(unsafe.Pointer(&val)), gTypeDouble)
+			gValueInit(&val, gTypeDouble)
 			gValueSetDouble(&val, float64(vals[i]))
 			gtkAccessibleUpdatePropertyValue(acc, 1, &prop, &val)
-			gValueUnset(uintptr(unsafe.Pointer(&val)))
+			gValueUnset(&val)
 		}
 	}
 	prevStates := old.states
@@ -462,17 +463,17 @@ func (w *window) updateAccess(v *view) bool {
 		var val gValue
 		switch i {
 		case 2, 3: // checked, pressed: GTK reads a tristate as an int.
-			gValueInit(uintptr(unsafe.Pointer(&val)), gTypeInt)
+			gValueInit(&val, gTypeInt)
 			gValueSetInt(&val, accEnums.tristate[s])
 		case 1, 4, 7: // selected, expanded, invalid: GTK collects with g_value_get_int.
-			gValueInit(uintptr(unsafe.Pointer(&val)), gTypeInt)
+			gValueInit(&val, gTypeInt)
 			gValueSetInt(&val, int32(s))
 		default:
-			gValueInit(uintptr(unsafe.Pointer(&val)), gTypeBoolean)
+			gValueInit(&val, gTypeBoolean)
 			gValueSetBoolean(&val, int32(s))
 		}
 		gtkAccessibleUpdateStateValue(acc, 1, &state, &val)
-		gValueUnset(uintptr(unsafe.Pointer(&val)))
+		gValueUnset(&val)
 	}
 	if n.testID != old.testID {
 		if n.testID == "" {
@@ -494,10 +495,10 @@ func setAccessiblePropString(acc uintptr, prop int32, s string) {
 		return
 	}
 	var val gValue
-	gValueInit(uintptr(unsafe.Pointer(&val)), gTypeString)
+	gValueInit(&val, gTypeString)
 	gValueSetString(&val, cstr(s))
 	gtkAccessibleUpdatePropertyValue(acc, 1, &prop, &val)
-	gValueUnset(uintptr(unsafe.Pointer(&val)))
+	gValueUnset(&val)
 }
 
 // setAccessibleString sets string accessible property nick on acc, or resets it when s is empty.
@@ -542,10 +543,10 @@ func setPosition(acc uintptr, at, was driver.AccessibilityPosition) {
 			continue
 		}
 		var val gValue
-		gValueInit(uintptr(unsafe.Pointer(&val)), gTypeInt)
+		gValueInit(&val, gTypeInt)
 		gValueSetInt(&val, int32(now[i]))
 		gtkAccessibleUpdateRelationValue(acc, 1, &relation, &val)
-		gValueUnset(uintptr(unsafe.Pointer(&val)))
+		gValueUnset(&val)
 	}
 }
 
@@ -568,10 +569,10 @@ func (w *window) updateLabelRelation(v *view) {
 		return
 	}
 	var value gValue
-	gValueInit(uintptr(unsafe.Pointer(&value)), gtkAccessibleListGetType())
-	gValueTakeBoxed(uintptr(unsafe.Pointer(&value)), gtkAccessibleListNewFromList(list))
+	gValueInit(&value, gtkAccessibleListGetType())
+	gValueTakeBoxed(&value, gtkAccessibleListNewFromList(list))
 	gtkAccessibleUpdateRelationValue(v.widget, 1, &relation, &value)
-	gValueUnset(uintptr(unsafe.Pointer(&value)))
+	gValueUnset(&value)
 	gListFree(list)
 }
 
@@ -719,57 +720,139 @@ func rangeSetCurrentValueCallback(widget uintptr, value float64) int32 {
 	return 0
 }
 
-// setCanvasParts makes a canvas's named parts its accessible children and
-// announces live-region updates.
-func (w *window) setCanvasParts(v *view, nodes []driver.CanvasNode) {
-	if len(nodes) == 0 && len(v.parts) == 0 {
-		return
+func canvasPartRoleNick(role driver.Role) string {
+	if int(role) < len(roleNicks) && roleNicks[role] != "" {
+		return roleNicks[role]
 	}
-	var prev []driver.CanvasNode
-	if len(v.parts) > 0 {
-		prev = make([]driver.CanvasNode, len(v.parts))
-		for i, c := range v.parts {
-			prev[i] = c.node
-			forgetCanvasPartWidget(c.widget)
-			gtkWidgetUnparent(c.widget)
-			gObjectUnref(c.widget)
+	return "group"
+}
+
+func (v *view) canvasPartsEqual(nodes []driver.CanvasNode) bool {
+	if len(v.parts) != len(nodes) {
+		return false
+	}
+	for i := range nodes {
+		if v.parts[i].node != nodes[i] {
+			return false
 		}
 	}
-	v.parts = v.parts[:0]
+	return true
+}
+
+// setCanvasParts reconciles a canvas's named parts as its accessible children
+// in place (keeping existing GTK/AT-SPI widgets alive across value, state,
+// bounds, and sibling updates whenever their role is unchanged) and announces
+// live-region updates.
+func (w *window) setCanvasParts(v *view, nodes []driver.CanvasNode) {
+	if v.canvasPartsEqual(nodes) {
+		return
+	}
+	prevParts := v.parts
+	var prev []driver.CanvasNode
+	if len(prevParts) > 0 {
+		prev = make([]driver.CanvasNode, len(prevParts))
+		for i, c := range prevParts {
+			prev[i] = c.node
+		}
+	}
+	var focusedWidget uintptr
+	if top := w.toplevel(); top != 0 && gtkWindowGetFocus != nil {
+		focusedWidget = gtkWindowGetFocus(top)
+	}
+	focusedID := ""
+	if w.focusedPartCanvas == v && w.focusedPartID != "" {
+		focusedID = w.focusedPartID
+	} else if focusedWidget != 0 {
+		for _, c := range prevParts {
+			if c.widget == focusedWidget {
+				focusedID = c.node.NodeID()
+				break
+			}
+		}
+	}
+
 	partType := viewType
 	if partType == 0 {
 		partType = gtkLabelGetType()
 	}
-	var refocus uintptr
-	for _, n := range nodes {
-		nick := "group"
-		if int(n.Role) < len(roleNicks) && roleNicks[n.Role] != "" {
-			nick = roleNicks[n.Role]
-		}
-		c := newAccessibleWidget(partType, enumValue("role", nick))
-		gObjectRefSink(c)
-		gtkWidgetSetCanTarget(c, 0)
-		if !n.Disabled && n.EffectiveActions() != 0 {
-			gtkWidgetSetFocusable(c, 1)
-		}
-		gtkWidgetSetParent(c, v.widget)
+	matches := driver.MatchCanvasNodes(prev, nodes, func(a, b driver.CanvasNode) bool {
+		return canvasPartRoleNick(a.Role) == canvasPartRoleNick(b.Role)
+	})
+	reused := make([]bool, len(prevParts))
+	nextParts := make([]canvasPart, len(nodes))
+	created := make([]bool, len(nodes))
+	orderChanged := len(nodes) != len(prevParts)
+	boundsChanged := len(nodes) != len(prevParts)
+	for i, n := range nodes {
 		vp := driver.CanvasNodeViewProps(n)
 		vp.TestID = cmp.Or(n.TestID, n.ID)
+		keepFocused := focusedID != "" && n.NodeID() == focusedID
+		focusable := int32(0)
+		if (!n.Disabled && n.EffectiveActions() != 0) || keepFocused {
+			focusable = 1
+		}
+		if j := matches[i]; j >= 0 {
+			reused[j] = true
+			if j != i {
+				orderChanged = true
+			}
+			cp := prevParts[j]
+			if cp.bounds != n.Bounds {
+				boundsChanged = true
+			}
+			cp.bounds = n.Bounds
+			cp.node = n
+			gtkWidgetSetFocusable(cp.widget, focusable)
+			part := &view{widget: cp.widget, props: vp, access: cp.access}
+			w.updateAccess(part)
+			cp.access = part.access
+			setCanvasPartWidget(cp.widget, partRef{w: w, v: v, node: n})
+			nextParts[i] = cp
+			continue
+		}
+		orderChanged = true
+		boundsChanged = true
+		created[i] = true
+		c := newAccessibleWidget(partType, enumValue("role", canvasPartRoleNick(n.Role)))
+		gObjectRefSink(c)
+		gtkWidgetSetCanTarget(c, 0)
+		if focusable != 0 {
+			gtkWidgetSetFocusable(c, 1)
+		}
 		part := &view{widget: c, props: vp}
 		w.updateAccess(part)
 		setCanvasPartWidget(c, partRef{w: w, v: v, node: n})
-		v.parts = append(v.parts, canvasPart{widget: c, bounds: n.Bounds, node: n})
-		if w.focusedPartCanvas == v && w.focusedPartID != "" && n.NodeID() == w.focusedPartID {
-			refocus = c
+		nextParts[i] = canvasPart{widget: c, bounds: n.Bounds, node: n, access: part.access}
+	}
+	for j, cp := range prevParts {
+		if !reused[j] {
+			forgetCanvasPartWidget(cp.widget)
+			gtkWidgetUnparent(cp.widget)
+			gObjectUnref(cp.widget)
 		}
 	}
-	if refocus != 0 {
-		gtkWidgetSetFocusable(refocus, 1)
-		gtkWidgetGrabFocus(refocus)
-	} else if w.focusedPartCanvas == v {
-		w.focusedPartCanvas, w.focusedPartID = nil, ""
+	if orderChanged {
+		var nextSibling uintptr
+		for _, nextPart := range slices.Backward(nextParts) {
+			c := nextPart.widget
+			gtkWidgetInsertBefore(c, v.widget, nextSibling)
+			nextSibling = c
+		}
 	}
-	w.queueAllocate(v.widget)
+	v.parts = nextParts
+	if focusedID != "" {
+		if idx := driver.FindCanvasNode(nodes, focusedID); idx >= 0 {
+			if created[idx] || (w.focusedPartCanvas == v && focusedWidget != nextParts[idx].widget) {
+				gtkWidgetSetFocusable(nextParts[idx].widget, 1)
+				gtkWidgetGrabFocus(nextParts[idx].widget)
+			}
+		} else if w.focusedPartCanvas == v {
+			w.focusedPartCanvas, w.focusedPartID = nil, ""
+		}
+	}
+	if boundsChanged {
+		w.queueAllocate(v.widget)
+	}
 	for _, a := range driver.CanvasLiveChanges(prev, nodes) {
 		w.announce(a.Text, a.Live == driver.LiveRegionAssertive)
 	}
@@ -791,20 +874,38 @@ func (w *window) focusCanvasPart(v *view, nodeID string) {
 	}
 }
 
-// canvasPartKey handles standard keyboard actions when a canvas part holds focus.
-func (w *window) canvasPartKey(keyval, state uint32, repeat bool) bool {
-	cv := w.focusedPartCanvas
-	if cv == nil || cv.deleted || w.focusedPartID == "" || state&(gdkControl|gdkAlt|gdkSuper|gdkMeta) != 0 {
-		return false
-	}
-	var target *canvasPart
-	for i := range cv.parts {
-		if cv.parts[i].node.NodeID() == w.focusedPartID {
-			target = &cv.parts[i]
-			break
+// focusedCanvasPart returns the canvas and part that currently hold focus,
+// checking live GTK widget focus (Tab / AT-SPI navigation) before falling back
+// to programmatic focusCanvasPart tracking.
+func (w *window) focusedCanvasPart() (*view, *canvasPart) {
+	if top := w.toplevel(); top != 0 && gtkWindowGetFocus != nil {
+		if fw := gtkWindowGetFocus(top); fw != 0 {
+			if pr, ok := lookupCanvasPartWidget(fw); ok && pr.w == w && pr.v != nil && !pr.v.deleted {
+				if p := pr.v.part(fw); p != nil {
+					return pr.v, p
+				}
+			}
 		}
 	}
-	if target == nil || target.node.Disabled {
+	cv := w.focusedPartCanvas
+	if cv == nil || cv.deleted || w.focusedPartID == "" {
+		return nil, nil
+	}
+	for i := range cv.parts {
+		if cv.parts[i].node.NodeID() == w.focusedPartID {
+			return cv, &cv.parts[i]
+		}
+	}
+	return nil, nil
+}
+
+// canvasPartKey handles standard keyboard actions when a canvas part holds focus.
+func (w *window) canvasPartKey(keyval, state uint32, repeat bool) bool {
+	if state&(gdkControl|gdkAlt|gdkSuper|gdkMeta) != 0 {
+		return false
+	}
+	cv, target := w.focusedCanvasPart()
+	if cv == nil || target == nil || target.node.Disabled {
 		return false
 	}
 	var action string
@@ -845,11 +946,13 @@ func (w *window) canvasPartKey(keyval, state uint32, repeat bool) bool {
 	return false
 }
 
-// canvasPart is a canvas's named part: its widget, bounds and node metadata.
+// canvasPart is a canvas's named part: its widget, bounds, node metadata, and
+// last applied GtkAccessible state.
 type canvasPart struct {
 	widget uintptr
 	bounds driver.Bounds
 	node   driver.CanvasNode
+	access accessState
 }
 
 // part returns the canvas part whose widget is c, if any.

@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"image"
 	"image/png"
-	"log"
 	"math"
 	"net/url"
 	"os"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // System notifications as Windows' toasts through WinRT's ToastNotificationManager, and the badge as the taskbar button's overlay icon. An app outside an MSIX names itself with an AppUserModelID, its ID, which the current user's registry gives the app's name and icon, as toasts need; a press reaches the app while it runs, through the toast's Activated event, or starts the app through the COM activator. A notification's actions are the toast's buttons, activated in the background, with a text input for each reply action; their arguments carry the action's ID, and the activation the text typed. A scheduled toast is the notifier's, which shows it at its time whether the app runs or not.
@@ -58,13 +58,16 @@ var (
 	iidToastManagerStatics2 = parseGUID("7ab93c52-0e48-4750-ba9d-1a4113981847")
 	iidToastFactory         = parseGUID("04124b20-82c6-4229-b109-fd9ed4662b53")
 	iidToastNotification2   = parseGUID("9dfb9fd1-143a-490e-90bf-b9fba7132de7")
+	iidToastNotification3   = parseGUID("31e8aed8-8141-4f99-bc0a-c4ed21297d77")
 	iidXmlDocumentIO        = parseGUID("6cd0e74e-ee65-4489-9ebf-ca43e87ba637")
 	iidXmlDocument          = parseGUID("f7f3a506-1e87-42d6-bcfb-b8c809fa5494")
 	// IScheduledToastNotificationFactory and IScheduledToastNotification2.
 	iidScheduledToasts = parseGUID("e7bed191-0bb9-4189-8394-31761b476fd7")
 	iidScheduledToast2 = parseGUID("a66ea09c-31b4-43b0-b5dd-7a40e85363b1")
-	// TypedEventHandler<ToastNotification, IInspectable>, Activated's.
+	// TypedEventHandler<ToastNotification, ...> for Activated, Dismissed and Failed.
 	iidToastActivated = parseGUID("ab54de2d-97d9-5528-b6ad-105afe156530")
+	iidToastDismissed = parseGUID("61c2402f-0ed0-5a18-ab69-59f4aa99a368")
+	iidToastFailed    = parseGUID("95e3e803-c969-5e3a-9753-ea2ad22a9a33")
 	// IToastActivatedEventArgs and IToastActivatedEventArgs2, what Activated passes, the ValueSet of its user input as IMap<String, Object>, and IPropertyValue, an input's value.
 	iidToastActivatedArgs  = parseGUID("e3bf92f3-c197-436f-8265-0625824f8dac")
 	iidToastActivatedArgs2 = parseGUID("ab7da512-cc61-568e-81be-304ac31038fa")
@@ -81,6 +84,7 @@ const (
 	toastStaticsCreateNotifierWithID = 7
 	toastStatics2History             = 6
 	toastNotifierShow                = 6
+	toastNotifierHide                = 7
 	toastNotifierSetting             = 8
 	toastNotifierAddToSchedule       = 9
 	toastNotifierRemoveFromSchedule  = 10
@@ -93,13 +97,20 @@ const (
 	vectorViewGetAt                  = 6
 	vectorViewSize                   = 7
 	toastFactoryCreate               = 6
+	toastAddDismissed                = 9
+	toastRemoveDismissed             = 10
 	toastAddActivated                = 11
+	toastRemoveActivated             = 12
+	toastAddFailed                   = 13
+	toastRemoveFailed                = 14
 	toastArgsArguments               = 6
 	toastArgs2UserInput              = 6
 	mapLookup                        = 6
 	propertyValueGetString           = 19
 	toast2PutTag                     = 6
 	toast2PutGroup                   = 8
+	toast2PutSuppressPopup           = 10
+	toast3PutNotificationMirroring   = 7
 	toastHistoryRemoveGroup          = 6
 	toastHistoryRemoveGroupID        = 7
 	toastHistoryRemoveGroupedTagID   = 8
@@ -122,12 +133,22 @@ func comApartment() {
 // toasts is the toast notifier and the toasts showing, by the app's ID,
 // which the main thread keeps.
 var toasts struct {
-	once     sync.Once
-	notifier *comObject
-	aumid    string
-	packaged bool
-	shown    map[string]*comObject
-	repeats  *toastRepeatManager
+	notifier    *comObject
+	aumid       string
+	registered  string
+	primeFailed string
+	packaged    bool
+	failStep    string
+	failHR      uintptr
+	shown       shownToastMap
+	repeats     *toastRepeatManager
+}
+
+func isPackagedApp() bool {
+	var n uint32
+	// APPMODEL_ERROR_NO_PACKAGE: the app is no package's.
+	r, _, _ := getCurrentPackageFullName.Call(uintptr(unsafe.Pointer(&n)), 0)
+	return r != 15700
 }
 
 // hstring makes a WinRT string of s, which deleteHString frees.
@@ -159,65 +180,97 @@ func activationFactory(name string, iid *guid) *comObject {
 	return f
 }
 
-// toastNotifier returns the app's toast notifier, nil where it has none:
-// an MSIX's own, else one named by the app's ID, which it registers.
+func logToastFailure(step string, hr uintptr) {
+	if toasts.failStep == step && toasts.failHR == hr {
+		return
+	}
+	toasts.failStep, toasts.failHR = step, hr
+	logging.Errorf("%v", hresultError("nsgo: "+step, hr))
+}
+
+// toastNotifier returns the app's toast notifier, nil while it cannot be made:
+// an MSIX's own, else one named by the app's ID, which it registers. A failure
+// is not cached, as its cause may pass, and is logged once per distinct error.
 func (w *window) toastNotifier() *comObject {
-	toasts.once.Do(func() {
-		toasts.shown = map[string]*comObject{}
-		var n uint32
-		// APPMODEL_ERROR_NO_PACKAGE: the app is no package's.
-		r, _, _ := getCurrentPackageFullName.Call(uintptr(unsafe.Pointer(&n)), 0)
-		toasts.packaged = r != 15700
-		statics := activationFactory("Windows.UI.Notifications.ToastNotificationManager", &iidToastManagerStatics)
-		if statics == nil {
-			return
+	if toasts.notifier != nil {
+		return toasts.notifier
+	}
+	toasts.packaged = isPackagedApp()
+	h := hstring("Windows.UI.Notifications.ToastNotificationManager")
+	var statics *comObject
+	hr, _, _ := roGetActivationFactory.Call(h, uintptr(unsafe.Pointer(&iidToastManagerStatics)), uintptr(unsafe.Pointer(&statics)))
+	deleteHString(h)
+	if failed(hr) || statics == nil {
+		logToastFailure("ToastNotificationManager activation factory", hr)
+		return nil
+	}
+	defer statics.release()
+	var notifier *comObject
+	if toasts.packaged {
+		if hr := statics.call(toastStaticsCreateNotifier, uintptr(unsafe.Pointer(&notifier))); failed(hr) || notifier == nil {
+			logToastFailure("CreateToastNotifier", hr)
+			return nil
 		}
-		defer statics.release()
-		var notifier *comObject
-		if toasts.packaged {
-			if failed(statics.call(toastStaticsCreateNotifier, uintptr(unsafe.Pointer(&notifier)))) {
-				return
-			}
-		} else {
-			toasts.aumid = w.opts.ID
-			if toasts.aumid == "" {
-				toasts.aumid = "dev.nsgo.app"
-			}
-			registerAUMID(toasts.aumid, w.opts.Title)
-			id := hstring(toasts.aumid)
-			hr := statics.call(toastStaticsCreateNotifierWithID, id, uintptr(unsafe.Pointer(&notifier)))
-			deleteHString(id)
-			if failed(hr) {
-				return
+	} else {
+		toasts.aumid = toastAppID(w.opts.ID)
+		if toasts.registered != toasts.aumid {
+			if registerAUMID(toasts.aumid, w.opts.Title) {
+				toasts.registered = toasts.aumid
 			}
 		}
-		toasts.notifier = notifier
-	})
+		id := hstring(toasts.aumid)
+		hr := statics.call(toastStaticsCreateNotifierWithID, id, uintptr(unsafe.Pointer(&notifier)))
+		deleteHString(id)
+		if failed(hr) || notifier == nil {
+			logToastFailure("CreateToastNotifier("+toasts.aumid+")", hr)
+			return nil
+		}
+	}
+	toasts.notifier = notifier
+	toasts.failStep, toasts.failHR = "", 0
 	return toasts.notifier
 }
 
-// registerAUMID gives the current user's AppUserModelID id the app's
-// name and icon, which its toasts show.
-func registerAUMID(id, name string) {
+// registerAUMID gives the current user's AppUserModelID id the app's name,
+// icon, and COM toast activator, which unpackaged toasts need.
+func registerAUMID(id, name string) bool {
+	id = toastAppID(id)
 	var key syscall.Handle
 	path := `Software\Classes\AppUserModelId\` + id
-	if r, _, _ := regCreateKeyExW.Call(uintptr(syscall.HKEY_CURRENT_USER), uintptr(unsafe.Pointer(wide(path))), 0, 0, 0,
-		syscall.KEY_WRITE, 0, uintptr(unsafe.Pointer(&key)), 0); r != 0 {
-		return
+	const (
+		regOptionVolatile        = 1
+		errorChildMustBeVolatile = 1021
+	)
+	r, _, _ := regCreateKeyExW.Call(uintptr(syscall.HKEY_CURRENT_USER), uintptr(unsafe.Pointer(wide(path))), 0, 0, 0,
+		syscall.KEY_WRITE, 0, uintptr(unsafe.Pointer(&key)), 0)
+	if r == errorChildMustBeVolatile {
+		// Some Windows 11 builds leave AppUserModelId volatile; fall back so registration still succeeds.
+		r, _, _ = regCreateKeyExW.Call(uintptr(syscall.HKEY_CURRENT_USER), uintptr(unsafe.Pointer(wide(path))), 0, 0, regOptionVolatile,
+			syscall.KEY_WRITE, 0, uintptr(unsafe.Pointer(&key)), 0)
+	}
+	if r != 0 {
+		logging.Errorf("nsgo: register AppUserModelId %s: %v", id, syscall.Errno(r))
+		return false
 	}
 	defer syscall.RegCloseKey(key)
-	set := func(name, value string) {
-		v := syscall.StringToUTF16(value)
-		regSetValueExW.Call(uintptr(key), uintptr(unsafe.Pointer(wide(name))), 0, syscall.REG_SZ,
-			uintptr(unsafe.Pointer(&v[0])), uintptr(len(v)*2))
+	set := func(valName, value string) bool {
+		v := utf16Terminated(value)
+		if r, _, _ := regSetValueExW.Call(uintptr(key), uintptr(unsafe.Pointer(wide(valName))), 0, syscall.REG_SZ,
+			uintptr(unsafe.Pointer(&v[0])), uintptr(len(v)*2)); r != 0 {
+			logging.Errorf("nsgo: register AppUserModelId %s %s: %v", id, valName, syscall.Errno(r))
+			return false
+		}
+		return true
 	}
 	if name == "" {
 		name = filepath.Base(os.Args[0])
 	}
-	set("DisplayName", name)
+	ok := set("DisplayName", name)
+	ok = set("CustomActivator", formatGUID(toastActivatorCLSID(id))) && ok
 	if icon := appIconPNG(id); icon != "" {
 		set("IconUri", icon)
 	}
+	return ok
 }
 
 // appIconPNG writes the executable's icon as a PNG in the app's cache
@@ -244,6 +297,9 @@ func appIconPNG(id string) string {
 		return ""
 	}
 	path := filepath.Join(dir, "notification-icon.png")
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, buf.Bytes()) {
+		return path
+	}
 	if os.MkdirAll(dir, 0o755) != nil || os.WriteFile(path, buf.Bytes(), 0o644) != nil {
 		return ""
 	}
@@ -318,12 +374,12 @@ func (w *window) notificationSetting() int {
 	if n := w.toastNotifier(); n != nil {
 		// NotificationSetting: Enabled, then the ways it is turned off.
 		var setting int32
-		if !failed(n.call(toastNotifierSetting, uintptr(unsafe.Pointer(&setting)))) {
-			if setting == 0 {
-				return driver.NotificationsGranted
-			}
-			return driver.NotificationsDenied
+		hr := n.call(toastNotifierSetting, uintptr(unsafe.Pointer(&setting)))
+		status := notificationPermissionFromSetting(hr, setting)
+		if status == driver.NotificationsUnavailable {
+			logging.Errorf("%v", hresultError("nsgo: toast notifier setting", hr))
 		}
+		return status
 	}
 	return driver.NotificationsUnavailable
 }
@@ -527,8 +583,12 @@ func toastXML(n driver.Notification, launch string, packaged bool) string {
 	return s.String() + `</toast>`
 }
 
-// toastDocument is n's toast content as an XmlDocument launching with launch, nil where Windows cannot load it.
-func toastDocument(n driver.Notification, launch string) *comObject {
+// toastPrimerXML is the silent, textless toast shown and immediately removed to
+// provision Windows' WPN handler record for a newly seen unpackaged AUMID.
+const toastPrimerXML = `<toast><visual><binding template="ToastGeneric"><text></text></binding></visual><audio silent="true"/></toast>`
+
+// xmlDocumentFromString parses xml into a WinRT XmlDocument, nil on failure.
+func xmlDocumentFromString(xml string) *comObject {
 	var inspectable *comObject
 	class := hstring("Windows.Data.Xml.Dom.XmlDocument")
 	hr, _, _ := roActivateInstance.Call(class, uintptr(unsafe.Pointer(&inspectable)))
@@ -541,7 +601,7 @@ func toastDocument(n driver.Notification, launch string) *comObject {
 	if io == nil {
 		return nil
 	}
-	content := hstring(toastXML(n, launch, toasts.packaged))
+	content := hstring(xml)
 	hr = io.call(xmlDocumentIOLoadXML, content)
 	deleteHString(content)
 	io.release()
@@ -549,6 +609,118 @@ func toastDocument(n driver.Notification, launch string) *comObject {
 		return nil
 	}
 	return inspectable.query(&iidXmlDocument)
+}
+
+// toastDocument is n's toast content as an XmlDocument launching with launch, nil where Windows cannot load it.
+func toastDocument(n driver.Notification, launch string) *comObject {
+	return xmlDocumentFromString(toastXML(n, launch, toasts.packaged))
+}
+
+// shownToast owns a live ToastNotification COM object and its event
+// registration tokens so releasing it detaches every handler before releasing
+// the WinRT object.
+type shownToast struct {
+	toast        *comObject
+	activatedTok eventToken
+	dismissedTok eventToken
+	failedTok    eventToken
+	hasActivated bool
+	hasDismissed bool
+	hasFailed    bool
+}
+
+func (s *shownToast) release() {
+	if s.toast == nil {
+		return
+	}
+	if s.hasActivated {
+		s.toast.call(toastRemoveActivated, u64Args(uint64(s.activatedTok.value))...)
+		s.hasActivated = false
+	}
+	if s.hasDismissed {
+		s.toast.call(toastRemoveDismissed, u64Args(uint64(s.dismissedTok.value))...)
+		s.hasDismissed = false
+	}
+	if s.hasFailed {
+		s.toast.call(toastRemoveFailed, u64Args(uint64(s.failedTok.value))...)
+		s.hasFailed = false
+	}
+	s.toast.release()
+	s.toast = nil
+}
+
+func (w *window) postToastTask(fn func()) {
+	if w == nil {
+		return
+	}
+	target := w.rootWindow()
+	if target == nil || target.isClosed() {
+		return
+	}
+	target.post(fn)
+}
+
+// attachToastHandlers subscribes agile Activated, Dismissed and Failed
+// handlers to toast and returns the lifecycle entry that releases its event
+// subscriptions and COM reference once finished, replaced or closed.
+func (w *window) attachToastHandlers(toast *comObject, appID, launch string, post func(func())) *shownToastEntry {
+	if post == nil {
+		post = w.postToastTask
+	}
+	var e *engine.Engine
+	if w != nil {
+		e = w.engine
+	}
+	st := &shownToast{toast: toast}
+	entry := newShownToastEntry(st.release)
+
+	pressed := newHandler(&iidToastActivated, func(_ uintptr, args unsafe.Pointer) {
+		// What the user pressed, the toast or one of its buttons, says its arguments; a toast's own are launch's.
+		press := toastActivatedArguments(args)
+		if press == "" {
+			press = launch
+		}
+		_, action, press := parseToastActivationArgs(press)
+		if toastPresses.first(press, time.Now()) && e != nil {
+			e.Dispatch(toastActivationEvent(appID, action, func(key string) string { return toastUserInput(args, key) }))
+		}
+		post(func() {
+			toasts.shown.finish(appID, entry)
+			if action == "" && w != nil && !w.destroying && w.hwnd != 0 {
+				showWindow.Call(w.hwnd, swRestore)
+				setForegroundWindow.Call(w.hwnd)
+			}
+		})
+	})
+	pressed.agile = true
+	if hr := toast.call(toastAddActivated, pressed.ptr(), uintptr(unsafe.Pointer(&st.activatedTok))); !failed(hr) {
+		st.hasActivated = true
+	}
+	pressed.release()
+
+	dismissed := newHandler(&iidToastDismissed, func(_ uintptr, _ unsafe.Pointer) {
+		post(func() {
+			toasts.shown.finish(appID, entry)
+		})
+	})
+	dismissed.agile = true
+	if hr := toast.call(toastAddDismissed, dismissed.ptr(), uintptr(unsafe.Pointer(&st.dismissedTok))); !failed(hr) {
+		st.hasDismissed = true
+	}
+	dismissed.release()
+
+	failedHandler := newHandler(&iidToastFailed, func(_ uintptr, _ unsafe.Pointer) {
+		post(func() {
+			toasts.shown.finish(appID, entry)
+		})
+	})
+	failedHandler.agile = true
+	if hr := toast.call(toastAddFailed, failedHandler.ptr(), uintptr(unsafe.Pointer(&st.failedTok))); !failed(hr) {
+		st.hasFailed = true
+	}
+	failedHandler.release()
+
+	return entry
 }
 
 // showToast shows n as a toast tagged with its ID, or schedules it for its At, replacing the one of that tag, shown or scheduled, and reports whether the notifier took it.
@@ -568,6 +740,7 @@ func (w *window) showToast(n driver.Notification) bool {
 	doc := toastDocument(n, launch)
 	factory := activationFactory("Windows.UI.Notifications.ToastNotification", &iidToastFactory)
 	if doc == nil || factory == nil {
+		logging.Errorf("nsgo: show toast %q: xml=%v factory=%v", n.ID, doc != nil, factory != nil)
 		doc.release()
 		factory.release()
 		return false
@@ -577,47 +750,22 @@ func (w *window) showToast(n driver.Notification) bool {
 	factory.release()
 	doc.release()
 	if failed(hr) {
+		logging.Errorf("%v", hresultError("nsgo: create toast", hr))
 		return false
 	}
 	if !setToastIdentity(toast, &iidToastNotification2, n.ID) {
+		logging.Errorf("nsgo: show toast %q: failed to set tag/group", n.ID)
 		toast.release()
 		return false
 	}
-	appID, e := n.ID, w.engine
-	pressed := newHandler(&iidToastActivated, func(_ uintptr, args unsafe.Pointer) {
-		// What the user pressed, the toast or one of its buttons, says its arguments; a toast's own are launch's.
-		press := toastActivatedArguments(args)
-		if press == "" {
-			press = launch
-		}
-		_, action, press := parseToastActivationArgs(press)
-		if toastPresses.first(press, time.Now()) {
-			e.Dispatch(toastActivationEvent(appID, action, func(key string) string { return toastUserInput(args, key) }))
-		}
-		w.post(func() {
-			if old := toasts.shown[appID]; old != nil {
-				old.release()
-				delete(toasts.shown, appID)
-			}
-			if action == "" {
-				showWindow.Call(w.hwnd, swRestore)
-				setForegroundWindow.Call(w.hwnd)
-			}
-		})
-	})
-	pressed.agile = true
-	var token eventToken
-	toast.call(toastAddActivated, pressed.ptr(), uintptr(unsafe.Pointer(&token)))
-	pressed.release()
-	if failed(notifier.call(toastNotifierShow, toast.ptr())) {
-		toast.release()
+	entry := w.attachToastHandlers(toast, n.ID, launch, nil)
+	if hr := notifier.call(toastNotifierShow, toast.ptr()); failed(hr) {
+		logging.Errorf("%v", hresultError("nsgo: show toast", hr))
+		entry.release()
 		return false
 	}
 	removeToastHistory(n.ID, true)
-	if old := toasts.shown[n.ID]; old != nil {
-		old.release()
-	}
-	toasts.shown[n.ID] = toast
+	toasts.shown.put(n.ID, entry)
 	return true
 }
 
@@ -690,8 +838,84 @@ func stopToastRepeats() {
 	}
 }
 
+// primeUnpackagedToastNotifier ensures Windows' notification platform (WPN) has
+// a handler record for an unpackaged app's AppUserModelID before scheduling a
+// toast. Until at least one immediate toast has been shown for that AUMID,
+// IToastNotifier::get_Setting returns ERROR_NOT_FOUND (0x80070490) and
+// AddToSchedule queues toasts that WPN silently drops when due, even when a
+// Start menu shortcut exists. Showing one silent, popup-suppressed,
+// non-mirrored toast and immediately hiding and removing it from history
+// provisions the handler without surfacing anything to the user.
+func primeUnpackagedToastNotifier(notifier *comObject, aumid string) bool {
+	if notifier == nil || aumid == "" {
+		return false
+	}
+	var setting int32
+	hr := notifier.call(toastNotifierSetting, uintptr(unsafe.Pointer(&setting)))
+	if !needsToastHandlerPrime(hr) {
+		return false
+	}
+	if toasts.primeFailed == aumid {
+		return false
+	}
+	doc := xmlDocumentFromString(toastPrimerXML)
+	factory := activationFactory("Windows.UI.Notifications.ToastNotification", &iidToastFactory)
+	if doc == nil || factory == nil {
+		doc.release()
+		factory.release()
+		toasts.primeFailed = aumid
+		return false
+	}
+	var toast *comObject
+	hr = factory.call(toastFactoryCreate, doc.ptr(), uintptr(unsafe.Pointer(&toast)))
+	factory.release()
+	doc.release()
+	if failed(hr) || toast == nil {
+		toasts.primeFailed = aumid
+		return false
+	}
+	defer toast.release()
+	// Require SuppressPopup so priming can never flash a blank banner.
+	t2 := toast.query(&iidToastNotification2)
+	if t2 == nil {
+		toasts.primeFailed = aumid
+		return false
+	}
+	tag, group := hstring(toastPrimerTag), hstring(toastPrimerGroup)
+	hrTag := t2.call(toast2PutTag, tag)
+	hrGroup := t2.call(toast2PutGroup, group)
+	hrSuppress := t2.call(toast2PutSuppressPopup, 1)
+	deleteHString(tag)
+	deleteHString(group)
+	t2.release()
+	if failed(hrTag) || failed(hrGroup) || failed(hrSuppress) {
+		toasts.primeFailed = aumid
+		return false
+	}
+	if t3 := toast.query(&iidToastNotification3); t3 != nil {
+		const notificationMirroringDisabled = 1
+		t3.call(toast3PutNotificationMirroring, notificationMirroringDisabled)
+		t3.release()
+	}
+	if hr := notifier.call(toastNotifierShow, toast.ptr()); failed(hr) {
+		toasts.primeFailed = aumid
+		return false
+	}
+	notifier.call(toastNotifierHide, toast.ptr())
+	removeToastHistoryEntry(toastPrimerTag, toastPrimerGroup, aumid)
+	var after int32
+	if needsToastHandlerPrime(notifier.call(toastNotifierSetting, uintptr(unsafe.Pointer(&after)))) {
+		toasts.primeFailed = aumid
+		return false
+	}
+	return true
+}
+
 // scheduleToastOnce has the notifier show n as a toast tagged with its ID at its At, with the app's process ended too, and reports the scheduled time and whether the notifier took it. A press of it reaches the app through the toast activator alone, as no toast the app holds hears its Activated.
 func scheduleToastOnce(notifier *comObject, n driver.Notification) (time.Time, bool) {
+	if !toasts.packaged {
+		primeUnpackagedToastNotifier(notifier, toasts.aumid)
+	}
 	doc := toastDocument(n, toastLaunch(n.ID))
 	factory := activationFactory("Windows.UI.Notifications.ScheduledToastNotification", &iidScheduledToasts)
 	if doc == nil || factory == nil {
@@ -854,21 +1078,32 @@ func (w *window) closeToast(id string) {
 	if toasts.repeats != nil {
 		toasts.repeats.Cancel(id)
 	}
-	if id == "" {
-		for tag, old := range toasts.shown {
-			old.release()
-			delete(toasts.shown, tag)
-		}
-	} else if old := toasts.shown[id]; old != nil {
-		old.release()
-		delete(toasts.shown, id)
-	}
+	toasts.shown.remove(id)
 	notifier := w.toastNotifier()
 	if notifier == nil {
 		return
 	}
 	unscheduleToast(notifier, id)
 	removeToastHistory(id, false)
+}
+
+// removeToastHistoryEntry removes one unpacked history entry by tag, group and AUMID.
+func removeToastHistoryEntry(tagText, groupText, aumidText string) {
+	statics := activationFactory("Windows.UI.Notifications.ToastNotificationManager", &iidToastManagerStatics2)
+	if statics == nil {
+		return
+	}
+	defer statics.release()
+	var history *comObject
+	if failed(statics.call(toastStatics2History, uintptr(unsafe.Pointer(&history)))) || history == nil {
+		return
+	}
+	defer history.release()
+	tag, group, aumid := hstring(tagText), hstring(groupText), hstring(aumidText)
+	defer deleteHString(tag)
+	defer deleteHString(group)
+	defer deleteHString(aumid)
+	history.call(toastHistoryRemoveGroupedTagID, tag, group, aumid)
 }
 
 // removeToastHistory also retires raw long-ID tags written by older versions.
@@ -948,7 +1183,7 @@ func taskbar() *comObject {
 	}
 	if hr != taskbarFailure {
 		taskbarFailure = hr
-		log.Print(hresultError("nsgo: the shell's taskbar list cannot be made for the app's taskbar buttons", hr))
+		logging.Errorf("%v", hresultError("nsgo: the shell's taskbar list cannot be made for the app's taskbar buttons", hr))
 	}
 	return nil
 }
@@ -1034,7 +1269,7 @@ func badgeIcon(size int, label string) uintptr {
 	oldFont, _, _ := selectObject.Call(dc, font)
 	setBkMode.Call(dc, transparent)
 	setTextColor.Call(dc, 0xffffff)
-	text := syscall.StringToUTF16(label)
+	text := utf16Terminated(label)
 	box := rect{Right: int32(size), Bottom: int32(size)}
 	const dtCenter, dtVCenter, dtSingleLine = 0x1, 0x4, 0x20
 	drawTextW.Call(dc, uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)-1), uintptr(unsafe.Pointer(&box)),

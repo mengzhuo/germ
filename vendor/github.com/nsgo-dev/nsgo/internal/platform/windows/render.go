@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/icu"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
 
@@ -20,6 +21,16 @@ type TextEngine struct{}
 // Prepare implements driver.TextEngine.
 func (TextEngine) Prepare(t *driver.AttributedText) driver.PreparedText {
 	return (*window)(nil).Prepare(t)
+}
+
+// WordRange implements driver.WordBreaker with icu.dll.
+func (TextEngine) WordRange(text string, offset int) (int, int) {
+	return icu.WordRange(text, offset)
+}
+
+// NextWord implements driver.WordBreaker with icu.dll.
+func (TextEngine) NextWord(text string, offset int, dir int) int {
+	return icu.NextWord(text, offset, dir)
 }
 
 // PlatformTextEngine returns DirectWrite's text engine when available, or nil.
@@ -182,9 +193,15 @@ func (r *drawingRenderer) image(src driver.ImageSource) *imageSlot {
 	}
 	pic := r.pics[srcKey]
 	if pic == nil {
-		data, err := imageload.Load(r.ctx, src, nil)
-		if err == nil {
-			pic, err = decode(r.ctx, data)
+		var err error
+		if src.Compressed != nil {
+			pic, err = decodeCompressedPicture(src.Compressed)
+		} else {
+			var data []byte
+			data, err = imageload.Load(r.ctx, src, nil)
+			if err == nil {
+				pic, err = decode(r.ctx, data)
+			}
 		}
 		if err != nil {
 			r.err = fmt.Errorf("windows: render image: %w", err)

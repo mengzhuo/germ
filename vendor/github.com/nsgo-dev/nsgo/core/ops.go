@@ -23,8 +23,13 @@ type Element struct {
 // Text, a Scroll, an Input or an Image. Its functions are read when it is made and on each Set, never
 // bound: the renderer binds what changes itself. With nil props it is
 // a region, whose children lay out as its parent's.
+//
+// The element belongs to the running owner (cx.current()) and its surface tree,
+// so a renderer holding one scope creates elements in whichever window or panel
+// Window.Mount or Scope.Run is running in.
 func NewElement(cx *Scope, props Node) *Element {
-	t, owner := cx.tree(), cx.current()
+	owner := cx.current()
+	t := owner.tree()
 	var n *node
 	switch props.(type) {
 	case nil:
@@ -87,6 +92,12 @@ func (e *Element) Set(props Node) {
 // Insert puts child among e's children before before, at the end when
 // before is nil or not e's, moving it from where it was.
 func (e *Element) Insert(child, before *Element) {
+	if e == nil || child == nil {
+		return
+	}
+	if e.t != child.t {
+		panic("core: cannot insert an element from another surface")
+	}
 	var at *node
 	if before != nil && before.n.parent == e.n {
 		at = before.n
@@ -107,6 +118,9 @@ func (e *Element) Mount(node Node) {
 
 // Remove takes child out of e's children; it stays until released.
 func (e *Element) Remove(child *Element) {
+	if e == nil || child == nil || e.t != child.t {
+		return
+	}
 	if child.n.parent == e.n {
 		e.t.detach(child.n)
 	}
@@ -160,8 +174,28 @@ func (t *Tree) place(c, p, at *node) {
 // detach takes n out of its parent's children.
 func (t *Tree) detach(n *node) {
 	if p := n.parent; p != nil {
-		if i := slices.Index(p.children, n); i >= 0 {
-			p.children = slices.Delete(p.children, i, i+1)
+		if kids := p.children; len(kids) > 0 {
+			switch {
+			case kids[0] == n:
+				kids[0] = nil
+				kids = kids[1:]
+				if len(kids) == 0 {
+					kids = nil
+				}
+				p.children = kids
+			case kids[len(kids)-1] == n:
+				last := len(kids) - 1
+				kids[last] = nil
+				kids = kids[:last]
+				if len(kids) == 0 {
+					kids = nil
+				}
+				p.children = kids
+			default:
+				if i := slices.Index(kids, n); i >= 0 {
+					p.children = slices.Delete(kids, i, i+1)
+				}
+			}
 		}
 		n.parent = nil
 		t.childrenChanged(p)
@@ -272,13 +306,18 @@ func (t *Tree) setText(cx *Scope, n *node, v Text) {
 	if v.SpansFunc != nil {
 		spans = v.SpansFunc()
 	}
-	// Attachments are views of the text's, made again.
+	// Attachments are views of the text's, made again, as is the host of
+	// its spans' tooltips.
 	for _, c := range n.children {
 		t.discard(c)
 	}
 	clear(n.children)
 	n.children = n.children[:0]
 	t.childrenChanged(n)
+	if tip := tn.spanTip(); tip != nil {
+		tip.cx.Dispose()
+		tn.mouse.tip = nil
+	}
 	clear(tn.spans)
 	tn.spans, tn.attachments = tn.spans[:0], 0
 	for _, sp := range spans {
@@ -308,8 +347,8 @@ func (t *Tree) setText(cx *Scope, n *node, v Text) {
 			s = sp.ContentFunc()
 		}
 		style, cls := t.spanStyle(n, sp.Class, style)
-		tn.spans = append(tn.spans, spanNode{content: s, style: style, press: sp.OnPress, long: sp.OnLongPress, cls: cls})
-		t.listenForSpan(n, sp)
+		tn.spans = append(tn.spans, textSpan(sp, s, style, cls))
+		t.listenForSpan(cx, n, &tn.spans[len(tn.spans)-1])
 	}
 	tn.content, tn.maxLines, tn.ellipsize = content, v.MaxLines, v.EllipsizeMode
 	tn.noScale, tn.maxScale = v.NoFontScaling, v.MaxFontSizeMultiplier
@@ -426,7 +465,7 @@ func (t *Tree) setInput(n *node, v Input) {
 	}
 	in.noScale, in.maxScale = v.NoFontScaling, v.MaxFontSizeMultiplier
 	in.selection, in.keyPress, in.composition = v.OnSelectionChange, v.OnKeyPress, v.OnCompositionChange
-	in.contentSize, in.caret, in.paste, in.editAction, in.textCommand = v.OnContentSizeChange, v.OnCaretMove, v.OnPaste, v.OnEditAction, v.OnTextCommand
+	in.contentSize, in.caret, in.paste, in.editAction, in.textCommand, in.caretDrag = v.OnContentSizeChange, v.OnCaretMove, v.OnPaste, v.OnEditAction, v.OnTextCommand, v.OnCaretDrag
 	if in.suggest != nil {
 		if in.selection == nil {
 			in.selection = func(TextRange) {}
@@ -456,7 +495,7 @@ func (t *Tree) setInput(n *node, v Input) {
 		SubmitBehavior: v.SubmitBehavior, ReturnKey: v.ReturnKeyType, AutoCapitalize: v.AutoCapitalize,
 		NoAutoCorrect: v.NoAutoCorrect, AutoComplete: v.AutoComplete, KeyboardAppearance: v.IOS.KeyboardAppearance,
 		HideCaret: v.HideCaret, HideIndicator: hideIndicator, PasteBehavior: v.PasteBehavior, Disabled: read(v.Disabled),
-		ReportTextCommands: v.OnTextCommand != nil}
+		ReportTextCommands: v.OnTextCommand != nil, ReportCaretDrag: v.OnCaretDrag != nil}
 	t.refreshBar(n)
 	in.valueFn = nil
 	if v.Value != nil {
@@ -494,7 +533,7 @@ func (t *Tree) setImage(n *node, v Image) {
 		t.markLayout(n)
 	}
 	n.image.config = driver.ImageConfig{Source: src, Placeholder: v.Placeholder, ResizeMode: v.ResizeMode,
-		Sampling: v.Sampling, BlurRadius: v.BlurRadius, FadeDuration: v.FadeDuration, HitTestAlpha: alphaThreshold(v.HitTestAlpha)}
+		Sampling: v.Sampling, BlurRadius: v.BlurRadius, FadeDuration: v.FadeDuration, MaxPixels: v.MaxPixels, Still: v.Still, HitTestAlpha: alphaThreshold(v.HitTestAlpha)}
 	t.restyled(n)
 }
 

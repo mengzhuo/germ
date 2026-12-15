@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -12,14 +13,19 @@ import (
 	"github.com/ebitengine/purego"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/imagedecode"
+	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
 
 // headlessGPU is an OpenGL device of no view, which gpu.HardwareRenderer draws with: an EGL context of its own, without a window or GTK, current on a render goroutine locked to its thread. Frames run there in order, as a GPU view's do in its GtkGLArea, with a framebuffer of its own standing in for the area's.
 type headlessGPU struct {
-	work  chan func()
-	done  chan struct{}
-	emit  func(*driver.GPUEvent)
-	ready *driver.GPUEvent
+	work         chan func()
+	done         chan struct{}
+	emit         func(*driver.GPUEvent)
+	ready        *driver.GPUEvent
+	sourceCtx    context.Context
+	sourceCancel context.CancelFunc
+	sourceWG     sync.WaitGroup
 
 	// The rest belongs to the render goroutine.
 	dpy, ctx, pbuffer uintptr
@@ -57,8 +63,6 @@ const (
 	eglContextMinorVersion     = 0x30FB
 	eglContextOpenGLProfile    = 0x30FD
 	eglContextOpenGLCoreBit    = 0x0001
-
-	gpuGLRenderer = 0x1F01
 )
 
 var (
@@ -73,8 +77,10 @@ var (
 	eglDestroyContext        func(dpy, ctx uintptr) uint32
 	eglDestroySurface        func(dpy, surface uintptr) uint32
 	eglHeadlessError         func() int32
-	glGetString              func(name uint32) uintptr
 	glFinish                 func()
+
+	// headlessDesktopGL and headlessGLES are whether a headless context of OpenGL or OpenGL ES can be made: libepoxy aborts on a GL call in one whose library is missing.
+	headlessDesktopGL, headlessGLES bool
 )
 
 // loadEGLHeadless binds the EGL functions a headless device makes its context with, through libepoxy, once.
@@ -86,7 +92,11 @@ var (
 func loadEGLHeadless() bool {
 	loadEGLHeadlessOnce.Do(func() {
 		loadEGLHeadlessVal = func() bool {
-			if !loadGPUFuncs() {
+			if !eglLibraryLoads(purego.Dlopen) {
+				return false
+			}
+			headlessDesktopGL, headlessGLES = glLibrariesLoad(purego.Dlopen)
+			if !headlessDesktopGL && !headlessGLES || !loadGPUFuncs() {
 				return false
 			}
 			epoxy, err := purego.Dlopen("libepoxy.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
@@ -114,12 +124,28 @@ func loadEGLHeadless() bool {
 			pointer(&eglDestroyContext, "eglDestroyContext", true)
 			pointer(&eglDestroySurface, "eglDestroySurface", true)
 			pointer(&eglHeadlessError, "eglGetError", true)
-			pointer(&glGetString, "glGetString", true)
 			pointer(&glFinish, "glFinish", true)
 			return ok
 		}()
 	})
 	return loadEGLHeadlessVal
+}
+
+// eglLibraryLoads and glLibrariesLoad report whether open loads libEGL, and libGL or libOpenGL for OpenGL and libGLESv2 for OpenGL ES. libepoxy opens them itself only on the first EGL or GL call and aborts the process when the one it needs is missing, so code that calls through it without a context GTK made checks first and falls back instead (#3659).
+func eglLibraryLoads(open func(name string, mode int) (uintptr, error)) bool {
+	_, err := open("libEGL.so.1", purego.RTLD_NOW)
+	return err == nil
+}
+
+func glLibrariesLoad(open func(name string, mode int) (uintptr, error)) (desktopGL, gles bool) {
+	for _, name := range []string{"libGL.so.1", "libOpenGL.so.0"} {
+		if _, err := open(name, purego.RTLD_NOW); err == nil {
+			desktopGL = true
+			break
+		}
+	}
+	_, err := open("libGLESv2.so.2", purego.RTLD_NOW)
+	return desktopGL, err == nil
 }
 
 // softwareRenderers are what GL_RENDERER names a rasterizer on the CPU by, which is no hardware GPU.
@@ -128,9 +154,10 @@ var softwareRenderers = []string{"llvmpipe", "softpipe", "swrast", "software ras
 // newGPUHeadless makes an OpenGL device of no view whose surface is width by height pixels of cfg's depth, from any goroutine: OpenGL 3.3 Core where the driver has it, else OpenGL ES 3.0. emit reports its events from its render goroutine. It fails where EGL makes no context or only a software rasterizer, such as Mesa's llvmpipe, draws.
 func newGPUHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent)) (*headlessGPU, error) {
 	if !loadEGLHeadless() {
-		return nil, errors.New("libepoxy, EGL or OpenGL 3.3 is unavailable")
+		return nil, errors.New("libepoxy, EGL or OpenGL is unavailable")
 	}
-	h := &headlessGPU{work: make(chan func(), 64), done: make(chan struct{}), emit: emit, width: int32(width), height: int32(height)}
+	sctx, scancel := context.WithCancel(context.Background())
+	h := &headlessGPU{work: make(chan func(), 64), done: make(chan struct{}), emit: emit, width: int32(width), height: int32(height), sourceCtx: sctx, sourceCancel: scancel}
 	started := make(chan error, 1)
 	go h.loop(cfg, started)
 	if err := <-started; err != nil {
@@ -169,12 +196,17 @@ func (h *headlessGPU) start(cfg driver.GPUViewConfig) error {
 			return fmt.Errorf("EGL has no display (error %#x)", eglHeadlessError())
 		}
 	}
-	es := false
-	config, ok := h.chooseConfig(eglOpenGLAPI, eglOpenGLBit)
-	if ok {
-		h.ctx = eglCreateContext(h.dpy, config, 0, &[]int32{eglContextMajorVersion, 3, eglContextMinorVersion, 3, eglContextOpenGLProfile, eglContextOpenGLCoreBit, eglNone}[0])
+	var (
+		es     bool
+		config uintptr
+		ok     bool
+	)
+	if headlessDesktopGL {
+		if config, ok = h.chooseConfig(eglOpenGLAPI, eglOpenGLBit); ok {
+			h.ctx = eglCreateContext(h.dpy, config, 0, &[]int32{eglContextMajorVersion, 3, eglContextMinorVersion, 3, eglContextOpenGLProfile, eglContextOpenGLCoreBit, eglNone}[0])
+		}
 	}
-	if h.ctx == 0 {
+	if h.ctx == 0 && headlessGLES {
 		es = true
 		if config, ok = h.chooseConfig(eglOpenGLESAPI, eglOpenGLES3Bit); ok {
 			h.ctx = eglCreateContext(h.dpy, config, 0, &[]int32{eglContextMajorVersion, 3, eglNone}[0])
@@ -207,10 +239,19 @@ func (h *headlessGPU) start(cfg driver.GPUViewConfig) error {
 	if max3D := api.GetIntegerv(gpuGLMax3DTextureSize); max3D > 0 {
 		lim.MaxTextureDimension3D = uint32(max3D)
 	}
-	feat := driver.GPUFeatures{Depth32Float: true, Texture3D: true}
+	bc, etc2, astc, compFormats := probeGLCompressionFeatures(api, es)
+	feat := driver.GPUFeatures{
+		Depth32Float:           true,
+		Texture3D:              true,
+		TextureCompressionBC:   bc,
+		TextureCompressionETC2: etc2,
+		TextureCompressionASTC: astc,
+		CompressedFormats:      compFormats,
+	}
 	importer := newEGLImporter()
 	feat.ImportDMABuf = importer != nil
 	h.gl = newGLGPUContext(api, es, 1, lim, feat)
+	feat = h.gl.features
 	if glDrawArraysIndirect == nil || glDrawElementsIndirect == nil {
 		h.gl.hasDrawIndirect = false
 	}
@@ -229,6 +270,7 @@ func (h *headlessGPU) start(cfg driver.GPUViewConfig) error {
 		SurfaceColorSpace: driver.GPUColorSpaceSRGB,
 		Limits:            lim,
 		Features:          feat,
+		Adapter:           driver.GPUAdapterInfo{API: glAPIName(es), Vendor: goString(glGetString(gpuGLVendor)), Description: renderer},
 	}
 	return nil
 }
@@ -311,6 +353,22 @@ func (h *headlessGPU) Ready() *driver.GPUEvent { return h.ready }
 
 // Submit queues frame for the render goroutine.
 func (h *headlessGPU) Submit(frame driver.GPUFrame) {
+	frame, sources := imagedecode.SplitTextureSourceOps(frame)
+	maxDim := uint32(0)
+	if h.ready != nil {
+		maxDim = h.ready.Limits.MaxTextureDimension2D
+	}
+	for _, op := range sources {
+		imagedecode.RunTextureSource(h.sourceCtx, &h.sourceWG, frame.SurfaceID, frame.ViewID, frame.Generation, op, maxDim, func(ctx context.Context, src driver.ImageSource) ([]byte, error) {
+			return imageload.Load(ctx, src, nil)
+		}, func(f driver.GPUFrame) {
+			h.work <- func() { h.run(f) }
+		}, h.emit)
+	}
+	if len(sources) > 0 && len(frame.Ops) == 0 && len(frame.Copies) == 0 && len(frame.Passes) == 0 && !frame.Present {
+		completeGPUFrames([]driver.GPUFrame{frame})
+		return
+	}
 	h.work <- func() { h.run(frame) }
 }
 
@@ -327,13 +385,20 @@ func (h *headlessGPU) run(frame driver.GPUFrame) {
 	for _, rb := range readbacks {
 		h.emit(&driver.GPUEvent{Kind: driver.GPUEventReadback, Generation: h.gl.generation, ReadbackID: rb.id, Pixels: rb.pixels, Message: rb.errMsg})
 	}
+	for _, batch := range h.gl.drainTimings(false) {
+		h.emit(&driver.GPUEvent{Kind: driver.GPUEventPassTimings, Generation: h.gl.generation, PassTimings: batch})
+	}
 }
 
-// Wait blocks until the GPU has finished every frame submitted before it.
+// Wait blocks until the GPU has finished every frame submitted before it, including any asynchronous texture-source decodes.
 func (h *headlessGPU) Wait() {
+	h.sourceWG.Wait()
 	done := make(chan struct{})
 	h.work <- func() {
 		glFinish()
+		for _, batch := range h.gl.drainTimings(true) {
+			h.emit(&driver.GPUEvent{Kind: driver.GPUEventPassTimings, Generation: h.gl.generation, PassTimings: batch})
+		}
 		close(done)
 	}
 	<-done
@@ -341,6 +406,10 @@ func (h *headlessGPU) Wait() {
 
 // Release runs the frames submitted, then lets the context and every OpenGL object go.
 func (h *headlessGPU) Release() {
+	if h.sourceCancel != nil {
+		h.sourceCancel()
+	}
+	h.sourceWG.Wait()
 	close(h.work)
 	<-h.done
 }

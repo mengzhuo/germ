@@ -1,6 +1,7 @@
 package textview
 
 import (
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -100,6 +101,15 @@ const anyTag = "*"
 
 // ParseWith is Parse with options.
 func ParseWith(markdown string, o Options, extensions ...Extension) Document {
+	if len(markdown) > 2*incrementalStep && canIncremental(o, extensions) {
+		var inc incrementalParser
+		return inc.parse(markdown, o, extensions).document()
+	}
+	return parseWhole(markdown, o, extensions)
+}
+
+func parseWhole(markdown string, o Options, extensions []Extension) Document {
+	markdown = normalizeNewlines(markdown)
 	if o.Streaming {
 		markdown = RepairStreaming(markdown)
 	}
@@ -116,17 +126,25 @@ func ParseWith(markdown string, o Options, extensions ...Extension) Document {
 	if !o.NoMath {
 		markdown = rewriteTeX(markdown)
 	}
-	markdown = strings.ReplaceAll(markdown, "\r\n", "\n")
-	markdown = strings.ReplaceAll(markdown, "\r", "\n")
+	return parsePrepared(markdown, o, extensions, front)
+}
 
+func normalizeNewlines(s string) string {
+	if strings.IndexByte(s, '\r') < 0 {
+		return s
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+func newMDParser(o Options, extensions []Extension) *mdParser {
 	containers := map[string]string{}
 	for _, e := range extensions {
 		if e.Container != "" {
 			containers[e.Container] = e.Name
 		}
 	}
-
-	p := &mdParser{
+	return &mdParser{
 		ext:        extensions,
 		opts:       o,
 		containers: containers,
@@ -135,35 +153,48 @@ func ParseWith(markdown string, o Options, extensions ...Extension) Document {
 		fnIndex:    map[string]int{},
 		slugs:      slugs{},
 	}
+}
+
+func parsePrepared(markdown string, o Options, extensions []Extension, front *Custom) Document {
+	p := newMDParser(o, extensions)
 	lines := splitLines(markdown)
 	rawBlocks := p.parseBlockLines(lines)
 
 	var doc Document
 	doc.Blocks = p.renderBlocks(rawBlocks)
-	// Render referenced footnotes in order of first reference; footnotes may
-	// themselves reference additional footnotes.
-	for i := 0; i < len(p.fnOrder); i++ {
-		label := p.fnOrder[i]
-		fnLines := p.fnDefs[label]
-		fnBlocks := p.parseBlockLines(fnLines)
-		doc.Footnotes = append(doc.Footnotes, Footnote{
-			Label:    label,
-			Index:    i + 1,
-			Children: p.renderBlocks(fnBlocks),
-		})
-	}
+	doc.Footnotes = p.renderFootnotes()
 	if front != nil {
 		doc.Blocks = append([]Block{*front}, doc.Blocks...)
 	}
 	return doc
 }
 
-// frontmatter splits YAML front matter off the start of markdown: a ---
-// line, the YAML, and a --- or ... line.
-func frontmatter(markdown string) (yaml, rest string, ok bool) {
+func (p *mdParser) renderFootnotes() []Footnote {
+	var out []Footnote
+	// Render referenced footnotes in order of first reference; footnotes may
+	// themselves reference additional footnotes.
+	for i := range len(p.fnOrder) {
+		label := p.fnOrder[i]
+		fnLines := p.fnDefs[label]
+		p.depth++
+		fnBlocks := p.parseBlockLines(fnLines)
+		p.depth--
+		out = append(out, Footnote{
+			Label:    label,
+			Index:    i + 1,
+			Children: p.renderBlocks(fnBlocks),
+		})
+	}
+	return out
+}
+
+// frontmatterClosed is frontmatter and also reports whether the closing
+// delimiter line ended with a newline (so appending cannot turn `---` into
+// `----`).
+func frontmatterClosed(markdown string) (yaml, rest string, closedLine, ok bool) {
 	first, body, found := strings.Cut(markdown, "\n")
 	if !found || strings.TrimRight(first, " \t\r") != "---" {
-		return "", markdown, false
+		return "", markdown, false, false
 	}
 	at := 0
 	for at <= len(body) {
@@ -171,16 +202,23 @@ func frontmatter(markdown string) (yaml, rest string, ok bool) {
 		if l := strings.TrimRight(line, " \t\r"); l == "---" || l == "..." {
 			yaml = strings.TrimSuffix(body[:at], "\n")
 			if !more {
-				return yaml, "", true
+				return yaml, "", false, true
 			}
-			return yaml, next, true
+			return yaml, next, true, true
 		}
 		if !more {
 			break
 		}
 		at += len(line) + 1
 	}
-	return "", markdown, false
+	return "", markdown, false, false
+}
+
+// frontmatter splits YAML front matter off the start of markdown: a ---
+// line, the YAML, and a --- or ... line.
+func frontmatter(markdown string) (yaml, rest string, ok bool) {
+	yaml, rest, _, ok = frontmatterClosed(markdown)
+	return yaml, rest, ok
 }
 
 // --- Internal Markdown AST ---
@@ -202,21 +240,28 @@ const (
 )
 
 type mdBlock struct {
-	kind     mdBlockKind
-	level    int
-	info     string
-	text     string
-	lines    []string
-	children []mdBlock
-	ordered  bool
-	start    int
-	loose    bool
-	items    []mdListItem
-	align    []ColumnAlign
-	head     []string
-	rows     [][]string
-	name     string
-	attrs    map[string]string
+	kind      mdBlockKind
+	startLine int
+	endLine   int
+	level     int
+	info      string
+	text      string
+	lines     []string
+	children  []mdBlock
+	ordered   bool
+	start     int
+	loose     bool
+	items     []mdListItem
+	align     []ColumnAlign
+	head      []string
+	rows      [][]string
+	name      string
+	attrs     map[string]string
+}
+
+type mdDefSpan struct {
+	startLine int
+	endLine   int
 }
 
 type mdListItem struct {
@@ -237,6 +282,13 @@ type mdParser struct {
 	fnIndex    map[string]int
 	fnOrder    []string
 	slugs      slugs
+
+	depth         int
+	hasDef        bool
+	nestedDef     bool
+	topDefs       []mdDefSpan
+	traceHeadings *[]string
+	traceNotes    *[]string
 }
 
 func splitLines(s string) []string {
@@ -313,6 +365,7 @@ func (p *mdParser) parseBlockLines(lines []string) []mdBlock {
 			i++
 			continue
 		}
+		startLine := i
 		cols, off := leadingColumns(line)
 
 		// Indented code block (4+ columns).
@@ -334,41 +387,52 @@ func (p *mdParser) parseBlockLines(lines []string) []mdBlock {
 			for len(code) > 0 && code[len(code)-1] == "" {
 				code = code[:len(code)-1]
 			}
-			out = append(out, mdBlock{kind: mdKindIndentedCode, text: strings.Join(code, "\n")})
+			endLine := i
+			for endLine > startLine+1 && isBlankLine(lines[endLine-1]) {
+				endLine--
+			}
+			out = append(out, mdBlock{kind: mdKindIndentedCode, startLine: startLine, endLine: endLine, text: strings.Join(code, "\n")})
 			continue
 		}
 
 		// Custom container (:::name).
-		if name, attrs, colons, ok := parseContainerOpen(line, p.containers); ok {
-			i++
-			var inner []string
-			depth := 0
-			for i < len(lines) {
-				if _, _, _, subOK := parseContainerOpen(lines[i], p.containers); subOK {
-					depth++
+		if p.depth < maxDepth {
+			if name, attrs, colons, ok := parseContainerOpen(line, p.containers); ok {
+				i++
+				var inner []string
+				depth := 0
+				for i < len(lines) {
+					if _, _, _, subOK := parseContainerOpen(lines[i], p.containers); subOK {
+						depth++
+						inner = append(inner, lines[i])
+						i++
+						continue
+					}
+					if isContainerClose(lines[i], colons) {
+						if depth == 0 {
+							i++
+							break
+						}
+						depth--
+					} else if depth > 0 && isContainerClose(lines[i], 3) {
+						depth--
+					}
 					inner = append(inner, lines[i])
 					i++
-					continue
 				}
-				if isContainerClose(lines[i], colons) {
-					if depth == 0 {
-						i++
-						break
-					}
-					depth--
-				} else if depth > 0 && isContainerClose(lines[i], 3) {
-					depth--
-				}
-				inner = append(inner, lines[i])
-				i++
+				p.depth++
+				children := p.parseBlockLines(inner)
+				p.depth--
+				out = append(out, mdBlock{
+					kind:      mdKindContainer,
+					startLine: startLine,
+					endLine:   i,
+					name:      name,
+					attrs:     attrs,
+					children:  children,
+				})
+				continue
 			}
-			out = append(out, mdBlock{
-				kind:     mdKindContainer,
-				name:     name,
-				attrs:    attrs,
-				children: p.parseBlockLines(inner),
-			})
-			continue
 		}
 
 		// Display math block ($$+ fence).
@@ -384,7 +448,7 @@ func (p *mdParser) parseBlockLines(lines []string) []mdBlock {
 					body = append(body, stripColumns(lines[i], indent))
 					i++
 				}
-				out = append(out, mdBlock{kind: mdKindMath, text: strings.Join(body, "\n")})
+				out = append(out, mdBlock{kind: mdKindMath, startLine: startLine, endLine: i, text: strings.Join(body, "\n")})
 				continue
 			}
 		}
@@ -429,6 +493,12 @@ func (p *mdParser) parseBlockLines(lines []string) []mdBlock {
 				break
 			}
 			p.fnDefs[label] = fnLines
+			p.hasDef = true
+			if p.depth > 0 {
+				p.nestedDef = true
+			} else {
+				p.topDefs = append(p.topDefs, mdDefSpan{startLine: startLine, endLine: i})
+			}
 			continue
 		}
 
@@ -439,12 +509,18 @@ func (p *mdParser) parseBlockLines(lines []string) []mdBlock {
 				p.linkDefs[norm] = def
 			}
 			i += consumed
+			p.hasDef = true
+			if p.depth > 0 {
+				p.nestedDef = true
+			} else {
+				p.topDefs = append(p.topDefs, mdDefSpan{startLine: startLine, endLine: i})
+			}
 			continue
 		}
 
 		// ATX heading (# .. ######).
 		if level, text, ok := parseATXHeading(line[off:]); ok {
-			out = append(out, mdBlock{kind: mdKindHeading, level: level, text: text})
+			out = append(out, mdBlock{kind: mdKindHeading, startLine: startLine, endLine: i + 1, level: level, text: text})
 			i++
 			continue
 		}
@@ -461,19 +537,19 @@ func (p *mdParser) parseBlockLines(lines []string) []mdBlock {
 				body = append(body, stripColumns(lines[i], cols))
 				i++
 			}
-			out = append(out, mdBlock{kind: mdKindFencedCode, info: info, text: strings.Join(body, "\n")})
+			out = append(out, mdBlock{kind: mdKindFencedCode, startLine: startLine, endLine: i, info: info, text: strings.Join(body, "\n")})
 			continue
 		}
 
 		// Thematic break (---, ***, ___).
 		if isThematicBreak(line[off:]) {
-			out = append(out, mdBlock{kind: mdKindRule})
+			out = append(out, mdBlock{kind: mdKindRule, startLine: startLine, endLine: i + 1})
 			i++
 			continue
 		}
 
 		// Blockquote (>).
-		if strings.HasPrefix(line[off:], ">") {
+		if p.depth < maxDepth && strings.HasPrefix(line[off:], ">") {
 			var qLines []string
 			for i < len(lines) {
 				if isBlankLine(lines[i]) {
@@ -499,16 +575,27 @@ func (p *mdParser) parseBlockLines(lines []string) []mdBlock {
 				}
 				break
 			}
-			out = append(out, mdBlock{kind: mdKindBlockquote, children: p.parseBlockLines(qLines)})
+			p.depth++
+			children := p.parseBlockLines(qLines)
+			p.depth--
+			out = append(out, mdBlock{kind: mdKindBlockquote, startLine: startLine, endLine: i, children: children})
 			continue
 		}
 
 		// List (unordered or ordered).
-		if marker, ok := parseListMarker(line, false); ok {
-			blk, next := p.parseList(lines, i, marker)
-			out = append(out, blk)
-			i = next
-			continue
+		if p.depth < maxDepth {
+			if marker, ok := parseListMarker(line, false); ok {
+				blk, next := p.parseList(lines, i, marker)
+				endLine := next
+				for endLine > startLine+1 && isBlankLine(lines[endLine-1]) {
+					endLine--
+				}
+				blk.startLine = startLine
+				blk.endLine = endLine
+				out = append(out, blk)
+				i = next
+				continue
+			}
 		}
 
 		// HTML block (types 1–7).
@@ -525,7 +612,7 @@ func (p *mdParser) parseBlockLines(lines []string) []mdBlock {
 					break
 				}
 			}
-			out = append(out, mdBlock{kind: mdKindHTML, text: strings.Join(hLines, "\n") + "\n"})
+			out = append(out, mdBlock{kind: mdKindHTML, startLine: startLine, endLine: i, text: strings.Join(hLines, "\n") + "\n"})
 			continue
 		}
 
@@ -553,7 +640,7 @@ func (p *mdParser) parseBlockLines(lines []string) []mdBlock {
 						rows = append(rows, cells)
 						i++
 					}
-					out = append(out, mdBlock{kind: mdKindTable, align: align, head: head, rows: rows})
+					out = append(out, mdBlock{kind: mdKindTable, startLine: startLine, endLine: i, align: align, head: head, rows: rows})
 					continue
 				}
 			}
@@ -589,9 +676,9 @@ func (p *mdParser) parseBlockLines(lines []string) []mdBlock {
 			i++
 		}
 		if setextLevel > 0 {
-			out = append(out, mdBlock{kind: mdKindHeading, level: setextLevel, text: strings.TrimSpace(strings.Join(para, "\n"))})
+			out = append(out, mdBlock{kind: mdKindHeading, startLine: startLine, endLine: i, level: setextLevel, text: strings.TrimSpace(strings.Join(para, "\n"))})
 		} else {
-			out = append(out, mdBlock{kind: mdKindParagraph, lines: para})
+			out = append(out, mdBlock{kind: mdKindParagraph, startLine: startLine, endLine: i, lines: para})
 		}
 	}
 	return out
@@ -609,8 +696,10 @@ func (p *mdParser) startsBlock(lines []string, i int, interrupting bool) bool {
 		return false
 	}
 	rest := line[off:]
-	if _, _, _, ok := parseContainerOpen(line, p.containers); ok {
-		return true
+	if p.depth < maxDepth {
+		if _, _, _, ok := parseContainerOpen(line, p.containers); ok {
+			return true
+		}
 	}
 	if !p.opts.NoMath {
 		if _, _, ok := parseMathBlockOpen(line); ok {
@@ -626,11 +715,13 @@ func (p *mdParser) startsBlock(lines []string, i int, interrupting bool) bool {
 	if isThematicBreak(rest) {
 		return true
 	}
-	if strings.HasPrefix(rest, ">") {
-		return true
-	}
-	if _, ok := parseListMarker(line, interrupting); ok {
-		return true
+	if p.depth < maxDepth {
+		if strings.HasPrefix(rest, ">") {
+			return true
+		}
+		if _, ok := parseListMarker(line, interrupting); ok {
+			return true
+		}
 	}
 	if htmlBlockStart(rest, !interrupting, p.opts.MDX) > 0 {
 		return true
@@ -687,7 +778,7 @@ func parseSetextUnderline(s string) int {
 func isThematicBreak(s string) bool {
 	var ch byte
 	count := 0
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
 		if c == ' ' || c == '\t' {
 			continue
@@ -732,7 +823,7 @@ func isFencedCodeClose(line string, ch byte, minLen int) bool {
 	if len(rest) < minLen {
 		return false
 	}
-	for i := 0; i < len(rest); i++ {
+	for i := range len(rest) {
 		if rest[i] != ch {
 			return false
 		}
@@ -843,7 +934,6 @@ func (p *mdParser) parseList(lines []string, i int, first listMarker) (mdBlock, 
 		itemHadBlank := false
 		for i < len(lines) {
 			if isBlankLine(lines[i]) {
-				// Look ahead past blank lines.
 				j := i
 				for j < len(lines) && isBlankLine(lines[j]) {
 					j++
@@ -860,7 +950,6 @@ func (p *mdParser) parseList(lines []string, i int, first listMarker) (mdBlock, 
 					}
 					continue
 				}
-				// Next non-blank line is another sibling list item?
 				if nm, nok := parseListMarker(lines[j], false); nok && nm.ordered == first.ordered && nm.bullet == first.bullet {
 					sawBlankBetweenItems = true
 					i = j
@@ -889,7 +978,9 @@ func (p *mdParser) parseList(lines []string, i int, first listMarker) (mdBlock, 
 			}
 			break
 		}
+		p.depth++
 		children := p.parseBlockLines(itemLines)
+		p.depth--
 		if itemHadBlank && len(children) > 1 {
 			blk.loose = true
 		}
@@ -1092,15 +1183,13 @@ func parseFootnoteDef(s string) (label, first string, ok bool) {
 	if !strings.HasPrefix(s, "[^") {
 		return "", "", false
 	}
-	close := strings.Index(s[2:], "]:")
-	if close <= 0 {
+	label, rest, found := strings.Cut(s[2:], "]:")
+	if !found || label == "" {
 		return "", "", false
 	}
-	label = s[2 : 2+close]
 	if strings.ContainsAny(label, " \t\n[]") {
 		return "", "", false
 	}
-	rest := s[2+close+2:]
 	if len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t') {
 		rest = strings.TrimLeft(rest, " \t")
 	}
@@ -1165,7 +1254,7 @@ func (p *mdParser) renderBlocks(blocks []mdBlock) []Block {
 				i = closeIdx
 				continue
 			}
-			out = append(out, htmlBlocks(b.text, p.ext)...)
+			out = append(out, htmlBlocksAt(b.text, p.ext, p.depth)...)
 			continue
 		}
 		if rendered := p.renderBlock(b); rendered != nil {
@@ -1176,6 +1265,9 @@ func (p *mdParser) renderBlocks(blocks []mdBlock) []Block {
 }
 
 func (p *mdParser) renderHTMLElement(blocks []mdBlock, openIdx int, out *[]Block) int {
+	if p.depth >= maxDepth {
+		return -1
+	}
 	source := blocks[openIdx].text
 	name, ok := unclosedElement(source)
 	if !ok {
@@ -1201,11 +1293,13 @@ func (p *mdParser) renderHTMLElement(blocks []mdBlock, openIdx int, out *[]Block
 	if closeIdx < 0 {
 		return -1
 	}
-	element := htmlBlocks(source+"\n"+strings.TrimSpace(blocks[closeIdx].text), p.ext)
+	element := htmlBlocksAt(source+"\n"+strings.TrimSpace(blocks[closeIdx].text), p.ext, p.depth)
 	if len(element) == 0 {
 		return -1
 	}
+	p.depth++
 	inner := p.renderBlocks(blocks[openIdx+1 : closeIdx])
+	p.depth--
 	switch b := element[len(element)-1].(type) {
 	case Details:
 		b.Children = append(b.Children, inner...)
@@ -1232,7 +1326,11 @@ func (p *mdParser) renderBlock(b mdBlock) Block {
 		return Paragraph{Content: p.parseInlineText(strings.Join(b.lines, "\n"))}
 	case mdKindHeading:
 		content := p.parseInlineText(b.text)
-		return Heading{Level: b.level, Content: content, Anchor: p.slugs.slug(PlainText(content))}
+		plain := PlainText(content)
+		if p.traceHeadings != nil {
+			*p.traceHeadings = append(*p.traceHeadings, plain)
+		}
+		return Heading{Level: b.level, Content: content, Anchor: p.slugs.slug(plain)}
 	case mdKindRule:
 		return Rule{}
 	case mdKindIndentedCode:
@@ -1278,7 +1376,9 @@ func (p *mdParser) renderBlock(b mdBlock) Block {
 					children = cp
 				}
 			}
+			p.depth++
 			item.Children = p.renderBlocks(children)
+			p.depth--
 			l.Items = append(l.Items, item)
 		}
 		return l
@@ -1298,18 +1398,27 @@ func (p *mdParser) renderBlock(b mdBlock) Block {
 	case mdKindMath:
 		return Math{TeX: b.text}
 	case mdKindContainer:
-		return Custom{Name: b.name, Attributes: b.attrs, Children: p.renderBlocks(b.children)}
+		p.depth++
+		children := p.renderBlocks(b.children)
+		p.depth--
+		return Custom{Name: b.name, Attributes: b.attrs, Children: children}
 	}
 	return nil
 }
 
 func (p *mdParser) renderBlockquote(b mdBlock) Block {
 	if len(b.children) == 0 || b.children[0].kind != mdKindParagraph || len(b.children[0].lines) == 0 {
-		return Blockquote{Children: p.renderBlocks(b.children)}
+		p.depth++
+		children := p.renderBlocks(b.children)
+		p.depth--
+		return Blockquote{Children: children}
 	}
 	alert := alertKind(strings.TrimSpace(b.children[0].lines[0]))
 	if alert == AlertNone || p.opts.NoAlerts {
-		return Blockquote{Children: p.renderBlocks(b.children)}
+		p.depth++
+		children := p.renderBlocks(b.children)
+		p.depth--
+		return Blockquote{Children: children}
 	}
 	q := Blockquote{Alert: alert}
 	if rest := b.children[0].lines[1:]; len(rest) > 0 {
@@ -1317,7 +1426,9 @@ func (p *mdParser) renderBlockquote(b mdBlock) Block {
 			q.Children = append(q.Children, Paragraph{Content: content})
 		}
 	}
+	p.depth++
 	q.Children = append(q.Children, p.renderBlocks(b.children[1:])...)
+	p.depth--
 	return q
 }
 
@@ -1637,8 +1748,6 @@ func (p *mdParser) resolveDelimiters(toks []inlineToken) {
 				for k := oi + 1; k < i; k++ {
 					toks[k] = inlineToken{kind: tokText, text: ""}
 				}
-				// Place wrapped node at oi+1 if room, else keep in a new token?
-				// Always keep an empty slot or merge: if oi+1 < i, reuse oi+1.
 				if oi+1 < i {
 					toks[oi+1] = inlineToken{kind: tokInline, inline: wrapped, start: toks[oi].start, end: toks[i].end}
 				} else {
@@ -1669,6 +1778,7 @@ func (p *mdParser) resolveDelimiters(toks []inlineToken) {
 
 func (p *mdParser) tokensToInlines(toks []inlineToken, start, end int, src string) []Inline {
 	var out []Inline
+	var closers map[int]int
 	for i := start; i < end; i++ {
 		t := toks[i]
 		switch t.kind {
@@ -1691,25 +1801,11 @@ func (p *mdParser) tokensToInlines(toks []inlineToken, start, end int, src strin
 			}
 			tag := t.text
 			name, ok := unclosedElement(tag)
-			closeIdx := -1
-			if ok {
-				depth := 0
-				for j := i + 1; j < end; j++ {
-					if toks[j].kind != tokRawHTML {
-						continue
-					}
-					if inner, ok := unclosedElement(toks[j].text); ok && strings.EqualFold(inner, name) {
-						depth++
-					} else if isClosingTag(toks[j].text, name) {
-						if depth == 0 {
-							closeIdx = j
-							break
-						}
-						depth--
-					}
-				}
+			if closers == nil {
+				closers = rawHTMLClosers(toks, start, end)
 			}
-			if closeIdx < 0 {
+			closeIdx, found := closers[i]
+			if !ok || !found {
 				out = append(out, htmlInlines(tag, p.ext)...)
 				continue
 			}
@@ -1813,6 +1909,9 @@ func (p *mdParser) parseFootnoteRef(src string, pos int) (FootnoteReference, int
 		p.fnOrder = append(p.fnOrder, label)
 		idx = len(p.fnOrder)
 		p.fnIndex[label] = idx
+	}
+	if p.traceNotes != nil {
+		*p.traceNotes = append(*p.traceNotes, label)
 	}
 	return FootnoteReference{Label: label, Index: idx}, pos + 2 + close + 1, true
 }
@@ -2324,6 +2423,49 @@ func isClosingTag(tag, name string) bool {
 	return ok && strings.EqualFold(strings.TrimSpace(rest), name)
 }
 
+// rawHTMLClosers pairs each raw HTML opener in toks[start:end] with the
+// closing tag tokensToInlines gives it: the first same-name closer after
+// balancing nested openers of that name, as a forward scan from the opener
+// finds. One pass with a stack per element name keeps a paragraph of
+// unclosed tags linear instead of rescanning the rest for every opener.
+func rawHTMLClosers(toks []inlineToken, start, end int) map[int]int {
+	closers := make(map[int]int)
+	stacks := make(map[string][]int)
+	for j := start; j < end; j++ {
+		if toks[j].kind != tokRawHTML {
+			continue
+		}
+		if name, ok := unclosedElement(toks[j].text); ok {
+			key := strings.ToLower(name)
+			stacks[key] = append(stacks[key], j)
+		} else if key, ok := closingTagName(toks[j].text); ok {
+			if stack := stacks[key]; len(stack) > 0 {
+				closers[stack[len(stack)-1]] = j
+				stacks[key] = stack[:len(stack)-1]
+			}
+		}
+	}
+	return closers
+}
+
+// closingTagName returns the lowercase element name a closing tag closes
+// (</details>), matching isClosingTag's reading.
+func closingTagName(tag string) (string, bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(tag), "</")
+	if !ok {
+		return "", false
+	}
+	rest, ok = strings.CutSuffix(rest, ">")
+	if !ok {
+		return "", false
+	}
+	name := strings.TrimSpace(rest)
+	if name == "" {
+		return "", false
+	}
+	return strings.ToLower(name), true
+}
+
 // finish joins neighboring texts, trims the end and splits text where
 // patterns match.
 func (p *mdParser) finish(in []Inline) []Inline {
@@ -2340,23 +2482,43 @@ func (p *mdParser) finish(in []Inline) []Inline {
 	return applyPatterns(out, p.ext)
 }
 
-// join joins neighboring texts.
+// join joins neighboring texts. A run accumulates in a builder, so joining
+// a long run copies its text once instead of on every neighboring text.
 func join(in []Inline) []Inline {
 	var out []Inline
-	for _, it := range in {
-		if t, ok := it.(Text); ok && len(out) > 0 {
-			if last, ok := out[len(out)-1].(Text); ok {
-				out[len(out)-1] = Text{last.Text + t.Text}
-				continue
-			}
+	var run strings.Builder
+	pending := false
+	flush := func() {
+		if pending {
+			out = append(out, Text{run.String()})
+			run.Reset()
+			pending = false
 		}
+	}
+	for _, it := range in {
+		if t, ok := it.(Text); ok {
+			run.WriteString(t.Text)
+			pending = true
+			continue
+		}
+		flush()
 		out = append(out, it)
 	}
+	flush()
 	return out
 }
 
 // slugs makes headings' anchors unique in a document.
 type slugs map[string]int
+
+func (r slugs) clone() slugs {
+	if len(r) == 0 {
+		return slugs{}
+	}
+	out := make(slugs, len(r))
+	maps.Copy(out, r)
+	return out
+}
 
 // slug returns the next heading's slug as GitHub makes it: lower case,
 // spaces as hyphens, punctuation left out, a count after repeats.

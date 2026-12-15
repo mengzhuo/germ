@@ -18,6 +18,7 @@ var (
 	winCanvasRelease       driver.Service[func(*window, string)]
 	winCanvasClose         driver.Service[func(*window)]
 	winCanvasLimit         driver.Service[func(*window, int64)]
+	winCanvasTrim          driver.Service[func(*window)]
 	winRenderDrawings      driver.Service[func(*window, uint32, *driver.RenderDrawingRequest)]
 	winOffscreenDraw       driver.Service[func(*painter, *view, *imageSlot, rectF)]
 	winReleaseOffscreens   driver.Service[func(*window, uint64)]
@@ -86,6 +87,7 @@ func (*window) EnableCanvasImages() {
 	winCanvasRelease.Enable((*window).releaseCanvasImage)
 	winCanvasClose.Enable((*window).closeCanvasImages)
 	winCanvasLimit.Enable((*window).setCanvasImageCacheLimit)
+	winCanvasTrim.Enable((*window).trimCanvasImages)
 }
 
 // EnableCanvasVertices implements driver.CanvasVerticesEnabler.
@@ -185,7 +187,11 @@ func (*window) EnableAlerts() { winAlerts.Enable((*window).showAlert) }
 func (*window) EnableBiometric() {
 	winBiometrics.Enable(func(w *window, it *driver.MountItem) {
 		if it.Kind == driver.ItemBiometricAvailability {
-			w.biometricAvailability(it.Count)
+			if it.On {
+				w.deviceCredentialAvailable(it.Count)
+			} else {
+				w.biometricAvailability(it.Count)
+			}
 		} else {
 			w.biometricAuthenticate(it.Count, it.Value)
 		}

@@ -4,15 +4,16 @@ package android
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"image"
 	"image/png"
-	"log"
 	"math"
-	"sort"
+	"slices"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/svgdecode"
 )
 
@@ -128,7 +129,7 @@ func (s *surface) configureNative(key nativeKey, c *driver.NativeConfig) nativeI
 			if class, ok := v.component.View().(string); ok {
 				item.class = class
 			} else {
-				log.Printf("nsgo: native component %q: View must return a View class name on Android", c.Component)
+				logging.Warnf("nsgo: native component %q: View must return a View class name on Android", c.Component)
 			}
 		}
 	}
@@ -137,7 +138,7 @@ func (s *surface) configureNative(key nativeKey, c *driver.NativeConfig) nativeI
 		for name, value := range c.Props {
 			item.props = append(item.props, driver.AndroidViewProp{Name: name, Value: value})
 		}
-		sort.Slice(item.props, func(i, j int) bool { return item.props[i].Name < item.props[j].Name })
+		slices.SortFunc(item.props, func(a, b driver.AndroidViewProp) int { return cmp.Compare(a.Name, b.Name) })
 		return item
 	}
 	if v.component == nil {
@@ -147,7 +148,7 @@ func (s *surface) configureNative(key nativeKey, c *driver.NativeConfig) nativeI
 	for name := range c.Props {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	mapper, _ := v.component.(driver.AndroidPropMapper)
 	for _, name := range names {
 		value := c.Props[name]
@@ -244,6 +245,17 @@ type decodedImage struct {
 // in points, when it is known, else oversampled. An SVG reports its
 // intrinsic size in whole points.
 func (s *surface) prepareImage(ctx context.Context, data []byte, uri string, view driver.Size) (decodedImage, error) {
+	if driver.IsKTX2(data) {
+		comp, err := driver.ParseKTX2(data)
+		if err != nil {
+			return decodedImage{}, err
+		}
+		pngBytes, err := decodeCompressedToPNG(comp)
+		if err != nil {
+			return decodedImage{}, err
+		}
+		return decodedImage{data: pngBytes, scale: imageScale(uri)}, nil
+	}
 	if !svgdecode.Sniff(data) {
 		return decodedImage{data: data, scale: imageScale(uri)}, nil
 	}

@@ -21,6 +21,8 @@ import (
 // axBarWidth is how wide the bar's frame is along the view's edge.
 const axBarWidth = 10
 
+var classAXScrollBar objc.Class
+
 func axScrollMethods() []objc.MethodDef {
 	bar := func(horizontal bool) func(objc.ID, objc.SEL) objc.ID {
 		return func(self objc.ID, _ objc.SEL) objc.ID {
@@ -40,7 +42,12 @@ func axScrollMethods() []objc.MethodDef {
 // axScrollBar is v's bar element, made the first time.
 func (v *view) axScrollBar() objc.ID {
 	if v.axBar == 0 {
-		el := objc.ID(apple.Class("NSAccessibilityElement")).Send(selNew)
+		if classAXScrollBar == 0 {
+			classAXScrollBar = register("NsgoAXScrollBar", apple.Class("NSAccessibilityElement"), nil, []objc.MethodDef{
+				{Cmd: sel("accessibilityFrame"), Fn: axScrollBarFrame},
+			})
+		}
+		el := objc.ID(classAXScrollBar).Send(selNew)
 		el.Send(selSetAccessibilityRole, apple.NSString("AXScrollBar"))
 		el.Send(sel("setAccessibilityParent:"), v.native)
 		// NSAccessibilityOrientationVertical is 1, Horizontal 2.
@@ -55,6 +62,35 @@ func (v *view) axScrollBar() objc.ID {
 	return v.axBar
 }
 
+// axScrollBarFrame answers even a client that has held the bar through a
+// resize or a direction change, without requiring another scroll report.
+func axScrollBarFrame(self objc.ID, _ objc.SEL) apple.CGRect {
+	native := self.Send(sel("accessibilityParent"))
+	v := views[native]
+	if v == nil || v.axBar != self || v.sc == nil {
+		return apple.CGRect{}
+	}
+	window := native.Send(selWindow)
+	if window == 0 {
+		return apple.CGRect{}
+	}
+	r := objc.Send[apple.CGRect](native, selBounds)
+	if v.sc.config.Horizontal {
+		// The scroll view is flipped: the drawn bar is at its bottom.
+		height := min(r.Size.Height, axBarWidth)
+		r.Origin.Y += r.Size.Height - height
+		r.Size.Height = height
+	} else {
+		width := min(r.Size.Width, axBarWidth)
+		if !v.scrollRTL() {
+			r.Origin.X += r.Size.Width - width
+		}
+		r.Size.Width = width
+	}
+	r = objc.Send[apple.CGRect](native, sel("convertRect:toView:"), r, objc.ID(0))
+	return objc.Send[apple.CGRect](window, sel("convertRectToScreen:"), r)
+}
+
 // axScrolled is where v is scrolled to along its axis: 0 at the
 // content's start, 1 at its end, 0 when it does not scroll.
 func (v *view) axScrolled() float64 {
@@ -63,26 +99,22 @@ func (v *view) axScrolled() float64 {
 	if s.config.Horizontal {
 		at, length, size = s.at.X, s.content.Width, v.frame.Size.Width
 	}
+	if s.config.VirtualTotal > float64(size) {
+		return min(max((s.config.VirtualOrigin+float64(at))/(s.config.VirtualTotal-float64(size)), 0), 1)
+	}
 	if length <= size {
 		return 0
 	}
 	return min(max(float64(at/(length-size)), 0), 1)
 }
 
-// updateAXBar brings the bar's value and frame up to date, posting the
-// value's change when post is set.
+// updateAXBar brings the bar's value up to date, posting the change when post is set.
 func (v *view) updateAXBar(post bool) {
 	el := v.axBar
 	if el == 0 {
 		return
 	}
 	el.Send(selSetAccessibilityValue, nsNumber(v.axScrolled()))
-	w, h := float64(v.frame.Size.Width), float64(v.frame.Size.Height)
-	frame := apple.Rect(w-axBarWidth, 0, axBarWidth, h)
-	if v.sc.config.Horizontal {
-		frame = apple.Rect(0, h-axBarWidth, w, axBarWidth)
-	}
-	el.Send(sel("setAccessibilityFrameInParentSpace:"), frame)
 	if post {
 		axPost()(el, apple.Global(appKitPath, "NSAccessibilityValueChangedNotification"), 0)
 	}
@@ -90,9 +122,10 @@ func (v *view) updateAXBar(post bool) {
 
 // releaseAXBar lets a deleted scroll view's bar go.
 func (v *view) releaseAXBar() {
-	if v.axBar != 0 {
-		v.axBar.Send(selRelease)
+	if el := v.axBar; el != 0 {
 		v.axBar = 0
+		el.Send(sel("setAccessibilityParent:"), objc.ID(0))
+		el.Send(selRelease)
 	}
 }
 

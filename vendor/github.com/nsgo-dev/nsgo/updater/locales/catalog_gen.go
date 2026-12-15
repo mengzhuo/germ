@@ -5,13 +5,16 @@ package locales
 import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/i18n"
+	"maps"
+	"sync"
+	"sync/atomic"
 )
 
 // Source is the language the messages are written in.
 const Source = "en"
 
-// Catalog holds the messages' languages: en, the source, zh-Hans, and those other packages supply.
-var Catalog = i18n.NewCatalog("en", "zh-Hans")
+// Catalog holds the messages' languages: en, the source, ja, zh-Hans, and those other packages supply.
+var Catalog = i18n.NewCatalog("en", "ja", "zh-Hans")
 
 // Messages say the messages in one language, their times in the hour
 // cycle hc the user set; with mark, the source's with their arguments
@@ -62,7 +65,9 @@ type Translation struct {
 	UpdateStore            func(store string) string
 }
 
-var supplied = map[string]Translation{}
+var supplyMu sync.Mutex
+
+var supplied atomic.Pointer[map[string]Translation]
 
 // The indexes of the messages without arguments in the tables.
 const (
@@ -100,6 +105,12 @@ var textsEn = i18n.NewTexts("UpdateLaterYou’re up to dateCan’t check for upd
 		6, 5, 19, 25, 65, 26, 9, 2, 55, 69,
 	})
 
+// textsJa are the messages without arguments in ja.
+var textsJa = i18n.NewTexts("アップデート後で最新の状態ですアップデートを確認できませんアップデートの確認中にエラーが発生しました。後でもう一度お試しください。アップデートをインストールできませんページを開くOKこれは開発ビルドのため、自動アップデートは行われません。このビルドは配布チャネル経由でアップデートされるため、アプリ内からはアップデートできません。",
+	[]uint16{
+		18, 6, 21, 42, 108, 54, 18, 2, 84, 138,
+	})
+
 // textsZhHans are the messages without arguments in zh-Hans.
 var textsZhHans = i18n.NewTexts("更新稍后已是最新版本无法检查更新检查更新时出错，请稍后再试。无法安装更新打开页面好这是开发版本，不会自行更新。此版本由其分发渠道更新，无法在应用内更新。",
 	[]uint16{
@@ -112,6 +123,8 @@ func texts(lang string) *i18n.Texts {
 	switch lang {
 	case "en":
 		return textsEn
+	case "ja":
+		return textsJa
 	case "zh-Hans":
 		return textsZhHans
 	}
@@ -120,7 +133,7 @@ func texts(lang string) *i18n.Texts {
 
 // suppliedTexts are the messages without arguments other packages
 // supply, by language and index.
-var suppliedTexts = map[string]*[numTexts]string{}
+var suppliedTexts atomic.Pointer[map[string]*[numTexts]string]
 
 // text says the message without arguments at i in the language of msgs,
 // else of the languages it falls back to, else of the source.
@@ -130,9 +143,12 @@ func (msgs Messages) text(i int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, textsEn.At(i))
 	}
+	st := suppliedTexts.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if t := suppliedTexts[lang]; t != nil && t[i] != "" {
-			return t[i]
+		if st != nil {
+			if t := (*st)[lang]; t != nil && t[i] != "" {
+				return t[i]
+			}
 		}
 		if lang == "" {
 			return textsEn.At(i)
@@ -157,19 +173,32 @@ func textFor(cx *core.Scope, i int) string {
 // nsgo writes the calls, in the package that supplies them, which runs
 // them as it initializes.
 func Supply(lang string, t Translation) {
+	supplyMu.Lock()
+	defer supplyMu.Unlock()
 	if len(t.Texts) > 0 {
-		st := suppliedTexts[lang]
-		if st == nil {
-			st = new([numTexts]string)
-			suppliedTexts[lang] = st
+		next := map[string]*[numTexts]string{}
+		if old := suppliedTexts.Load(); old != nil {
+			next = make(map[string]*[numTexts]string, len(*old)+1)
+			maps.Copy(next, *old)
+		}
+		var st [numTexts]string
+		if prev := next[lang]; prev != nil {
+			st = *prev
 		}
 		for i, key := range keyOfText {
 			if s, ok := t.Texts[key]; ok {
 				st[i] = s
 			}
 		}
+		next[lang] = &st
+		suppliedTexts.Store(&next)
 	}
-	s := supplied[lang]
+	next := map[string]Translation{}
+	if old := supplied.Load(); old != nil {
+		next = make(map[string]Translation, len(*old)+1)
+		maps.Copy(next, *old)
+	}
+	s := next[lang]
 	if t.UpdateAvailable != nil {
 		s.UpdateAvailable = t.UpdateAvailable
 	}
@@ -188,7 +217,8 @@ func Supply(lang string, t Translation) {
 	if t.UpdateStore != nil {
 		s.UpdateStore = t.UpdateStore
 	}
-	supplied[lang] = s
+	next[lang] = s
+	supplied.Store(&next)
 	Catalog.Add(lang)
 }
 
@@ -212,13 +242,18 @@ func (msgs Messages) UpdateAvailable(app string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.UpdateAvailable(app))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].UpdateAvailable; f != nil {
-			return f(app)
+		if s != nil {
+			if f := (*s)[lang].UpdateAvailable; f != nil {
+				return f(app)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return "A new version of " + msgs.arg(app) + " is available"
+		case "ja":
+			return app + " の新しいバージョンが利用可能です"
 		case "zh-Hans":
 			return app + " 有新版本可用"
 		}
@@ -238,13 +273,18 @@ func (msgs Messages) UpdateAvailableMessage(app string, version string, current 
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.UpdateAvailableMessage(app, version, current))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].UpdateAvailableMessage; f != nil {
-			return f(app, version, current)
+		if s != nil {
+			if f := (*s)[lang].UpdateAvailableMessage; f != nil {
+				return f(app, version, current)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return msgs.arg(app) + " " + msgs.arg(version) + " is available. You have " + msgs.arg(current) + "."
+		case "ja":
+			return app + " " + version + " が利用可能です。現在のバージョンは " + current + " です。"
 		case "zh-Hans":
 			return app + " " + version + " 现已推出，你的版本是 " + current + "。"
 		}
@@ -262,13 +302,18 @@ func (msgs Messages) UpdateReadyMessage(app string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.UpdateReadyMessage(app))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].UpdateReadyMessage; f != nil {
-			return f(app)
+		if s != nil {
+			if f := (*s)[lang].UpdateReadyMessage; f != nil {
+				return f(app)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return "A new build of " + msgs.arg(app) + " is ready. Restart to use it."
+		case "ja":
+			return app + " の新しいビルドの準備ができました。使用するには再起動してください。"
 		case "zh-Hans":
 			return app + " 的新版本已准备好，重启即可使用。"
 		}
@@ -315,13 +360,18 @@ func (msgs Messages) UpToDateMessage(app string, version string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.UpToDateMessage(app, version))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].UpToDateMessage; f != nil {
-			return f(app, version)
+		if s != nil {
+			if f := (*s)[lang].UpToDateMessage; f != nil {
+				return f(app, version)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return msgs.arg(app) + " " + msgs.arg(version) + " is the newest version available."
+		case "ja":
+			return app + " " + version + " は現在利用可能な最新バージョンです。"
 		case "zh-Hans":
 			return app + " " + version + " 是目前最新的版本。"
 		}
@@ -366,13 +416,18 @@ func (msgs Messages) InstallErrorMessage(app string, version string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.InstallErrorMessage(app, version))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].InstallErrorMessage; f != nil {
-			return f(app, version)
+		if s != nil {
+			if f := (*s)[lang].InstallErrorMessage; f != nil {
+				return f(app, version)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return msgs.arg(app) + " " + msgs.arg(version) + " couldn’t be downloaded or installed. You can get it from its page instead."
+		case "ja":
+			return app + " " + version + " をダウンロードまたはインストールできませんでした。配布ページから入手できます。"
 		case "zh-Hans":
 			return app + " " + version + " 下载或安装失败，你可以从它的页面获取。"
 		}
@@ -418,13 +473,18 @@ func (msgs Messages) UpdateStore(store string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.UpdateStore(store))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].UpdateStore; f != nil {
-			return f(store)
+		if s != nil {
+			if f := (*s)[lang].UpdateStore; f != nil {
+				return f(store)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return msgs.arg(store) + " installed this app and manages its updates."
+		case "ja":
+			return "このアプリは " + store + " によってインストールされ、アップデートも管理されています。"
 		case "zh-Hans":
 			return "此应用由 " + store + " 安装并负责更新。"
 		}

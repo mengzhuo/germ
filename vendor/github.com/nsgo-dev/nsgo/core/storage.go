@@ -1,11 +1,13 @@
 package core
 
 import (
+	"errors"
 	"fmt"
-	"log"
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // StorageQuota is the most an app may keep, in UTF-8 bytes of its keys and
@@ -27,6 +29,10 @@ func (e *StorageFullError) Error() string {
 // partitionMark starts the keys of partitions, which the app's own
 // Storage does not list or clear.
 const partitionMark = "\x00"
+
+// errInvalidStorageKey refuses storage keys containing partitionMark, which
+// would otherwise collide with keys in other partitions.
+var errInvalidStorageKey = errors.New("core: storage key must not contain NUL")
 
 // StorageOp says what a StorageChange does.
 type StorageOp uint8
@@ -118,7 +124,7 @@ func (s *Store) load() {
 	entries, err := s.backend.Load()
 	if err != nil {
 		s.loadErr = err
-		log.Printf("nsgo: the app's storage could not be read: %v", err)
+		logging.Errorf("nsgo: the app's storage could not be read: %v", err)
 		return
 	}
 	for k, v := range entries {
@@ -136,14 +142,15 @@ func (s *Store) get(key string) (string, bool) {
 }
 
 // keys are the keys of the partition prefix names, without it; the
-// app's own ("") leaves out every partition's.
+// app's own ("") leaves out every partition's, and a partition leaves out
+// any nested sub-partitions'.
 func (s *Store) keys(prefix string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.load()
 	keys := make([]string, 0, len(s.entries))
 	for k := range s.entries {
-		if rest, ok := strings.CutPrefix(k, prefix); ok && (prefix != "" || !strings.HasPrefix(k, partitionMark)) {
+		if rest, ok := strings.CutPrefix(k, prefix); ok && !strings.Contains(rest, partitionMark) {
 			keys = append(keys, rest)
 		}
 	}
@@ -190,13 +197,16 @@ func (s *Store) change(c StorageChange, from *runtime, part partition) (bool, []
 		if quota := s.limit(); n > quota {
 			return false, nil, &StorageFullError{Bytes: n, Quota: quota}
 		}
-		if part.prefix != "" && part.quota > 0 {
-			p := s.partitionBytes(part.prefix) + len(c.Key) - len(part.prefix) + len(c.Value)
-			if had {
-				p -= len(c.Key) - len(part.prefix) + len(old)
+		for p := &part; p != nil && p.prefix != ""; p = p.parent {
+			if p.quota <= 0 {
+				continue
 			}
-			if p > part.quota {
-				return false, nil, &StorageFullError{Bytes: p, Quota: part.quota}
+			used := s.partitionBytes(p.prefix) + len(c.Key) - len(p.prefix) + len(c.Value)
+			if had {
+				used -= len(c.Key) - len(p.prefix) + len(old)
+			}
+			if used > p.quota {
+				return false, nil, &StorageFullError{Bytes: used, Quota: p.quota}
 			}
 		}
 		if err := s.persist(c); err != nil {
@@ -260,12 +270,12 @@ func (s *Store) partitioned() bool {
 }
 
 // clearPart removes the entries of the partition prefix names, the app's
-// own when "", one by one, returning the keys committed so far. The
-// caller holds mu.
+// own when "", one by one, leaving nested sub-partitions intact and
+// returning the keys committed so far. The caller holds mu.
 func (s *Store) clearPart(prefix string, from *runtime) ([]string, error) {
 	var gone []string
 	for k := range s.entries {
-		if strings.HasPrefix(k, prefix) && (prefix != "" || !strings.HasPrefix(k, partitionMark)) {
+		if rest, ok := strings.CutPrefix(k, prefix); ok && !strings.Contains(rest, partitionMark) {
 			gone = append(gone, k)
 		}
 	}
@@ -299,17 +309,37 @@ func (s *Store) unwatch(w *storageWatch) {
 type storageWatch struct {
 	rt   *runtime
 	post func(StorageChange)
-	keys map[string]*Signal[uint64]
+	keys map[string]*storageKeyWatch
 	all  *Signal[uint64]
 }
 
-func (w *storageWatch) key(k string) *Signal[uint64] {
-	s := w.keys[k]
-	if s == nil {
-		s = &Signal[uint64]{rt: w.rt, equal: func(a, b uint64) bool { return a == b }}
-		w.keys[k] = s
+type storageKeyWatch struct {
+	ver     *Signal[uint64]
+	readers int
+}
+
+// track subscribes the running computation, if any, to changes of k, and drops
+// the key's signal once every reader has been disposed or rerun without reading it.
+func (w *storageWatch) track(k string) {
+	reader := w.rt.observer
+	if reader == nil || reader.Disposed() {
+		return
 	}
-	return s
+	e := w.keys[k]
+	if e == nil {
+		e = &storageKeyWatch{
+			ver: &Signal[uint64]{rt: w.rt, equal: func(a, b uint64) bool { return a == b }},
+		}
+		w.keys[k] = e
+	}
+	e.readers++
+	// The reader's cleanups run as it runs again or goes, so a key nothing reads leaves the map.
+	reader.addCleanup(func() {
+		if e.readers--; e.readers == 0 && w.keys[k] == e {
+			delete(w.keys, k)
+		}
+	})
+	e.ver.Get()
 }
 
 // changed bumps the signals c affects; it runs on the watching graph.
@@ -317,12 +347,14 @@ func (w *storageWatch) changed(c StorageChange) {
 	w.rt.root.Batch(func() {
 		w.all.Update(func(n uint64) uint64 { return n + 1 })
 		if c.Op == StorageClear {
-			for _, s := range w.keys {
-				s.Update(func(n uint64) uint64 { return n + 1 })
+			for _, e := range w.keys {
+				e.ver.Update(func(n uint64) uint64 { return n + 1 })
 			}
 			return
 		}
-		w.key(c.Key).Update(func(n uint64) uint64 { return n + 1 })
+		if e := w.keys[c.Key]; e != nil {
+			e.ver.Update(func(n uint64) uint64 { return n + 1 })
+		}
 	})
 }
 
@@ -331,8 +363,8 @@ func (w *storageWatch) removed(keys []string) {
 	w.rt.root.Batch(func() {
 		w.all.Update(func(n uint64) uint64 { return n + 1 })
 		for _, k := range keys {
-			if sig := w.keys[k]; sig != nil {
-				sig.Update(func(n uint64) uint64 { return n + 1 })
+			if e := w.keys[k]; e != nil {
+				e.ver.Update(func(n uint64) uint64 { return n + 1 })
 			}
 		}
 	})
@@ -350,14 +382,50 @@ type Storage struct {
 }
 
 // partition is a part of a store: the keys starting with prefix, which
-// hold at most quota bytes.
+// hold at most quota bytes, and any enclosing parent partition whose
+// quota also bounds it.
 type partition struct {
 	prefix string
 	quota  int
+	parent *partition
 }
 
 // storageKey is where ProvideStorage keeps an owner's partition.
 type storageKey struct{}
+
+// storagePartitionOf returns the storage partition nearest o, or false if none.
+func storagePartitionOf(o *Scope) (partition, bool) {
+	if o == nil || !o.rt.storageScoped {
+		return partition{}, false
+	}
+	for s := o; s != nil; s = s.parent {
+		if p, ok := s.values[storageKey{}]; ok {
+			return p.(partition), true
+		}
+	}
+	return partition{}, false
+}
+
+// escapeStoragePartition percent-encodes '%' and partitionMark so distinct
+// partition chains can never collide while plain names remain unchanged.
+func escapeStoragePartition(name string) string {
+	if !strings.ContainsAny(name, "%"+partitionMark) {
+		return name
+	}
+	var b strings.Builder
+	b.Grow(len(name) + 4)
+	for i := range len(name) {
+		switch name[i] {
+		case '%':
+			b.WriteString("%25")
+		case 0:
+			b.WriteString("%00")
+		default:
+			b.WriteByte(name[i])
+		}
+	}
+	return b.String()
+}
 
 // ProvideStorage gives the current owner and what it owns a partition of
 // the app's storage, name's, in place of the whole: its keys are only
@@ -365,12 +433,34 @@ type storageKey struct{}
 // hold at most quota bytes, 0 for no quota of their own; they count
 // against the app store's quota too. A host app gives code it did not
 // write a partition of its own this way, as a sandbox host does.
+//
+// ProvideStorage is monotonic: when an enclosing scope already holds a
+// partition, a nested call strictly nests under it and cannot widen a
+// non-zero outer quota (passing 0 or a larger quota keeps the outer
+// quota); an empty name keeps the outer partition intact.
 func (cx *Scope) ProvideStorage(name string, quota int) {
+	if quota < 0 {
+		quota = 0
+	}
 	o := cx.current()
+	outer, hasOuter := storagePartitionOf(o)
+	if hasOuter && name == "" {
+		return
+	}
+	escaped := escapeStoragePartition(name)
+	p := partition{prefix: partitionMark + escaped + partitionMark, quota: quota}
+	if hasOuter {
+		outerCopy := outer
+		p.prefix = outer.prefix + escaped + partitionMark
+		p.parent = &outerCopy
+		if outer.quota > 0 && (p.quota == 0 || p.quota > outer.quota) {
+			p.quota = outer.quota
+		}
+	}
 	if o.values == nil {
 		o.values = map[any]any{}
 	}
-	o.values[storageKey{}] = partition{partitionMark + name + partitionMark, quota}
+	o.values[storageKey{}] = p
 	cx.rt.storageScoped = true
 }
 
@@ -382,7 +472,7 @@ func (cx *Scope) Storage() Storage {
 		if rt.store == nil {
 			rt.store = NewStore(nil)
 		}
-		w := &storageWatch{rt: rt, keys: map[string]*Signal[uint64]{}}
+		w := &storageWatch{rt: rt, keys: map[string]*storageKeyWatch{}}
 		w.all = &Signal[uint64]{rt: rt, equal: func(a, b uint64) bool { return a == b }}
 		if rt.post != nil {
 			w.post = func(c StorageChange) { rt.root.Post(func() { w.changed(c) }) }
@@ -396,18 +486,23 @@ func (cx *Scope) Storage() Storage {
 	}
 	st := Storage{store: rt.store, watch: rt.storage}
 	if rt.storageScoped {
-		for o := cx.current(); o != nil; o = o.parent {
-			if p, ok := o.values[storageKey{}]; ok {
-				st.part = p.(partition)
-				break
+		o := cx.current()
+		if p, ok := storagePartitionOf(o); ok {
+			st.part = p
+		} else if o != cx {
+			if p, ok := storagePartitionOf(cx); ok {
+				st.part = p
 			}
 		}
 	}
 	return st
 }
 
-// Store returns the graph's Store, the host's or the one in memory Storage makes, which a host may pass to another root's RootOptions.Storage so its graphs share the app's entries, quota and persistence. It is the whole store, not the partition ProvideStorage gives the current owner.
+// Store returns the graph's Store, the host's or the one in memory Storage makes, which a host may pass to another root's RootOptions.Storage so its graphs share the app's entries, quota and persistence. It is the whole store, not the partition ProvideStorage gives the current owner, and is refused (returning nil) to restricted scopes.
 func (cx *Scope) Store() *Store {
+	if cx.denied(serviceStore, "") {
+		return nil
+	}
 	rt := cx.rt
 	if rt.store == nil {
 		rt.store = NewStore(nil)
@@ -415,10 +510,16 @@ func (cx *Scope) Store() *Store {
 	return rt.store
 }
 
-// GetItem returns the value of key and whether it has one.
+// GetItem returns the value of key and whether it has one. Keys containing
+// NUL are rejected and return ("", false).
 func (s Storage) GetItem(key string) (string, bool) {
+	if strings.Contains(key, partitionMark) {
+		return "", false
+	}
 	key = s.part.prefix + key
-	s.watch.key(key).Get()
+	if s.watch != nil {
+		s.watch.track(key)
+	}
 	return s.store.get(key)
 }
 
@@ -427,21 +528,30 @@ func (s Storage) GetItem(key string) (string, bool) {
 // for the life of the store and prevents all mutations.
 func (s Storage) Err() error { return s.store.err() }
 
-// SetItem sets key to value. It fails if storage could not be loaded or
-// written, or with a *StorageFullError if it would grow past the quota.
-// On failure it leaves the previous value intact.
+// SetItem sets key to value. It fails if key contains NUL, if storage
+// could not be loaded or written, or with a *StorageFullError if it would
+// grow past the quota. On failure it leaves the previous value intact.
 func (s Storage) SetItem(key, value string) error {
+	if strings.Contains(key, partitionMark) {
+		return errInvalidStorageKey
+	}
 	return s.apply(StorageChange{Op: StorageSet, Key: s.part.prefix + key, Value: value})
 }
 
 // RemoveItem removes key. Check Err immediately after it for a failure.
+// Keys containing NUL are ignored.
 func (s Storage) RemoveItem(key string) {
+	if strings.Contains(key, partitionMark) {
+		return
+	}
 	s.apply(StorageChange{Op: StorageRemove, Key: s.part.prefix + key})
 }
 
 // Keys returns every key, sorted.
 func (s Storage) Keys() []string {
-	s.watch.all.Get()
+	if s.watch != nil {
+		s.watch.all.Get()
+	}
 	return s.store.keys(s.part.prefix)
 }
 
@@ -453,11 +563,17 @@ func (s Storage) Clear() {
 }
 
 func (s Storage) apply(c StorageChange) error {
-	changed, removed, err := s.store.change(c, s.watch.rt, s.part)
-	if len(removed) != 0 {
-		s.watch.removed(removed)
-	} else if changed {
-		s.watch.changed(c)
+	var from *runtime
+	if s.watch != nil {
+		from = s.watch.rt
+	}
+	changed, removed, err := s.store.change(c, from, s.part)
+	if s.watch != nil {
+		if len(removed) != 0 {
+			s.watch.removed(removed)
+		} else if changed {
+			s.watch.changed(c)
+		}
 	}
 	return err
 }

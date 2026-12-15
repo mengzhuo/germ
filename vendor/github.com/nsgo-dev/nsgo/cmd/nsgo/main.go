@@ -8,12 +8,14 @@
 //	                                                      app nsgo dev -automation runs, started if none does
 //	nsgo build [-target all|T,...] [flags] [dir]         build packages for nsgo.yaml's targets or all platforms
 //	nsgo fetch -target T,...                            list pinned packaging downloads for the targets
-//	nsgo test  [-run R] [-bench R] [-failfast] [-junit F] [-trace] [-target T [-fps]] [packages... | dir | entry] [-- go test flags]
+//	nsgo test  [-v] [-run R] [-bench R] [-failfast] [-junit F] [-trace] [-target T [-fps]] [packages... | dir | entry] [-- go test flags]
 //	                                                      run the packages' or app's tests or benchmarks, or a
 //	                                                      plugin's entry with the steps of standard input,
 //	                                                      headless or on a platform
 //	nsgo check [-target T] [-jobs N] [dir]               vet the app and run its plugins' checks
 //	nsgo i18n  [-source L] [dir]                         check catalogs and write their Go code
+//	nsgo shader [-kind auto|kage|wgsl|gpu-wgsl|gpu-kage] [-o file] <file...>
+//	                                                      precompile Kage or WGSL shaders to binary IR (.nsgoir)
 //	nsgo add    [-dry-run] [-y] [-diff] [-dir D] [-tests=false] name|@registry/name|module[@version][#component] ...
 //	                                                      go get libraries or copy declared components once
 //	                                                      their plan is shown and confirmed, never moving NSGo
@@ -28,18 +30,65 @@
 //	nsgo version                                         print which nsgo runs
 //	nsgo doctor                                          show which targets this machine builds and runs
 //	nsgo keygen                                          print a key pair for updates
+//	nsgo sign  [-target T,...] [-dry-run] [dir]          register Apple bundle IDs and capabilities and fetch App Store certificates and profiles
 //	nsgo publish itch -target web,macos_arm64 [dir]
 //	                                                      upload built packages to itch.io
 //	nsgo publish miniprogram -target minigame_wechat|minigame_douyin|miniprogram_wechat|miniprogram_douyin [-version V] [-desc D] [-preview qr.png | -check] [dir | built project]
 //	                                                      preview or upload a built mini game or mini program with WeChat's or Douyin's tool
-//	nsgo publish ios|macos <file>
+//	nsgo publish release [-store appstore|play|all] [-plan] [-json] [-submit] [-track TRACK] [-rollout FRACTION] [dir]
+//	                                                      plan, diff and run a resumable multi-store release across App Store Connect and Google Play
+//	nsgo publish ios|macos [-group G,...] [-tester E,...] [-testflight FILE] [-listings DIR] [-uses-non-exempt-encryption=B] [-submit=B] [-notify=B] [-dry-run] [-paid] [-session FILE] [-check-role] [-json] <file>
 //	                                                      upload a signed IPA or PKG to App Store Connect
-//	nsgo publish -store appstore|play|all [-listings DIR] [-dry-run] [-platform P] [-version V] [-track T] [-version-code N] [dir]
-//	                                                      validate and upload store listings from YAML and Markdown files
-//	nsgo publish -target android -track TRACK [-rollout FRACTION] [-release-name NAME] [-in-app-update-priority N] [-listings DIR] [dir | bundle.aab]
-//	                                                      upload an Android App Bundle and commit a Play track release
-//	nsgo publish -target android -track TRACK -rollout-action increase|halt|resume|complete [-rollout FRACTION] [dir]
+//	nsgo publish review [-listings DIR] [-platform P] [-version V] [-build B] [-dry-run] [-cancel] [dir]
+//	                                                      attach a build, write App Review details and submit (or cancel) an App Store version for review
+//	nsgo publish status [-store appstore|play|all] [-platform P] [-track T] [-watch] [-until C] [-interval D] [-timeout D] [-json] [dir]
+//	                                                      show read-only App Store Connect and Google Play release status
+//	nsgo publish agreements [status|download|accept] [flags]
+//	                                                      check, download or accept Apple Developer Program agreements using a cached web session
+//	nsgo publish apple login|status|logout|api-keys [flags]
+//	                                                      manage a cached Apple web session and App Store Connect API keys (list, create, revoke, check)
+//	nsgo publish apple create [-listings DIR] [-name N] [-bundle-id ID] [-sku SKU] [-primary-locale L] [-platform P] [-version V] [-company-name C] [-access full|limited] [-user ID] [-auto-rename=false] [-dry-run] [dir]
+//	                                                      create an App Store Connect app record from nsgo.yaml and store listings via a cached Apple web session (no-op if it already exists)
+//	nsgo publish apple ids [-dry-run] [-apple-id EMAIL] [-provider ID] [-developer-team TEAM] [dir]
+//	                                                      create missing App Groups, iCloud containers and Services IDs from nsgo.yaml and assign them to Bundle IDs in the Developer Portal
+//	nsgo publish appstore release [-platform P] [-version V] [-bundle-id ID] [-app-id ID] [-listings DIR] [dir]
+//	                                                      release an approved App Store version held for manual release
+//	nsgo publish appstore phased-release status|enable|pause|resume|complete|disable [-platform P] [-version V] [-bundle-id ID] [-app-id ID] [-listings DIR] [dir]
+//	                                                      inspect or control an App Store version's phased release
+//	nsgo publish games [-store appstore|play|all] [-file FILE] [-dry-run] [-check-role] [-game-id ID] [-app-id ID] [dir | file]
+//	                                                      validate and sync Game Center and Google Play Games achievements and leaderboards from YAML
+//	nsgo publish sandbox list|update|clear-history|create|delete [flags]
+//	                                                      list, update and clear purchase history for App Store sandbox testers via API key, or create/delete them with -web via a cached Apple web session
+//	nsgo publish -store appstore|play|microsoft|all [-listings DIR] [-products FILE] [-storekit FILE] [-data-safety FILE] [-app-privacy] [-check-role] [-dry-run] [-platform P] [-version V] [-phased-release] [-track T] [-version-code N] [-flight NAME] [-rollout FRACTION] [-json] [dir | package.msix]
+//	                                                      validate and upload store listings and products (and opt-in App Store App Privacy), or submit an MSIX/MSIXBundle to the Microsoft Store
+//	nsgo publish -data-safety FILE [-dry-run] [dir]
+//	                                                      validate and upload Google Play's Data safety CSV declaration
+//	nsgo publish -store appgallery|xiaomi|oppo|vivo|taptap [-android-channel NAME] [-release-notes FILE] [-listings DIR] [-dry-run] [dir | app.apk]
+//	                                                      upload a signed channel APK and release notes to Android stores outside Google Play
+//	nsgo publish -store steam [-target T,...] [-branch B] [-live] [-preview] [-dry-run] [-version V] [-output DIR] [-desc D] [dir]
+//	                                                      write SteamPipe VDFs and upload built Steam depots through steamcmd
+//	nsgo publish -target android -track TRACK [-rollout FRACTION] [-release-name NAME] [-in-app-update-priority N] [-symbols FILE|DIR] [-listings DIR] [-data-safety FILE] [-dry-run] [-json] [dir | bundle.aab]
+//	                                                      upload an Android App Bundle and commit a Play track release (creating declared closed tracks and syncing testers)
+//	nsgo publish -target android -track TRACK -rollout-action increase|halt|resume|complete [-rollout FRACTION] [-dry-run] [-json] [dir]
 //	                                                      change a staged release without uploading
+//	nsgo publish -target android -internal-sharing [-json] [-dry-run] [dir | bundle.aab]
+//	                                                      upload an Android App Bundle to Google Play Internal App Sharing and print its download URL
+//	nsgo publish preflight [manifest|permissions|signing] [-json] [-scanners NAMES] [-fail-on LEVEL] [-previous FILE] [-target-sdk N] [dir | bundle.aab]
+//	                                                      run Google Play preflight checks on an App Bundle offline (or compare Play signing keys)
+//	nsgo publish promote -from TRACK -to TRACK [-rollout FRACTION] [-replace-staged] [-listings DIR] [-dry-run] [dir]
+//	                                                      promote an existing Google Play release between tracks without uploading
+//	nsgo publish vitals -store play|appstore|all [-track TRACK] [-crash-threshold F] [-anr-threshold F] [-watch [-interval D] [-on-breach halt|pause]] [-json] [dir]
+//	                                                      read post-release crash and performance metrics, gate on thresholds (exit 7), or watch and halt/pause a rollout
+//	nsgo publish reports -store appstore|play -report NAME [-date D] [-output PATH] [-json] [-list] [flags] [dir]
+//	                                                      download sales, finance, stats or analytics reports from App Store Connect or Google Play
+//	nsgo publish reviews [-store appstore|play|all] [-rating R] [-version V|current] [-territory T] [-language L] [-since D] [-until D] [-unreplied] [-sort S] [-limit N] [-json] [dir]
+//	                                                      list customer reviews from App Store Connect and Google Play
+//	nsgo publish reviews get -store appstore|play -id ID [-json] [dir]
+//	                                                      fetch one customer review by ID
+//	nsgo publish reviews reply -store appstore|play -id ID -text TEXT [-dry-run] [-json] [dir]
+//	                                                      post or update a developer reply to a review
+//	nsgo publish reviews delete-reply (-response ID | -id REVIEW_ID) [-dry-run] [-json] [dir]
+//	                                                      delete a developer reply on App Store Connect
 //	nsgo X [args]                                        run an extension: the module's go.mod tool X with
 //	                                                      go tool, else nsgo-X on PATH
 //
@@ -57,7 +106,7 @@
 //
 // The tools nsgo.yaml's plugins enables, which go.mod declares, join build, dev, check and test (package toolplugin), as nsgo-tsx's does.
 //
-// Put flags before the path or package patterns. Headless, test forwards go test flags after them, -run, -timeout, -bench, -failfast and -trace there included; a target run accepts only -short, -count, -cpu, -parallel, -failfast and -fullpath there.
+// Put flags before the path or package patterns. Headless, test forwards go test flags after them, -v, -run, -timeout, -bench, -failfast and -trace there included; a target run accepts only -short, -count, -cpu, -parallel, -failfast and -fullpath there.
 package main
 
 import (
@@ -69,8 +118,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
-	"strconv"
-	"syscall"
 )
 
 func main() {
@@ -84,7 +131,7 @@ func main() {
 	if len(os.Args) < 2 {
 		usage()
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals...)
 	defer stop()
 
 	var err error
@@ -218,6 +265,14 @@ func main() {
 		} else {
 			err = generateCatalog(ctx, dir, *source)
 		}
+	case "shader":
+		fs := flag.NewFlagSet("shader", flag.ExitOnError)
+		kind := fs.String("kind", "auto", "shader kind: auto, kage, wgsl, gpu-wgsl, or gpu-kage")
+		out := fs.String("o", "", "output `.nsgoir` file (single input only; default replaces extension with .nsgoir)")
+		if err = parseCommand(fs, args, -1); err != nil {
+			break
+		}
+		err = compileShaderCommand(*kind, *out, fs.Args())
 	case "add":
 		fs := flag.NewFlagSet("add", flag.ExitOnError)
 		var o addOptions
@@ -295,6 +350,8 @@ func main() {
 			break
 		}
 		err = keygen()
+	case "sign":
+		err = runSignCommand(ctx, args)
 	case "publish":
 		if len(args) > 0 && args[0] == "itch" {
 			err = publishItch(ctx, args[1:])
@@ -304,69 +361,65 @@ func main() {
 			err = publishMiniProgram(ctx, args[1:])
 			break
 		}
-		if len(args) > 0 && (args[0] == "ios" || args[0] == "macos") {
-			err = publishApple(ctx, args[0], args[1:])
+		if len(args) > 0 && args[0] == "games" {
+			err = publishGamesCommand(ctx, args[1:])
 			break
 		}
-		fs := flag.NewFlagSet("publish", flag.ExitOnError)
-		var o publishOptions
-		target := fs.String("target", "", "publish an Android App Bundle to Google Play with `android`")
-		fs.StringVar(&o.store, "store", "", "upload store listings to comma-separated `stores`: appstore, play or all")
-		fs.StringVar(&o.listings, "listings", "", "the store listings `directory` holding listing.yaml and locale subdirectories (default: nsgo.yaml's store.dir, else store)")
-		fs.BoolVar(&o.dryRun, "dry-run", false, "parse and validate store listings without uploading")
-		fs.StringVar(&o.platform, "platform", "", "the App Store Connect `platform`: ios, macos, tvos or visionos (default: listing.yaml's app_store.platform, else ios)")
-		fs.StringVar(&o.version, "version", "", "the App Store Connect app `version` string (default: listing.yaml's app_store.version, else nsgo.yaml's version)")
-		var play playPublishOptions
-		fs.StringVar(&o.track, "track", "", "the Google Play `track`: with -target android, the track to publish to or manage; with -store, the track to update release notes on (default: listing.yaml's google_play.track)")
-		fs.Func("rollout", "staged rollout `fraction`, strictly between 0 and 1 (e.g. 0.1); required for rollout increase", func(s string) error {
-			f, err := strconv.ParseFloat(s, 64)
-			if err == nil {
-				play.fraction = &f
-			}
-			return err
-		})
-		fs.StringVar(&play.action, "rollout-action", "", "change the track's staged release: `increase|halt|resume|complete` (no bundle upload)")
-		fs.StringVar(&play.name, "release-name", "", "Google Play release `name` for a new bundle")
-		fs.Func("in-app-update-priority", "Google Play in-app update `priority` for a new bundle, 0–5", func(s string) error {
-			n, err := strconv.Atoi(s)
-			if err == nil {
-				play.priority = &n
-			}
-			return err
-		})
-		fs.Func("version-code", "Google Play release `version code` to update notes on with -store play; required when the track has multiple releases", func(s string) error {
-			n, err := strconv.ParseInt(s, 10, 64)
-			if err != nil || n <= 0 {
-				return errors.New("version code must be a positive integer")
-			}
-			o.playRelease.versionCode = strconv.FormatInt(n, 10)
-			return nil
-		})
-		fs.BoolVar(&o.playRelease.changesNotSentForReview, "changes-not-sent-for-review", false, "commit Google Play changes without submitting them for review")
-		if err = parseCommand(fs, args, 1); err != nil {
+		if len(args) > 0 && args[0] == "review" {
+			err = publishAppStoreReview(ctx, args[1:])
 			break
 		}
-		switch *target {
-		case "android":
-			rest := o
-			rest.track, rest.listings = "", ""
-			rest.playRelease.changesNotSentForReview = false
-			if rest != (publishOptions{}) {
-				err = errors.New("publish: -target android takes -track, Google Play release flags and an App Bundle or project directory")
-				break
-			}
-			play.track, play.listings = o.track, o.listings
-			play.changesNotSentForReview = o.playRelease.changesNotSentForReview
-			err = publishPlay(ctx, play, fs.Arg(0))
-		case "":
-			if play != (playPublishOptions{}) {
-				err = errors.New("publish: -rollout, -rollout-action, -release-name and -in-app-update-priority require -target android")
-				break
-			}
-			err = publishWithContext(ctx, o, fs.Arg(0))
-		default:
-			err = fmt.Errorf("publish: unknown target %q", *target)
+		if len(args) > 0 && args[0] == "reviews" {
+			err = publishReviews(ctx, args[1:])
+			break
 		}
+		if len(args) > 0 && args[0] == "vitals" {
+			err = publishVitalsCommand(ctx, args[1:])
+			break
+		}
+		if len(args) > 0 && args[0] == "status" {
+			err = publishStatus(ctx, args[1:])
+			break
+		}
+		if len(args) > 0 && args[0] == "appstore" {
+			err = publishAppStore(ctx, args[1:])
+			break
+		}
+		if len(args) > 0 && args[0] == "agreements" {
+			err = publishAgreements(ctx, args[1:])
+			break
+		}
+		if len(args) > 0 && args[0] == "preflight" {
+			err = publishPreflight(ctx, args[1:])
+			break
+		}
+		if len(args) > 0 && args[0] == "promote" {
+			err = publishPlayPromoteCmd(ctx, args[1:])
+			break
+		}
+		if len(args) > 0 && args[0] == "reports" {
+			err = publishReports(ctx, args[1:])
+			break
+		}
+		if len(args) > 0 && args[0] == "apple" {
+			err = publishAppleWeb(ctx, args[1:])
+			break
+		}
+		if len(args) > 0 && args[0] == "sandbox" {
+			err = publishSandbox(ctx, args[1:])
+			break
+		}
+		if len(args) > 0 && args[0] == "release" {
+			err = publishRelease(ctx, args[1:])
+			break
+		}
+		var code int
+		code, err = runStorePublish(ctx, args, os.Stdout)
+		if err != nil && ctx.Err() == nil {
+			report(err)
+			os.Exit(code)
+		}
+		return
 	default:
 		var code int
 		var found bool
@@ -382,6 +435,9 @@ func main() {
 	}
 	if err != nil && ctx.Err() == nil {
 		report(err)
+		if ec, ok := errors.AsType[*exitCodeError](err); ok && ec.code != 0 {
+			os.Exit(ec.code)
+		}
 		os.Exit(1)
 	}
 }
@@ -396,9 +452,10 @@ func usage() {
   nsgo mcp   [dev flags] [dir]
   nsgo build [-target all|macos_arm64,windows_x64,linux_x64,ios,web,...] [-output DIR] [-open] [-fps] [-run [-device D]] [dir]
   nsgo fetch -target all|T,...
-  nsgo test  [-run REGEXP] [-bench REGEXP] [-failfast] [-junit FILE] [-trace] [-target macos|windows|linux|web|ios_simulator|tvos_simulator|android [-fps]] [packages... | dir | entry < steps] [-- go test flags]
+  nsgo test  [-v] [-run REGEXP] [-bench REGEXP] [-failfast] [-junit FILE] [-trace] [-target macos|windows|linux|web|ios_simulator|tvos_simulator|android [-fps]] [packages... | dir | entry < steps] [-- go test flags]
   nsgo check [-target all|macos_arm64,windows_x64,linux_x64,ios,web,...] [dir]
   nsgo i18n  [-source L] [dir]
+  nsgo shader [-kind auto|kage|wgsl|gpu-wgsl|gpu-kage] [-o file] <file...>
   nsgo add    [-dry-run] [-y] [-diff] [-dir D] [-tests=false] name|@registry/name|module[@version][#component] ...
   nsgo add    -list [@registry] [words...]
   nsgo diff   [-stat] [-exit-code] [name | dir][@version]
@@ -406,13 +463,38 @@ func usage() {
   nsgo doctor
   nsgo version
   nsgo keygen
+  nsgo sign  [-target ios,tvos,watchos,macos] [-dry-run] [dir]
   nsgo publish itch -target web,macos_arm64 [dir]
   nsgo publish miniprogram -target minigame_wechat|minigame_douyin|miniprogram_wechat|miniprogram_douyin [-version V] [-desc D] [-preview qr.png | -check] [dir | built project]
-  nsgo publish -store appstore|play|all [-listings DIR] [-dry-run] [-platform P] [-version V] [-track T] [-version-code N] [dir]
-  nsgo publish ios|macos <file>
-  nsgo publish -target android -track TRACK [-rollout FRACTION] [-release-name NAME] [-in-app-update-priority N] [-listings DIR] [dir | bundle.aab]
-  nsgo publish -target android -track TRACK -rollout-action increase|halt|resume|complete [-rollout FRACTION] [dir]
-  Google Play commits also take -changes-not-sent-for-review.
+  nsgo publish release [-store appstore|play|all] [-plan] [-json] [-submit] [-track TRACK] [-rollout FRACTION] [dir]
+  nsgo publish -store appstore|play|microsoft|all [-listings DIR] [-products FILE] [-storekit FILE] [-data-safety FILE] [-app-privacy] [-check-role] [-dry-run] [-platform P] [-version V] [-phased-release] [-track T] [-version-code N] [-flight NAME] [-rollout FRACTION] [-json] [dir | package.msix]
+  nsgo publish -data-safety FILE [-dry-run] [dir]
+  nsgo publish -store appgallery|xiaomi|oppo|vivo|taptap [-android-channel NAME] [-release-notes FILE] [-listings DIR] [-dry-run] [dir | app.apk]
+  nsgo publish games [-store appstore|play|all] [-file FILE] [-dry-run] [-check-role] [-game-id ID] [-app-id ID] [dir | file]
+  nsgo publish apple login|status|logout [-apple-id EMAIL] [-provider ID] [-two-factor-code-command CMD]
+  nsgo publish apple api-keys list|create|revoke|check [flags]
+  nsgo publish apple create [-listings DIR] [-name N] [-bundle-id ID] [-sku SKU] [-primary-locale L] [-platform P] [-version V] [-company-name C] [-access full|limited] [-user ID] [-auto-rename=false] [-dry-run] [dir]
+  nsgo publish apple ids [-dry-run] [-apple-id EMAIL] [-provider ID] [-developer-team TEAM] [dir]
+  nsgo publish sandbox list|update|clear-history|create|delete [flags]
+  nsgo publish -store steam [-target T,...] [-branch B] [-live] [-preview] [-dry-run] [-version V] [-output DIR] [-desc D] [dir]
+  nsgo publish ios|macos [-group G,...] [-tester E,...] [-testflight FILE] [-listings DIR] [-uses-non-exempt-encryption=B] [-submit=B] [-notify=B] [-dry-run] [-paid] [-session FILE] [-check-role] [-json] <file>
+  nsgo publish status [-store appstore|play|all] [-platform P] [-track T] [-watch] [-until C] [-interval D] [-timeout D] [-json] [dir]
+  nsgo publish review [-listings DIR] [-platform P] [-version V] [-build B] [-dry-run] [-cancel] [dir]
+  nsgo publish agreements [status] [-team ID] [-session FILE] [-paid] [dir]
+  nsgo publish agreements download -id ID -out FILE [-overwrite] [-team ID] [-session FILE]
+  nsgo publish agreements accept -id ID [-id ID ...] -confirm [-team ID] [-session FILE]
+  nsgo publish appstore release [-platform P] [-version V] [-bundle-id ID] [-app-id ID] [-listings DIR] [dir]
+  nsgo publish appstore phased-release status|enable|pause|resume|complete|disable [-platform P] [-version V] [-bundle-id ID] [-app-id ID] [-listings DIR] [dir]
+  nsgo publish -target android -track TRACK [-rollout FRACTION] [-release-name NAME] [-in-app-update-priority N] [-symbols FILE|DIR] [-listings DIR] [-data-safety FILE] [-dry-run] [-json] [dir | bundle.aab]
+  nsgo publish -target android -track TRACK -rollout-action increase|halt|resume|complete [-rollout FRACTION] [-dry-run] [-json] [dir]
+  nsgo publish -target android -internal-sharing [-json] [-dry-run] [dir | bundle.aab]
+  nsgo publish preflight [manifest|permissions|signing] [-json] [-scanners NAMES] [-fail-on LEVEL] [-previous FILE] [-target-sdk N] [dir | bundle.aab]
+  nsgo publish promote -from TRACK -to TRACK [-rollout FRACTION] [-replace-staged] [-listings DIR] [-dry-run] [dir]
+  nsgo publish reviews [-store appstore|play|all] [-rating R] [-version V|current] [-territory T] [-language L] [-since D] [-until D] [-unreplied] [-sort S] [-limit N] [-json] [dir]
+  nsgo publish reviews get|reply|delete-reply [flags] [dir]
+  nsgo publish vitals -store play|appstore|all [-track TRACK] [-crash-threshold F] [-anr-threshold F] [-watch [-interval D] [-on-breach halt|pause]] [-json] [dir]
+  nsgo publish reports -store appstore|play -report NAME [-date D] [-output PATH] [-json] [-list] [flags] [dir]
+  Google Play commits also take -changes-not-sent-for-review; store publish commands take -json and exit 0-7.
 
 dev and build take -name, -id and -version, which replace nsgo.yaml's
 values, and -plugin name.setting=value, which sets a plugin's, and -h

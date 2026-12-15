@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"log"
 	"math"
 	"slices"
 	"sync"
@@ -15,60 +14,73 @@ import (
 
 	"github.com/ebitengine/purego"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 const (
-	soundRate           = 48000
-	soundFrameBytes     = 2 * 4
-	soundCaps           = "audio/x-raw,format=F32LE,layout=interleaved,channels=2,rate=48000"
-	gstStateNull        = 1
-	gstStatePaused      = 3
-	gstStatePlaying     = 4
-	gstMessageError     = 1 << 1
-	gstClockLost        = 1 << 10
-	gstLatency          = 1 << 19
-	gstMessageAsyncDone = 1 << 21
+	soundRate               = 48000
+	soundFrameBytes         = 2 * 4
+	soundCaps               = "audio/x-raw,format=F32LE,layout=interleaved,channels=2,rate=48000"
+	gstStateNull            = 1
+	gstStatePaused          = 3
+	gstStatePlaying         = 4
+	gstMessageError         = 1 << 1
+	gstClockLost            = 1 << 10
+	gstLatency              = 1 << 19
+	gstMessageAsyncDone     = 1 << 21
+	gstMessageExtended      = 1 << 31
+	gstMessageDeviceAdded   = gstMessageExtended + 1
+	gstMessageDeviceRemoved = gstMessageExtended + 2
+	gstMessageDeviceChanged = gstMessageExtended + 7
 )
 
 var (
-	gstInitCheck             func(uintptr, uintptr, *uintptr) int32
-	gstParseLaunch           func(*byte, *uintptr) uintptr
-	gstParseBin              func(*byte, int32, *uintptr) uintptr
-	gstObjectUnref           func(uintptr)
-	gstMiniObjectUnref       func(uintptr)
-	gstElementFactoryFind    func(*byte) uintptr
-	gstElementSetState       func(uintptr, int32) int32
-	gstElementGetState       func(uintptr, *int32, *int32, uint64) int32
-	gstElementRunningTime    func(uintptr) uint64
-	gstElementSyncState      func(uintptr) int32
-	gstElementGetBus         func(uintptr) uintptr
-	gstElementGetStaticPad   func(uintptr, *byte) uintptr
-	gstElementGetRequestPad  func(uintptr, *byte) uintptr
-	gstElementReleasePad     func(uintptr, uintptr)
-	gstPadLink               func(uintptr, uintptr) int32
-	gstPadUnlink             func(uintptr, uintptr) int32
-	gstPadSetOffset          func(uintptr, int64)
-	gstBinGetByName          func(uintptr, *byte) uintptr
-	gstBinAdd                func(uintptr, uintptr) int32
-	gstBinRemove             func(uintptr, uintptr) int32
-	gstBinRecalculateLatency func(uintptr) int32
-	gstBusPopFiltered        func(uintptr, uint32) uintptr
-	gstMessageParseError     func(uintptr, *uintptr, uintptr)
-	gstBufferNewAllocate     func(uintptr, uintptr, uintptr) uintptr
-	gstBufferFill            func(uintptr, uintptr, unsafe.Pointer, uintptr) uintptr
-	gstBufferGetSize         func(uintptr) uintptr
-	gstBufferExtract         func(uintptr, uintptr, unsafe.Pointer, uintptr) uintptr
-	gstSampleGetBuffer       func(uintptr) uintptr
-	gstAppSrcPushBuffer      func(uintptr, uintptr) int32
-	gstAppSrcEndOfStream     func(uintptr) int32
-	gstAppSinkTryPullSample  func(uintptr, uint64) uintptr
-	gstAppSinkIsEOS          func(uintptr) int32
-	gstQueryNewLatency       func() uintptr
-	gstElementQuery          func(uintptr, uintptr) int32
-	gstQueryParseLatency     func(uintptr, *int32, *uint64, *uint64)
-	gstElementQueryPosition  func(uintptr, int32, *int64) int32
-	gstQueryNewSeeking       func(int32) uintptr
-	gstQueryParseSeeking     func(uintptr, *int32, *int32, *int64, *int64)
+	gstInitCheck              func(uintptr, uintptr, *uintptr) int32
+	gstParseLaunch            func(*byte, *uintptr) uintptr
+	gstParseBin               func(*byte, int32, *uintptr) uintptr
+	gstObjectUnref            func(uintptr)
+	gstMiniObjectUnref        func(uintptr)
+	gstElementFactoryFind     func(*byte) uintptr
+	gstElementSetState        func(uintptr, int32) int32
+	gstElementGetState        func(uintptr, *int32, *int32, uint64) int32
+	gstElementRunningTime     func(uintptr) uint64
+	gstElementSyncState       func(uintptr) int32
+	gstElementGetBus          func(uintptr) uintptr
+	gstElementGetStaticPad    func(uintptr, *byte) uintptr
+	gstElementGetRequestPad   func(uintptr, *byte) uintptr
+	gstElementReleasePad      func(uintptr, uintptr)
+	gstPadLink                func(uintptr, uintptr) int32
+	gstPadUnlink              func(uintptr, uintptr) int32
+	gstPadSetOffset           func(uintptr, int64)
+	gstBinGetByName           func(uintptr, *byte) uintptr
+	gstBinAdd                 func(uintptr, uintptr) int32
+	gstBinRemove              func(uintptr, uintptr) int32
+	gstBinRecalculateLatency  func(uintptr) int32
+	gstBusPopFiltered         func(uintptr, uint32) uintptr
+	gstMessageParseError      func(uintptr, *uintptr, uintptr)
+	gstBufferNewAllocate      func(uintptr, uintptr, uintptr) uintptr
+	gstBufferFill             func(uintptr, uintptr, unsafe.Pointer, uintptr) uintptr
+	gstBufferGetSize          func(uintptr) uintptr
+	gstBufferExtract          func(uintptr, uintptr, unsafe.Pointer, uintptr) uintptr
+	gstSampleGetBuffer        func(uintptr) uintptr
+	gstAppSrcPushBuffer       func(uintptr, uintptr) int32
+	gstAppSrcEndOfStream      func(uintptr) int32
+	gstAppSinkTryPullSample   func(uintptr, uint64) uintptr
+	gstAppSinkIsEOS           func(uintptr) int32
+	gstQueryNewLatency        func() uintptr
+	gstElementQuery           func(uintptr, uintptr) int32
+	gstQueryParseLatency      func(uintptr, *int32, *uint64, *uint64)
+	gstElementQueryPosition   func(uintptr, int32, *int64) int32
+	gstQueryNewSeeking        func(int32) uintptr
+	gstQueryParseSeeking      func(uintptr, *int32, *int32, *int64, *int64)
+	gstCapsFromString         func(*byte) uintptr
+	gObjectSetPtr             func(uintptr, *byte, uintptr, uintptr)
+	gstDeviceMonitorNew       func() uintptr
+	gstDeviceMonitorAddFilter func(uintptr, *byte, uintptr) uint32
+	gstDeviceMonitorGetBus    func(uintptr) uintptr
+	gstDeviceMonitorStart     func(uintptr) int32
+	gstDeviceMonitorStop      func(uintptr)
+	gstBusAddWatch            func(uintptr, uintptr, uintptr) uint32
 )
 
 // loadSound initializes GStreamer once, without starting any output.
@@ -126,11 +138,29 @@ func loadSound() bool {
 			bind(&gstElementQueryPosition, "gst_element_query_position")
 			bind(&gstQueryNewSeeking, "gst_query_new_seeking")
 			bind(&gstQueryParseSeeking, "gst_query_parse_seeking")
+			bind(&gstCapsFromString, "gst_caps_from_string")
+			tryBind := func(fn any, name string) bool {
+				sym, err := purego.Dlsym(gst, name)
+				if err != nil || sym == 0 {
+					return false
+				}
+				purego.RegisterLibFunc(fn, gst, name)
+				return true
+			}
+			if !(tryBind(&gstDeviceMonitorNew, "gst_device_monitor_new") &&
+				tryBind(&gstDeviceMonitorAddFilter, "gst_device_monitor_add_filter") &&
+				tryBind(&gstDeviceMonitorGetBus, "gst_device_monitor_get_bus") &&
+				tryBind(&gstDeviceMonitorStart, "gst_device_monitor_start") &&
+				tryBind(&gstDeviceMonitorStop, "gst_device_monitor_stop") &&
+				tryBind(&gstBusAddWatch, "gst_bus_add_watch")) {
+				gstDeviceMonitorNew = nil
+			}
 			purego.RegisterLibFunc(&gstAppSrcPushBuffer, app, "gst_app_src_push_buffer")
 			purego.RegisterLibFunc(&gstAppSrcEndOfStream, app, "gst_app_src_end_of_stream")
 			purego.RegisterLibFunc(&gstAppSinkTryPullSample, app, "gst_app_sink_try_pull_sample")
 			purego.RegisterLibFunc(&gstAppSinkIsEOS, app, "gst_app_sink_is_eos")
 			purego.RegisterLibFunc(&gObjectSetProperty, gobjectLib, "g_object_set_property")
+			purego.RegisterLibFunc(&gObjectSetPtr, gobjectLib, "g_object_set")
 			var gerr uintptr
 			ok := gstInitCheck(0, 0, &gerr) != 0
 			if gerr != 0 {
@@ -298,6 +328,9 @@ type soundVoice struct {
 	appsrc    uintptr
 	inputRate int
 	copies    int64
+	// paused holds the voice suspended with its GStreamer bin removed until resumed; remainingDelay preserves a future StartAt paused before onset.
+	paused         bool
+	remainingDelay time.Duration
 }
 
 type soundPlayback struct {
@@ -307,11 +340,13 @@ type soundPlayback struct {
 	// startAt is the Go clock time the voice should start at; zero, or a time sooner than the mixer can reach, starts it at the next mixer block.
 	startAt time.Time
 	loop    bool
-	// skip is how many frames of pcm the first copy of a looping playback leaves out, so that a rate change resumes the loop where it was.
+	// skip is how many frames of pcm the first copy of a looping playback leaves out, so that a rate change or resume continues the loop where it was.
 	skip int
 	// limit is the engine's playback limit, driver.MaxSoundVoices when 0.
-	limit      int
-	restricted bool
+	limit          int
+	restricted     bool
+	paused         bool
+	remainingDelay time.Duration
 }
 
 // soundLoopAhead is how much of a looping voice stays queued past now.
@@ -338,10 +373,10 @@ func (v *soundVoice) fill(now time.Time) bool {
 	return true
 }
 
-// feed keeps every looping voice queued ahead of its playback.
+// feed keeps every playing looping voice queued ahead of its playback.
 func (m *soundMixer) feed(now time.Time) {
 	for i := range m.voices {
-		if m.voices[i].play.loop {
+		if m.voices[i].play.loop && !m.voices[i].paused {
 			m.voices[i].fill(now)
 		}
 	}
@@ -352,14 +387,34 @@ func (p soundPlayback) voices() int { return max(1, cmp.Or(p.limit, driver.MaxSo
 // soundMixer keeps one live pipeline per engine. A silent input leaves
 // the mixer's clock running between plays and on versions without force-live.
 type soundMixer struct {
-	pipeline, mixer, bus uintptr
-	voices               []soundVoice
-	pending              []soundPlayback
+	pipeline, mixer, bus, monoFilter uintptr
+	mono                             bool
+	voices                           []soundVoice
+	pending                          []soundPlayback
 	// tracks are the voices of players' decoded tracks, which the voice limit does not count.
 	tracks []*trackVoice
 	// knownLatency is the last live latency the pipeline answered.
 	knownLatency time.Duration
 	ended        func(uint32, uint32)
+}
+
+func monoCapsString(mono bool) string {
+	if mono {
+		return "audio/x-raw,channels=1"
+	}
+	return "audio/x-raw,channels=2"
+}
+
+func setCapsFilterMono(filter uintptr, mono bool) {
+	if filter == 0 || gstCapsFromString == nil {
+		return
+	}
+	caps := gstCapsFromString(cstr(monoCapsString(mono)))
+	if caps == 0 {
+		return
+	}
+	gObjectSetPtr(filter, cstr("caps"), caps, 0)
+	gstMiniObjectUnref(caps)
 }
 
 func newSoundMixer(ended func(uint32, uint32)) *soundMixer {
@@ -383,13 +438,19 @@ func newSoundMixer(ended func(uint32, uint32)) *soundMixer {
 
 func soundMixerTo(output string) *soundMixer {
 	desc := "audiotestsrc is-live=true wave=silence samplesperbuffer=480 ! " + soundCaps +
-		" ! audiomixer name=mixer ignore-inactive-pads=true ! audioconvert ! audioresample ! " + output
+		" ! audiomixer name=mixer ignore-inactive-pads=true ! audioconvert ! capsfilter name=mono caps=\"audio/x-raw,channels=2\" ! audioconvert ! " +
+		soundCaps + " ! audioconvert ! audioresample ! " + output
 	pipeline, message := soundPipeline(desc)
 	if pipeline == 0 {
-		log.Print("nsgo: sound output: ", message)
+		logging.Errorf("nsgo: sound output: %v", message)
 		return nil
 	}
-	m := &soundMixer{pipeline: pipeline, mixer: gstBinGetByName(pipeline, cstr("mixer")), bus: gstElementGetBus(pipeline)}
+	m := &soundMixer{
+		pipeline:   pipeline,
+		mixer:      gstBinGetByName(pipeline, cstr("mixer")),
+		bus:        gstElementGetBus(pipeline),
+		monoFilter: gstBinGetByName(pipeline, cstr("mono")),
+	}
 	if gstElementSetState(pipeline, gstStatePlaying) == 0 {
 		m.close()
 		return nil
@@ -397,11 +458,24 @@ func soundMixerTo(output string) *soundMixer {
 	return m
 }
 
+func (m *soundMixer) setMono(on bool) {
+	if m.mono == on {
+		return
+	}
+	m.mono = on
+	setCapsFilterMono(m.monoFilter, on)
+	for i, v := range slices.Backward(m.voices) {
+		if !v.paused && v.play.pan != 0 {
+			m.reconnectVoice(i, v.play.rate)
+		}
+	}
+}
+
 func (m *soundMixer) play(play soundPlayback) {
 	for len(m.pending) >= play.voices() {
-		m.endPlayback(m.pending[0])
-		m.pending[0] = soundPlayback{}
-		m.pending = m.pending[1:]
+		evict := max(slices.IndexFunc(m.pending, func(p soundPlayback) bool { return !p.paused }), 0)
+		m.endPlayback(m.pending[evict])
+		m.pending = slices.Delete(m.pending, evict, evict+1)
 	}
 	m.pending = append(m.pending, play)
 	m.startPending()
@@ -485,24 +559,37 @@ func (m *soundMixer) checkOutput() string {
 func (m *soundMixer) startVoice(play soundPlayback) {
 	m.sweep(time.Now(), 0)
 	if play.restricted {
-		oldest, n := -1, 0
+		oldestPlaying, oldestPaused, n := -1, -1, 0
 		for i, v := range m.voices {
 			if v.play.restricted {
-				if n == 0 {
-					oldest = i
+				if v.paused {
+					if oldestPaused < 0 {
+						oldestPaused = i
+					}
+				} else if oldestPlaying < 0 {
+					oldestPlaying = i
 				}
 				n++
 			}
 		}
 		if n >= driver.MaxSoundVoices {
-			m.finishVoice(m.voices[oldest])
-			m.voices = slices.Delete(m.voices, oldest, oldest+1)
+			evict := oldestPlaying
+			if evict < 0 {
+				evict = oldestPaused
+			}
+			m.finishVoice(m.voices[evict])
+			m.voices = slices.Delete(m.voices, evict, evict+1)
 		}
 	}
-	// A limit lowered while voices play stops the oldest until the new playback fits.
+	// A limit lowered while voices play stops the oldest playing voice (or oldest paused voice if all are paused) until the new playback fits.
 	for len(m.voices) >= play.voices() {
-		m.finishVoice(m.voices[0])
-		m.voices = m.voices[1:]
+		evict := max(slices.IndexFunc(m.voices, func(v soundVoice) bool { return !v.paused }), 0)
+		m.finishVoice(m.voices[evict])
+		m.voices = slices.Delete(m.voices, evict, evict+1)
+	}
+	if play.paused {
+		m.voices = append(m.voices, soundVoice{play: play, paused: true, remainingDelay: play.remainingDelay})
+		return
 	}
 	voice, ok := m.prepareVoice(play)
 	if !ok {
@@ -519,7 +606,7 @@ func (m *soundMixer) prepareVoice(play soundPlayback) (soundVoice, bool) {
 	input := fmt.Sprintf("audio/x-raw,format=F32LE,layout=interleaved,channels=2,rate=%d", inputRate)
 	desc := "appsrc name=voice is-live=true format=time min-latency=0 max-latency=0 caps=\"" + input +
 		"\" ! audioresample ! capsfilter caps=\"" + soundCaps + "\""
-	if play.pan != 0 {
+	if !m.mono && play.pan != 0 {
 		// The simple method is a balance: it attenuates the side away from the pan and leaves the other untouched, as driver.AudioPanGains does. audiopanorama is in gst-plugins-good, so a centered voice does not need it.
 		desc += fmt.Sprintf(" ! audiopanorama method=simple panorama=%g", play.pan)
 	}
@@ -529,7 +616,7 @@ func (m *soundMixer) prepareVoice(play soundPlayback) (soundVoice, bool) {
 		if bin != 0 {
 			gstObjectUnref(bin)
 		}
-		log.Print("nsgo: sound voice: ", soundError(gerr))
+		logging.Errorf("nsgo: sound voice: %v", soundError(gerr))
 		return soundVoice{}, false
 	}
 	if gstBinAdd(m.pipeline, bin) == 0 {
@@ -591,7 +678,7 @@ func (m *soundMixer) sweep(now time.Time, stop uint32) {
 		})
 	}
 	m.voices = slices.DeleteFunc(m.voices, func(voice soundVoice) bool {
-		if voice.play.id != stop && (voice.play.loop || voice.until.After(now)) {
+		if voice.play.id != stop && (voice.paused || voice.play.loop || voice.until.After(now)) {
 			return false
 		}
 		m.finishVoice(voice)
@@ -600,6 +687,9 @@ func (m *soundMixer) sweep(now time.Time, stop uint32) {
 }
 
 func (m *soundMixer) remove(voice soundVoice) {
+	if voice.bin == 0 {
+		return
+	}
 	gstElementSetState(voice.bin, gstStateNull)
 	if voice.src != 0 && voice.pad != 0 {
 		gstPadUnlink(voice.src, voice.pad)
@@ -628,6 +718,10 @@ func (m *soundMixer) close() {
 	m.voices, m.pending = nil, nil
 	for len(m.tracks) > 0 {
 		m.removeTrack(m.tracks[0])
+	}
+	if m.monoFilter != 0 {
+		gstObjectUnref(m.monoFilter)
+		m.monoFilter = 0
 	}
 	gstObjectUnref(m.bus)
 	gstObjectUnref(m.mixer)

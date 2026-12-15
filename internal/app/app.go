@@ -48,7 +48,7 @@ type Options struct {
 // Session is a running program and the terminal that shows it: a
 // *terminal.Terminal in the app, and something standing in for it in tests.
 type Session interface {
-	Send([]byte)
+	Send([]byte) bool
 	Text() string
 	Dir() string
 	Title() string

@@ -44,3 +44,7 @@ type Placement struct {
 func (t *Terminal) Placements(fn func(Placement))    {}
 func (t *Terminal) ImageGeneration(id uint32) uint64 { return 0 }
 func (t *Terminal) Image(id uint32) (Image, bool)    { return Image{}, false }
+
+// AnimationTick reports no playing Kitty graphics animation: the govt port
+// keeps no image frames.
+func (t *Terminal) AnimationTick(nowMS uint64) (uint64, bool) { return 0, false }

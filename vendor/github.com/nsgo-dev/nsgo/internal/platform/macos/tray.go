@@ -23,7 +23,7 @@ type tray struct {
 	item  objc.ID
 	owner *surface // the surface that added it, which hears its clicks
 	view  *surface // the surface it draws itself with
-	// blurred is when a panel under it hid as it lost the focus: the
+	// blurred is when a panel shown from it hid as it lost the focus: the
 	// click on the icon that made it hide does not show it again.
 	blurred time.Time
 	// visible is whether the user can see the icon, as last reported: true until found otherwise, as the core starts.
@@ -39,6 +39,9 @@ var (
 	classTray   objc.Class
 	trayTarget  objc.ID
 	selTray     = sel("nsgoTrayClicked:")
+	// trayClickButton overrides NSApp.currentEvent during a scripted ClickTray
+	// performClick: on the main thread: 1 for primary, 2 for secondary.
+	trayClickButton int
 )
 
 // applyTray adds, changes or removes the tray icon cfg describes.
@@ -132,6 +135,7 @@ func (tr *tray) show(view *surface) {
 	bounds := objc.Send[apple.CGRect](button, selBounds)
 	icon := objc.Send[apple.CGRect](button.Send(sel("cell")), sel("imageRectForBounds:"), bounds)
 	view.native.Send(selSetFrame, apple.Rect(icon.Origin.X, (bounds.Size.Height-size.Height)/2, size.Width, size.Height))
+	view.refresh()
 }
 
 // reportVisible tells the engine whether the user can see the icon, when that changed.
@@ -178,6 +182,19 @@ func statusBar() objc.ID {
 	return objc.ID(apple.Class("NSStatusBar")).Send(sel("systemStatusBar"))
 }
 
+// trayBlurClick is how long after a panel hid on blur the icon's next click is the one that hid it.
+const trayBlurClick = 300 * time.Millisecond
+
+// suppressClick reports whether a click of button index on the icon ends the press that just hid a panel shown from it, spending the mark either way so a right-click does not swallow the primary click after it.
+func (tr *tray) suppressClick(index int) bool {
+	if tr.blurred.IsZero() {
+		return false
+	}
+	blurred := time.Since(tr.blurred) < trayBlurClick
+	tr.blurred = time.Time{}
+	return blurred && index == 0
+}
+
 // trayClicked reports a click on an icon's button: a right click or a
 // Control-click is secondary.
 func trayClicked(_ objc.ID, _ objc.SEL, button objc.ID) {
@@ -185,14 +202,20 @@ func trayClicked(_ objc.ID, _ objc.SEL, button objc.ID) {
 	if tr == nil || tr.owner.engine == nil || tr.owner.closed {
 		return
 	}
-	event := nsApp().Send(sel("currentEvent"))
-	const rightUp, control = 4, 1 << 18
 	index := 0
-	if event != 0 && (objc.Send[uint](event, sel("type")) == rightUp ||
-		objc.Send[uint](event, sel("modifierFlags"))&control != 0) {
-		index = 1
+	if trayClickButton != 0 {
+		if trayClickButton == 2 {
+			index = 1
+		}
+	} else {
+		event := nsApp().Send(sel("currentEvent"))
+		const rightUp, control = 4, 1 << 18
+		if event != 0 && (objc.Send[uint](event, sel("type")) == rightUp ||
+			objc.Send[uint](event, sel("modifierFlags"))&control != 0) {
+			index = 1
+		}
 	}
-	if index == 0 && time.Since(tr.blurred) < 300*time.Millisecond {
+	if trayClickButton == 0 && tr.suppressClick(index) {
 		return
 	}
 	var bounds any
@@ -213,15 +236,29 @@ func (s *surface) trayMenu(id uint32, entries []driver.MenuEntry, popup uint32) 
 	s.ensureMenuTarget()
 	menu := s.submenu("", entries)
 	s.directMenu(menu)
-	apple.OnMain(func() {
-		// The status item tracks its own menu, under its button, which
-		// returns once it closed.
-		if tr.item != 0 && !finished {
-			tr.item.Send(sel("setMenu:"), menu)
-			tr.item.Send(sel("button")).Send(sel("performClick:"), objc.ID(0))
-			tr.item.Send(sel("setMenu:"), objc.ID(0))
-		}
-		menu.Send(selRelease)
-		s.engine.Dispatch(driver.Event{Kind: driver.EventMenuClosed, Count: popup})
-	})
+	s.closePopup()
+	s.popup = menu
+	schedulePopup(func() { s.showTrayMenu(tr, menu, popup) })
+}
+
+func (s *surface) showTrayMenu(tr *tray, menu objc.ID, popup uint32) {
+	if s.tracking {
+		s.nextPopups = append(s.nextPopups, func() { s.showTrayMenu(tr, menu, popup) })
+		return
+	}
+	// The status item tracks its own menu, under its button, which
+	// returns once it closed.
+	if s.popup == menu && tr.item != 0 && !finished {
+		s.tracking = true
+		tr.item.Send(sel("setMenu:"), menu)
+		tr.item.Send(sel("button")).Send(sel("performClick:"), objc.ID(0))
+		tr.item.Send(sel("setMenu:"), objc.ID(0))
+		s.tracking = false
+	}
+	if s.popup == menu {
+		s.popup = 0
+	}
+	menu.Send(selRelease)
+	s.engine.Dispatch(driver.Event{Kind: driver.EventMenuClosed, Count: popup})
+	s.drainNextPopups()
 }

@@ -83,6 +83,7 @@ type imageSlot struct {
 	canvasTintGeneration      uint64
 	bitmapFrame               int
 	bitmapWidth, bitmapHeight int
+	bitmapColorSpace          driver.ImageColorSpace
 	tint                      driver.Color
 	generation                uint64
 	// shade is the picture as a texture canvas passes read (canvasshade.go).
@@ -157,17 +158,27 @@ func (s *imageSlot) alpha(now time.Time) float32 {
 
 func sameSource(a, b driver.ImageSource) bool {
 	return a.URI == b.URI && a.Size == b.Size && len(a.Data) == len(b.Data) &&
-		(len(a.Data) == 0 || &a.Data[0] == &b.Data[0]) && a.Pixels == b.Pixels && a.Offscreen.Same(b.Offscreen) && a.Version == b.Version
+		(len(a.Data) == 0 || &a.Data[0] == &b.Data[0]) && a.Compressed.Same(b.Compressed) &&
+		a.Pixels == b.Pixels && a.Offscreen.Same(b.Offscreen) && a.Version == b.Version
+}
+
+func decodeCompressedPicture(c *driver.CompressedImage) (*picture, error) {
+	img, err := imagedecode.FromCompressed(c, imagedecode.BGRA)
+	if err != nil {
+		return nil, err
+	}
+	return &picture{width: img.Width, height: img.Height, frames: img.Frames, size: img.Size}, nil
 }
 
 // setImage applies an image view's configuration and reports whether a
 // source changed, to load once the batch is applied and the view's
 // events are known.
 func (w *window) setImage(v *view, c *driver.ImageConfig) bool {
+	stillChanged := v.image.Still != c.Still
 	v.image = *c
 	changed := false
 	switch {
-	case sameSource(v.source.src, c.Source):
+	case sameSource(v.source.src, c.Source) && (!stillChanged || c.Source.Pixels != nil || c.Source.Offscreen != nil || c.Source.Compressed != nil):
 	case c.Source.Pixels != nil:
 		v.source.showPixels(c.Source)
 		w.redrawView(v)
@@ -178,7 +189,7 @@ func (w *window) setImage(v *view, c *driver.ImageConfig) bool {
 		v.source.reset(c.Source)
 		changed = true
 	}
-	if !sameSource(v.placeholder.src, c.Placeholder) {
+	if !sameSource(v.placeholder.src, c.Placeholder) || (stillChanged && !v.placeholder.empty() && c.Placeholder.Compressed == nil) {
 		v.placeholder.reset(c.Placeholder)
 		changed = true
 	}
@@ -213,11 +224,18 @@ func (w *window) load(v *view, s *imageSlot, report bool) {
 		}
 	}
 	src := s.src
+	still := v.image.Still
 	go func() {
-		data, err := imageload.Load(ctx, src, progress)
 		var pic *picture
-		if err == nil {
-			pic, err = decode(ctx, data)
+		var err error
+		if src.Compressed != nil {
+			pic, err = decodeCompressedPicture(src.Compressed)
+		} else {
+			var data []byte
+			data, err = imageload.Load(ctx, src, progress)
+			if err == nil {
+				pic, err = decodeImage(ctx, data, still)
+			}
 		}
 		if ctx.Err() != nil {
 			return // replaced or deleted
@@ -261,12 +279,16 @@ func (w *window) report(v *view, ev driver.Event) {
 // oversampled, in one of imagedecode's slots; it returns ctx's error if
 // ctx ends first.
 func decode(ctx context.Context, data []byte) (*picture, error) {
+	return decodeImage(ctx, data, false)
+}
+
+func decodeImage(ctx context.Context, data []byte, still bool) (*picture, error) {
 	done, err := imagedecode.Wait(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer done()
-	img, err := imagedecode.Decode(data, imagedecode.Options{Layout: imagedecode.BGRA})
+	img, err := imagedecode.Decode(data, imagedecode.Options{Layout: imagedecode.BGRA, Still: still})
 	if err != nil {
 		return nil, err
 	}
@@ -321,12 +343,13 @@ func (s *imageSlot) bitmapOf(dc *comObject, tint driver.Color) *comObject {
 		return nil
 	}
 	frame := s.shownFrame(tint)
+	cs := s.src.ColorSpace
 	if s.bitmap != nil {
-		if s.tint == tint && s.generation == gfxGeneration && s.bitmapFrame == frame {
+		if s.tint == tint && s.generation == gfxGeneration && s.bitmapFrame == frame && s.bitmapColorSpace == cs {
 			return s.bitmap
 		}
 		pix := s.pic.frames[frame].Pix
-		if s.generation == gfxGeneration && s.bitmapWidth == s.pic.width && s.bitmapHeight == s.pic.height {
+		if s.generation == gfxGeneration && s.bitmapWidth == s.pic.width && s.bitmapHeight == s.pic.height && s.bitmapColorSpace == cs {
 			if tint&0xff != 0 {
 				pix = make([]byte, len(pix))
 				tintInto(pix, s.pic.frames[frame].Pix, tint)
@@ -343,18 +366,49 @@ func (s *imageSlot) bitmapOf(dc *comObject, tint driver.Color) *comObject {
 		pix = make([]byte, len(pix))
 		tintInto(pix, s.pic.frames[frame].Pix, tint)
 	}
-	s.bitmap = pictureBitmap(dc, s.pic, pix)
+	s.bitmap = pictureBitmap(dc, s.pic, pix, cs)
 	if s.bitmap == nil {
 		return nil
 	}
-	s.tint, s.generation, s.bitmapFrame = tint, gfxGeneration, frame
+	s.tint, s.generation, s.bitmapFrame, s.bitmapColorSpace = tint, gfxGeneration, frame, cs
 	s.bitmapWidth, s.bitmapHeight = s.pic.width, s.pic.height
 	return s.bitmap
 }
 
-// pictureBitmap copies the picture's pixels to a Direct2D bitmap.
-func pictureBitmap(dc *comObject, p *picture, pix []byte) *comObject {
+const (
+	d2dColorSpaceCustom = 0
+	d2dColorSpaceSCRGB  = 2
+)
+
+// createColorContext creates an ID2D1ColorContext for cs, or nil for sRGB (the
+// default, bit-identical zero value).
+func createColorContext(dc *comObject, cs driver.ImageColorSpace) *comObject {
+	if dc == nil || cs == driver.ImageColorSpaceSRGB {
+		return nil
+	}
+	var cc *comObject
+	switch cs {
+	case driver.ImageColorSpaceDisplayP3:
+		icc := displayP3ICCProfile()
+		if failed(dc.call(dcCreateColorContext, d2dColorSpaceCustom, uintptr(unsafe.Pointer(&icc[0])), uintptr(len(icc)), uintptr(unsafe.Pointer(&cc)))) {
+			return nil
+		}
+	case driver.ImageColorSpaceExtendedLinearSRGB:
+		if failed(dc.call(dcCreateColorContext, d2dColorSpaceSCRGB, 0, 0, uintptr(unsafe.Pointer(&cc)))) {
+			return nil
+		}
+	}
+	return cc
+}
+
+// pictureBitmap copies the picture's pixels to a Direct2D bitmap, attaching a
+// color context when cs is not sRGB.
+func pictureBitmap(dc *comObject, p *picture, pix []byte, cs driver.ImageColorSpace) *comObject {
 	props := bitmapProperties1{format: dxgiFormatBGRA, alphaMode: d2dAlphaPremultiplied, dpiX: 96, dpiY: 96}
+	if cc := createColorContext(dc, cs); cc != nil {
+		defer cc.release()
+		props.colorContext = cc.ptr()
+	}
 	var bmp *comObject
 	if failed(dc.callSize(dcCreateBitmap, uint32(p.width), uint32(p.height), uintptr(unsafe.Pointer(&pix[0])),
 		uintptr(p.width*4), uintptr(unsafe.Pointer(&props)), uintptr(unsafe.Pointer(&bmp)))) {

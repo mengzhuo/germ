@@ -64,6 +64,7 @@ import (
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/menuspeech"
 )
 
@@ -92,6 +93,10 @@ type webView struct {
 	ready, closed bool
 	// failed is set when no web view can be made: a placeholder shows.
 	failed bool
+	// inPrivate is set when the controller runs in-private (Incognito, or Proxy without a DataStore).
+	inPrivate bool
+	// proxyErr is non-nil when WebConfig.Proxy is invalid; configure reports OnError instead of connecting directly.
+	proxyErr error
 
 	config, applied        driver.WebConfig
 	configured, hasApplied bool
@@ -134,6 +139,9 @@ type webView struct {
 	lastDownAt            point
 	lastButton, downCount int
 
+	// recovery is whether the page loads again after its renderer or browser process exits.
+	recovery driver.WebRecovery
+
 	downloads []*webDownload
 	dispatch  func(driver.Event) // test override for wv.w.engine.Dispatch
 }
@@ -158,18 +166,30 @@ type webCommand struct {
 	data    any
 }
 
-// newWeb makes v's portal and starts making its controller for config c, which the controller's creation reads (Incognito): an environment already made calls back before configure.
+// newWeb makes v's portal and starts making its controller for config c, which the controller's creation reads (Incognito, DataStore, Proxy): an environment already made calls back before configure.
 func (w *window) newWeb(v *view, c *driver.WebConfig) *webView {
 	wv := &webView{w: w, v: v, config: *c}
 	w.webs[wv] = true
+	folder, args, inPrivate, err := webViewEnvironmentSpec(w.profileFolder(), c)
+	if err != nil {
+		wv.proxyErr = err
+		wv.failed = true
+		return wv
+	}
+	wv.inPrivate = inPrivate
 	p, err := w.newPortal()
 	if err != nil {
 		wv.unavailable()
 		return wv
 	}
 	wv.portal = p
-	withWebEnvironment(w, w.profileFolder(), slices.Sorted(maps.Keys(c.SchemeHandlers)), wv.environmentReady)
+	withWebEnvironment(w, folder, slices.Sorted(maps.Keys(c.SchemeHandlers)), args, wv.environmentReady)
 	return wv
+}
+
+// storeFolder returns the WebView2 user data folder for dataStore (empty is the default store).
+func (w *window) storeFolder(dataStore string) string {
+	return webStoreFolder(w.profileFolder(), dataStore)
 }
 
 // profileFolder is where w's web views keep their profile.
@@ -210,14 +230,19 @@ func (wv *webView) environmentReady(env *comObject, err error) {
 	if wv.closed {
 		return
 	}
-	if err != nil {
+	if errors.Is(err, errNoWebView2) {
+		// Without the runtime the view is the placeholder, as NSH's.
 		wv.unavailable()
+		return
+	}
+	if err != nil {
+		wv.startFailed(err)
 		return
 	}
 	env3 := env.query(&iidEnvironment3)
 	if env3 == nil {
 		// The runtime cannot host it in a visual.
-		wv.unavailable()
+		wv.startFailed(errors.New("the WebView2 runtime cannot host a web view in a composition visual"))
 		return
 	}
 	defer env3.release()
@@ -238,14 +263,14 @@ func (wv *webView) environmentReady(env *comObject, err error) {
 			return
 		}
 		if failed(hr) || c == nil {
-			wv.unavailable()
+			wv.startFailed(hresultError("WebView2 could not make the web view", hr))
 			return
 		}
 		c.addRef()
 		wv.controllerReady(c)
 	})
 	create := func() uintptr {
-		if !wv.config.Incognito {
+		if !wv.inPrivate {
 			return env3.call(envCreateCompositionController, wv.w.hwnd, h.ptr())
 		}
 		env10 := env.query(&iidEnvironment10)
@@ -265,8 +290,20 @@ func (wv *webView) environmentReady(env *comObject, err error) {
 	}
 	if hr := create(); failed(hr) {
 		h.release()
-		wv.unavailable()
+		wv.startFailed(hresultError("WebView2 could not make the web view", hr))
 	}
+}
+
+// startFailed shows the placeholder for a web view WebView2 could not make, logging why and reporting it to the app as the source's failure, so neither waits for a page that never comes.
+func (wv *webView) startFailed(err error) {
+	logging.Warnf("nsgo: the web view cannot show its page: %v", err)
+	wv.unavailable()
+	wv.report(driver.Event{
+		Kind:       driver.EventError,
+		Text:       err.Error(),
+		Data:       &driver.WebFailure{Err: err},
+		Navigation: &driver.WebNavigation{URL: wv.config.Source.Src},
+	})
 }
 
 // controllerReady sets the controller up and applies what waited for it.
@@ -327,18 +364,21 @@ func (wv *webView) controllerReady(comp *comObject) {
 	// The root visual target shows once the composition commits: the
 	// next frame does.
 	wv.w.redrawAll()
-	if !wv.config.Incognito {
-		wv.w.closeCookieViewWhenUnneeded()
+	if !wv.inPrivate {
+		wv.w.closeCookieViewWhenUnneeded(wv.config.DataStore)
 	}
 }
 
 func (wv *webView) listenDownloads() {
-	web4 := wv.web.query(&iidWeb4)
+	web := wv.web
+	web4 := web.query(&iidWeb4)
 	if web4 == nil {
 		return
 	}
 	web4.subscribe(webAddDownloadStarting, newHandler(&iidDownloadStarting, func(_ uintptr, args unsafe.Pointer) {
-		wv.downloadStarted((*comObject)(args))
+		if wv.closed || wv.web == web {
+			wv.downloadStarted((*comObject)(args))
+		}
 	}))
 	web4.release()
 }
@@ -455,7 +495,7 @@ func webDownloadFilename(path string) string {
 func (wv *webView) listen() {
 	web := wv.web
 	web.subscribe(webAddNavigationStarting, newHandler(&iidNavigationStarting, func(_ uintptr, args unsafe.Pointer) {
-		if wv.closed {
+		if wv.closed || wv.web != web {
 			return
 		}
 		a := (*comObject)(args)
@@ -502,7 +542,7 @@ func (wv *webView) listen() {
 		wv.navigated(nav, driver.EventLoadStart, driver.EventNavigationStateChange)
 	}))
 	web.subscribe(webAddNavigationCompleted, newHandler(&iidNavigationCompleted, func(_ uintptr, args unsafe.Pointer) {
-		if wv.closed {
+		if wv.closed || wv.web != web {
 			return
 		}
 		a := (*comObject)(args)
@@ -517,7 +557,7 @@ func (wv *webView) listen() {
 			if id == wv.ownStarted {
 				source, nav := wv.ownSource, wv.navigation(false)
 				wv.readHistory(func(history *webHistorySnapshot) {
-					if wv.closed || wv.started != id {
+					if wv.closed || wv.web != web || wv.started != id {
 						return
 					}
 					if history != nil && history.CurrentIndex >= 0 && history.CurrentIndex < len(history.Entries) {
@@ -557,11 +597,20 @@ func (wv *webView) listen() {
 		}
 	}))
 	web.subscribe(webAddSourceChanged, newHandler(&iidSourceChanged, func(_ uintptr, args unsafe.Pointer) {
-		if !wv.closed && !(*comObject)(args).getBool(sourceChangedGetIsNewDocument) {
+		if !wv.closed && wv.web == web && !(*comObject)(args).getBool(sourceChangedGetIsNewDocument) {
 			wv.navigationChanged()
 		}
 	}))
-	changed := func(_ uintptr, _ unsafe.Pointer) { wv.navigationChanged() }
+	web.subscribe(webAddProcessFailed, newHandler(&iidProcessFailed, func(_ uintptr, args unsafe.Pointer) {
+		if !wv.closed && wv.web == web {
+			wv.processFailed((*comObject)(args))
+		}
+	}))
+	changed := func(_ uintptr, _ unsafe.Pointer) {
+		if wv.web == web {
+			wv.navigationChanged()
+		}
+	}
 	web.subscribe(webAddHistoryChanged, newHandler(&iidHistoryChanged, changed))
 	web.subscribe(webAddDocumentTitleChanged, newHandler(&iidDocumentTitleChanged, changed))
 	// getUserMedia: what the config's Media grants, without WebView2's
@@ -569,7 +618,7 @@ func (wv *webView) listen() {
 	web.subscribe(webAddPermissionRequested, newHandler(&iidPermissionRequested, func(_ uintptr, args unsafe.Pointer) {
 		a := (*comObject)(args)
 		var kind int32
-		if wv.closed || failed(a.call(permissionGetKind, uintptr(unsafe.Pointer(&kind)))) {
+		if wv.closed || wv.web != web || failed(a.call(permissionGetKind, uintptr(unsafe.Pointer(&kind)))) {
 			return
 		}
 		var media driver.WebMedia
@@ -594,7 +643,7 @@ func (wv *webView) listen() {
 		a.call(permissionPutState, state)
 	}))
 	web.subscribe(webAddWebMessageReceived, newHandler(&iidWebMessageReceived, func(_ uintptr, args unsafe.Pointer) {
-		if wv.closed || !wv.v.events.Has(driver.EventMessage) {
+		if wv.closed || wv.web != web || !wv.v.events.Has(driver.EventMessage) {
 			return
 		}
 		// A message that is not a string comes as JSON.
@@ -618,12 +667,13 @@ func (wv *webView) listen() {
 
 // listenInput follows the page's cursor and keyboard focus.
 func (wv *webView) listenInput() {
-	wv.comp.subscribe(compAddCursorChanged, newHandler(&iidCursorChanged, func(uintptr, unsafe.Pointer) {
-		if wv.closed {
+	comp, controller := wv.comp, wv.controller
+	comp.subscribe(compAddCursorChanged, newHandler(&iidCursorChanged, func(uintptr, unsafe.Pointer) {
+		if wv.closed || wv.comp != comp {
 			return
 		}
 		var cursor uintptr
-		if !failed(wv.comp.call(compGetCursor, uintptr(unsafe.Pointer(&cursor)))) {
+		if !failed(comp.call(compGetCursor, uintptr(unsafe.Pointer(&cursor)))) {
 			wv.cursor = cursor
 			if wv.hovered && cursor != 0 {
 				// The window asks for the cursor only when the mouse moves:
@@ -632,26 +682,28 @@ func (wv *webView) listenInput() {
 			}
 		}
 	}))
-	wv.controller.subscribe(controllerAddGotFocus, newHandler(&iidFocusChanged, func(uintptr, unsafe.Pointer) {
+	controller.subscribe(controllerAddGotFocus, newHandler(&iidFocusChanged, func(uintptr, unsafe.Pointer) {
 		// The page has the keyboard: the window's fields give it up.
-		if !wv.closed {
+		if !wv.closed && wv.controller == controller {
 			wv.w.blurAll()
 			wv.setFocused(true)
 		}
 	}))
-	wv.controller.subscribe(controllerAddLostFocus, newHandler(&iidFocusChanged, func(uintptr, unsafe.Pointer) {
-		wv.setFocused(false)
+	controller.subscribe(controllerAddLostFocus, newHandler(&iidFocusChanged, func(uintptr, unsafe.Pointer) {
+		if wv.controller == controller {
+			wv.setFocused(false)
+		}
 	}))
-	wv.controller.subscribe(controllerAddMoveFocusRequested, newHandler(&iidMoveFocusRequested, func(_ uintptr, args unsafe.Pointer) {
-		if wv.closed {
+	controller.subscribe(controllerAddMoveFocusRequested, newHandler(&iidMoveFocusRequested, func(_ uintptr, args unsafe.Pointer) {
+		if wv.closed || wv.controller != controller {
 			return
 		}
 		wv.focusWindow()
 		(*comObject)(args).call(moveFocusPutHandled, 1)
 	}))
 	// WebView2 takes the keys in its own windows, which the window's message loop never sees. Its accelerator event, raised before the page gets a key with Control or Alt held or one that types no character, lets the keymap and the application menu take those as they take the window's own keys, by the page's focus.
-	wv.controller.subscribe(controllerAddAcceleratorKeyPressed, newHandler(&iidAcceleratorKeyPressed, func(_ uintptr, args unsafe.Pointer) {
-		if wv.closed || args == nil {
+	controller.subscribe(controllerAddAcceleratorKeyPressed, newHandler(&iidAcceleratorKeyPressed, func(_ uintptr, args unsafe.Pointer) {
+		if wv.closed || wv.controller != controller || args == nil {
 			return
 		}
 		a := (*comObject)(args)
@@ -691,20 +743,105 @@ func (wv *webView) navigation(loading bool) driver.WebNavigation {
 // changed state that arrived while the app-owned history entry was read.
 func (wv *webView) finishNavigation(nav driver.WebNavigation) {
 	wv.loading = false
+	wv.recovery.Loaded()
 	wv.navigated(nav, driver.EventLoad, driver.EventNavigationStateChange)
 	wv.navigationChanged()
+}
+
+// processFailed answers WebView2's ProcessFailed: when the page's renderer or the browser process exited, it reports driver.WebProcessGoneEvent and reloads the page, or makes the web view anew once the browser process took it with it (webProcessFailure).
+func (wv *webView) processFailed(args *comObject) {
+	if args == nil {
+		return
+	}
+	var kind int32
+	args.call(processFailedGetKind, uintptr(unsafe.Pointer(&kind)))
+	reason, exitCode, description := int32(-1), int32(0), ""
+	if a2 := args.query(&iidProcessFailedArgs2); a2 != nil {
+		a2.call(processFailedGetReason, uintptr(unsafe.Pointer(&reason)))
+		a2.call(processFailedGetExitCode, uintptr(unsafe.Pointer(&exitCode)))
+		description = a2.getString(processFailedGetDescription)
+		a2.release()
+	}
+	action, why := webProcessFailure(kind, reason, exitCode, description)
+	if action == webProcessKeep {
+		return
+	}
+	url := wv.lastNavigation.URL
+	if action == webProcessReload {
+		url = cmp.Or(wv.web.getString(webGetSource), url)
+	}
+	wv.report(driver.WebProcessGoneEvent(url, webProcessFailedDomain, int(kind), why))
+	if !wv.recovery.Gone() {
+		return
+	}
+	web := wv.web
+	// After the handler returns, as remake releases the web view raising it.
+	wv.w.post(func() {
+		if wv.closed || wv.web != web {
+			return
+		}
+		switch action {
+		case webProcessReload:
+			wv.historyCommand(driver.WebReload)
+		case webProcessRemake:
+			wv.remake()
+		}
+	})
+}
+
+// remake makes the web view anew in a new environment, as the browser process that held its controller exited, and loads its source again: the page's history went with the process.
+func (wv *webView) remake() {
+	folder, args, inPrivate, err := webViewEnvironmentSpec(wv.w.profileFolder(), &wv.config)
+	if err != nil {
+		wv.startFailed(err)
+		return
+	}
+	if wv.focused {
+		wv.focusWindow()
+	}
+	for _, dl := range wv.downloads {
+		if dl.op != nil {
+			dl.op.release()
+			dl.op = nil
+		}
+	}
+	wv.downloads = nil
+	forgetWebEnvironment(folder, wv.env)
+	if wv.controller != nil {
+		wv.controller.call(controllerClose)
+	}
+	releaseAll(&wv.settings, &wv.web, &wv.controller, &wv.comp, &wv.env)
+	for _, h := range []**comHandler{&wv.executed, &wv.spoken} {
+		if *h != nil {
+			(*h).release()
+			*h = nil
+		}
+	}
+	wv.ready, wv.hasApplied, wv.applied = false, false, driver.WebConfig{}
+	wv.scripts, wv.scrollScript, wv.adding, wv.navigatePending = nil, "", 0, false
+	wv.serving, wv.schemeServing, wv.html, wv.base = false, false, "", ""
+	wv.ownNavigation, wv.ownEntries, wv.historySource = false, nil, nil
+	wv.started, wv.ownStarted, wv.cut, wv.aborted, wv.loading, wv.speech = 0, 0, 0, 0, false, 0
+	wv.shown, wv.raster, wv.inPrivate = false, 0, inPrivate
+	withWebEnvironment(wv.w, folder, slices.Sorted(maps.Keys(wv.config.SchemeHandlers)), args, wv.environmentReady)
+	startWebEnvironments()
+	requests := wv.cookieRequests
+	wv.cookieRequests = nil
+	for _, restart := range requests {
+		restart()
+	}
 }
 
 // navigationChanged coalesces WebView2's property notifications. A full
 // load reports its start and finish from the navigation handlers.
 func (wv *webView) navigationChanged() {
-	if wv.closed || wv.loading || wv.navQueued || !wv.v.events.Has(driver.EventNavigationStateChange) {
+	if wv.closed || wv.loading || wv.web == nil || wv.navQueued || !wv.v.events.Has(driver.EventNavigationStateChange) {
 		return
 	}
 	wv.navQueued = true
 	wv.w.post(func() {
 		wv.navQueued = false
-		if wv.closed || wv.loading {
+		if wv.closed || wv.loading || wv.web == nil {
 			return
 		}
 		nav := wv.navigation(false)
@@ -770,6 +907,15 @@ func webError(status int32) string {
 // configure takes c, applying it once the controller exists.
 func (wv *webView) configure(c *driver.WebConfig) {
 	wv.config, wv.configured = *c, true
+	if wv.proxyErr != nil {
+		wv.report(driver.Event{
+			Kind:       driver.EventError,
+			Text:       wv.proxyErr.Error(),
+			Data:       &driver.WebFailure{Err: wv.proxyErr},
+			Navigation: &driver.WebNavigation{URL: c.Source.Src},
+		})
+		return
+	}
 	if wv.ready {
 		wv.serveSchemes()
 		wv.paintBackground()
@@ -856,22 +1002,23 @@ func (wv *webView) apply() {
 // addScript adds js to run as each document is created; keep receives its
 // ID once it is added and reports whether it stays.
 func (wv *webView) addScript(js string, keep func(id string) bool) {
+	web := wv.web
 	wv.adding++
 	var h *comHandler
 	h = newHandler(&iidAddScriptCompleted, func(hr uintptr, id unsafe.Pointer) {
 		defer h.release()
-		if wv.closed {
+		if wv.closed || wv.web != web {
 			return
 		}
 		wv.adding--
 		if !failed(hr) && id != nil {
 			if added := wideString((*uint16)(id)); !keep(added) {
-				wv.web.call(webRemoveScriptOnDocumentCreated, uintptr(unsafe.Pointer(wide(added))))
+				web.call(webRemoveScriptOnDocumentCreated, uintptr(unsafe.Pointer(wide(added))))
 			}
 		}
 		wv.navigateIfReady()
 	})
-	if failed(wv.web.call(webAddScriptOnDocumentCreated, uintptr(unsafe.Pointer(wide(js))), h.ptr())) {
+	if failed(web.call(webAddScriptOnDocumentCreated, uintptr(unsafe.Pointer(wide(js))), h.ptr())) {
 		h.release()
 		wv.adding--
 	}
@@ -1024,9 +1171,10 @@ func (wv *webView) serveHTML() {
 		return
 	}
 	wv.serving = true
-	wv.web.call(webAddWebResourceRequestedFilter, uintptr(unsafe.Pointer(wide("*"))), webResourceContextDocument)
-	wv.web.subscribe(webAddWebResourceRequested, newHandler(&iidWebResourceRequested, func(_ uintptr, args unsafe.Pointer) {
-		if wv.closed || wv.html == "" || wv.env == nil {
+	web := wv.web
+	web.call(webAddWebResourceRequestedFilter, uintptr(unsafe.Pointer(wide("*"))), webResourceContextDocument)
+	web.subscribe(webAddWebResourceRequested, newHandler(&iidWebResourceRequested, func(_ uintptr, args unsafe.Pointer) {
+		if wv.closed || wv.web != web || wv.html == "" || wv.env == nil {
 			return
 		}
 		a := (*comObject)(args)
@@ -1049,11 +1197,12 @@ func (wv *webView) serveSchemes() {
 		return
 	}
 	wv.schemeServing = true
+	web := wv.web
 	for name := range wv.config.SchemeHandlers {
-		wv.web.call(webAddWebResourceRequestedFilter, uintptr(unsafe.Pointer(wide(name+":*"))), webResourceContextAll)
+		web.call(webAddWebResourceRequestedFilter, uintptr(unsafe.Pointer(wide(name+":*"))), webResourceContextAll)
 	}
-	wv.web.subscribe(webAddWebResourceRequested, newHandler(&iidWebResourceRequested, func(_ uintptr, args unsafe.Pointer) {
-		if wv.closed || wv.env == nil {
+	web.subscribe(webAddWebResourceRequested, newHandler(&iidWebResourceRequested, func(_ uintptr, args unsafe.Pointer) {
+		if wv.closed || wv.web != web || wv.env == nil {
 			return
 		}
 		a := (*comObject)(args)

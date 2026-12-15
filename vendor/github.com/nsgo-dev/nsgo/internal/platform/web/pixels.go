@@ -17,10 +17,34 @@ type pixelCanvas struct {
 	straight      []byte
 	frame         *goimage.RGBA
 	tint          driver.Color
+	colorSpace    driver.ImageColorSpace
 }
 
 func newPixelCanvas(el js.Value) *pixelCanvas {
-	return &pixelCanvas{el: el, ctx: el.Call("getContext", "2d")}
+	return newPixelCanvasInSpace(el, driver.ImageColorSpaceSRGB)
+}
+
+func newPixelCanvasInSpace(el js.Value, cs driver.ImageColorSpace) *pixelCanvas {
+	return &pixelCanvas{el: el, ctx: pixelContext2D(el, cs), colorSpace: cs}
+}
+
+// pixelContext2D avoids importing internal/platform/canvas2d from pixels.go so
+// apps without Canvas do not link canvas2d into their WebAssembly bundle.
+func pixelContext2D(el js.Value, cs driver.ImageColorSpace) (ctx js.Value) {
+	if cs == driver.ImageColorSpaceDisplayP3 {
+		func() {
+			defer func() {
+				if recover() != nil {
+					ctx = js.Undefined()
+				}
+			}()
+			ctx = el.Call("getContext", "2d", map[string]any{"colorSpace": "display-p3"})
+		}()
+		if ctx.Truthy() {
+			return ctx
+		}
+	}
+	return el.Call("getContext", "2d")
 }
 
 // put writes the core's dense, premultiplied copy as straight ImageData.
@@ -33,7 +57,15 @@ func (c *pixelCanvas) put(p *goimage.RGBA, tint driver.Color) {
 		c.el.Set("width", w)
 		c.el.Set("height", h)
 		if w > 0 && h > 0 {
-			c.data = c.ctx.Call("createImageData", w, h)
+			if c.colorSpace == driver.ImageColorSpaceDisplayP3 {
+				func() {
+					defer func() { _ = recover() }()
+					c.data = c.ctx.Call("createImageData", w, h, map[string]any{"colorSpace": "display-p3"})
+				}()
+			}
+			if !c.data.Truthy() || c.data.Get("width").Int() != w || c.data.Get("height").Int() != h {
+				c.data = c.ctx.Call("createImageData", w, h)
+			}
 			c.straight = make([]byte, w*h*4)
 		}
 	}
@@ -73,28 +105,29 @@ const (
 func pixelCount(p *goimage.RGBA) int { return p.Rect.Dx() * p.Rect.Dy() }
 
 type canvasFrame struct {
-	pixels *goimage.RGBA
-	image  *canvasImage
+	pixels     *goimage.RGBA
+	colorSpace driver.ImageColorSpace
+	image      *canvasImage
 }
 
 // canvasFrame returns src's pixels in a canvas of their own, made at once. The surface keeps the latest few, by the core's copy, the most recently drawn last: a canvas that draws again at the same versions makes none anew, and the rest go, as each version is a copy of its own.
 func (s *surface) canvasFrame(src driver.ImageSource) *canvasImage {
 	for i, f := range s.canvasFrames {
-		if f.pixels == src.Pixels {
+		if f.pixels == src.Pixels && f.colorSpace == src.ColorSpace {
 			copy(s.canvasFrames[i:], s.canvasFrames[i+1:])
 			s.canvasFrames[len(s.canvasFrames)-1] = f
 			return f.image
 		}
 	}
 	el := s.doc.Call("createElement", "canvas")
-	newPixelCanvas(el).put(src.Pixels, 0)
+	newPixelCanvasInSpace(el, src.ColorSpace).put(src.Pixels, 0)
 	im := &canvasImage{img: el, density: 1, loaded: true}
 	for len(s.canvasFrames) > 0 && (len(s.canvasFrames) >= maxCanvasFrames || s.canvasFramePixels+pixelCount(src.Pixels) > maxCanvasFramePixels) {
 		s.canvasFramePixels -= pixelCount(s.canvasFrames[0].pixels)
 		s.canvasFrames = slices.Delete(s.canvasFrames, 0, 1)
 	}
 	s.canvasFramePixels += pixelCount(src.Pixels)
-	s.canvasFrames = append(s.canvasFrames, canvasFrame{src.Pixels, im})
+	s.canvasFrames = append(s.canvasFrames, canvasFrame{src.Pixels, src.ColorSpace, im})
 	return im
 }
 

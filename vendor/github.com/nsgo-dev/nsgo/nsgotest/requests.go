@@ -13,7 +13,7 @@ type Share struct {
 	From core.Bounds
 }
 
-// WindowAction identifies a window request recorded by App.Window.
+// WindowAction identifies a window request recorded by App.Window or Surface.Window.
 type WindowAction string
 
 const (
@@ -61,9 +61,10 @@ type WindowRequest struct {
 	Constraints core.WindowConstraints
 	// Anchor is the tray icon below which the panel opens, if set.
 	Anchor uint32
-	// AnchorBounds and Placement locate the panel beside a rectangle in screen points.
+	// AnchorBounds, Placement and Align locate the panel beside a rectangle in screen points.
 	AnchorBounds  core.Bounds
 	Placement     core.WindowPlacement
+	Align         core.Align
 	Workspaces    core.WindowWorkspaces
 	PointerEvents core.WindowPointerEvents
 	// On enables transparency, the window shadow, skipping the taskbar, entering full screen, maximizing, or exclusion from capture, according to Action.
@@ -103,6 +104,17 @@ var windowActions = map[driver.WindowAction]WindowAction{
 }
 
 func windowRequest(c *driver.WindowCommand) WindowRequest {
+	var align core.Align
+	if c.Placement != driver.WindowPlaceDefault {
+		switch c.Align {
+		case driver.WindowAlignStart:
+			align = core.AlignStart
+		case driver.WindowAlignEnd:
+			align = core.AlignEnd
+		default:
+			align = core.AlignCenter
+		}
+	}
 	return WindowRequest{
 		Action:        windowActions[c.Action],
 		TitleBar:      c.TitleBar,
@@ -117,6 +129,7 @@ func windowRequest(c *driver.WindowCommand) WindowRequest {
 		Anchor:        c.Anchor,
 		AnchorBounds:  c.AnchorBounds,
 		Placement:     c.Placement,
+		Align:         align,
 		Workspaces:    c.Workspaces,
 		PointerEvents: c.PointerEvents,
 		On:            c.On,

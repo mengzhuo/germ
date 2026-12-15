@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,8 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"text/template"
@@ -68,9 +69,19 @@ func (sys *appleOS) sdkName(simulator bool) string {
 	return sys.sdk
 }
 
+// appleArch names the Go and clang architectures an Apple build uses: arm64 on
+// devices, and for simulators the host's, as an Intel Mac's simulator runs x86_64.
+func appleArch(hostArch string, simulator bool) (goarch, clang string) {
+	if simulator && hostArch == "amd64" {
+		return "amd64", "x86_64"
+	}
+	return "arm64", "arm64"
+}
+
 // triple is clang's target.
 func (sys *appleOS) triple(simulator bool) string {
-	t := "arm64-apple-" + sys.target + sys.minimum
+	_, arch := appleArch(runtime.GOARCH, simulator)
+	t := arch + "-apple-" + sys.target + sys.minimum
 	if simulator {
 		t += "-simulator"
 	}
@@ -107,7 +118,8 @@ func iosEnv(ctx context.Context, sys *appleOS, simulator bool) ([]string, error)
 		return nil, err
 	}
 	flags := "-isysroot " + sdk + " -target " + sys.triple(simulator)
-	return []string{"GOOS=ios", "GOARCH=arm64", "CGO_ENABLED=1",
+	goarch, _ := appleArch(runtime.GOARCH, simulator)
+	return []string{"GOOS=ios", "GOARCH=" + goarch, "CGO_ENABLED=1",
 		"CC=" + clang + " " + flags, "CGO_CFLAGS=" + flags, "CGO_LDFLAGS=" + flags}, nil
 }
 
@@ -190,7 +202,7 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 	if simulator {
 		target += "_simulator"
 	}
-	link, done, err := appleLinkFlags(p, simulator, "-Wl,-w")
+	link, done, err := appleLinkFlags(p, sys, simulator, "-Wl,-w")
 	if err != nil {
 		return "", err
 	}
@@ -245,6 +257,9 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 	if schemes := p.iosURLSchemesPlist(sys); schemes != "" {
 		extra += "\n" + schemes
 	}
+	if shortcuts := p.iosShortcutsPlist(sys); shortcuts != "" {
+		extra += "\n" + shortcuts
+	}
 	if documents := p.iosFileTypesPlist(sys); documents != "" {
 		extra += "\n" + documents
 	}
@@ -260,6 +275,9 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 	if err := addIOSStoreKit(ctx, p, sys, app, simulator); err != nil {
 		return "", err
 	}
+	if err := addIOSAgeRange(ctx, p, sys, app, simulator); err != nil {
+		return "", err
+	}
 	if widgets {
 		if err := addIOSWidgets(ctx, p, app, simulator); err != nil {
 			return "", err
@@ -267,6 +285,9 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 	}
 	if sys == iOS {
 		if err := addIOSShare(ctx, p, app, env, simulator); err != nil {
+			return "", err
+		}
+		if err := addIOSKeyboard(ctx, p, app, env, simulator); err != nil {
 			return "", err
 		}
 	}
@@ -292,27 +313,41 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 	return app, signIOSSimulatorBundle(ctx, p, sys, app, assetPacks)
 }
 
-// simulatedEntitlements are what the simulator grants an app from its
+// simulatedEntitlements are what the simulator grants sys's app from its
 // executable's __TEXT,__entitlements section, as Xcode's
 // Simulated.xcent: the application identifier, without which the
-// Keychain refuses every read and write (errSecMissingEntitlement). The
-// simulator refuses to launch an app whose ad hoc signature claims it, so
-// it goes in the executable, not the signature (signIOSSimulatorBundle).
-// It has no team prefix, as the simulator needs none, so that items stay
+// Keychain refuses every read and write (errSecMissingEntitlement), and
+// on iOS the app group its ad hoc signature claims, without which the
+// app cannot reach the group's container. The simulator refuses to
+// launch an app whose ad hoc signature claims the identifier, so it goes
+// in the executable, not the signature (signIOSSimulatorBundle). It has
+// no team prefix, as the simulator needs none, so that items stay
 // readable whichever team, if any, builds the app.
-func (p *project) simulatedEntitlements() map[string]any {
-	return map[string]any{"application-identifier": p.ID}
+func (p *project) simulatedEntitlements(sys *appleOS) map[string]any {
+	ents := map[string]any{"application-identifier": p.ID}
+	if len(p.Apple.KeychainAccessGroups) > 0 {
+		if groups := p.simulatorKeychainAccessGroups(p.ID); len(groups) > 0 {
+			ents[keychainAccessGroupsEntitlement] = groups
+		}
+	}
+	if sys == iOS {
+		maps.Copy(ents, p.simulatorEntitlements())
+		if p.iosAssetPacks() {
+			maps.Copy(ents, p.groupEntitlements())
+		}
+	}
+	return ents
 }
 
 // appleLinkFlags is the -extldflags of an Apple app's executable with
 // flags, the linker's arguments: Go's runtime objects target a newer OS
 // than the minimum, so callers pass -Wl,-w to silence the linker's
-// warning about it. A simulator build also embeds simulatedEntitlements
-// in the file done removes.
-func appleLinkFlags(p *project, simulator bool, flags ...string) (link string, done func(), err error) {
+// warning about it. A simulator build also embeds sys's
+// simulatedEntitlements in the file done removes.
+func appleLinkFlags(p *project, sys *appleOS, simulator bool, flags ...string) (link string, done func(), err error) {
 	done = func() {}
 	if simulator {
-		path, err := writeEntitlements(p.simulatedEntitlements())
+		path, err := writeEntitlements(p.simulatedEntitlements(sys))
 		if err != nil {
 			return "", nil, err
 		}
@@ -349,7 +384,7 @@ func signIOSSimulatorBundle(ctx context.Context, p *project, sys *appleOS, app s
 // The SDK requires the scene life cycle; platform/ios registers
 // NsgoSceneDelegate. An iPhone grants display links more than 60 Hz only
 // to apps that set CADisableMinimumFrameDurationOnPhone.
-var iosPlist = template.Must(template.New("ios").Parse(plistHead + `	<key>MinimumOSVersion</key><string>{{.IOSMinimum}}</string>
+var iosPlist = template.Must(template.New("ios").Parse(iosPlistHead + `	<key>MinimumOSVersion</key><string>{{.IOSMinimum}}</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key><true/>
 {{- if not (.SetsInfo "UILaunchScreen")}}
 	<key>UILaunchScreen</key>
@@ -391,7 +426,7 @@ var iosPlist = template.Must(template.New("ios").Parse(plistHead + `	<key>Minimu
 
 // tvosPlist is iosPlist for an Apple TV, which keeps an app light unless
 // it says it follows the system's appearance.
-var tvosPlist = template.Must(template.New("tvos").Parse(plistHead + `	<key>MinimumOSVersion</key><string>{{.TVOSMinimum}}</string>
+var tvosPlist = template.Must(template.New("tvos").Parse(iosPlistHead + `	<key>MinimumOSVersion</key><string>{{.TVOSMinimum}}</string>
 	<key>UILaunchScreen</key><dict/>
 	<key>UIDeviceFamily</key><array><integer>3</integer></array>
 	<key>UIUserInterfaceStyle</key><string>{{if eq .Appearance "light"}}Light{{else if eq .Appearance "dark"}}Dark{{else}}Automatic{{end}}</string>
@@ -625,10 +660,15 @@ func writeIOSSigningProject(p *project, sys *appleOS, app, work, team string) (s
 	}
 	if p.clipParent == "" {
 		if ents := p.xcodeEntitlements(len(extensions) > 0, data["Clip"] != ""); len(ents) > 0 {
-			if err := os.WriteFile(filepath.Join(work, "App.entitlements"), encodePlist(ents), 0o644); err != nil {
-				return "", err
+			if sys != iOS {
+				delete(ents, declaredAgeRangeEntitlement)
 			}
-			data["Entitlements"] = "App.entitlements"
+			if len(ents) > 0 {
+				if err := os.WriteFile(filepath.Join(work, "App.entitlements"), encodePlist(ents), 0o644); err != nil {
+					return "", err
+				}
+				data["Entitlements"] = "App.entitlements"
+			}
 		}
 	}
 	if data["Clip"] != "" {
@@ -643,12 +683,14 @@ func writeIOSSigningProject(p *project, sys *appleOS, app, work, team string) (s
 		}
 	}
 	for _, extension := range extensions {
-		// Each extension signs as a target of its own, and shares the app group with the app.
+		// Each extension signs as a target of its own, shares the app group with the app, and claims its explicit keychain access groups.
 		info, err := os.ReadFile(filepath.Join(app, "PlugIns", extension.Name+".appex", "Info.plist"))
 		if err != nil {
 			return "", err
 		}
-		for name, content := range map[string][]byte{extension.Name + "-Info.plist": info, extension.Name + ".entitlements": encodePlist(p.groupEntitlements())} {
+		extEnts := p.groupEntitlements()
+		extEnts[keychainAccessGroupsEntitlement] = p.xcodeKeychainAccessGroups(extension.ID)
+		for name, content := range map[string][]byte{extension.Name + "-Info.plist": info, extension.Name + ".entitlements": encodePlist(extEnts)} {
 			if err := os.WriteFile(filepath.Join(work, name), content, 0o644); err != nil {
 				return "", err
 			}
@@ -702,17 +744,25 @@ func iosProjectData(p *project, sys *appleOS, team string) map[string]any {
 	return data
 }
 
-// xcodeEntitlements are the claims Xcode's automatic signing registers: widget or App Clip groups, clip association, Associated Domains, Sign in with Apple and iCloud when cloud/icloud asks for it.
+// xcodeEntitlements are the claims Xcode's automatic signing registers: explicit keychain access groups matching store builds, widget or App Clip groups, clip association, Associated Domains, Sign in with Apple and iCloud when cloud/icloud asks for it.
 func (p *project) xcodeEntitlements(widgets, clip bool) map[string]any {
-	ents := map[string]any{}
+	ents := map[string]any{
+		keychainAccessGroupsEntitlement: p.xcodeKeychainAccessGroups(p.ID),
+	}
 	if widgets || clip && p.clipStorageGroup() != "" {
-		ents = p.groupEntitlements()
+		maps.Copy(ents, p.groupEntitlements())
 	}
 	if domains := p.appLinkDomains(); len(domains) > 0 {
 		ents[associatedDomainsEntitlement] = domains
 	}
 	if p.Apple.SignInWithApple {
 		ents[signInWithAppleEntitlement] = signInWithApple()
+	}
+	if p.IOS.DeclaredAgeRange {
+		ents[declaredAgeRangeEntitlement] = true
+	}
+	if p.Apple.AppAttest != "" && !clip {
+		ents[appAttestEntitlement] = p.Apple.AppAttest
 	}
 	if clip {
 		ents["com.apple.developer.associated-appclip-app-identifiers"] = []any{"$(AppIdentifierPrefix)" + p.AppClip.ID}
@@ -1044,11 +1094,11 @@ func parseSimulators(sys *appleOS, data []byte) ([]simulator, error) {
 			out = append(out, simulator{UDID: d.UDID, Name: d.Name, State: d.State, Runtime: rt})
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if a, b := runtimeVersion(out[i].Runtime), runtimeVersion(out[j].Runtime); a != b {
-			return a > b
+	slices.SortStableFunc(out, func(a, b simulator) int {
+		if c := cmp.Compare(runtimeVersion(b.Runtime), runtimeVersion(a.Runtime)); c != 0 {
+			return c
 		}
-		return out[i].Name < out[j].Name
+		return cmp.Compare(a.Name, b.Name)
 	})
 	return out, nil
 }

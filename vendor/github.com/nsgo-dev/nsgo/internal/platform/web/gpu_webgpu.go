@@ -66,15 +66,33 @@ type webgpuBackend struct {
 	lastSurfaceTex js.Value
 	hasPresented   bool
 
-	buffers    map[driver.GPUID]*webgpuBuffer
-	textures   map[driver.GPUID]*webgpuTexture
-	samplers   map[driver.GPUID]*webgpuSampler
-	layouts    map[driver.GPUID]*webgpuBindGroupLayout
-	bindGroups map[driver.GPUID]*webgpuBindGroup
-	pipelines  map[driver.GPUID]*webgpuPipeline
+	buffers       map[driver.GPUID]*webgpuBuffer
+	textures      map[driver.GPUID]*webgpuTexture
+	samplers      map[driver.GPUID]*webgpuSampler
+	layouts       map[driver.GPUID]*webgpuBindGroupLayout
+	bindGroups    map[driver.GPUID]*webgpuBindGroup
+	pipelines     map[driver.GPUID]*webgpuPipeline
+	mipmapShader  js.Value
+	mipmapSampler js.Value
+	mipmapPipes   map[driver.GPUTextureFormat]js.Value
 
-	devListeners listeners
-	destroyed    bool
+	devListeners     listeners
+	timestampQueries bool
+	destroyed        bool
+}
+
+func webgpuHasFeature(obj js.Value, name string) bool {
+	if !obj.Truthy() {
+		return false
+	}
+	feats := obj.Get("features")
+	if !feats.Truthy() {
+		return false
+	}
+	if fn := feats.Get("has"); fn.Type() == js.TypeFunction {
+		return feats.Call("has", name).Bool()
+	}
+	return false
 }
 
 func (g *gpuView) initWebGPU() {
@@ -92,31 +110,62 @@ func (g *gpuView) initWebGPU() {
 			g.initWebGL2()
 			return
 		}
-		devicePromise := adapter.Call("requestDevice")
-		g.promiseThen(devicePromise, func(device js.Value) {
-			if g.ctrl.State == webgl.StateDestroyed {
-				if device.Truthy() {
-					device.Call("destroy")
+		var compFeatures []any
+		if af := adapter.Get("features"); af.Truthy() {
+			for _, name := range []string{"texture-compression-bc", "texture-compression-etc2", "texture-compression-astc"} {
+				if af.Call("has", name).Bool() {
+					compFeatures = append(compFeatures, name)
 				}
-				return
 			}
-			if !device.Truthy() {
+		}
+		var requestDev func(withTimestamps bool)
+		requestDev = func(withTimestamps bool) {
+			reqFeatures := append([]any(nil), compFeatures...)
+			if withTimestamps {
+				reqFeatures = append(reqFeatures, "timestamp-query")
+			}
+			var devicePromise js.Value
+			if len(reqFeatures) > 0 {
+				devicePromise = adapter.Call("requestDevice", map[string]any{
+					"requiredFeatures": reqFeatures,
+				})
+			} else {
+				devicePromise = adapter.Call("requestDevice")
+			}
+			g.promiseThen(devicePromise, func(device js.Value) {
+				if g.ctrl.State == webgl.StateDestroyed {
+					if device.Truthy() {
+						device.Call("destroy")
+					}
+					return
+				}
+				if !device.Truthy() {
+					if withTimestamps {
+						requestDev(false)
+						return
+					}
+					g.initWebGL2()
+					return
+				}
+				ctx := g.canvas.Call("getContext", "webgpu")
+				if !ctx.Truthy() {
+					device.Call("destroy")
+					g.initWebGL2()
+					return
+				}
+				g.finishWebGPUInit(navGPU, adapter, device, ctx)
+			}, func(js.Value) {
+				if g.ctrl.State == webgl.StateDestroyed {
+					return
+				}
+				if withTimestamps {
+					requestDev(false)
+					return
+				}
 				g.initWebGL2()
-				return
-			}
-			ctx := g.canvas.Call("getContext", "webgpu")
-			if !ctx.Truthy() {
-				device.Call("destroy")
-				g.initWebGL2()
-				return
-			}
-			g.finishWebGPUInit(navGPU, device, ctx)
-		}, func(js.Value) {
-			if g.ctrl.State == webgl.StateDestroyed {
-				return
-			}
-			g.initWebGL2()
-		})
+			})
+		}
+		requestDev(webgpuHasFeature(adapter, "timestamp-query"))
 	}, func(js.Value) {
 		if g.ctrl.State == webgl.StateDestroyed {
 			return
@@ -125,7 +174,7 @@ func (g *gpuView) initWebGPU() {
 	})
 }
 
-func (g *gpuView) finishWebGPUInit(navGPU, device, ctx js.Value) {
+func (g *gpuView) finishWebGPUInit(navGPU, adapter, device, ctx js.Value) {
 	prefStr := "bgra8unorm"
 	if fn := navGPU.Get("getPreferredCanvasFormat"); fn.Type() == js.TypeFunction {
 		if s := navGPU.Call("getPreferredCanvasFormat").String(); s != "" {
@@ -155,6 +204,7 @@ func (g *gpuView) finishWebGPUInit(navGPU, device, ctx js.Value) {
 		depthFmtStr = wgslTextureFormat(depthFmt)
 	}
 
+	hasTS := webgpuHasFeature(device, "timestamp-query")
 	b := &webgpuBackend{
 		g:                g,
 		device:           device,
@@ -167,6 +217,7 @@ func (g *gpuView) finishWebGPUInit(navGPU, device, ctx js.Value) {
 		sampleCount:      samples,
 		width:            g.ctrl.Width,
 		height:           g.ctrl.Height,
+		timestampQueries: hasTS,
 		buffers:          map[driver.GPUID]*webgpuBuffer{},
 		textures:         map[driver.GPUID]*webgpuTexture{},
 		samplers:         map[driver.GPUID]*webgpuSampler{},
@@ -227,15 +278,47 @@ func (g *gpuView) finishWebGPUInit(navGPU, device, ctx js.Value) {
 	g.backend = b
 	limits := readWebGPULimits(device)
 	features := driver.GPUFeatures{
-		StorageBuffers: true,
-		Compute:        false,
-		MSAA4x:         true,
-		Depth32Float:   true,
-		Anisotropy:     true,
-		Texture3D:      true,
+		StorageBuffers:   true,
+		Compute:          false,
+		MSAA4x:           true,
+		Depth32Float:     true,
+		Anisotropy:       true,
+		TimestampQueries: b.timestampQueries,
+		Texture3D:        true,
 	}
-	if ev := g.ctrl.MarkReady(webgl.BackendWebGPU, surfFmt, limits, features); ev != nil {
+	if df := device.Get("features"); df.Truthy() {
+		features.TextureCompressionBC = df.Call("has", "texture-compression-bc").Bool()
+		features.TextureCompressionETC2 = df.Call("has", "texture-compression-etc2").Bool()
+		features.TextureCompressionASTC = df.Call("has", "texture-compression-astc").Bool()
+	}
+	adapterInfo := readWebGPUAdapterInfo(adapter)
+	if ev := g.ctrl.MarkReady(webgl.BackendWebGPU, surfFmt, limits, features, adapterInfo); ev != nil {
 		g.emitEvent(ev)
+	}
+}
+
+func readWebGPUAdapterInfo(adapter js.Value) driver.GPUAdapterInfo {
+	if !adapter.Truthy() {
+		return driver.GPUAdapterInfo{}
+	}
+	info := adapter.Get("info")
+	if !info.Truthy() {
+		return driver.GPUAdapterInfo{}
+	}
+	str := func(key string) string {
+		if v := info.Get(key); v.Type() == js.TypeString {
+			return v.String()
+		}
+		return ""
+	}
+	desc := str("description")
+	if desc == "" {
+		desc = str("device")
+	}
+	return driver.GPUAdapterInfo{
+		Vendor:       str("vendor"),
+		Architecture: str("architecture"),
+		Description:  desc,
 	}
 }
 
@@ -360,18 +443,69 @@ func (b *webgpuBackend) submit(frame driver.GPUFrame) {
 
 	if len(frame.Copies) > 0 || len(frame.Passes) > 0 {
 		enc := b.device.Call("createCommandEncoder")
-		var swapTex js.Value
+		var (
+			swapTex     js.Value
+			querySet    js.Value
+			resolveBuf  js.Value
+			readBuf     js.Value
+			timedPasses []webgpuTimedPass
+		)
+		if b.timestampQueries {
+			timedCount := 0
+			for _, pass := range frame.Passes {
+				if pass.TimingLabel != "" || pass.TimestampQueryID != 0 {
+					timedCount++
+				}
+			}
+			if timedCount > 0 {
+				queryCount := timedCount * 2
+				resolveSize := queryCount * 8
+				querySet = b.device.Call("createQuerySet", map[string]any{
+					"type":  "timestamp",
+					"count": queryCount,
+				})
+				resolveBuf = b.device.Call("createBuffer", map[string]any{
+					"size":  resolveSize,
+					"usage": int(webgpuBufQueryResolve | webgpuBufCopySrc),
+				})
+				readBuf = b.device.Call("createBuffer", map[string]any{
+					"size":  resolveSize,
+					"usage": int(webgpuBufCopyDst | webgpuBufMapRead),
+				})
+				timedPasses = make([]webgpuTimedPass, 0, timedCount)
+			}
+		}
 		copyIdx := 0
 		for passIdx, pass := range frame.Passes {
 			for ; copyIdx < len(frame.Copies) && frame.Copies[copyIdx].PassIndex <= passIdx; copyIdx++ {
 				b.execCopy(enc, frame.Copies[copyIdx])
 			}
-			if b.execPass(enc, pass, &swapTex) && swapTex.Truthy() {
+			var tsWrites map[string]any
+			if querySet.Truthy() && (pass.TimingLabel != "" || pass.TimestampQueryID != 0) {
+				idx := len(timedPasses) * 2
+				tsWrites = map[string]any{
+					"querySet":                  querySet,
+					"beginningOfPassWriteIndex": idx,
+					"endOfPassWriteIndex":       idx + 1,
+				}
+				timedPasses = append(timedPasses, webgpuTimedPass{
+					label:     pass.TimingLabel,
+					passIndex: passIdx,
+					queryID:   pass.TimestampQueryID,
+				})
+			}
+			if b.execPass(enc, pass, &swapTex, tsWrites) && swapTex.Truthy() {
 				// swapTex holds the frame's swapchain texture for copy-out below.
 			}
 		}
 		for ; copyIdx < len(frame.Copies); copyIdx++ {
 			b.execCopy(enc, frame.Copies[copyIdx])
+		}
+		if len(timedPasses) > 0 && querySet.Truthy() {
+			queryCount := len(timedPasses) * 2
+			resolveSize := queryCount * 8
+			enc.Call("resolveQuerySet", querySet, 0, queryCount, resolveBuf, 0)
+			enc.Call("copyBufferToBuffer", resolveBuf, 0, readBuf, 0, resolveSize)
 		}
 		if swapTex.Truthy() && b.lastSurfaceTex.Truthy() && b.width > 0 && b.height > 0 {
 			enc.Call("copyTextureToTexture",
@@ -383,6 +517,13 @@ func (b *webgpuBackend) submit(frame driver.GPUFrame) {
 		}
 		cmdBuf := enc.Call("finish")
 		b.queue.Call("submit", []any{cmdBuf})
+		if len(timedPasses) > 0 && readBuf.Truthy() {
+			b.readbackTimestamps(querySet, resolveBuf, readBuf, timedPasses)
+		} else if querySet.Truthy() {
+			querySet.Call("destroy")
+			resolveBuf.Call("destroy")
+			readBuf.Call("destroy")
+		}
 	}
 
 	for _, rb := range readbacks {
@@ -416,6 +557,10 @@ func (b *webgpuBackend) execOp(op driver.GPUResourceOp) {
 		if op.Buffer == nil {
 			return
 		}
+		if old, ok := b.buffers[op.ID]; ok {
+			old.gpuBuf.Call("destroy")
+			delete(b.buffers, op.ID)
+		}
 		desc := *op.Buffer
 		alignedSize := alignUp(desc.Size, 4)
 		if alignedSize == 0 {
@@ -437,6 +582,7 @@ func (b *webgpuBackend) execOp(op driver.GPUResourceOp) {
 			gpuBuf.Call("unmap")
 		}
 		b.buffers[op.ID] = &webgpuBuffer{gpuBuf: gpuBuf, desc: desc, size: alignedSize}
+		b.rebuildBindGroupsForBuffer(op.ID)
 
 	case driver.GPUOpWriteBuffer:
 		buf, ok := b.buffers[op.ID]
@@ -457,11 +603,16 @@ func (b *webgpuBackend) execOp(op driver.GPUResourceOp) {
 		if buf, ok := b.buffers[op.ID]; ok {
 			buf.gpuBuf.Call("destroy")
 			delete(b.buffers, op.ID)
+			b.rebuildBindGroupsForBuffer(op.ID)
 		}
 
 	case driver.GPUOpCreateTexture:
 		if op.Texture == nil {
 			return
+		}
+		if old, ok := b.textures[op.ID]; ok {
+			old.gpuTex.Call("destroy")
+			delete(b.textures, op.ID)
 		}
 		desc := *op.Texture
 		depthOrLayers := max(desc.Layers, 1)
@@ -487,15 +638,12 @@ func (b *webgpuBackend) execOp(op driver.GPUResourceOp) {
 		}
 		gpuView := gpuTex.Call("createView", viewDesc)
 		b.textures[op.ID] = &webgpuTexture{gpuTex: gpuTex, gpuView: gpuView, desc: desc}
+		b.rebuildBindGroupsForTexture(op.ID)
 
 	case driver.GPUOpWriteTexture:
 		tex, ok := b.textures[op.ID]
 		if !ok || len(op.Data) == 0 {
 			return
-		}
-		bpp := tex.desc.Format.BytesPerPixel()
-		if bpp == 0 {
-			bpp = 4
 		}
 		off := int(op.DataLayout.Offset)
 		if off >= len(op.Data) {
@@ -504,6 +652,56 @@ func (b *webgpuBackend) execOp(op driver.GPUResourceOp) {
 		src := op.Data[off:]
 		mipW := webgl.MipDim(tex.desc.Width, op.TextureDst.MipLevel)
 		mipH := webgl.MipDim(tex.desc.Height, op.TextureDst.MipLevel)
+		if tex.desc.Format.IsCompressed() {
+			bw, bh := tex.desc.Format.BlockSize()
+			bpb := tex.desc.Format.BytesPerBlock()
+			if bw == 0 || bh == 0 || bpb == 0 {
+				return
+			}
+			w := mipW - min(op.TextureDst.OriginX, mipW)
+			h := mipH - min(op.TextureDst.OriginY, mipH)
+			if op.DataLayout.RowsPerImage > 0 && op.DataLayout.RowsPerImage*bh < h {
+				h = op.DataLayout.RowsPerImage * bh
+			}
+			blocksX := (w + bw - 1) / bw
+			bpr := op.DataLayout.BytesPerRow
+			if bpr == 0 {
+				bpr = blocksX * bpb
+			} else if bpr < blocksX*bpb {
+				blocksX = bpr / bpb
+				w = min(blocksX*bw, w)
+			}
+			minRow := blocksX * bpb
+			if blocksX == 0 || uint64(len(src)) < uint64(minRow) {
+				return
+			}
+			maxBlocksY := (h + bh - 1) / bh
+			availBlocksY := min(uint32((uint64(len(src))-uint64(minRow))/uint64(bpr))+1, maxBlocksY)
+			if availBlocksY == 0 {
+				return
+			}
+			// WebGPU requires compressed writeTexture copySize to be a multiple of block dimensions (physical size).
+			copyW := blocksX * bw
+			copyH := availBlocksY * bh
+			arr := js.Global().Get("Uint8Array").New(len(src))
+			js.CopyBytesToJS(arr, src)
+			dstObj := map[string]any{
+				"texture":  tex.gpuTex,
+				"mipLevel": int(op.TextureDst.MipLevel),
+				"origin":   []any{int(op.TextureDst.OriginX), int(op.TextureDst.OriginY), int(op.TextureDst.ArrayLayer)},
+			}
+			layoutObj := map[string]any{
+				"offset":       0,
+				"bytesPerRow":  int(bpr),
+				"rowsPerImage": int(availBlocksY),
+			}
+			b.queue.Call("writeTexture", dstObj, arr, layoutObj, []any{int(copyW), int(copyH), 1})
+			return
+		}
+		bpp := tex.desc.Format.BytesPerPixel()
+		if bpp == 0 {
+			bpp = 4
+		}
 		bpr := op.DataLayout.BytesPerRow
 		if bpr == 0 {
 			bpr = mipW * bpp
@@ -563,10 +761,14 @@ func (b *webgpuBackend) execOp(op driver.GPUResourceOp) {
 		extentObj := []any{int(w), int(h), int(depth)}
 		b.queue.Call("writeTexture", dstObj, arr, layoutObj, extentObj)
 
+	case driver.GPUOpCreateTextureFromSource:
+		b.execCreateTextureFromSource(op)
+
 	case driver.GPUOpDestroyTexture:
 		if tex, ok := b.textures[op.ID]; ok {
 			tex.gpuTex.Call("destroy")
 			delete(b.textures, op.ID)
+			b.rebuildBindGroupsForTexture(op.ID)
 		}
 
 	case driver.GPUOpCreateSampler:
@@ -644,22 +846,8 @@ func (b *webgpuBackend) execOp(op driver.GPUResourceOp) {
 		if op.BindGroup == nil {
 			return
 		}
-		desc := *op.BindGroup
-		bg := &webgpuBindGroup{desc: desc}
-		deferToPipeline := false
-		for _, e := range desc.Entries {
-			if e.Texture != 0 {
-				if tex, ok := b.textures[e.Texture]; ok && (tex.desc.Dimension != driver.GPUDim2D || tex.desc.Format.IsDepth() || tex.desc.SampleCount > 1) {
-					deferToPipeline = true
-					break
-				}
-			}
-		}
-		if !deferToPipeline {
-			if l, ok := b.layouts[desc.Layout]; ok {
-				bg.gpuBG = b.createBindGroupWithLayout(l.gpuLayout, desc)
-			}
-		}
+		bg := &webgpuBindGroup{desc: *op.BindGroup}
+		b.buildBindGroup(bg)
 		b.bindGroups[op.ID] = bg
 
 	case driver.GPUOpDestroyBindGroup:
@@ -683,6 +871,56 @@ func (b *webgpuBackend) execOp(op driver.GPUResourceOp) {
 	}
 }
 
+func (b *webgpuBackend) buildBindGroup(bg *webgpuBindGroup) {
+	if bg == nil {
+		return
+	}
+	bg.gpuBG = js.Undefined()
+	clear(bg.autoBGs)
+	deferToPipeline := false
+	for _, e := range bg.desc.Entries {
+		if e.Texture != 0 {
+			tex, ok := b.textures[e.Texture]
+			if !ok {
+				// Referenced texture has not finished creating yet (e.g. async
+				// CreateTextureFromSource); rebuildBindGroupsForTexture will build bg once ready.
+				return
+			}
+			if tex.desc.Dimension != driver.GPUDim2D || tex.desc.Format.IsDepth() || tex.desc.SampleCount > 1 {
+				deferToPipeline = true
+				break
+			}
+		}
+	}
+	if !deferToPipeline {
+		if l, ok := b.layouts[bg.desc.Layout]; ok {
+			bg.gpuBG = b.createBindGroupWithLayout(l.gpuLayout, bg.desc)
+		}
+	}
+}
+
+func (b *webgpuBackend) rebuildBindGroupsForTexture(texID driver.GPUID) {
+	for _, bg := range b.bindGroups {
+		for _, e := range bg.desc.Entries {
+			if e.Texture == texID {
+				b.buildBindGroup(bg)
+				break
+			}
+		}
+	}
+}
+
+func (b *webgpuBackend) rebuildBindGroupsForBuffer(bufID driver.GPUID) {
+	for _, bg := range b.bindGroups {
+		for _, e := range bg.desc.Entries {
+			if e.Buffer == bufID {
+				b.buildBindGroup(bg)
+				break
+			}
+		}
+	}
+}
+
 func (b *webgpuBackend) createBindGroupWithLayout(gpuLayout js.Value, desc driver.GPUBindGroupDesc) js.Value {
 	entries := make([]any, 0, len(desc.Entries))
 	for _, e := range desc.Entries {
@@ -691,7 +929,7 @@ func (b *webgpuBackend) createBindGroupWithLayout(gpuLayout js.Value, desc drive
 		case e.Buffer != 0:
 			buf, ok := b.buffers[e.Buffer]
 			if !ok {
-				continue
+				return js.Undefined()
 			}
 			bufRes := map[string]any{
 				"buffer": buf.gpuBuf,
@@ -704,13 +942,13 @@ func (b *webgpuBackend) createBindGroupWithLayout(gpuLayout js.Value, desc drive
 		case e.Texture != 0:
 			tex, ok := b.textures[e.Texture]
 			if !ok {
-				continue
+				return js.Undefined()
 			}
 			res = tex.gpuView
 		case e.Sampler != 0:
 			samp, ok := b.samplers[e.Sampler]
 			if !ok {
-				continue
+				return js.Undefined()
 			}
 			res = samp.gpuSampler
 		default:
@@ -739,6 +977,9 @@ func (b *webgpuBackend) resolveBindGroup(bg *webgpuBindGroup, pipe *webgpuPipeli
 		}
 		autoLayout := pipe.gpuPipe.Call("getBindGroupLayout", int(slot))
 		gpuBG := b.createBindGroupWithLayout(autoLayout, bg.desc)
+		if !gpuBG.Truthy() {
+			return js.Undefined()
+		}
 		if bg.autoBGs == nil {
 			bg.autoBGs = map[uint64]js.Value{}
 		}
@@ -755,6 +996,9 @@ func (b *webgpuBackend) resolveBindGroup(bg *webgpuBindGroup, pipe *webgpuPipeli
 		}
 		pipeLayout := pipe.gpuPipe.Call("getBindGroupLayout", int(slot))
 		gpuBG := b.createBindGroupWithLayout(pipeLayout, bg.desc)
+		if !gpuBG.Truthy() {
+			return js.Undefined()
+		}
 		if bg.autoBGs == nil {
 			bg.autoBGs = map[uint64]js.Value{}
 		}
@@ -765,7 +1009,7 @@ func (b *webgpuBackend) resolveBindGroup(bg *webgpuBindGroup, pipe *webgpuPipeli
 }
 
 func (b *webgpuBackend) createPipeline(id driver.GPUID, desc driver.GPUPipelineDesc) {
-	compiled, err := compileWebGPUShaders(desc.Vertex, desc.Fragment)
+	compiled, err := compileWebGPUShadersWithCache(desc.Vertex, desc.Fragment, desc.CachedArtifacts)
 	if err != nil {
 		b.g.emitEvent(b.g.ctrl.MakeError(driver.GPUErrorShaderCompile, err.Error()))
 		return
@@ -999,7 +1243,39 @@ func (b *webgpuBackend) execCopy(enc js.Value, cp driver.GPUCopyOp) {
 	}
 }
 
-func (b *webgpuBackend) execPass(enc js.Value, pass driver.GPUPass, swapTex *js.Value) bool {
+func (b *webgpuBackend) readbackTimestamps(querySet, resolveBuf, readBuf js.Value, timedPasses []webgpuTimedPass) {
+	gen := b.g.ctrl.Generation
+	byteLen := len(timedPasses) * 16
+	cleanup := func() {
+		readBuf.Call("destroy")
+		resolveBuf.Call("destroy")
+		querySet.Call("destroy")
+	}
+	mapPromise := readBuf.Call("mapAsync", int(webgpuMapRead))
+	b.g.promiseThen(mapPromise, func(js.Value) {
+		if b.destroyed || b.g.ctrl.State == webgl.StateDestroyed {
+			readBuf.Call("unmap")
+			cleanup()
+			return
+		}
+		mapped := js.Global().Get("Uint8Array").New(readBuf.Call("getMappedRange"))
+		raw := make([]byte, byteLen)
+		js.CopyBytesToGo(raw, mapped)
+		readBuf.Call("unmap")
+		cleanup()
+		if timings := decodeWebGPUTimestamps(raw, timedPasses); len(timings) > 0 {
+			b.g.emitEvent(&driver.GPUEvent{
+				Kind:        driver.GPUEventPassTimings,
+				Generation:  gen,
+				PassTimings: timings,
+			})
+		}
+	}, func(js.Value) {
+		cleanup()
+	})
+}
+
+func (b *webgpuBackend) execPass(enc js.Value, pass driver.GPUPass, swapTex *js.Value, tsWrites map[string]any) bool {
 	touchedSwap := false
 	colorAtts := make([]any, 0, len(pass.ColorAttachments))
 	for _, ca := range pass.ColorAttachments {
@@ -1053,6 +1329,9 @@ func (b *webgpuBackend) execPass(enc js.Value, pass driver.GPUPass, swapTex *js.
 	rpDesc := map[string]any{
 		"colorAttachments": colorAtts,
 	}
+	if tsWrites != nil {
+		rpDesc["timestampWrites"] = tsWrites
+	}
 
 	if pass.DepthStencil != nil {
 		ds := pass.DepthStencil
@@ -1084,6 +1363,7 @@ func (b *webgpuBackend) execPass(enc js.Value, pass driver.GPUPass, swapTex *js.
 
 	rp := enc.Call("beginRenderPass", rpDesc)
 	var activePipe *webgpuPipeline
+	var missingBindGroups uint32
 	for _, c := range pass.Commands {
 		switch c.Kind {
 		case driver.GPUCmdSetViewport:
@@ -1100,7 +1380,13 @@ func (b *webgpuBackend) execPass(enc js.Value, pass driver.GPUPass, swapTex *js.
 			if bg, ok := b.bindGroups[c.ID]; ok {
 				gpuBG := b.resolveBindGroup(bg, activePipe, c.Slot)
 				if !gpuBG.Truthy() {
+					if c.Slot < 32 {
+						missingBindGroups |= 1 << c.Slot
+					}
 					continue
+				}
+				if c.Slot < 32 {
+					missingBindGroups &^= 1 << c.Slot
 				}
 				if len(c.DynamicOffsets) > 0 {
 					offs := make([]any, len(c.DynamicOffsets))
@@ -1111,6 +1397,8 @@ func (b *webgpuBackend) execPass(enc js.Value, pass driver.GPUPass, swapTex *js.
 				} else {
 					rp.Call("setBindGroup", int(c.Slot), gpuBG)
 				}
+			} else if c.Slot < 32 {
+				missingBindGroups |= 1 << c.Slot
 			}
 		case driver.GPUCmdSetVertexBuffer:
 			if buf, ok := b.buffers[c.ID]; ok {
@@ -1125,20 +1413,32 @@ func (b *webgpuBackend) execPass(enc js.Value, pass driver.GPUPass, swapTex *js.
 		case driver.GPUCmdSetBlendConstant:
 			rp.Call("setBlendConstant", map[string]any{"r": float64(c.F0), "g": float64(c.F1), "b": float64(c.F2), "a": float64(c.F3)})
 		case driver.GPUCmdDraw:
-			rp.Call("draw", int(c.U0), 1, int(c.U1), 0)
+			if missingBindGroups == 0 {
+				rp.Call("draw", int(c.U0), 1, int(c.U1), 0)
+			}
 		case driver.GPUCmdDrawIndexed:
-			rp.Call("drawIndexed", int(c.U0), 1, int(c.U1), int(c.I0), 0)
+			if missingBindGroups == 0 {
+				rp.Call("drawIndexed", int(c.U0), 1, int(c.U1), int(c.I0), 0)
+			}
 		case driver.GPUCmdDrawInstanced:
-			rp.Call("draw", int(c.U0), int(c.U1), int(c.U2), int(c.U3))
+			if missingBindGroups == 0 {
+				rp.Call("draw", int(c.U0), int(c.U1), int(c.U2), int(c.U3))
+			}
 		case driver.GPUCmdDrawIndexedInstanced:
-			rp.Call("drawIndexed", int(c.U0), int(c.U1), int(c.U2), int(c.I0), int(c.U3))
+			if missingBindGroups == 0 {
+				rp.Call("drawIndexed", int(c.U0), int(c.U1), int(c.U2), int(c.I0), int(c.U3))
+			}
 		case driver.GPUCmdDrawIndirect:
-			if buf, ok := b.buffers[c.ID]; ok {
-				rp.Call("drawIndirect", buf.gpuBuf, int(c.Offset))
+			if missingBindGroups == 0 {
+				if buf, ok := b.buffers[c.ID]; ok {
+					rp.Call("drawIndirect", buf.gpuBuf, int(c.Offset))
+				}
 			}
 		case driver.GPUCmdDrawIndexedIndirect:
-			if buf, ok := b.buffers[c.ID]; ok {
-				rp.Call("drawIndexedIndirect", buf.gpuBuf, int(c.Offset))
+			if missingBindGroups == 0 {
+				if buf, ok := b.buffers[c.ID]; ok {
+					rp.Call("drawIndexedIndirect", buf.gpuBuf, int(c.Offset))
+				}
 			}
 		}
 	}
@@ -1232,7 +1532,7 @@ func (b *webgpuBackend) execReadTexture(op driver.GPUResourceOp) {
 	b.queue.Call("submit", []any{enc.Call("finish")})
 
 	mapPromise := staging.Call("mapAsync", int(webgpuMapRead))
-	swizzle := fmtKind == driver.GPUFormatBGRA8Unorm
+	swizzle := fmtKind == driver.GPUFormatBGRA8Unorm || fmtKind == driver.GPUFormatBGRA8UnormSRGB
 	b.g.promiseThen(mapPromise, func(js.Value) {
 		if b.destroyed || b.g.ctrl.State == webgl.StateDestroyed {
 			staging.Call("destroy")
@@ -1279,6 +1579,9 @@ func (b *webgpuBackend) cleanupResources(destroyDevice bool) {
 	clear(b.layouts)
 	clear(b.bindGroups)
 	clear(b.pipelines)
+	clear(b.mipmapPipes)
+	b.mipmapShader = js.Undefined()
+	b.mipmapSampler = js.Undefined()
 	b.destroySwapchainAttachments()
 	if b.ctx.Truthy() {
 		if fn := b.ctx.Get("unconfigure"); fn.Type() == js.TypeFunction {

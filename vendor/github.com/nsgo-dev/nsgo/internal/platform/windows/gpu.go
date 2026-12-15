@@ -3,12 +3,16 @@
 package windows
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
+	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/imagedecode"
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 )
 
@@ -26,6 +30,7 @@ const (
 	d3dCreateDepthStencilState = 21
 	d3dCreateRasterizerState   = 22
 	d3dCreateSamplerState      = 23
+	d3dCreateQuery             = 24
 	d3dGetDeviceRemovedReason  = 39
 
 	// ID3D11DeviceContext
@@ -40,6 +45,9 @@ const (
 	ctxDrawInstanced                = 21
 	ctxVSSetShaderResources         = 25
 	ctxVSSetSamplers                = 26
+	ctxBegin                        = 27
+	ctxEnd                          = 28
+	ctxGetData                      = 29
 	ctxOMSetBlendState              = 35
 	ctxOMSetDepthStencilState       = 36
 	ctxDrawIndexedInstancedIndirect = 39
@@ -50,6 +58,14 @@ const (
 	ctxCopyResource                 = 47
 	ctxClearDepthStencilView        = 53
 	ctxResolveSubresource           = 57
+	ctxFlush                        = 111
+
+	// D3D11_QUERY and GetData constants (d3d11.h).
+	d3d11QueryTimestamp         uint32 = 2
+	d3d11QueryTimestampDisjoint uint32 = 3
+	d3d11AsyncGetDataDoNotFlush uint32 = 0x1
+	winSOK                      uint32 = 0
+	winSFalse                   uint32 = 1
 )
 
 // d3d11InputElementDesc matches D3D11_INPUT_ELEMENT_DESC.
@@ -77,6 +93,30 @@ type d3d11MappedSubresource struct {
 	depthPitch uint32
 }
 
+// d3d11QueryDesc matches D3D11_QUERY_DESC (8 bytes).
+type d3d11QueryDesc struct {
+	query     uint32
+	miscFlags uint32
+}
+
+// d3d11QueryDataTimestampDisjoint matches D3D11_QUERY_DATA_TIMESTAMP_DISJOINT (16 bytes).
+type d3d11QueryDataTimestampDisjoint struct {
+	frequency uint64
+	disjoint  int32
+	_         uint32
+}
+
+type d3d11QueryHandle struct {
+	query *comObject
+}
+
+func (q *d3d11QueryHandle) Release() {
+	if q == nil {
+		return
+	}
+	releaseAll(&q.query)
+}
+
 // Null-terminated ASCII semantic name kept alive for CreateInputLayout.
 var d3dTexcoordSemantic = []byte("TEXCOORD\x00")
 
@@ -88,8 +128,8 @@ func gpuAvailable() bool {
 	return d3dCompile.Find() == nil
 }
 
-// compileHLSLDetailed compiles entry of src for target (vs_5_0 / ps_5_0), returning bytecode or the compiler's diagnostic text.
-func compileHLSLDetailed(src, entry, target string) ([]byte, string) {
+// d3dCompileHLSLRaw invokes D3DCompile directly without consulting the bytecode cache.
+func d3dCompileHLSLRaw(src, entry, target string, flags uint32) ([]byte, string) {
 	if err := d3dCompile.Find(); err != nil {
 		return nil, err.Error()
 	}
@@ -107,7 +147,7 @@ func compileHLSLDetailed(src, entry, target string) ([]byte, string) {
 		0, 0,
 		uintptr(unsafe.Pointer(&e[0])),
 		uintptr(unsafe.Pointer(&t[0])),
-		0, 0,
+		uintptr(flags), 0,
 		uintptr(unsafe.Pointer(&blob)),
 		uintptr(unsafe.Pointer(&errs)),
 	)
@@ -126,6 +166,16 @@ func compileHLSLDetailed(src, entry, target string) ([]byte, string) {
 	}
 	defer blob.release()
 	return []byte(blobString(blob)), ""
+}
+
+// compileHLSLDetailedCached compiles entry of src for target (vs_5_0 / ps_5_0), reusing compiled DXBC bytecode across devices via globalHLSLCache and optional persistent blobCache (#3718, #3828).
+func compileHLSLDetailedCached(src, entry, target string, blobCache driver.GPUPipelineBlobCache) ([]byte, string) {
+	return globalHLSLCache.GetOrCompile(src, entry, target, d3dCompileFlagsDefault, blobCache, d3dCompileHLSLRaw)
+}
+
+// compileHLSLDetailed compiles entry of src for target (vs_5_0 / ps_5_0), returning cached or freshly compiled DXBC bytecode or the compiler's diagnostic text.
+func compileHLSLDetailed(src, entry, target string) ([]byte, string) {
+	return compileHLSLDetailedCached(src, entry, target, nil)
 }
 
 // --- Native D3D11 resource wrappers implementing d3dReleaser ---
@@ -332,6 +382,59 @@ func (n *d3d11NativeOps) DeviceRemovedReason() uint32 {
 		return uint32(hr)
 	}
 	return 0
+}
+
+// dxgiAdapterGetDesc is IDXGIAdapter::GetDesc (vtable index 8 in dxgi.h).
+const dxgiAdapterGetDesc = 8
+
+// dxgiAdapterDesc matches DXGI_ADAPTER_DESC (dxgi.h).
+type dxgiAdapterDesc struct {
+	description           [128]uint16
+	vendorID              uint32
+	deviceID              uint32
+	subSysID              uint32
+	revision              uint32
+	dedicatedVideoMemory  uintptr
+	dedicatedSystemMemory uintptr
+	sharedSystemMemory    uintptr
+	adapterLuidLow        uint32
+	adapterLuidHigh       int32
+}
+
+func readD3D11AdapterDesc(d3d *comObject, desc *dxgiAdapterDesc) error {
+	dxgiDev := d3d.query(&iidDXGIDevice)
+	if dxgiDev == nil {
+		return errors.New("the Direct3D device has no DXGI device")
+	}
+	defer dxgiDev.release()
+	var adapter *comObject
+	if hr := dxgiDev.call(dxgiDeviceGetAdapter, uintptr(unsafe.Pointer(&adapter))); failed(hr) {
+		return hresultError("no DXGI adapter", hr)
+	}
+	defer adapter.release()
+	if hr := adapter.call(dxgiAdapterGetDesc, uintptr(unsafe.Pointer(desc))); failed(hr) {
+		return hresultError("could not describe the DXGI adapter", hr)
+	}
+	return nil
+}
+
+func d3d11AdapterInfo(d3d *comObject) driver.GPUAdapterInfo {
+	var desc dxgiAdapterDesc
+	if d3d == nil || readD3D11AdapterDesc(d3d, &desc) != nil {
+		return driver.GPUAdapterInfo{}
+	}
+	return driver.GPUAdapterInfo{
+		Vendor:      dxgiVendorName(desc.vendorID),
+		Description: syscall.UTF16ToString(desc.description[:]),
+	}
+}
+
+func (n *d3d11NativeOps) AdapterInfo() driver.GPUAdapterInfo {
+	g, err := n.devices()
+	if err != nil || g == nil || g.d3d == nil {
+		return driver.GPUAdapterInfo{}
+	}
+	return d3d11AdapterInfo(g.d3d)
 }
 
 func (n *d3d11NativeOps) CreateSwapTargets(pw, ph uint32, cfg driver.GPUViewConfig) (d3dReleaser, uint32, error) {
@@ -574,6 +677,62 @@ func (n *d3d11NativeOps) WriteTexture(tex *d3dTrackedTexture, dst driver.GPUText
 	if !ok || h == nil || h.tex == nil {
 		return 0, errors.New("d3d11: invalid texture handle")
 	}
+	if tex.desc.Format.IsCompressed() {
+		if layout.Offset >= uint64(len(data)) || dst.MipLevel >= tex.texDesc.mipLevels || dst.ArrayLayer >= tex.texDesc.arraySize {
+			return 0, nil
+		}
+		bw, bh := tex.desc.Format.BlockSize()
+		bpb := tex.desc.Format.BytesPerBlock()
+		if bw == 0 || bh == 0 || bpb == 0 {
+			return 0, errors.New("d3d11: unsupported compressed texture format")
+		}
+		src := data[layout.Offset:]
+		mipW := max(tex.texDesc.width>>dst.MipLevel, 1)
+		mipH := max(tex.texDesc.height>>dst.MipLevel, 1)
+		if dst.OriginX >= mipW || dst.OriginY >= mipH {
+			return 0, nil
+		}
+		writeW := mipW - dst.OriginX
+		writeH := mipH - dst.OriginY
+		if layout.RowsPerImage > 0 && layout.RowsPerImage*bh < writeH {
+			writeH = layout.RowsPerImage * bh
+		}
+		blocksX := (writeW + bw - 1) / bw
+		rowPitch := layout.BytesPerRow
+		if rowPitch == 0 {
+			rowPitch = blocksX * bpb
+		} else if rowPitch < blocksX*bpb {
+			blocksX = rowPitch / bpb
+			writeW = min(blocksX*bw, writeW)
+		}
+		minRow := blocksX * bpb
+		if blocksX == 0 || uint64(len(src)) < uint64(minRow) {
+			return 0, nil
+		}
+		maxBlocksY := (writeH + bh - 1) / bh
+		availBlocksY := min(uint32((uint64(len(src))-uint64(minRow))/uint64(rowPitch))+1, maxBlocksY)
+		if availBlocksY == 0 {
+			return 0, nil
+		}
+		writeH = min(availBlocksY*bh, writeH)
+		sub := d3dCalcSubresource(dst.MipLevel, dst.ArrayLayer, tex.texDesc.mipLevels)
+		var boxPtr uintptr
+		var box d3d11Box
+		if dst.OriginX != 0 || dst.OriginY != 0 || writeW != mipW || writeH != mipH {
+			// D3D11 requires BC subresource box coordinates to be multiples of 4 (or rounded up to block size).
+			box = d3d11Box{
+				left:   dst.OriginX,
+				top:    dst.OriginY,
+				front:  0,
+				right:  dst.OriginX + blocksX*bw,
+				bottom: dst.OriginY + availBlocksY*bh,
+				back:   1,
+			}
+			boxPtr = uintptr(unsafe.Pointer(&box))
+		}
+		ctx.call(ctxUpdateSubresource, h.tex.ptr(), uintptr(sub), boxPtr, uintptr(unsafe.Pointer(&src[0])), uintptr(rowPitch), 0)
+		return 0, nil
+	}
 	bpp := tex.desc.Format.BytesPerPixel()
 	if bpp == 0 {
 		return 0, errors.New("d3d11: WriteTexture requires a color texture format")
@@ -696,16 +855,31 @@ func (n *d3d11NativeOps) CreatePipeline(
 	if err != nil {
 		return nil, driver.GPUErrorFailed, 0, err
 	}
-	vsBC, diag := compileHLSLDetailed(compiled.VertexSource, compiled.VertexEntry, "vs_5_0")
-	if diag != "" {
-		return nil, driver.GPUErrorShaderCompile, 0, fmt.Errorf("d3d11: vertex HLSL compile: %s", diag)
+	var blobCache driver.GPUPipelineBlobCache
+	if desc != nil {
+		blobCache = desc.BlobCache
 	}
-	var psBC []byte
+	var (
+		vsBC, psBC     []byte
+		vsDiag, psDiag string
+	)
 	if compiled.PixelSource != "" {
-		psBC, diag = compileHLSLDetailed(compiled.PixelSource, compiled.PixelEntry, "ps_5_0")
-		if diag != "" {
-			return nil, driver.GPUErrorShaderCompile, 0, fmt.Errorf("d3d11: pixel HLSL compile: %s", diag)
-		}
+		// Compile vertex and pixel HLSL stages concurrently on worker threads; D3DCompile is pure CPU and thread-safe, while D3D11 device calls stay on this goroutine.
+		psDone := make(chan struct{})
+		go func() {
+			psBC, psDiag = compileHLSLDetailedCached(compiled.PixelSource, compiled.PixelEntry, "ps_5_0", blobCache)
+			close(psDone)
+		}()
+		vsBC, vsDiag = compileHLSLDetailedCached(compiled.VertexSource, compiled.VertexEntry, "vs_5_0", blobCache)
+		<-psDone
+	} else {
+		vsBC, vsDiag = compileHLSLDetailedCached(compiled.VertexSource, compiled.VertexEntry, "vs_5_0", blobCache)
+	}
+	if vsDiag != "" {
+		return nil, driver.GPUErrorShaderCompile, 0, fmt.Errorf("d3d11: vertex HLSL compile: %s", vsDiag)
+	}
+	if psDiag != "" {
+		return nil, driver.GPUErrorShaderCompile, 0, fmt.Errorf("d3d11: pixel HLSL compile: %s", psDiag)
 	}
 
 	h := &d3d11PipelineHandle{}
@@ -860,17 +1034,36 @@ func (n *d3d11NativeOps) ExecuteCopy(cp driver.GPUCopyOp, lookup *d3dPassLookup)
 		if sh == nil || dh == nil || dh.tex == nil {
 			return 0, nil
 		}
-		bpp := dt.desc.Format.BytesPerPixel()
-		if bpp == 0 {
-			return 0, nil
-		}
-		rowPitch := cp.SrcLayout.BytesPerRow
-		if rowPitch == 0 {
-			rowPitch = cp.Width * bpp
-		}
-		rowsPerImage := cp.SrcLayout.RowsPerImage
-		if rowsPerImage == 0 {
-			rowsPerImage = cp.Height
+		var rowPitch, rowsPerImage uint32
+		if dt.desc.Format.IsCompressed() {
+			bw, bh := dt.desc.Format.BlockSize()
+			bpb := dt.desc.Format.BytesPerBlock()
+			if bw == 0 || bh == 0 || bpb == 0 {
+				return 0, nil
+			}
+			blocksX := (cp.Width + bw - 1) / bw
+			blocksY := (cp.Height + bh - 1) / bh
+			rowPitch = cp.SrcLayout.BytesPerRow
+			if rowPitch == 0 {
+				rowPitch = blocksX * bpb
+			}
+			rowsPerImage = cp.SrcLayout.RowsPerImage
+			if rowsPerImage == 0 {
+				rowsPerImage = blocksY
+			}
+		} else {
+			bpp := dt.desc.Format.BytesPerPixel()
+			if bpp == 0 {
+				return 0, nil
+			}
+			rowPitch = cp.SrcLayout.BytesPerRow
+			if rowPitch == 0 {
+				rowPitch = cp.Width * bpp
+			}
+			rowsPerImage = cp.SrcLayout.RowsPerImage
+			if rowsPerImage == 0 {
+				rowsPerImage = cp.Height
+			}
 		}
 		layers := max(cp.Layers, 1)
 		sliceBytes := rowPitch * rowsPerImage
@@ -891,20 +1084,35 @@ func (n *d3d11NativeOps) ExecuteCopy(cp driver.GPUCopyOp, lookup *d3dPassLookup)
 			dbox.front = cp.DstTex.OriginZ
 			dbox.back = cp.DstTex.OriginZ + layers
 		}
+		var dboxPtr uintptr
+		mipW := max(dt.desc.Width>>cp.DstTex.MipLevel, 1)
+		mipH := max(dt.desc.Height>>cp.DstTex.MipLevel, 1)
+		if is3D || cp.DstTex.OriginX != 0 || cp.DstTex.OriginY != 0 || cp.Width != mipW || cp.Height != mipH {
+			if dt.desc.Format.IsCompressed() {
+				bw, bh := dt.desc.Format.BlockSize()
+				if bw > 1 {
+					dbox.right = ((dbox.right + bw - 1) / bw) * bw
+				}
+				if bh > 1 {
+					dbox.bottom = ((dbox.bottom + bh - 1) / bh) * bh
+				}
+			}
+			dboxPtr = uintptr(unsafe.Pointer(&dbox))
+		}
 		// Uniform-only buffers cannot use CopySubresourceRegion; upload directly from cbShadow.
 		if sh.buf == nil {
 			if cp.SrcLayout.Offset+uint64(copyBytes) > uint64(len(sb.cbShadow)) {
 				return 0, nil
 			}
 			if is3D {
-				ctx.call(ctxUpdateSubresource, dh.tex.ptr(), uintptr(cp.DstTex.MipLevel), uintptr(unsafe.Pointer(&dbox)),
+				ctx.call(ctxUpdateSubresource, dh.tex.ptr(), uintptr(cp.DstTex.MipLevel), dboxPtr,
 					uintptr(unsafe.Pointer(&sb.cbShadow[cp.SrcLayout.Offset])), uintptr(rowPitch), uintptr(sliceBytes))
 				return 0, nil
 			}
 			for l := range layers {
 				dstSub := d3dCalcSubresource(cp.DstTex.MipLevel, cp.DstTex.ArrayLayer+l, dt.texDesc.mipLevels)
 				off := cp.SrcLayout.Offset + uint64(l*sliceBytes)
-				ctx.call(ctxUpdateSubresource, dh.tex.ptr(), uintptr(dstSub), uintptr(unsafe.Pointer(&dbox)),
+				ctx.call(ctxUpdateSubresource, dh.tex.ptr(), uintptr(dstSub), dboxPtr,
 					uintptr(unsafe.Pointer(&sb.cbShadow[off])), uintptr(rowPitch), 0)
 			}
 			return 0, nil
@@ -937,13 +1145,13 @@ func (n *d3d11NativeOps) ExecuteCopy(cp driver.GPUCopyOp, lookup *d3dPassLookup)
 		}
 		bytes := unsafe.Slice(mapped.pData, copyBytes)
 		if is3D {
-			ctx.call(ctxUpdateSubresource, dh.tex.ptr(), uintptr(cp.DstTex.MipLevel), uintptr(unsafe.Pointer(&dbox)),
+			ctx.call(ctxUpdateSubresource, dh.tex.ptr(), uintptr(cp.DstTex.MipLevel), dboxPtr,
 				uintptr(unsafe.Pointer(&bytes[0])), uintptr(rowPitch), uintptr(sliceBytes))
 		} else {
 			for l := range layers {
 				dstSub := d3dCalcSubresource(cp.DstTex.MipLevel, cp.DstTex.ArrayLayer+l, dt.texDesc.mipLevels)
 				off := l * sliceBytes
-				ctx.call(ctxUpdateSubresource, dh.tex.ptr(), uintptr(dstSub), uintptr(unsafe.Pointer(&dbox)),
+				ctx.call(ctxUpdateSubresource, dh.tex.ptr(), uintptr(dstSub), dboxPtr,
 					uintptr(unsafe.Pointer(&bytes[off])), uintptr(rowPitch), 0)
 			}
 		}
@@ -1461,6 +1669,150 @@ func (n *d3d11NativeOps) ReadTexture(swapHandle d3dReleaser, swapW, swapH uint32
 	return out, 0, nil
 }
 
+func (n *d3d11NativeOps) createQuery(kind uint32) (*comObject, error) {
+	g, err := n.devices()
+	if err != nil {
+		return nil, err
+	}
+	desc := d3d11QueryDesc{query: kind}
+	var q *comObject
+	if hr := g.d3d.call(d3dCreateQuery, uintptr(unsafe.Pointer(&desc)), uintptr(unsafe.Pointer(&q))); failed(hr) || q == nil {
+		return nil, hresultError("d3d11: CreateQuery", hr)
+	}
+	return q, nil
+}
+
+func (n *d3d11NativeOps) SupportsTimestampQueries() bool {
+	dq, err := n.createQuery(d3d11QueryTimestampDisjoint)
+	if err != nil {
+		return false
+	}
+	dq.release()
+	tq, err := n.createQuery(d3d11QueryTimestamp)
+	if err != nil {
+		return false
+	}
+	tq.release()
+	return true
+}
+
+func (n *d3d11NativeOps) BeginTimestampFrame() (d3dReleaser, error) {
+	q, err := n.createQuery(d3d11QueryTimestampDisjoint)
+	if err != nil {
+		return nil, err
+	}
+	_, ctx, err := n.getDevices()
+	if err != nil {
+		q.release()
+		return nil, err
+	}
+	defer ctx.release()
+	ctx.call(ctxBegin, q.ptr())
+	return &d3d11QueryHandle{query: q}, nil
+}
+
+func (n *d3d11NativeOps) EndTimestampFrame(disjoint d3dReleaser) {
+	qh, _ := disjoint.(*d3d11QueryHandle)
+	if qh == nil || qh.query == nil {
+		return
+	}
+	_, ctx, err := n.getDevices()
+	if err != nil {
+		return
+	}
+	defer ctx.release()
+	ctx.call(ctxEnd, qh.query.ptr())
+}
+
+func (n *d3d11NativeOps) WriteTimestamp() (d3dReleaser, error) {
+	q, err := n.createQuery(d3d11QueryTimestamp)
+	if err != nil {
+		return nil, err
+	}
+	_, ctx, err := n.getDevices()
+	if err != nil {
+		q.release()
+		return nil, err
+	}
+	defer ctx.release()
+	ctx.call(ctxEnd, q.ptr())
+	return &d3d11QueryHandle{query: q}, nil
+}
+
+func d3dGetQueryData(ctx *comObject, q *comObject, dst unsafe.Pointer, size uintptr, block bool) (uint32, bool) {
+	if !block {
+		hr := uint32(ctx.call(ctxGetData, q.ptr(), uintptr(dst), size, uintptr(d3d11AsyncGetDataDoNotFlush)))
+		return hr, hr != winSFalse
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		hr := uint32(ctx.call(ctxGetData, q.ptr(), uintptr(dst), size, 0))
+		if hr != winSFalse {
+			return hr, true
+		}
+		if time.Now().After(deadline) {
+			return winSFalse, false
+		}
+		time.Sleep(100 * time.Microsecond)
+	}
+}
+
+func (n *d3d11NativeOps) PollTimestampFrame(f *d3dTimestampFrame, block bool) ([]driver.GPUPassTiming, bool) {
+	if f == nil || len(f.passes) == 0 {
+		return nil, true
+	}
+	dq, _ := f.disjoint.(*d3d11QueryHandle)
+	if dq == nil || dq.query == nil {
+		return nil, true
+	}
+	_, ctx, err := n.getDevices()
+	if err != nil {
+		return nil, true
+	}
+	defer ctx.release()
+	if block {
+		ctx.call(ctxFlush)
+	}
+	var dj d3d11QueryDataTimestampDisjoint
+	hr, done := d3dGetQueryData(ctx, dq.query, unsafe.Pointer(&dj), unsafe.Sizeof(dj), block)
+	if !done {
+		return nil, false
+	}
+	if hr != winSOK || dj.disjoint != 0 || dj.frequency == 0 {
+		return nil, true
+	}
+	out := make([]driver.GPUPassTiming, 0, len(f.passes))
+	for _, p := range f.passes {
+		sq, _ := p.start.(*d3d11QueryHandle)
+		eq, _ := p.end.(*d3d11QueryHandle)
+		if sq == nil || sq.query == nil || eq == nil || eq.query == nil {
+			continue
+		}
+		var startTicks, endTicks uint64
+		hr, done = d3dGetQueryData(ctx, sq.query, unsafe.Pointer(&startTicks), unsafe.Sizeof(startTicks), block)
+		if !done {
+			return nil, false
+		}
+		if hr != winSOK {
+			return nil, true
+		}
+		hr, done = d3dGetQueryData(ctx, eq.query, unsafe.Pointer(&endTicks), unsafe.Sizeof(endTicks), block)
+		if !done {
+			return nil, false
+		}
+		if hr != winSOK {
+			return nil, true
+		}
+		out = append(out, driver.GPUPassTiming{
+			Label:     p.label,
+			PassIndex: p.passIndex,
+			QueryID:   p.queryID,
+			Duration:  d3dTimestampDuration(startTicks, endTicks, dj.frequency, false),
+		})
+	}
+	return out, true
+}
+
 // --- Window integration for KindGPU views ---
 
 // gpuView holds one KindGPU view's D3D11 controller on the main UI thread.
@@ -1500,8 +1852,11 @@ func (gv *gpuView) release() {
 	if gv.ctrl != nil {
 		gv.ctrl.Release()
 	}
-	if gv.w != nil && gv.w.gpuViews != nil && gv.v != nil {
-		delete(gv.w.gpuViews, gv.v.id)
+	if gv.w != nil && gv.v != nil {
+		gv.w.cancelGPUSource(gv.v.id)
+		if gv.w.gpuViews != nil {
+			delete(gv.w.gpuViews, gv.v.id)
+		}
 	}
 }
 
@@ -1604,13 +1959,76 @@ func (w *window) resizeGPUViews() {
 }
 
 // SubmitGPU queues an off-commit GPUFrame for execution on the window's UI thread without triggering a UI view-tree commit.
-func (w *window) SubmitGPU(frame driver.GPUFrame) {
+type winGPUSourceSlot struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (w *window) gpuSourceContext(id driver.NodeID) (context.Context, bool) {
 	w.gpuMu.Lock()
+	defer w.gpuMu.Unlock()
+	if w.gpuClosed {
+		return nil, false
+	}
+	if w.gpuSources == nil {
+		w.gpuSources = map[driver.NodeID]*winGPUSourceSlot{}
+	}
+	slot := w.gpuSources[id]
+	if slot == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		slot = &winGPUSourceSlot{ctx: ctx, cancel: cancel}
+		w.gpuSources[id] = slot
+	}
+	return slot.ctx, true
+}
+
+func (w *window) cancelGPUSource(id driver.NodeID) {
+	w.gpuMu.Lock()
+	if slot := w.gpuSources[id]; slot != nil {
+		slot.cancel()
+		delete(w.gpuSources, id)
+	}
+	w.gpuMu.Unlock()
+}
+
+func (w *window) SubmitGPU(frame driver.GPUFrame) {
+	frame, sources := imagedecode.SplitTextureSourceOps(frame)
+	if len(sources) > 0 {
+		if srcCtx, ok := w.gpuSourceContext(frame.ViewID); ok {
+			eng := w.engine
+			for _, op := range sources {
+				imagedecode.RunTextureSource(srcCtx, nil, frame.SurfaceID, frame.ViewID, frame.Generation, op, 16384, loadImageBytes, w.SubmitGPU, func(ev *driver.GPUEvent) {
+					if srcCtx.Err() == nil && eng != nil {
+						eng.Dispatch(driver.Event{Kind: driver.EventGPU, ID: frame.ViewID, Data: ev})
+					}
+				})
+			}
+		}
+	}
+	if len(sources) > 0 && len(frame.Ops) == 0 && len(frame.Copies) == 0 && len(frame.Passes) == 0 && !frame.Present {
+		completeGPUFrame(frame)
+		return
+	}
+	w.gpuMu.Lock()
+	if w.gpuClosed || w.hwnd == 0 {
+		w.gpuMu.Unlock()
+		completeGPUFrame(frame)
+		return
+	}
 	wake := len(w.gpuQueue) == 0
 	w.gpuQueue = append(w.gpuQueue, frame)
+	hwnd := w.hwnd
 	w.gpuMu.Unlock()
-	if wake && w.hwnd != 0 {
-		postMessageW.Call(w.hwnd, wmGPU, 0, 0)
+	if wake {
+		if ret, _, _ := postMessageW.Call(hwnd, wmGPU, 0, 0); ret == 0 {
+			w.gpuMu.Lock()
+			dropped := w.gpuQueue
+			w.gpuQueue = nil
+			w.gpuMu.Unlock()
+			for _, f := range dropped {
+				completeGPUFrame(f)
+			}
+		}
 	}
 }
 
@@ -1698,6 +2116,11 @@ func (w *window) releaseAllGPUViews() {
 	}
 	w.gpuViews = nil
 	w.gpuMu.Lock()
+	w.gpuClosed = true
+	for id, slot := range w.gpuSources {
+		slot.cancel()
+		delete(w.gpuSources, id)
+	}
 	dropped := w.gpuQueue
 	w.gpuQueue = nil
 	w.gpuMu.Unlock()

@@ -29,15 +29,18 @@ const wheelPinchEnd = 150
 
 // pointer is a pointer down on the host.
 type pointer struct {
-	id           int
-	x, y         float64 // where it is, in the page's points
-	startX       float64
-	startY       float64
-	samples      []sample
-	pan          *view // the view it may pan
-	panState     int   // as PanActivation.Decide: 1 active, -1 failed
-	pinch        *view // the view two touches with it would pinch
-	started, now float64
+	id               int
+	kind             driver.PointerKind
+	x, y             float64 // where it is, in the page's points
+	screenX, screenY float64 // where it is, in desktop screen points
+	hasScreen        bool
+	startX           float64
+	startY           float64
+	samples          []sample
+	pan              *view // the view it may pan
+	panState         int   // as PanActivation.Decide: 1 active, -1 failed
+	pinch            *view // the view two touches with it would pinch
+	started, now     float64
 }
 
 type sample struct{ t, x, y float64 }
@@ -97,10 +100,7 @@ func (s *surface) listenGestures(ls *listeners) {
 	ls.on(s.host, "pointercancel", func(e js.Value) { s.gestureUp(e, true) })
 	active := map[string]any{"passive": false}
 	listen := func(target js.Value, name string, fn func(js.Value)) {
-		target.Call("addEventListener", name, js.FuncOf(func(_ js.Value, args []js.Value) any {
-			fn(args[0])
-			return nil
-		}), active)
+		ls.addOptions(target, name, active, fn)
 	}
 	listen(s.host, "wheel", func(e js.Value) {
 		s.wheelZoom(e)
@@ -122,6 +122,22 @@ func (s *surface) listenGestures(ls *listeners) {
 		}
 		return nil
 	})
+}
+
+func (s *surface) closeGestures() {
+	g := &s.gestures
+	if g.wheel != nil && g.wheel.timer.Truthy() {
+		js.Global().Call("clearTimeout", g.wheel.timer)
+		g.wheel.timer = js.Undefined()
+	}
+	g.wheel = nil
+	g.pointers = nil
+	g.two = nil
+	g.scroll = nil
+	if !g.wheelEnd.IsUndefined() {
+		g.wheelEnd.Release()
+		g.wheelEnd = js.Func{}
+	}
 }
 
 // gestureView returns the nearest view holding el that follows kind.
@@ -167,8 +183,9 @@ func (s *surface) gestureDown(e js.Value) {
 	target := e.Get("target")
 	x, y := e.Get("clientX").Float(), e.Get("clientY").Float()
 	now := e.Get("timeStamp").Float()
-	p := &pointer{id: id, x: x, y: y, startX: x, startY: y, started: now, now: now,
+	p := &pointer{id: id, kind: pointerKindOf(e.Get("pointerType").String()), x: x, y: y, startX: x, startY: y, started: now, now: now,
 		samples: []sample{{now, x, y}}}
+	p.readScreen(e)
 	// A drag in a text field selects; the first pointer alone pans.
 	if !editing(target) && len(g.pointers) == 0 {
 		p.pan = s.gestureView(target, driver.EventPan)
@@ -186,6 +203,7 @@ func (s *surface) gestureMove(e js.Value) {
 		return
 	}
 	p.x, p.y, p.now = e.Get("clientX").Float(), e.Get("clientY").Float(), e.Get("timeStamp").Float()
+	p.readScreen(e)
 	p.samples = append(p.samples, sample{p.now, p.x, p.y})
 	if len(p.samples) > 16 {
 		p.samples = p.samples[1:]
@@ -232,6 +250,9 @@ func (s *surface) gestureUp(e js.Value, cancelled bool) {
 		return
 	}
 	now := e.Get("timeStamp").Float()
+	if !cancelled {
+		p.readScreen(e)
+	}
 	p.samples = append(p.samples, sample{now, p.x, p.y})
 	phase := driver.GestureEnded
 	if cancelled {
@@ -266,13 +287,38 @@ func (s *surface) takePress(id int) {
 	}
 }
 
+func (p *pointer) readScreen(e js.Value) {
+	sx, sy := e.Get("screenX"), e.Get("screenY")
+	if sx.Type() == js.TypeNumber && sy.Type() == js.TypeNumber {
+		p.screenX, p.screenY, p.hasScreen = sx.Float(), sy.Float(), true
+	}
+}
+
 func (s *surface) panEvent(p *pointer, phase driver.GesturePhase) driver.Event {
 	vx, vy := velocity(p.samples)
 	lx, ly := p.pan.localPoint(p.x, p.y)
+	page := s.pagePoint(p.pan, p.x, p.y)
+	screen := page
+	if p.hasScreen {
+		screen = driver.Point{X: driver.Points(p.screenX), Y: driver.Points(p.screenY)}
+	}
 	return driver.Event{Kind: driver.EventPan, Phase: phase,
 		Point:    driver.Point{X: driver.Points(p.x - p.startX), Y: driver.Points(p.y - p.startY)},
-		Position: driver.Point{X: driver.Points(lx), Y: driver.Points(ly)}, PagePosition: s.pagePoint(p.pan, p.x, p.y),
-		Velocity: driver.Point{X: driver.Points(vx), Y: driver.Points(vy)}}
+		Position: driver.Point{X: driver.Points(lx), Y: driver.Points(ly)}, PagePosition: page, ScreenPosition: screen,
+		Velocity: driver.Point{X: driver.Points(vx), Y: driver.Points(vy)}, PointerKind: p.kind}
+}
+
+func pointerKindOf(kind string) driver.PointerKind {
+	switch kind {
+	case "touch":
+		return driver.PointerTouch
+	case "pen":
+		return driver.PointerPen
+	case "mouse":
+		return driver.PointerMouse
+	default:
+		return driver.PointerUnknown
+	}
 }
 
 // velocity is the movement over the newest samples' last velocityWindow,

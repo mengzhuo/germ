@@ -28,17 +28,27 @@ import (
 //     so its back buffer holds the frame of two presents ago, and a frame
 //     draws its own damage and the last frame's. The areas, in pixels,
 //     are merged where that costs little until at most maxDamage are
-//     left, each is cleared, and the tree is drawn once inside them. A
-//     view whose subtree meets none is left out, and so is one whose
-//     subtree shows nowhere (outside a clipping ancestor), in every
-//     frame.
+//     left, and each is cleared and drawn clipped to its axis-aligned
+//     bounds. A view whose subtree meets none is left out, and so is
+//     one whose subtree shows nowhere (outside a clipping ancestor), in
+//     every frame.
 //   - What is presented: Present1 with the frame's own areas, so DWM
 //     composes only those.
 //
-// Windows with web views, materials or native components' windows, a
-// view drawn through effects (filters, a transform out of its plane) in
-// the way of a change, a new or resized swap chain, and the frame after
-// a whole one draw the whole window.
+// Windows with web views, GPU views on a composed window, materials or
+// native components' windows, a view turned out of its plane in the way
+// of a change, a new or resized swap chain, and the frame after a whole
+// one draw the whole window. Transparent windows and panels without
+// those extra layers draw and present partial frames just like opaque
+// windows.
+
+// backdropArea is a backdrop-reading area in window DIPs recorded by measure:
+// write is where the view paints its effect, and read is the target area its
+// blur or lens samples.
+type backdropArea struct {
+	write rectF
+	read  rectF
+}
 
 // damage is what the next frame draws again.
 type damage struct {
@@ -48,6 +58,10 @@ type damage struct {
 	// draws again.
 	old    []rectF
 	queued []*view
+	// backdrops holds the backdrop-reading areas recorded by measure for live
+	// views that sample behind themselves with a blur or lens (Liquid Glass,
+	// blurred BackdropFilters, scroll edge effects).
+	backdrops map[*view][]backdropArea
 	// last is what the last frame changed, in pixels, all of it when
 	// lastWhole.
 	last      []rect
@@ -67,6 +81,26 @@ func union(a, b rectF) rectF {
 
 func unknown(r rectF) bool { return math.IsInf(float64(r.left), -1) }
 
+// layeredComposition reports whether the window has composition layers beyond
+// its own base swap chain — web views, GPU views, portals or a DWM material —
+// or has not yet attached its base visual alone.
+func (w *window) layeredComposition() bool {
+	if w.backdrop != 0 && w.backdrop != backdropNone {
+		return true
+	}
+	if len(w.webs) > 0 {
+		return true
+	}
+	c := w.composition
+	if c == nil {
+		return false
+	}
+	if c.users > 0 || len(w.gpuViews) > 0 {
+		return true
+	}
+	return !w.baseComposed || len(c.order) != 1 || c.order[0] != c.base
+}
+
 // redrawAll has the next frame draw the whole window.
 func (w *window) redrawAll() {
 	w.damage.whole = true
@@ -80,7 +114,7 @@ func (w *window) redrawPending() {
 		return
 	}
 	if w.hwnd != 0 {
-		invalidateRect.Call(w.hwnd, 0, 0)
+		invalidateRectFn(w.hwnd)
 	}
 }
 
@@ -108,7 +142,7 @@ func (w *window) redrawView(v *view) {
 func (w *window) redrawArea(v *view, area rectF) {
 	d := &w.damage
 	t := v.area
-	if d.whole || v.queued || t == (rectF{}) || unknown(t) {
+	if d.whole || v.queued || v.filtered || t == (rectF{}) || unknown(t) {
 		w.redrawView(v)
 		return
 	}
@@ -137,17 +171,62 @@ type measuring struct {
 	w           *window
 	perspective driver.Points
 	of          driver.Size
+	// inFilter is set while measuring inside one or more flat filtered
+	// ancestors: outClip clips the filtered output, and pad is the
+	// accumulated window-space expansion of those filters.
+	inFilter bool
+	outClip  rectF
+	pad      rectF
+}
+
+func addPad(a, b rectF) rectF {
+	return rectF{a.left + b.left, a.top + b.top, a.right + b.right, a.bottom + b.bottom}
+}
+
+func expandRect(r, pad rectF) rectF {
+	if r.empty() {
+		return noArea
+	}
+	return rectF{r.left + pad.left, r.top + pad.top, r.right + pad.right, r.bottom + pad.bottom}
+}
+
+// filterPadding returns how far filters grow a painted rectangle in window
+// coordinates under world. Its left and top are <= 0 and right and bottom >= 0.
+func filterPadding(world matrix, filters []driver.Filter) rectF {
+	_, _, blur, shadows := driver.SplitFilters(filters)
+	b := 3 * max(float32(blur), 0)
+	var local rectF
+	if b > 0 {
+		local = rectF{-b, -b, b, b}
+	}
+	for _, sh := range shadows {
+		if !visible(sh.Color) {
+			continue
+		}
+		g := b + 1.5*max(float32(sh.Blur), 0)
+		dx, dy := float32(sh.Offset.X), float32(sh.Offset.Y)
+		local = rectF{
+			left:   min(local.left, dx-g),
+			top:    min(local.top, dy-g),
+			right:  max(local.right, dx+g),
+			bottom: max(local.bottom, dy+g),
+		}
+	}
+	if local == (rectF{}) {
+		return rectF{}
+	}
+	local = rectF{local.left - 1, local.top - 1, local.right + 1, local.bottom + 1}
+	lin := matrix{a: world.a, b: world.b, c: world.c, d: world.d}
+	return mapBounds(lin, local)
 }
 
 // measure records where root's subtree draws now: all of it, or only
 // the paths down to the queued views and their subtrees.
-func (w *window) measure(all bool) {
+func (w *window) measure(client rect, all bool) {
 	root := w.view(w.root)
-	if root == nil {
+	if root == nil || w.scale <= 0 {
 		return
 	}
-	var client rect
-	getClientRect.Call(w.hwnd, uintptr(unsafe.Pointer(&client)))
 	k := float32(1 / w.scale)
 	window := rectF{0, 0, float32(client.Right) * k, float32(client.Bottom) * k}
 	m := measuring{w: w}
@@ -155,10 +234,96 @@ func (w *window) measure(all bool) {
 	m.visit(root, identity, f.Origin.X, f.Origin.Y, window, all, false)
 }
 
+func (m *measuring) dropBackdrop(v *view) {
+	if len(m.w.damage.backdrops) > 0 {
+		delete(m.w.damage.backdrops, v)
+	}
+}
+
+func (m *measuring) recordBackdrop(v *view, s *driver.ViewStyle, world matrix, size driver.Size, bounds, clip, inner rectF, offscreen bool) {
+	if offscreen {
+		m.dropBackdrop(v)
+		return
+	}
+	hasGlass := s.Glass != driver.GlassNone
+	hasBackdrop := s.Effects != nil && len(s.Effects.BackdropFilters) > 0
+	hasEdges := false
+	if v.kind == driver.KindScroll {
+		for side := range v.scroll.Edges {
+			if v.scroll.Edges[side].Band() > 0 {
+				hasEdges = true
+				break
+			}
+		}
+	}
+	if !hasGlass && !hasBackdrop && !hasEdges {
+		m.dropBackdrop(v)
+		return
+	}
+	var areas []backdropArea
+	w, h := float32(size.Width), float32(size.Height)
+	if (hasGlass || hasBackdrop) && w > 0 && h > 0 {
+		boxWorld := mapBounds(world, bounds)
+		write := boxWorld.intersect(clip)
+		if !write.empty() {
+			var blur float32
+			if hasGlass {
+				blur = glassBlur(s.Glass, w, h)
+			}
+			if hasBackdrop {
+				_, _, bfBlur, _ := driver.SplitFilters(s.Effects.BackdropFilters)
+				blur = max(blur, max(float32(bfBlur), 0))
+			}
+			if hasGlass || blur > 0 {
+				pad := 3*blur + 2
+				base := write
+				if hasGlass {
+					// Liquid Glass blurs the target into a texture spanning its
+					// full box and refracts inward across the bezel.
+					base = boxWorld
+				}
+				read := rectF{base.left - pad, base.top - pad, base.right + pad, base.bottom + pad}
+				areas = append(areas, backdropArea{write: write, read: read})
+			}
+		}
+	}
+	if hasEdges && !inner.empty() {
+		for side := range v.scroll.Edges {
+			e := &v.scroll.Edges[side]
+			band := e.Band()
+			if band <= 0 {
+				continue
+			}
+			r := driver.BandRect(driver.Side(side), size, band)
+			bandBox := rectF{float32(r.Origin.X), float32(r.Origin.Y),
+				float32(r.Origin.X + r.Size.Width), float32(r.Origin.Y + r.Size.Height)}
+			write := mapBounds(world, bandBox).intersect(inner)
+			if write.empty() {
+				continue
+			}
+			sigma := float32(driver.HardEdgeBlur)
+			if e.Drawn() == driver.EdgeEffectSoft {
+				sigma = float32(driver.SoftEdgeBlur)
+			}
+			pad := 3*sigma + 2
+			read := rectF{write.left - pad, write.top - pad, write.right + pad, write.bottom + pad}
+			areas = append(areas, backdropArea{write: write, read: read})
+		}
+	}
+	if len(areas) == 0 {
+		m.dropBackdrop(v)
+		return
+	}
+	if m.w.damage.backdrops == nil {
+		m.w.damage.backdrops = map[*view][]backdropArea{}
+	}
+	m.w.damage.backdrops[v] = areas
+}
+
 // visit measures v, placed as painter.draw places it, inside clip;
-// effects says an ancestor draws through effects. Unless all, a view
-// neither queued nor above a queued one keeps what it recorded.
-func (m *measuring) visit(v *view, parent matrix, x, y driver.Points, clip rectF, all, effects bool) {
+// nonFlat says an ancestor turns out of its plane (3D transform). Unless
+// all, a view neither queued nor above a queued one keeps what it recorded.
+func (m *measuring) visit(v *view, parent matrix, x, y driver.Points, clip rectF, all, nonFlat bool) {
 	if !all && !v.queued && !v.below {
 		return
 	}
@@ -166,25 +331,45 @@ func (m *measuring) visit(v *view, parent matrix, x, y driver.Points, clip rectF
 	v.queued, v.below = false, false
 	if v.props.BeyondWindow && m.w.popupOf(v) != nil {
 		// Its popup draws it: nothing of the window.
-		v.area, v.tree = noArea, noArea
+		v.area, v.tree, v.filtered = noArea, noArea, false
+		m.dropBackdrop(v)
 		m.forget(v)
 		return
 	}
 	pl, ok := m.w.place(v, parent, x, y, m.perspective, m.of)
 	if !ok {
-		v.area, v.tree = noArea, noArea
+		v.area, v.tree, v.filtered = noArea, noArea, false
+		m.dropBackdrop(v)
 		m.forget(v)
 		return
 	}
 	s := pl.s
-	effects = effects || pl.filters || !pl.flat
+	nonFlat = nonFlat || !pl.flat
+	prevInFilter, prevOutClip, prevPad := m.inFilter, m.outClip, m.pad
+	if pl.filters && !nonFlat {
+		// Ancestor clips apply to the filter's output, not its recorded input.
+		if m.inFilter {
+			m.outClip = m.outClip.intersect(expandRect(clip, m.pad))
+		} else {
+			m.outClip = clip
+		}
+		clip = infinite
+		m.pad = addPad(m.pad, filterPadding(pl.world, s.Effects.Filters))
+		m.inFilter = true
+	}
 	size := frameOf(v).Size
 	bounds := rectF{0, 0, float32(size.Width), float32(size.Height)}
-	if effects {
+	v.filtered = m.inFilter
+	if nonFlat {
 		v.area = everywhere
 	} else {
 		v.world, v.seen = pl.world, clip
-		v.area = mapBounds(pl.world, viewExtent(v, s, bounds)).intersect(clip)
+		r := mapBounds(pl.world, viewExtent(v, s, bounds)).intersect(clip)
+		if m.inFilter {
+			v.area = expandRect(r, m.pad).intersect(m.outClip)
+		} else {
+			v.area = r
+		}
 		if v.area.empty() {
 			v.area = noArea
 		}
@@ -192,12 +377,22 @@ func (m *measuring) visit(v *view, parent matrix, x, y driver.Points, clip rectF
 	inner := clip
 	if s.Clip || v.kind == driver.KindScroll {
 		inner = clip.intersect(mapBounds(pl.world, bounds))
-		if inner.empty() && !effects {
+		if inner.empty() && !nonFlat {
+			m.dropBackdrop(v)
 			m.forget(v)
 			v.tree = v.area
+			m.inFilter, m.outClip, m.pad = prevInFilter, prevOutClip, prevPad
 			return
 		}
 	}
+	if m.inFilter && m.outClip.empty() && !nonFlat {
+		m.dropBackdrop(v)
+		m.forget(v)
+		v.tree = noArea
+		m.inFilter, m.outClip, m.pad = prevInFilter, prevOutClip, prevPad
+		return
+	}
+	m.recordBackdrop(v, s, pl.world, size, bounds, clip, inner, m.inFilter || nonFlat)
 	perspective, of := m.perspective, m.of
 	m.perspective, m.of = s.ChildPerspective, size
 	tree := v.area
@@ -210,42 +405,45 @@ func (m *measuring) visit(v *view, parent matrix, x, y driver.Points, clip rectF
 	for _, l := range v.leaving {
 		c := l.v
 		if z != 1 {
-			m.visit(c, childWorld, c.frame.Origin.X, c.frame.Origin.Y, inner, all, effects)
+			m.visit(c, childWorld, c.frame.Origin.X, c.frame.Origin.Y, inner, all, nonFlat)
 		} else {
-			m.visit(c, world, c.frame.Origin.X-v.offset.X, c.frame.Origin.Y-v.offset.Y, inner, all, effects)
+			m.visit(c, world, c.frame.Origin.X-v.offset.X, c.frame.Origin.Y-v.offset.Y, inner, all, nonFlat)
 		}
 		tree = union(tree, c.tree)
 	}
 	for _, c := range v.children {
 		f := frameOf(c)
 		if z != 1 {
-			m.visit(c, childWorld, f.Origin.X, f.Origin.Y, inner, all, effects)
+			m.visit(c, childWorld, f.Origin.X, f.Origin.Y, inner, all, nonFlat)
 		} else {
-			m.visit(c, world, f.Origin.X-v.offset.X, f.Origin.Y-v.offset.Y, inner, all, effects)
+			m.visit(c, world, f.Origin.X-v.offset.X, f.Origin.Y-v.offset.Y, inner, all, nonFlat)
 		}
 		tree = union(tree, c.tree)
 	}
 	m.perspective, m.of = perspective, of
+	m.inFilter, m.outClip, m.pad = prevInFilter, prevOutClip, prevPad
 	v.tree = tree
 }
 
 // forget clears what v's subtree recorded, which draws nothing now.
 func (m *measuring) forget(v *view) {
 	for _, c := range v.children {
-		if !c.queued && !c.below && c.area == noArea && c.tree == noArea {
+		if !c.queued && !c.below && !c.filtered && c.area == noArea && c.tree == noArea && len(m.w.damage.backdrops[c]) == 0 {
 			continue
 		}
-		c.queued, c.below = false, false
+		c.queued, c.below, c.filtered = false, false, false
 		c.area, c.tree = noArea, noArea
+		m.dropBackdrop(c)
 		m.forget(c)
 	}
 	for _, l := range v.leaving {
 		lv := l.v
-		if !lv.queued && !lv.below && lv.area == noArea && lv.tree == noArea {
+		if !lv.queued && !lv.below && !lv.filtered && lv.area == noArea && lv.tree == noArea && len(m.w.damage.backdrops[lv]) == 0 {
 			continue
 		}
-		lv.queued, lv.below = false, false
+		lv.queued, lv.below, lv.filtered = false, false, false
 		lv.area, lv.tree = noArea, noArea
+		m.dropBackdrop(lv)
 		m.forget(lv)
 	}
 }
@@ -293,6 +491,15 @@ func extent(s *driver.ViewStyle, bounds rectF) rectF {
 // model presented last.
 func (d *damage) idle() bool { return !d.whole && len(d.queued) == 0 && len(d.old) == 0 }
 
+// invalidate marks both buffers of the FLIP_SEQUENTIAL swap chain out of sync
+// after a failed EndDraw/Present or DXGI_STATUS_OCCLUDED, so the next two
+// frames redraw whole before partial frames resume.
+func (d *damage) invalidate() {
+	d.whole = true
+	d.lastWhole = true
+	d.last = d.last[:0]
+}
+
 // frameDamage returns what the frame changes, in pixels inside the
 // client area, all of the window when changedAll, and what it draws:
 // that and what the last frame changed, all of it when drawAll. whole
@@ -307,7 +514,10 @@ func (w *window) frameDamage(client rect, whole bool) (changed, drawn []rect, ch
 			u.below = true
 		}
 	}
-	w.measure(changedAll)
+	if changedAll {
+		clear(d.backdrops)
+	}
+	w.measure(client, changedAll)
 	if !changedAll {
 		areas := d.old
 		for _, v := range d.queued {
@@ -331,13 +541,31 @@ func (w *window) frameDamage(client rect, whole bool) (changed, drawn []rect, ch
 	clear(d.queued)
 	d.queued, d.old, d.whole = d.queued[:0], d.old[:0], false
 	drawAll = changedAll || d.lastWhole
+	var stackRegions [32]backdropRegion
+	var regions []backdropRegion
+	if !changedAll && len(d.backdrops) > 0 && w.scale > 0 {
+		regions = stackRegions[:0]
+		for v, areas := range d.backdrops {
+			if v.deleted && !v.retired {
+				delete(d.backdrops, v)
+				continue
+			}
+			for _, a := range areas {
+				wr := pixels(a.write, w.scale).intersect(client)
+				rd := pixels(a.read, w.scale).intersect(client)
+				if !wr.empty() && !rd.empty() {
+					regions = append(regions, backdropRegion{write: wr, read: rd})
+				}
+			}
+		}
+	}
 	if changedAll {
 		changed = nil
 	} else {
-		changed = merged(changed)
+		changed = expandBackdropRects(changed, regions, false)
 	}
 	if !drawAll {
-		drawn = merged(append(slices.Clone(changed), d.last...))
+		drawn = expandBackdropRects(append(slices.Clone(changed), d.last...), regions, true)
 	}
 	d.lastWhole, d.last = changedAll, append(d.last[:0], changed...)
 	return changed, drawn, changedAll, drawAll
@@ -404,63 +632,44 @@ func (p *painter) paintsOwn(v *view) bool {
 	return false
 }
 
-// pushAreas clips what the pass draws to areas, in pixels, after
-// clearing them to clear; the clip stays until the pass ends. With no
-// areas, as when all a frame changes lies outside the window, the pass
-// draws nothing.
-func (p *painter) pushAreas(areas []rect, clear colorF) {
-	k := 1 / p.scale
-	// Non-nil even when empty: nil areas mean a whole frame.
-	p.areas = p.areas[:0]
-	if p.areas == nil {
-		p.areas = make([]rectF, 0, len(areas))
+// drawAreas clears each disjoint pixel area in areas to clear and runs draw
+// clipped to it with an axis-aligned clip. Drawing each damage rectangle under
+// its own hardware scissor clip avoids allocating an offscreen PushLayer
+// spanning distant rects, preserves ClearType text antialiasing, and avoids
+// nesting a multi-rect geometric mask layer around view clips and box shadows.
+// With no areas, as when all a frame changes lies outside the window, draw is
+// not called.
+func (p *painter) drawAreas(areas []rect, clear colorF, draw func()) {
+	if len(areas) == 0 {
+		// Non-nil even when empty: nil areas mean a whole frame.
+		p.areas = p.areas[:0]
+		if p.areas == nil {
+			p.areas = []rectF{}
+		}
+		return
 	}
+	scale := p.scale
+	if scale <= 0 {
+		scale = 1
+	}
+	var one [1]rectF
 	for _, a := range areas {
-		p.areas = append(p.areas, rectF{float32(a.Left) * k, float32(a.Top) * k, float32(a.Right) * k,
-			float32(a.Bottom) * k})
-	}
-	p.setTransform(identity)
-	for _, r := range p.areas {
-		p.dc.call(rtPushAxisAlignedClip, uintptr(unsafe.Pointer(&r)), d2dAntialiasAliased)
+		if a.empty() {
+			continue
+		}
+		r := rectF{
+			float32(a.Left) / scale,
+			float32(a.Top) / scale,
+			float32(a.Right) / scale,
+			float32(a.Bottom) / scale,
+		}
+		one[0] = r
+		p.areas = one[:]
+		p.setTransform(identity)
+		p.pushClipRect(r)
 		p.dc.call(rtClear, uintptr(unsafe.Pointer(&clear)))
-		p.dc.call(rtPopAxisAlignedClip)
+		draw()
+		p.pop()
 	}
-	if len(p.areas) <= 1 {
-		var r rectF
-		if len(p.areas) == 1 {
-			r = p.areas[0]
-		}
-		p.dc.call(rtPushAxisAlignedClip, uintptr(unsafe.Pointer(&r)), d2dAntialiasAliased)
-		p.areaClip = 1
-		return
-	}
-	bounds := p.areas[0]
-	for _, r := range p.areas[1:] {
-		bounds = union(bounds, r)
-	}
-	g := p.pathGeometry(d2dFillWinding, func(sink *comObject) {
-		for _, r := range p.areas {
-			sink.callPoint(sinkBeginFigure, r.left, r.top, d2dFigureFilled)
-			pts := [3]pointF{{r.right, r.top}, {r.right, r.bottom}, {r.left, r.bottom}}
-			sink.call(sinkAddLines, uintptr(unsafe.Pointer(&pts[0])), 3)
-			sink.call(sinkEndFigure, d2dFigureClosed)
-		}
-	})
-	if g == nil {
-		return
-	}
-	p.pushLayerRaw(1, g, nil, bounds)
-	g.release()
-	p.areaClip = 2
-}
-
-// popAreas pops what pushAreas pushed.
-func (p *painter) popAreas() {
-	switch p.areaClip {
-	case 1:
-		p.dc.call(rtPopAxisAlignedClip)
-	case 2:
-		p.dc.call(rtPopLayer)
-	}
-	p.areaClip = 0
+	p.areas = nil
 }

@@ -80,6 +80,9 @@ type scrollPhase struct {
 	velocity                         float32
 	last, start, duration            time.Duration
 	gesture, momentum, user, settles bool
+	// A virtual scrollbar thumb drag's logical start and current offset.
+	virtual                bool
+	virtualFrom, virtualAt float64
 	// A zooming view's: rawAt and rawZoom are where a gesture's deltas
 	// and a pinch's put the offset and the zoom before the rubber band,
 	// and zoom is an easing (zoom.go).
@@ -300,22 +303,34 @@ func (v *view) placeZoom(at driver.Point, z float64, showIndicator bool) {
 		v.showIndicator()
 	}
 	s.report = true
-	apple.WithoutAnimation(func() {
+	sf := v.surface
+	if sf.inTransaction {
 		v.applyOffset()
 		v.drawInputsInSight()
 		v.pinSticky()
 		v.updateOverlay()
-	})
-	sf := v.surface
+	} else {
+		apple.WithoutAnimation(func() {
+			v.applyOffset()
+			v.drawInputsInSight()
+			v.pinSticky()
+			v.updateOverlay()
+		})
+	}
+	if v.showEdges() {
+		v.fadeContent()
+	}
 	scrolled := sf.animator.Scroll(v.id, v.reported())
 	if !s.config.Horizontal && sf.animator.Pull(v.id, max(-v.lead()-pos, 0)) {
 		scrolled = true
 	}
-	// While a batch applies, the animated values are drawn after it.
-	if scrolled && !sf.applying {
-		apple.WithoutAnimation(sf.applyAnimated)
+	// While a batch applies, the animated values are drawn and content is revisited after it.
+	if !sf.applying {
+		if scrolled {
+			apple.WithoutAnimation(sf.applyAnimated)
+		}
+		sf.revisit()
 	}
-	sf.revisit()
 	sf.contentMoved(true)
 	if apple.Msg(v.native, selWindow) != 0 {
 		v.tickOn()
@@ -338,7 +353,9 @@ func (v *view) applyOffset() {
 	shift := driver.Point{X: (s.committed.X - s.at.X) / z, Y: (s.committed.Y - s.at.Y) / z}
 	if shift != s.shift {
 		s.shift = shift
-		apple.SetSublayerTranslation(objc.ID(apple.Msg(v.content, selLayer)), float64(shift.X), float64(shift.Y))
+		layer := objc.ID(apple.Msg(v.content, selLayer))
+		apple.SetSublayerTranslation(layer, float64(shift.X), float64(shift.Y))
+		apple.MoveFade(layer, v.fadeBounds())
 	}
 	if shift != (driver.Point{}) {
 		v.armCommit()
@@ -454,7 +471,8 @@ func (v *view) commit() {
 	s.armed, s.restedAt = false, 0
 	delete(v.surface.armed, v)
 	apple.WithoutAnimation(func() {
-		if s.committed != s.at || s.zoomed != s.zoom {
+		moved := s.committed != s.at || s.zoomed != s.zoom
+		if moved {
 			s.committed, s.zoomed = s.at, s.zoom
 			apple.MsgRect(v.content, selSetBounds, v.contentBounds())
 			v.followScrollClip()
@@ -462,6 +480,9 @@ func (v *view) commit() {
 		if s.shift != (driver.Point{}) {
 			s.shift = driver.Point{}
 			apple.SetSublayerTranslation(objc.ID(apple.Msg(v.content, selLayer)), 0, 0)
+		}
+		if moved {
+			v.fadeContent()
 		}
 	})
 }
@@ -668,11 +689,11 @@ func (v *view) reportScroll() {
 	}
 	s.report = false
 	v.updateAXBar(true)
-	if !v.events.Has(driver.EventScroll) {
+	if !v.events.Has(driver.EventScroll) || v.surface.engine == nil {
 		return
 	}
 	ev := driver.Event{Kind: driver.EventScroll, ID: v.id, Point: v.reported(), Value: v.zoomValue(), Count: s.applied}
-	if sf := v.surface; sf.stepping && sf.frameWanted.Load() {
+	if sf := v.surface; sf.stepping && sf.frameDue() {
 		sf.engine.DispatchBeforeFrame(ev)
 	} else {
 		sf.engine.Dispatch(ev)
@@ -902,10 +923,13 @@ func (v *view) scrollTo(p driver.Point, animated bool) {
 	to := min(max(v.main(p), lo), hi)
 	s.applied++
 	s.report = true
-	v.interrupt()
+	draggingVirtual := s.phase.kind == onThumb && s.phase.virtual
+	if !draggingVirtual {
+		v.interrupt()
+	}
 	if v.zooms() {
 		v.panTo(v.clampAt(p, s.zoom), animated)
-	} else if animated {
+	} else if animated && !draggingVirtual {
 		v.animateTo(to, scrollbar.Animation, false, true)
 	} else {
 		v.moveTo(to)
@@ -1215,12 +1239,20 @@ func (v *view) thumbRect() (driver.Bounds, driver.Points, bool) {
 	return v.bar().Indicator()
 }
 
+// scrollRTL is the direction of the drawn and accessible scroll bar.
+func (v *view) scrollRTL() bool { return v.surface != nil && v.surface.rtl }
+
 // bar returns the view's scroll bar, as the shared geometry lays it out.
 func (v *view) bar() scrollbar.Bar {
 	s := v.sc
 	z := driver.Points(s.zoom)
-	return scrollbar.Bar{Horizontal: s.config.Horizontal, RTL: v.surface != nil && v.surface.rtl, Frame: v.frame.Size,
-		Content: driver.Size{Width: s.content.Width * z, Height: s.content.Height * z}, Offset: s.at, Inset: s.config.Behavior.ContentInset}
+	b := scrollbar.Bar{Horizontal: s.config.Horizontal, RTL: v.scrollRTL(), Frame: v.frame.Size,
+		Content: driver.Size{Width: s.content.Width * z, Height: s.content.Height * z}, Offset: s.at, Inset: s.config.Behavior.ContentInset,
+		VirtualTotal: s.config.VirtualTotal, VirtualOrigin: s.config.VirtualOrigin}
+	if s.phase.kind == onThumb && s.phase.virtual {
+		b.VirtualAt, b.HasVirtualAt = s.phase.virtualAt, true
+	}
+	return b
 }
 
 // onThumbTrack reports whether p, in the view, is on the indicator's track along the edge, which narrows on a view short across it (scrollbar.Bar.GrabWidth).
@@ -1246,7 +1278,12 @@ func (v *view) grabsThumb(p driver.Point) bool {
 func (v *view) thumbBegin() {
 	v.interrupt()
 	s := v.sc
-	s.phase = scrollPhase{kind: onThumb, from: v.pos()}
+	p := scrollPhase{kind: onThumb, from: v.pos()}
+	if s.config.VirtualTotal > float64(v.viewport()) {
+		at := s.config.VirtualOrigin + float64(v.pos())
+		p.virtual, p.virtualFrom, p.virtualAt = true, at, at
+	}
+	s.phase = p
 	s.shown, s.alpha, s.dark = mediaTime(), 1, v.surface.env.Dark
 	v.updateOverlay()
 	v.tickOn()
@@ -1264,9 +1301,26 @@ func (v *view) thumbMove(moved driver.Point) {
 	if !ok || travel <= 0 {
 		return
 	}
+	if s.phase.virtual {
+		span := max(s.config.VirtualTotal-float64(v.viewport()), 0)
+		target := min(max(s.phase.virtualFrom+float64(v.main(moved))*span/float64(travel), 0), span)
+		if target == s.phase.virtualAt {
+			return
+		}
+		s.phase.virtualAt = target
+		v.updateOverlay()
+		if v.surface != nil && v.surface.engine != nil {
+			v.surface.engine.Dispatch(driver.Event{Kind: driver.EventVirtualScroll, ID: v.id, VirtualOffset: target, Count: s.applied})
+		}
+		return
+	}
 	start, end := v.restLimits()
 	lo, hi := v.limits()
 	v.moveTo(min(max(s.phase.from+v.main(moved)*(end-start)/travel, lo), hi))
+	// Report immediately rather than waiting for the next display-link tick:
+	// the drag already moved the layer translation, and the engine coalesces
+	// consecutive EventScroll updates in its queue.
+	v.reportScroll()
 }
 
 // thumbEnd lets the indicator go: it fades from now, and a snapping view
@@ -1278,6 +1332,7 @@ func (v *view) thumbEnd() {
 	}
 	s.phase = scrollPhase{}
 	s.shown = mediaTime()
+	v.updateOverlay()
 	v.tickOn()
 	v.emit(driver.EventScrollDragEnd)
 	v.release(0, 0)
@@ -1368,8 +1423,13 @@ func (v *view) updateOverlay() {
 			look = indicatorLook{frame: frame, alpha: s.alpha, dark: s.dark}
 		}
 	}
-	apple.WithoutAnimation(func() {
-		if look != s.drawn && (s.thumb != 0 || !look.hidden) {
+	thumbChanged := look != s.drawn && (s.thumb != 0 || !look.hidden)
+	spinnerActive := s.spinner != 0 || (!s.config.Horizontal && (s.refreshing || s.config.Refreshable) && s.config.Behavior.RefreshIndicator == 0 && v.pos() < -v.lead())
+	if !thumbChanged && !spinnerActive {
+		return
+	}
+	apply := func() {
+		if thumbChanged {
 			// Each frame of a scroll sends only what changed.
 			old := s.drawn
 			if s.thumb == 0 {
@@ -1402,8 +1462,15 @@ func (v *view) updateOverlay() {
 			}
 			s.drawn = look
 		}
-		v.updateSpinner()
-	})
+		if spinnerActive {
+			v.updateSpinner()
+		}
+	}
+	if v.surface.inTransaction {
+		apply()
+	} else {
+		apple.WithoutAnimation(apply)
+	}
 }
 
 // updateSpinner shows the refresh spinner as an activity indicator's

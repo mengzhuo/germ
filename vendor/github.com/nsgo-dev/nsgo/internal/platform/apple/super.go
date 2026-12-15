@@ -48,7 +48,7 @@ func loadSuper() {
 }
 
 // RegisterClass registers an Objective-C class whose methods may call
-// SendSuper. A selector defined twice panics naming it: the runtime refuses the second method with only its index, and the class is registered at launch, so every app would fail to start.
+// SendSuper. A method whose Fn is an Answer is native (answer.go). A selector defined twice panics naming it: the runtime refuses the second method with only its index, and the class is registered at launch, so every app would fail to start.
 func RegisterClass(name string, super objc.Class, protocols []*objc.Protocol, methods []objc.MethodDef) objc.Class {
 	if cmd, ok := duplicateSelector(methods); ok {
 		var selName func(objc.SEL) string
@@ -58,10 +58,19 @@ func RegisterClass(name string, super objc.Class, protocols []*objc.Protocol, me
 	if protocols == nil {
 		protocols = []*objc.Protocol{}
 	}
-	c, err := objc.RegisterClass(name, super, protocols, []objc.FieldDef{}, methods)
+	var answers, calls []objc.MethodDef
+	for _, m := range methods {
+		if _, ok := m.Fn.(Answer); ok {
+			answers = append(answers, m)
+		} else {
+			calls = append(calls, m)
+		}
+	}
+	c, err := objc.RegisterClass(name, super, protocols, []objc.FieldDef{}, calls)
 	if err != nil {
 		panic(err)
 	}
+	addAnswers(name, c, super, answers)
 	ownClasses[c] = true
 	return c
 }

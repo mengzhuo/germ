@@ -22,6 +22,12 @@ func CompilePipeline(p *shaderir.Program) (string, error) {
 	for _, b := range p.Bindings {
 		w.registerStructs(b.Type)
 	}
+	for _, wt := range p.Workgroups {
+		w.registerStructs(wt)
+	}
+	for _, pv := range p.Privates {
+		w.registerStructs(pv)
+	}
 
 	var body []string
 	for _, f := range p.Funcs {
@@ -58,6 +64,12 @@ func CompilePipeline(p *shaderir.Program) (string, error) {
 		case shaderir.BindingTexture, shaderir.BindingSampler:
 			out = append(out, fmt.Sprintf("@group(%d) @binding(%d) var B%d: %s;", b.Group, b.Binding, i, w.typeStr(b.Type)))
 		}
+	}
+	for i, wt := range p.Workgroups {
+		out = append(out, fmt.Sprintf("var<workgroup> W%d: %s;", i, w.typeStr(wt)))
+	}
+	for i, pv := range p.Privates {
+		out = append(out, fmt.Sprintf("var<private> P%d: %s;", i, w.typeStr(pv)))
 	}
 	out = append(out, "")
 	out = append(out, body...)
@@ -164,6 +176,10 @@ func (w *writer) typeStr(t shaderir.Type) string {
 		return "sampler"
 	case shaderir.SamplerComparison:
 		return "sampler_comparison"
+	case shaderir.AtomicInt:
+		return "atomic<i32>"
+	case shaderir.AtomicUint:
+		return "atomic<u32>"
 	default:
 		return "f32"
 	}
@@ -179,7 +195,7 @@ func (w *writer) emitHelper(f shaderir.Func) []string {
 		ret = " -> " + w.typeStr(f.Return)
 	}
 	lines := []string{fmt.Sprintf("fn F%d(%s)%s {", f.Index, strings.Join(params, ", "), ret)}
-	lines = append(lines, w.emitBlock(f.Block, 1, "helper")...)
+	lines = append(lines, w.emitBlock(f.Block, f.Block, 1, "helper", &f)...)
 	lines = append(lines, "}", "")
 	return lines
 }
@@ -214,7 +230,7 @@ func (w *writer) emitVertex() []string {
 	params = append(params, "@builtin(vertex_index) nsgo_vertex_id: u32", "@builtin(instance_index) nsgo_instance_id: u32")
 	lines = append(lines, fmt.Sprintf("@vertex fn %s(%s) -> StageOut {", entry, strings.Join(params, ", ")))
 	lines = append(lines, "\tvar nsgo_out: StageOut;")
-	lines = append(lines, w.emitBlock(w.p.VertexFunc.Block, 1, "vertex")...)
+	lines = append(lines, w.emitBlock(w.p.VertexFunc.Block, w.p.VertexFunc.Block, 1, "vertex", nil)...)
 	lines = append(lines, "\treturn nsgo_out;", "}", "")
 	return lines
 }
@@ -242,7 +258,7 @@ func (w *writer) emitFragment() []string {
 	}
 	if w.p.FragmentVoid {
 		lines = append(lines, fmt.Sprintf("@fragment fn %s(nsgo_in: StageOut, @builtin(front_facing) nsgo_front_facing: bool) {", entry))
-		lines = append(lines, w.emitBlock(w.p.FragmentFunc.Block, 1, "fragment")...)
+		lines = append(lines, w.emitBlock(w.p.FragmentFunc.Block, w.p.FragmentFunc.Block, 1, "fragment", nil)...)
 		lines = append(lines, "}", "")
 		return lines
 	}
@@ -258,12 +274,12 @@ func (w *writer) emitFragment() []string {
 		lines = append(lines, "};", "")
 		lines = append(lines, fmt.Sprintf("@fragment fn %s(nsgo_in: StageOut, @builtin(front_facing) nsgo_front_facing: bool) -> FragOut {", entry))
 		lines = append(lines, "\tvar nsgo_fout: FragOut;")
-		lines = append(lines, w.emitBlock(w.p.FragmentFunc.Block, 1, "fragment")...)
+		lines = append(lines, w.emitBlock(w.p.FragmentFunc.Block, w.p.FragmentFunc.Block, 1, "fragment", nil)...)
 		lines = append(lines, "\treturn nsgo_fout;", "}", "")
 		return lines
 	}
 	lines = append(lines, fmt.Sprintf("@fragment fn %s(nsgo_in: StageOut, @builtin(front_facing) nsgo_front_facing: bool) -> @location(0) vec4<f32> {", entry))
-	lines = append(lines, w.emitBlock(w.p.FragmentFunc.Block, 1, "fragment")...)
+	lines = append(lines, w.emitBlock(w.p.FragmentFunc.Block, w.p.FragmentFunc.Block, 1, "fragment", nil)...)
 	lines = append(lines, "}", "")
 	return lines
 }
@@ -293,7 +309,7 @@ func (w *writer) emitCompute() []string {
 	var lines []string
 	lines = append(lines, fmt.Sprintf("@compute @workgroup_size(%d, %d, %d)", ws[0], ws[1], ws[2]))
 	lines = append(lines, fmt.Sprintf("fn %s(%s) {", entry, strings.Join(params, ", ")))
-	lines = append(lines, w.emitBlock(w.p.ComputeFunc.Block, 1, "compute")...)
+	lines = append(lines, w.emitBlock(w.p.ComputeFunc.Block, w.p.ComputeFunc.Block, 1, "compute", nil)...)
 	lines = append(lines, "}", "")
 	return lines
 }
@@ -326,7 +342,83 @@ func (w *writer) localName(stage string, idx int) string {
 	return fmt.Sprintf("l%d", idx)
 }
 
-func (w *writer) emitBlock(b *shaderir.Block, level int, stage string) []string {
+func (w *writer) localType(top, b *shaderir.Block, idx int, stage string, fn *shaderir.Func) shaderir.Type {
+	switch stage {
+	case "vertex":
+		na := len(w.p.Attributes)
+		nv := len(w.p.Varyings)
+		switch {
+		case idx < na:
+			return w.p.Attributes[idx]
+		case idx == na:
+			return shaderir.Type{Main: shaderir.Vec4}
+		case idx < na+nv+1:
+			return w.p.Varyings[idx-na-1]
+		}
+	case "fragment":
+		nv := len(w.p.Varyings)
+		no := len(w.p.FragmentOutputs)
+		switch {
+		case idx == 0:
+			return shaderir.Type{Main: shaderir.Vec4}
+		case idx < nv+1:
+			return w.p.Varyings[idx-1]
+		case idx < nv+1+no:
+			return w.p.FragmentOutputs[idx-nv-1]
+		}
+	case "helper":
+		if fn != nil {
+			ni := len(fn.InParams)
+			no := len(fn.OutParams)
+			if idx < ni {
+				return fn.InParams[idx]
+			}
+			if idx < ni+no {
+				return fn.OutParams[idx-ni]
+			}
+		}
+	}
+	if t, ok := findBlockLocalType(top, b, idx); ok {
+		return t
+	}
+	return shaderir.Type{}
+}
+
+func findBlockLocalType(cur, target *shaderir.Block, idx int) (shaderir.Type, bool) {
+	if cur == nil || !blockContains(cur, target) {
+		return shaderir.Type{}, false
+	}
+	if rel := idx - cur.LocalVarIndexOffset; rel >= 0 && rel < len(cur.LocalVars) {
+		return cur.LocalVars[rel], true
+	}
+	if cur == target {
+		return shaderir.Type{}, false
+	}
+	for _, s := range cur.Stmts {
+		for _, child := range s.Blocks {
+			if t, ok := findBlockLocalType(child, target, idx); ok {
+				return t, true
+			}
+		}
+	}
+	return shaderir.Type{}, false
+}
+
+func blockContains(cur, target *shaderir.Block) bool {
+	if cur == target {
+		return true
+	}
+	for _, s := range cur.Stmts {
+		for _, child := range s.Blocks {
+			if blockContains(child, target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (w *writer) emitBlock(top, b *shaderir.Block, level int, stage string, fn *shaderir.Func) []string {
 	if b == nil {
 		return nil
 	}
@@ -343,18 +435,35 @@ func (w *writer) emitBlock(b *shaderir.Block, level int, stage string) []string 
 			lines = append(lines, fmt.Sprintf("%s%s;", indent, w.emitExpr(s.Exprs[0], stage)))
 		case shaderir.BlockStmt:
 			lines = append(lines, indent+"{")
-			lines = append(lines, w.emitBlock(s.Blocks[0], level+1, stage)...)
+			lines = append(lines, w.emitBlock(top, s.Blocks[0], level+1, stage, fn)...)
 			lines = append(lines, indent+"}")
 		case shaderir.Assign:
+			if s.Exprs[1].Type == shaderir.Call && len(s.Exprs[1].Exprs) >= 4 && s.Exprs[1].Exprs[0].BuiltinFunc == shaderir.AtomicCompareExchangeWeak {
+				call := s.Exprs[1]
+				scalar := shaderir.Int
+				if call.Unsigned {
+					scalar = shaderir.Uint
+				}
+				resType := w.typeStr(shaderir.AtomicCompareExchangeResultType(scalar))
+				lines = append(lines,
+					indent+"{",
+					fmt.Sprintf("%s\tlet nsgo_cas = atomicCompareExchangeWeak(&(%s), %s, %s);", indent, w.emitExpr(call.Exprs[1], stage), w.emitExpr(call.Exprs[2], stage), w.emitExpr(call.Exprs[3], stage)),
+					fmt.Sprintf("%s\t%s = %s(nsgo_cas.old_value, nsgo_cas.exchanged);", indent, w.emitExpr(s.Exprs[0], stage), resType),
+					indent+"}",
+				)
+				break
+			}
 			lines = append(lines, fmt.Sprintf("%s%s = %s;", indent, w.emitExpr(s.Exprs[0], stage), w.emitExpr(s.Exprs[1], stage)))
 		case shaderir.Init:
-			lines = append(lines, fmt.Sprintf("%s// init %s", indent, w.localName(stage, s.InitIndex)))
+			if t := w.localType(top, b, s.InitIndex, stage, fn); t.Main != shaderir.None {
+				lines = append(lines, fmt.Sprintf("%s%s = %s();", indent, w.localName(stage, s.InitIndex), w.typeStr(t)))
+			}
 		case shaderir.If:
 			lines = append(lines, fmt.Sprintf("%sif (%s) {", indent, w.emitExpr(s.Exprs[0], stage)))
-			lines = append(lines, w.emitBlock(s.Blocks[0], level+1, stage)...)
+			lines = append(lines, w.emitBlock(top, s.Blocks[0], level+1, stage, fn)...)
 			if len(s.Blocks) > 1 {
 				lines = append(lines, indent+"} else {")
-				lines = append(lines, w.emitBlock(s.Blocks[1], level+1, stage)...)
+				lines = append(lines, w.emitBlock(top, s.Blocks[1], level+1, stage, fn)...)
 			}
 			lines = append(lines, indent+"}")
 		case shaderir.For:
@@ -370,7 +479,7 @@ func (w *writer) emitBlock(b *shaderir.Block, level int, stage string) []string 
 			deltaStr := constLit(s.ForDelta, s.ForVarType.Main == shaderir.Uint)
 			lines = append(lines, fmt.Sprintf("%sfor (var %s: %s = %s; %s %s %s; %s = %s + %s) {",
 				indent, v, w.typeStr(s.ForVarType), initStr, v, opStr(s.ForOp), endStr, v, v, deltaStr))
-			lines = append(lines, w.emitBlock(s.Blocks[0], level+1, stage)...)
+			lines = append(lines, w.emitBlock(top, s.Blocks[0], level+1, stage, fn)...)
 			lines = append(lines, indent+"}")
 		case shaderir.Continue:
 			lines = append(lines, indent+"continue;")
@@ -401,6 +510,10 @@ func (w *writer) emitExpr(e shaderir.Expr, stage string) string {
 		return w.localName(stage, e.Index)
 	case shaderir.BindingVariable:
 		return fmt.Sprintf("B%d", e.Index)
+	case shaderir.PrivateVariable:
+		return fmt.Sprintf("P%d", e.Index)
+	case shaderir.WorkgroupVariable:
+		return fmt.Sprintf("W%d", e.Index)
 	case shaderir.BuiltinInput:
 		switch shaderir.StageBuiltin(e.Index) {
 		case shaderir.BuiltinVertexIndex:
@@ -454,8 +567,25 @@ func (w *writer) emitExpr(e shaderir.Expr, stage string) string {
 		if callee.Type == shaderir.FunctionExpr {
 			return fmt.Sprintf("F%d(%s)", callee.Index, strings.Join(args, ", "))
 		}
-		if callee.BuiltinFunc == shaderir.ArrayLength && len(args) == 1 {
-			return fmt.Sprintf("arrayLength(&%s)", args[0])
+		switch callee.BuiltinFunc {
+		case shaderir.ArrayLength:
+			if len(args) == 1 {
+				return fmt.Sprintf("arrayLength(&%s)", args[0])
+			}
+		case shaderir.AtomicLoad:
+			if len(args) == 1 {
+				return fmt.Sprintf("atomicLoad(&(%s))", args[0])
+			}
+		case shaderir.AtomicStore, shaderir.AtomicAdd, shaderir.AtomicSub,
+			shaderir.AtomicMax, shaderir.AtomicMin, shaderir.AtomicAnd,
+			shaderir.AtomicOr, shaderir.AtomicXor, shaderir.AtomicExchange:
+			if len(args) == 2 {
+				return fmt.Sprintf("%s(&(%s), %s)", callee.BuiltinFunc, args[0], args[1])
+			}
+		case shaderir.AtomicCompareExchangeWeak:
+			if len(args) == 3 {
+				return fmt.Sprintf("atomicCompareExchangeWeak(&(%s), %s, %s)", args[0], args[1], args[2])
+			}
 		}
 		return fmt.Sprintf("%s(%s)", builtinName(callee.BuiltinFunc), strings.Join(args, ", "))
 	}
@@ -538,8 +668,20 @@ func builtinName(f shaderir.BuiltinFunc) string {
 		return "vec4<u32>"
 	case shaderir.Mat2F:
 		return "mat2x2<f32>"
+	case shaderir.Mat2x3F:
+		return "mat2x3<f32>"
+	case shaderir.Mat2x4F:
+		return "mat2x4<f32>"
+	case shaderir.Mat3x2F:
+		return "mat3x2<f32>"
 	case shaderir.Mat3F:
 		return "mat3x3<f32>"
+	case shaderir.Mat3x4F:
+		return "mat3x4<f32>"
+	case shaderir.Mat4x2F:
+		return "mat4x2<f32>"
+	case shaderir.Mat4x3F:
+		return "mat4x3<f32>"
 	case shaderir.Mat4F:
 		return "mat4x4<f32>"
 	case shaderir.Inversesqrt:
@@ -548,6 +690,14 @@ func builtinName(f shaderir.BuiltinFunc) string {
 		return "dpdx"
 	case shaderir.Dfdy:
 		return "dpdy"
+	case shaderir.DfdxCoarse:
+		return "dpdxCoarse"
+	case shaderir.DfdyCoarse:
+		return "dpdyCoarse"
+	case shaderir.DfdxFine:
+		return "dpdxFine"
+	case shaderir.DfdyFine:
+		return "dpdyFine"
 	case shaderir.RoundEven:
 		return "round"
 	default:

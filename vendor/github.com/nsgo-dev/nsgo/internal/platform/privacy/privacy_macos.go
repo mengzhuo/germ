@@ -164,7 +164,8 @@ func platformStatus(name string) int {
 func platformAsks(name string) bool {
 	switch name {
 	case driver.PermissionMicrophone, driver.PermissionCamera, driver.PermissionContacts,
-		driver.PermissionCalendars, driver.PermissionReminders, driver.PermissionPhotos, driver.PermissionBluetooth:
+		driver.PermissionCalendars, driver.PermissionReminders, driver.PermissionPhotos,
+		driver.PermissionBluetooth, driver.PermissionTracking:
 		return false
 	}
 	if _, ok := driver.AutomationTarget(name); ok {
@@ -253,10 +254,14 @@ func DeclaresUsage(key string) bool {
 
 // bundleDeclares says the Info.plist of the app bundle holding executable declares key; a program outside a bundle declares none. Keys are plain ASCII in both XML and binary property lists.
 func bundleDeclares(executable, key string) bool {
-	end := strings.LastIndex(executable, ".app/Contents/")
-	if end < 0 {
+	before, _, ok := strings.CutLast(executable, ".app/Contents/")
+	if !ok {
 		return false
 	}
-	info, err := os.ReadFile(executable[:end] + ".app/Contents/Info.plist")
+	info, err := os.ReadFile(before + ".app/Contents/Info.plist")
 	return err == nil && strings.Contains(string(info), key)
 }
+
+// whenAppActive invokes fn immediately on macOS, where ATTrackingManager has no
+// UIApplicationStateActive gate.
+func whenAppActive(fn func()) { fn() }

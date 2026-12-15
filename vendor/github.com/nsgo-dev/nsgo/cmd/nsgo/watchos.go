@@ -60,7 +60,7 @@ func buildWatchApp(ctx context.Context, p *project, dir string, simulator bool) 
 	}
 	// The host's object names the Swift libraries it needs, which the
 	// system holds.
-	link, done, err := appleLinkFlags(p, simulator, "-Wl,-w", host, "-L"+filepath.Join(sdk, "usr/lib/swift"))
+	link, done, err := appleLinkFlags(p, watchOS, simulator, "-Wl,-w", host, "-L"+filepath.Join(sdk, "usr/lib/swift"))
 	if err != nil {
 		return "", err
 	}
@@ -398,6 +398,7 @@ func rewriteNestedWatchPlist(watchApp, bundleID string) error {
 // Store bundle inside-out: the nested watchOS app first, then the outer iOS
 // stub wrapper. Without profiles, both bundles stay unsigned.
 func signWatchStore(ctx context.Context, p *project, stubApp, watchApp string) error {
+	p = p.withCachedAppleProfiles("watchos")
 	if p.Sign.Profile == "" && p.Sign.WatchProfile == "" {
 		detailIn(ctx, "unsigned: set sign.profile to upload it to App Store Connect")
 		return nil
@@ -470,6 +471,7 @@ func signWatchStore(ctx context.Context, p *project, stubApp, watchApp string) e
 	}
 
 	watchEnts["application-identifier"] = signedAppID(watchAppID, watchID)
+	delete(watchEnts, appAttestEntitlement)
 	watchProject := *p
 	watchProject.ID = watchID
 	if err := watchProject.claimSignInWithApple(watchEnts, watchEnts); err != nil {
@@ -481,17 +483,27 @@ func signWatchStore(ctx context.Context, p *project, stubApp, watchApp string) e
 	if err := watchProject.claimCloudEntitlements(watchEnts, watchEnts, watchTeam); err != nil {
 		return err
 	}
+	watchProfileName := "sign.profile"
+	if p.Sign.WatchProfile != "" {
+		watchProfileName = "sign.watch_profile"
+	}
+	if err := watchProject.claimKeychainAccessGroups(watchEnts, watchEnts, watchID, watchProfileName); err != nil {
+		return err
+	}
 
 	// The iOS watch-only stub (watchapp2-container) declares no capabilities of
 	// its own; strip capability entitlements that belong to the watch app.
 	stubEnts["application-identifier"] = signedAppID(stubAppID, p.ID)
 	for _, key := range []string{
 		signInWithAppleEntitlement,
+		declaredAgeRangeEntitlement,
+		appAttestEntitlement,
 		associatedDomainsEntitlement,
 		kvStoreEntitlement,
 		icloudContainersEntitlement,
 		icloudServicesEntitlement,
 		"com.apple.security.application-groups",
+		keychainAccessGroupsEntitlement,
 	} {
 		delete(stubEnts, key)
 	}

@@ -199,13 +199,21 @@ func (t *Tree) reportContentSize(n *node) {
 // The caret and pastes of text inputs, as NSH's onCaretMove and onPaste
 // report them.
 
-// CaretEvent is where an input's caret is: Bounds in the input's view,
-// as wide as the platform draws the caret and as tall as its line, and
-// PageBounds the same in the surface, which an Overlay's AnchorBounds
-// takes. Empty Bounds mean the platform could not place it yet.
+// CaretEvent is where an input's caret is: Frame in the input's view, as
+// wide as the platform draws the caret and as tall as its line, and Page the
+// same in the surface, which an Overlay's AnchorBounds takes. An empty Frame
+// means the platform could not place it yet.
 type CaretEvent struct {
-	Bounds     Bounds
-	PageBounds Bounds
+	Frame Bounds
+	Page  Bounds
+}
+
+// CaretDrag is a keyboard's caret control moving the caret of an input:
+// Phase as it begins, moves and ends, and Offset, in the input's points,
+// from where it began.
+type CaretDrag struct {
+	Phase  GesturePhase
+	Offset Point
 }
 
 // inputScrollContent returns the scrollable content size of multiline input n relative to its frame: frame.Size plus any vertical text overflow beyond its content box. Empty text never overflows.
@@ -244,13 +252,13 @@ func (t *Tree) inputScrollEvent(n *node, p Point) ScrollEvent {
 		ContentSize: content,
 		Size:        n.frame.Size,
 		ZoomScale:   1,
-		Stale:       !in.scroll.settled(),
+		Stale:       !in.scroll.Settled(),
 	}
 }
 
 // scrollInputTo sends multiline input n to offset p, counting the scroll.
 func (t *Tree) scrollInputTo(n *node, p Point, animated bool) {
-	n.input.scroll.issue(true, animated, p)
+	n.input.scroll.Issue(true, animated, p)
 	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemScrollTo, ID: n.id, Point: p, Animated: animated})
 	t.changed = true
 }

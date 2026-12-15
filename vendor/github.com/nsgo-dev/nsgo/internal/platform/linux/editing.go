@@ -5,6 +5,7 @@ package linux
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -411,7 +412,7 @@ func (w *window) makeEditor(v *view, multiline bool) {
 		v.editorNum = editorNames.Add(1)
 	}
 	v.fs.ID, v.fs.Dispatch = v.id, func(ev driver.Event) {
-		if !w.closing && !v.deleted {
+		if !w.closing.Load() && !v.deleted {
 			w.engine.Dispatch(ev)
 		}
 	}
@@ -673,7 +674,10 @@ func (w *window) selection(v *view) (start, end int) {
 	if v.buffer != 0 {
 		var s, e textIter
 		gtkTextBufferGetSelectionBound(v.buffer, &s, &e)
-		return int(gtkTextIterGetOffset(uintptr(unsafe.Pointer(&s)))), int(gtkTextIterGetOffset(uintptr(unsafe.Pointer(&e))))
+		so, eo := int(gtkTextIterGetOffset(uintptr(unsafe.Pointer(&s)))), int(gtkTextIterGetOffset(uintptr(unsafe.Pointer(&e))))
+		runtime.KeepAlive(&s)
+		runtime.KeepAlive(&e)
+		return so, eo
 	}
 	var s, e int32
 	gtkEditableGetSelectionBounds(v.entry, &s, &e)
@@ -766,7 +770,7 @@ func (w *window) focusEntry(v *view) {
 // editorOf returns the live input an editor's signal came from.
 func editorOf(widget, data uintptr) (*window, *view) {
 	w := windowOf(data)
-	if w == nil || w.closing {
+	if w == nil || w.closing.Load() {
 		return nil, nil
 	}
 	v := w.entries[widget]
@@ -1008,7 +1012,7 @@ func (w *window) inputScrollMetrics(v *view) (offset driver.Point, maxY driver.P
 }
 
 func (w *window) reportInputScroll(v *view, force bool) {
-	if v.textView == 0 || v.vadj == 0 || v.deleted || w.closing || w.engine == nil {
+	if v.textView == 0 || v.vadj == 0 || v.deleted || w.closing.Load() || w.engine == nil {
 		return
 	}
 	offset, maxY := w.inputScrollMetrics(v)

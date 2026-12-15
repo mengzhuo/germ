@@ -1,8 +1,10 @@
 package nsgotest
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ import (
 // node offers, or ActionActivate on a pressable view without it, which presses it.
 func (a *App) AccessibilityAction(selector, name string) {
 	a.t.Helper()
+	a.step("accessibilityAction(%s, %q)", selector, name)
 	v := a.Find(selector)
 	if v.Node != nil {
 		if v.Node.Disabled {
@@ -37,7 +40,8 @@ func (a *App) AccessibilityAction(selector, name string) {
 			})
 		case name == driver.ActionActivate && canvas != nil && canvas.Events.Has(driver.EventPress):
 			at, page := v.center()
-			a.dispatch(driver.Event{Kind: driver.EventPress, ID: canvas.ID, Point: at, Page: page, Count: 1})
+			canvasAt := driver.Point{X: v.Frame.Origin.X + at.X, Y: v.Frame.Origin.Y + at.Y}
+			a.dispatch(driver.Event{Kind: driver.EventPress, ID: canvas.ID, Point: canvasAt, Page: page, Count: 1})
 		default:
 			a.t.Fatalf("nsgotest: %q offers no %q action", selector, name)
 		}
@@ -57,6 +61,7 @@ func (a *App) AccessibilityAction(selector, name string) {
 // selectable view selector matches, as choosing it from the native selection menu would.
 func (a *App) SelectionAction(selector, name string) {
 	a.t.Helper()
+	a.step("selectionAction(%s, %q)", selector, name)
 	v := a.Find(selector)
 	if !v.Props.SelectionArea {
 		a.t.Fatalf("nsgotest: %q is not a selectable view", selector)
@@ -75,6 +80,7 @@ func (a *App) SelectionAction(selector, name string) {
 // Events ask for them, which the test checks.
 func (a *App) Report(ev Event) {
 	a.t.Helper()
+	a.step("report(%v)", ev.Kind)
 	if ev.ID != 0 && a.views[ev.ID] == nil {
 		a.t.Fatalf("nsgotest: no view %d to report %v to", ev.ID, ev.Kind)
 	}
@@ -94,8 +100,16 @@ func (a *App) Pan(selector string, translations ...driver.Point) {
 		return
 	}
 	v := a.gestureView(selector, driver.EventPan)
+	at, page := v.center()
+	pointer := a.defaultPanPointer()
 	a.gesture(v, driver.EventPan, len(translations), func(ev *driver.Event, i int) {
-		ev.Point = translations[i]
+		t := translations[i]
+		p := driver.Point{X: page.X + t.X, Y: page.Y + t.Y}
+		ev.Point = t
+		ev.Position = driver.Point{X: at.X + t.X, Y: at.Y + t.Y}
+		ev.PagePosition = p
+		ev.ScreenPosition = a.screenPoint(p)
+		ev.PointerKind = pointer
 	})
 }
 
@@ -127,6 +141,7 @@ func (a *App) Pinch(selector string, scales ...float32) {
 // by delta, with mods held.
 func (a *App) Wheel(selector string, delta driver.Point, mods driver.Modifiers) {
 	a.t.Helper()
+	a.step("wheel(%s, %v)", selector, delta)
 	v := a.gestureView(selector, driver.EventWheel)
 	at, _ := v.center()
 	a.dispatch(driver.Event{Kind: driver.EventWheel, ID: v.ID, Phase: driver.GestureChanged, Point: at, Delta: delta, Modifiers: mods})
@@ -167,6 +182,7 @@ func (a *App) TouchpadScroll(selector string, velocity driver.Point, deltas ...d
 // rotation, through each angle in radians in turn.
 func (a *App) Rotate(selector string, angles ...float32) {
 	a.t.Helper()
+	a.step("rotate(%s, %v)", selector, angles)
 	v := a.gestureView(selector, driver.EventRotation)
 	a.gesture(v, driver.EventRotation, len(angles), func(ev *driver.Event, i int) { ev.Value = angles[i] })
 }
@@ -238,7 +254,7 @@ func (a *App) ChooseMenu(path ...string) {
 					a.t.Skipf("nsgotest: chooseMenu(%q): the item has a role and no OnSelect, which a target cannot choose yet: it runs headless only", path)
 				}
 				a.step("chooseMenu(%q)", path)
-				a.target.menu(func(s testhost.Surface) error { return s.ChooseMenu(found.ID) })
+				a.target.menu(a.target.surface, func(s testhost.Surface) error { return s.ChooseMenu(found.ID) })
 				a.done()
 				return
 			}
@@ -272,7 +288,7 @@ func (a *App) ChooseDockMenu(path ...string) {
 			}
 			if a.target != nil {
 				a.step("chooseDockMenu(%q)", path)
-				a.target.menu(func(s testhost.Surface) error { return s.ChooseDockMenu(found.ID) })
+				a.target.menu(a.target.surface, func(s testhost.Surface) error { return s.ChooseDockMenu(found.ID) })
 				a.done()
 				return
 			}
@@ -348,7 +364,7 @@ func (a *App) setTrayVisibleRecord(id uint32, visible bool) {
 	}
 }
 
-// ClickTray reports a primary or secondary click on a tray icon. selector is index:N in the order icons were opened, or title:Title for a tray's title. Headless clicks have no icon bounds unless bounds supplies one rectangle. The click's menu, when any, can be chosen with ChoosePopup.
+// ClickTray reports a primary or secondary click on a tray icon, headless and on macOS, Windows and Linux targets. selector is index:N in the order icons were opened, or title:Title for a tray's title. Headless clicks have no icon bounds unless bounds supplies one rectangle; desktop targets invoke the native tray action and report the platform's icon bounds when available. The click's menu, when any, can be chosen with ChoosePopup.
 func (a *App) ClickTray(selector string, button core.MouseButton, bounds ...core.Bounds) {
 	a.t.Helper()
 	if len(bounds) > 1 {
@@ -358,7 +374,20 @@ func (a *App) ClickTray(selector string, button core.MouseButton, bounds ...core
 		a.t.Fatalf("nsgotest: ClickTray button must be left or right")
 	}
 	if a.target != nil {
-		a.t.Skip("nsgotest: ClickTray runs headless only until a tray test-host surface is available")
+		a.Settle()
+		a.step("clickTray(%s, %s)", selector, button)
+		s, ok := a.target.traySurface()
+		if !ok {
+			a.t.Skip("nsgotest: ClickTray runs headless and on desktop targets")
+		}
+		id := a.trayID(selector)
+		if err := s.ClickTray(id, button); errors.Is(err, testhost.ErrNoTray) {
+			a.t.Skipf("nsgotest: %s: %v", a.stepName, err)
+		} else {
+			a.target.check(err)
+		}
+		a.done()
+		return
 	}
 	a.Settle()
 	id := a.trayID(selector)
@@ -439,6 +468,43 @@ func (a *App) ClickTrayTitle(title string, button core.MouseButton, bounds ...co
 	a.ClickTray("title:"+title, button, bounds...)
 }
 
+// HotKey presses the registered global shortcut key (desktop.RegisterHotKey), in core.Scope.OnKey's form such as "mod+shift+6", running its callback and settling the app. It fails the test if no live registration matches key, or if the registration is taken or unsupported. It runs headless only.
+func (a *App) HotKey(key string) {
+	a.t.Helper()
+	if a.owner != nil {
+		a = a.owner
+	}
+	if a.target != nil {
+		a.t.Skip("nsgotest: HotKey runs headless only")
+	}
+	a.step("hotKey(%s)", key)
+	a.Settle()
+	rec, ok := a.lookupHotKey(key)
+	if !ok {
+		a.t.Fatalf("nsgotest: %s: no live global shortcut is registered for %q", a.stepName, key)
+	}
+	if rec.state != core.HotKeyRegistered {
+		a.t.Fatalf("nsgotest: %s: global shortcut %q is %s, not registered", a.stepName, key, rec.state)
+	}
+	a.dispatchOn(a.appTree, driver.Event{Kind: driver.EventHotKey, Count: rec.id})
+	a.done()
+}
+
+func (a *App) lookupHotKey(key string) (hotKeyRecord, bool) {
+	k := driver.NormalizeKey(key)
+	if rec, ok := a.hotKeys[k]; ok {
+		return rec, true
+	}
+	for _, alt := range a.keyNames(k) {
+		if alt != k {
+			if rec, ok := a.hotKeys[alt]; ok {
+				return rec, true
+			}
+		}
+	}
+	return hotKeyRecord{}, false
+}
+
 // OpenLinks asks the app to open links, as the system does with a link of one of its URL schemes (url_schemes), or one a second launch on Windows and Linux names. The first registered desktop.OnOpenLinks or mobile.OnOpenLinks handler takes any waiting links. Runs headless and on iOS and Android targets.
 func (a *App) OpenLinks(links ...string) {
 	a.t.Helper()
@@ -496,7 +562,7 @@ func (a *App) ChoosePopup(path ...string) {
 		if i == len(path)-1 {
 			if a.target != nil {
 				a.step("choosePopup(%q)", path)
-				a.target.menu(func(s testhost.Surface) error { return s.ChoosePopup(found.ID) })
+				a.target.menu(a.target.popupSurface(), func(s testhost.Surface) error { return s.ChoosePopup(found.ID) })
 				a.clearPopupMenu()
 				a.done()
 				return
@@ -517,7 +583,7 @@ func (a *App) ClosePopup() {
 	a.t.Helper()
 	if a.target != nil {
 		a.step("closePopup()")
-		a.target.menu(func(s testhost.Surface) error { return s.ChoosePopup(0) })
+		a.target.menu(a.target.popupSurface(), func(s testhost.Surface) error { return s.ChoosePopup(0) })
 		a.clearPopupMenu()
 		a.done()
 		return
@@ -559,6 +625,7 @@ func (a *App) EditMenuItems() []string {
 // ChooseEditAction chooses action from the touch edit menu an input opened with Ref.OpenEditMenu and closes the menu: EditPaste pastes the model's clipboard into the input (EventPaste), while EditCut, EditCopy and EditSelectAll report EventEditAction to it.
 func (a *App) ChooseEditAction(action core.EditAction) {
 	a.t.Helper()
+	a.step("chooseEditAction(%d)", action)
 	m := a.EditMenu
 	if m == nil {
 		a.t.Fatalf("nsgotest: no edit menu shows")
@@ -573,9 +640,9 @@ func (a *App) ChooseEditAction(action core.EditAction) {
 		if !hasClip {
 			a.t.Fatalf("nsgotest: edit menu Paste is hidden while clipboard is empty")
 		}
-		p := driver.PasteEvent{Text: a.Clipboard, URIs: append([]string(nil), a.ClipboardFiles...)}
+		p := driver.PasteEvent{Text: a.Clipboard, URIs: slices.Clone(a.ClipboardFiles)}
 		if len(a.ClipboardImage) > 0 {
-			p.Files = []driver.PastedFile{{MIME: "image/png", Data: append([]byte(nil), a.ClipboardImage...)}}
+			p.Files = []driver.PastedFile{{MIME: "image/png", Data: bytes.Clone(a.ClipboardImage)}}
 		}
 		a.dispatch(driver.Event{Kind: driver.EventPaste, ID: v.ID, Data: &p})
 		a.Settle()
@@ -595,6 +662,7 @@ func (a *App) CloseEditMenu() {
 // CloseWindow asks the main window to close, as its close button does, and reports whether it closed: its OnClosing handlers run newest first, then OnQuitRequest handlers if the close would end the desktop app. It needs a main window open, which a macOS environment, or StartApp with a Windows or Linux one, opens, and runs headless only.
 func (a *App) CloseWindow() bool {
 	a.t.Helper()
+	a.step("closeWindow()")
 	if a.target == nil && (a.appTree == nil || a.tree == a.appTree) {
 		a.t.Fatal("nsgotest: no window to close: CloseWindow needs a main window open: a macOS environment, or StartApp with a Windows or Linux one")
 	}
@@ -629,6 +697,7 @@ func (a *App) requestQuit(forced bool) {
 // selector matches, as iOS and Android draw it.
 func (a *App) HeaderBack(selector string) {
 	a.t.Helper()
+	a.step("headerBack(%s)", selector)
 	a.dispatch(driver.Event{Kind: driver.EventBack, ID: a.Find(selector).ID})
 }
 
@@ -637,6 +706,7 @@ func (a *App) HeaderBack(selector string) {
 // ("swipe").
 func (a *App) SwipeClose(selector string) {
 	a.t.Helper()
+	a.step("swipeClose(%s)", selector)
 	m := a.modal(selector)
 	a.cancelModalPresent(m.ID)
 	m.modalDismissed = true
@@ -644,10 +714,203 @@ func (a *App) SwipeClose(selector string) {
 	a.dispatch(driver.Event{Kind: driver.EventModalDismissed, ID: m.ID})
 }
 
+// SwipeAction swipes the swipe-actions row selector matches (or is inside) to
+// reveal the action named action (matching its Name or Label) and presses it.
+// If the action is already revealed it presses it directly.
+func (a *App) SwipeAction(selector, action string) {
+	a.t.Helper()
+	a.done()
+	a.step("swipeAction(%s, %q)", selector, action)
+	m := a.Find(selector)
+
+	var row *View
+	var wantLabel string
+	for p := m; p != nil; p = p.Parent {
+		if lbl, ok := matchAccessibilityAction(p.Props.ActionList(), action); ok {
+			if findPanTarget(p) != nil {
+				row, wantLabel = p, lbl
+				break
+			}
+		}
+		if findSwipeButton(p, action, action, false) != nil && findPanTarget(p) != nil {
+			row, wantLabel = p, action
+			break
+		}
+	}
+	if row == nil {
+		a.t.Fatalf("nsgotest: %q offers no swipe action %q", selector, action)
+	}
+	if wantLabel == "" {
+		wantLabel = action
+	}
+
+	pressButton := func(btn *View) {
+		a.t.Helper()
+		_, page := btn.center()
+		if a.target != nil {
+			page = a.target.reveal(btn)
+		}
+		a.pressAt(btn, page, 0, driver.Modifiers{})
+		a.done()
+	}
+
+	if btn := findSwipeButton(row, action, wantLabel, true); btn != nil {
+		pressButton(btn)
+		return
+	}
+
+	pan := findPanTarget(row)
+	if pan == nil {
+		a.t.Fatalf("nsgotest: %q has no swipe pan target", selector)
+	}
+
+	// Pick swipe direction from the hidden button's edge inside row: a button
+	// at the physical left edge is revealed by swiping right (+1), and one at
+	// the physical right edge by swiping left (-1).
+	dirs := []int{-1, 1}
+	var trayW driver.Points
+	if hidden := findSwipeButton(row, action, wantLabel, false); hidden != nil {
+		tray := directChildOf(row, hidden)
+		if tray != nil {
+			trayW = tray.Frame.Size.Width
+			rw := row.Frame.Size.Width
+			if rw > 0 {
+				atLeft := tray.Frame.Origin.X <= 1 && tray.Frame.Origin.X+trayW < rw-1
+				atRight := tray.Frame.Origin.X > 1 && tray.Frame.Origin.X+trayW >= rw-1
+				if atLeft {
+					dirs = []int{1, -1}
+				} else if atRight {
+					dirs = []int{-1, 1}
+				}
+			}
+		}
+	}
+
+	rowID, panID := row.ID, pan.ID
+	for i, dir := range dirs {
+		curPan := a.views[panID]
+		curRow := a.views[rowID]
+		if curPan == nil || curRow == nil {
+			break
+		}
+		if a.target != nil {
+			a.target.reveal(curPan)
+			if p := a.views[panID]; p != nil {
+				curPan = p
+			}
+			if r := a.views[rowID]; r != nil {
+				curRow = r
+			}
+		}
+		rw := curRow.Frame.Size.Width
+		dist := driver.Points(120)
+		if rw > 0 {
+			dist = min(max(trayW, rw*0.42), rw*0.50)
+			if dist < 36 {
+				dist = min(driver.Points(36), rw*0.50)
+			}
+		}
+		if i > 0 {
+			// Reversing after an opposite swipe: travel further to cross closed.
+			dist = min(dist+max(trayW, rw*0.25), rw*0.75)
+		}
+		local := driver.Point{X: curPan.Frame.Size.Width * 0.75, Y: curPan.Frame.Size.Height / 2}
+		if dir > 0 {
+			local.X = curPan.Frame.Size.Width * 0.25
+		}
+		start := curPan.pagePoint(local)
+		a.drag(curPan, start, []driver.Point{{X: driver.Points(dir) * dist, Y: 0}})
+
+		if curRow = a.views[rowID]; curRow != nil {
+			if btn := findSwipeButton(curRow, action, wantLabel, true); btn != nil {
+				pressButton(btn)
+				return
+			}
+		}
+	}
+	a.t.Fatalf("nsgotest: swipe action %q on %q did not reveal a pressable button\n%s", action, selector, a.Dump())
+}
+
+func matchAccessibilityAction(actions []core.AccessibilityAction, want string) (string, bool) {
+	for _, act := range actions {
+		if act.Name == want {
+			return cmp.Or(act.Label, act.Name), true
+		}
+	}
+	for _, act := range actions {
+		if act.Label == want {
+			return act.Label, true
+		}
+	}
+	return "", false
+}
+
+func findPanTarget(root *View) *View {
+	var found *View
+	var walk func(*View)
+	walk = func(v *View) {
+		if found != nil || v == nil {
+			return
+		}
+		for _, c := range v.Children {
+			if c.Events.Has(driver.EventPan) {
+				found = c
+				return
+			}
+			walk(c)
+		}
+	}
+	walk(root)
+	if found != nil {
+		return found
+	}
+	if root.Events.Has(driver.EventPan) {
+		return root
+	}
+	return nil
+}
+
+func directChildOf(ancestor, desc *View) *View {
+	for p := desc; p != nil; p = p.Parent {
+		if p.Parent == ancestor {
+			return p
+		}
+	}
+	return nil
+}
+
+func findSwipeButton(root *View, wantName, wantLabel string, requireRevealed bool) *View {
+	var found *View
+	var walk func(v *View, blocked bool)
+	walk = func(v *View, blocked bool) {
+		if found != nil || v == nil {
+			return
+		}
+		if v != root {
+			if v.Props.ElementsHidden || v.Props.PointerEvents == driver.PointerEventsNone || v.Props.Disabled {
+				blocked = true
+			}
+			if v.Props.Role == driver.RoleButton && v.Events.Has(driver.EventPress) {
+				matched := v.Props.TestID == wantName || v.Props.Label == wantLabel || v.Props.Label == wantName
+				if matched && (!requireRevealed || !blocked) {
+					found = v
+					return
+				}
+			}
+		}
+		for _, c := range v.Children {
+			walk(c, blocked)
+		}
+	}
+	walk(root, false)
+	return found
+}
+
 // PresentModal reports that the platform presents the modal around what
 // selector matches at size, with insets covered, as an iOS sheet does.
 func (a *App) PresentModal(selector string, size driver.Size, insets driver.Edges) {
 	a.t.Helper()
+	a.step("presentModal(%s)", selector)
 	m := a.modal(selector)
 	cp := insets
 	m.modalInsets = &cp
@@ -672,6 +935,7 @@ func (a *App) modal(selector string) *View {
 // size.
 func (a *App) Load(selector string, pixels driver.Size) {
 	a.t.Helper()
+	a.step("load(%s)", selector)
 	sel, err := parseSelector(selector)
 	if err != nil {
 		a.t.Fatalf("nsgotest: %v", err)
@@ -694,6 +958,7 @@ func (a *App) Load(selector string, pixels driver.Size) {
 // mobile.PictureInPicture tree.
 func (a *App) Play(selector string, info core.VideoInfo) {
 	a.t.Helper()
+	a.step("play(%s)", selector)
 	v := a.FindMounted(selector)
 	for _, k := range []driver.EventKind{driver.EventLoadStart, driver.EventLoad} {
 		if v.Events.Has(k) {
@@ -707,6 +972,7 @@ func (a *App) Play(selector string, info core.VideoInfo) {
 // only be mounted, as Play's.
 func (a *App) Progress(selector string, position, duration time.Duration) {
 	a.t.Helper()
+	a.step("progress(%s, %v)", selector, position)
 	v := a.FindMounted(selector)
 	if v.Events.Has(driver.EventProgress) {
 		a.dispatch(driver.Event{Kind: driver.EventProgress, ID: v.ID, Time: position, Duration: duration})
@@ -719,6 +985,7 @@ func (a *App) Progress(selector string, position, duration time.Duration) {
 // PauseVideo reports that the platform paused the video selector matches for reason, as its controls or the system do (Video.OnPause). The video need only be mounted, as Play's.
 func (a *App) PauseVideo(selector string, reason core.VideoPauseReason) {
 	a.t.Helper()
+	a.step("pauseVideo(%s)", selector)
 	v := a.FindMounted(selector)
 	if v.Events.Has(driver.EventVideoPause) {
 		a.dispatch(driver.Event{Kind: driver.EventVideoPause, ID: v.ID, Index: int(reason)})
@@ -728,6 +995,7 @@ func (a *App) PauseVideo(selector string, reason core.VideoPauseReason) {
 // PlayVideo reports that the platform played the video selector matches, as its controls or the system do (Video.OnPlay). The video need only be mounted, as Play's.
 func (a *App) PlayVideo(selector string) {
 	a.t.Helper()
+	a.step("playVideo(%s)", selector)
 	v := a.FindMounted(selector)
 	if v.Events.Has(driver.EventVideoPlay) {
 		a.dispatch(driver.Event{Kind: driver.EventVideoPlay, ID: v.ID})
@@ -737,6 +1005,7 @@ func (a *App) PlayVideo(selector string) {
 // Navigate reports that the web view selector matches loaded the page nav describes, as a platform does: it starts loading, then loads. The web view need only be mounted, as a hidden one goes on loading.
 func (a *App) Navigate(selector string, nav driver.WebNavigation) {
 	a.t.Helper()
+	a.step("navigate(%s, %q)", selector, nav.URL)
 	v := a.FindMounted(selector)
 	for _, loading := range []bool{true, false} {
 		nav.Loading = loading
@@ -750,6 +1019,33 @@ func (a *App) Navigate(selector string, nav driver.WebNavigation) {
 				a.dispatch(driver.Event{Kind: k, ID: v.ID, Navigation: &n})
 			}
 		}
+	}
+}
+
+// EndWebProcess ends the engine's process showing the page of the web view selector matches, as a platform's does when it crashes or the system reclaims its memory: OnError receives a *core.WebError wrapping core.ErrWebProcessGone, pending Evaluates end with it, and the platform loads the page again. Headless, it reports only the error, for the page at the view's Src, its HTML's BaseURL or about:blank, and the page loading again is Navigate's to report. Under -target it needs a test host that can end the process, and skips the test's remaining steps without one.
+func (a *App) EndWebProcess(selector string) {
+	a.t.Helper()
+	a.step("endWebProcess(%s)", selector)
+	v := a.FindMounted(selector)
+	if a.target != nil {
+		s, ok := a.target.surface.(testhost.WebProcessSurface)
+		if !ok {
+			a.t.Skipf("nsgotest: skipping remaining steps at %s: ending a web view's process is unavailable on %s", a.stepName, Target())
+			return
+		}
+		a.target.check(s.EndWebProcess(v.ID))
+		a.done()
+		return
+	}
+	if v.Events.Has(driver.EventError) {
+		src := v.Web.Source
+		page := cmp.Or(src.BaseURL, "about:blank")
+		if src.HTML == "" {
+			page = src.Src
+		}
+		ev := driver.WebProcessGoneEvent(page, "", 0, "")
+		ev.ID = v.ID
+		a.dispatch(ev)
 	}
 }
 
@@ -767,6 +1063,7 @@ func (a *App) PostMessage(selector, data string) {
 // PostMessageFrom reports that a frame at url, the page's top one when mainFrame is set, posted data in the web view selector matches, as a page the view navigated to or a frame within it would, from url's origin.
 func (a *App) PostMessageFrom(selector, url string, mainFrame bool, data string) {
 	a.t.Helper()
+	a.step("postMessage(%s)", selector)
 	v := a.FindMounted(selector)
 	if v.Events.Has(driver.EventMessage) {
 		a.dispatch(driver.Event{Kind: driver.EventMessage, ID: v.ID, Text: data, Origin: driver.WebOrigin(url), URL: url, MainFrame: mainFrame})
@@ -779,6 +1076,7 @@ func (a *App) PostMessageFrom(selector, url string, mainFrame bool, data string)
 // the snap its ScrollBehavior decides, clamped to its content and insets.
 func (a *App) DragScroll(selector string, offset driver.Point, velocity float32) {
 	a.t.Helper()
+	a.step("dragScroll(%s, %v)", selector, offset)
 	v := a.Find(selector)
 	if v.Scroll.Behavior.NoScroll {
 		return
@@ -837,6 +1135,7 @@ func (a *App) settle(v *View) {
 // past its top, as a user does to refresh it.
 func (a *App) PullToRefresh(selector string) {
 	a.t.Helper()
+	a.step("pullToRefresh(%s)", selector)
 	v := a.Find(selector)
 	if !v.Scroll.Refreshable || v.Scroll.Refreshing || v.Scroll.Horizontal || v.Scroll.Behavior.NoScroll {
 		return
@@ -850,6 +1149,7 @@ func (a *App) PullToRefresh(selector string) {
 // user's pinch does, within its limits.
 func (a *App) PinchZoom(selector string, scale float32) {
 	a.t.Helper()
+	a.step("pinchZoom(%s, %g)", selector, scale)
 	v := a.Find(selector)
 	c := &v.Scroll
 	if !c.Zooms() || c.NoPinchZoom {
@@ -868,6 +1168,7 @@ func (a *App) scrollEvent(v *View, kind driver.EventKind) {
 // DropFiles drops files on the view selector matches, as a desktop or the web does: the drag enters, then the files drop, on the match or the nearest view around it with OnFileDrop, within the modal it is in. It fails when that view is disabled or there is none.
 func (a *App) DropFiles(selector string, uris ...string) {
 	a.t.Helper()
+	a.step("dropFiles(%s)", selector)
 	v := a.pick(selector, "view hearing file drops", func(m *View) (*View, bool) {
 		for p := m; p != nil; p = p.Parent {
 			if p.Events.Has(driver.EventFileDrop) {
@@ -888,6 +1189,7 @@ func (a *App) DropFiles(selector string, uris ...string) {
 // DragFilesOut drags files out of the app from the view selector matches, as a desktop does when the user drags them to Finder, Explorer or another app: from the match or the nearest view around it with Desktop.DragFiles, within the modal it is in. It returns the paths the drag carries, then ends the drag with op, which OnDragFilesEnd receives; DragCancelled is a drag dropped where nothing took the files. It fails when that view offers no files or is disabled, or there is none.
 func (a *App) DragFilesOut(selector string, op core.DragOperation) []string {
 	a.t.Helper()
+	a.step("dragFilesOut(%s)", selector)
 	v := a.pick(selector, "view dragging files out", func(m *View) (*View, bool) {
 		for p := m; p != nil; p = p.Parent {
 			if p.Events.Has(driver.EventDragFilesEnd) {
@@ -909,6 +1211,7 @@ func (a *App) DragFilesOut(selector string, op core.DragOperation) []string {
 // component that sizes itself, such as the system's tab bar, has no size.
 func (a *App) Emit(selector, name string, data any) {
 	a.t.Helper()
+	a.step("emit(%s, %q)", selector, name)
 	vs := a.QueryMounted(selector)
 	if len(vs) != 1 {
 		a.t.Fatalf("nsgotest: %d views match %q\n%s", len(vs), selector, a.Dump())
@@ -949,6 +1252,7 @@ func (a *App) AnswerScript(selector, result, errText string) {
 // detached custom content, whose tree never joins the app's inline UI.
 func (a *App) ReportPictureInPicture(selector string, state core.PictureInPictureState) {
 	a.t.Helper()
+	a.step("reportPictureInPicture(%s, %v)", selector, state)
 	vs := a.QueryMounted(selector)
 	if len(vs) != 1 {
 		a.t.Fatalf("nsgotest: %d mounted PiP views match %q", len(vs), selector)
@@ -961,6 +1265,7 @@ func (a *App) ReportPictureInPicture(selector string, state core.PictureInPictur
 // PictureInPictureControl sends what the PiP window asks of a mobile.PictureInPicture: play, pause, skip, or, for a video too, restore. interval is skip's signed duration. A video's PiP window plays and pauses its player, which PauseVideo and PlayVideo report.
 func (a *App) PictureInPictureControl(selector, action string, interval time.Duration) {
 	a.t.Helper()
+	a.step("pictureInPictureControl(%s, %q)", selector, action)
 	vs := a.QueryMounted(selector)
 	if len(vs) != 1 {
 		a.t.Fatalf("nsgotest: %d mounted PiP views match %q", len(vs), selector)

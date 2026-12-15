@@ -5,14 +5,15 @@ package harmonyos
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"io"
-	"log"
 	"strings"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/webstyle"
 )
 
@@ -60,6 +61,9 @@ type mounter struct {
 	packedAtlas bool
 	// clipboard mirrors the text last written to the system pasteboard by the app or the test host, since ordinary HarmonyOS HAPs cannot read back pasteboard.getData() without ohos.permission.READ_PASTEBOARD.
 	clipboard string
+	// language is the app's language from driver.ItemDirection, used for any
+	// fallback dismissal action if an empty AlertConfig bypasses core.ShowAlert.
+	language string
 	// cookieFilters tracks the filter of each in-flight WebCookiesList request so the host's reply can be filtered and ordered in Go.
 	cookieFilters map[uint32]driver.WebCookieFilter
 }
@@ -101,6 +105,8 @@ type view struct {
 	reportedInsets *driver.Edges
 	// web is a web view's current config, kept for host-side navigation policy checks such as OpenWindowEvent.
 	web *driver.WebConfig
+	// recovery is whether the web view loads its page again when ArkWeb's render process exits.
+	recovery driver.WebRecovery
 	// tabBar holds the accumulated props and reported size of a core.TabBar native view.
 	tabBar  *harmonyTabBar
 	content driver.Size
@@ -182,7 +188,7 @@ func (m *mounter) mount(b *driver.MountBatch) {
 }
 
 func (m *mounter) flush() {
-	if !m.o.empty() {
+	if !m.o.empty() && m.s != nil {
 		m.s.submit(m.o.bytes())
 		m.o.reset()
 	}
@@ -480,9 +486,7 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 			if zmin <= 0 {
 				zmin = 1
 			}
-			if zmax < zmin {
-				zmax = zmin
-			}
+			zmax = max(zmax, zmin)
 			if v := m.views[it.ID]; v != nil {
 				v.scroll = it.Scroll()
 			}
@@ -505,8 +509,9 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		m.o.op("ss", it.ID).num(float64(it.Size.Width)).num(float64(it.Size.Height))
 	case driver.ItemDirection:
 		// The core mirrors the frames for a right-to-left app, so the
-		// imperative tree has no global direction to set; alert labels
-		// arrive localized. Read on every first commit, applied nowhere.
+		// imperative tree has no global direction to set; keep the language
+		// for fallback alert labels.
+		m.language = it.Language
 	case driver.ItemOverflow:
 		// ArkUI hit-tests the whole node tree, so a child outside its
 		// parent's bounds still takes presses — a child of a 0x0 parent
@@ -553,7 +558,10 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		m.s.bridge.Call("clipread", int(it.Clipboard), int(it.Count))
 	case driver.ItemSetClipboard:
 		m.clipboard = it.Value
+		// The host's clipset takes no sensitive mark yet: ShareOption.LOCALDEVICE needs the committed ArkTS host rebuilt (roadmap).
 		m.s.bridge.Call("clipset", it.Value)
+	case driver.ItemClearClipboard:
+		// An ordinary HAP cannot read the pasteboard (ohos.permission.READ_PASTEBOARD is system_basic), so it cannot tell whether another app copied since, and an expiry leaves the text (roadmap).
 	case driver.ItemSetClipboardImage:
 		if data, ok := it.Data().([]byte); ok && len(data) > 0 {
 			m.clipboard = ""
@@ -603,12 +611,50 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		m.o.op("vseek", it.ID).num(it.Time.Seconds())
 	case driver.ItemWeb:
 		if c := it.Web(); c != nil {
+			if !c.Incognito && c.DataStore != "" {
+				// HarmonyOS ArkWeb has no per-view named persistent store: fail closed rather than silently sharing the default store.
+				held := *c
+				refusedURL := held.Source.Src
+				if refusedURL == "" {
+					refusedURL = held.Source.BaseURL
+				}
+				held.DataStore, held.Source = "", driver.WebSource{Src: "about:blank"}
+				c = &held
+				m.s.dispatch(driver.Event{
+					Kind:       driver.EventError,
+					ID:         it.ID,
+					Text:       driver.NoWebDataStore,
+					Data:       &driver.WebFailure{Err: errors.ErrUnsupported},
+					Navigation: &driver.WebNavigation{URL: refusedURL},
+				})
+			}
+			if c.Proxy.URL != "" {
+				// HarmonyOS ArkWeb has no per-view proxy setting: load nothing rather than bypassing the requested proxy.
+				held := *c
+				refusedURL := held.Source.Src
+				held.Proxy, held.Source = driver.WebProxy{}, driver.WebSource{Src: "about:blank"}
+				c = &held
+				m.s.dispatch(driver.Event{
+					Kind:       driver.EventError,
+					ID:         it.ID,
+					Text:       "nsgo: HarmonyOS does not support per-view web view proxies, so the view loads nothing",
+					Data:       &driver.WebFailure{Err: errors.ErrUnsupported},
+					Navigation: &driver.WebNavigation{URL: refusedURL},
+				})
+			}
 			if c.Subresources != nil {
 				// ArkWeb's onInterceptRequest is not bridged yet: a view with a policy loads nothing rather than everything.
 				held := *c
+				refusedURL := held.Source.Src
 				held.Subresources, held.Source = nil, driver.WebSource{Src: "about:blank"}
 				c = &held
-				m.s.dispatch(driver.Event{Kind: driver.EventError, ID: it.ID, Text: "nsgo: HarmonyOS cannot restrict a web view's subresources yet, so the view loads nothing"})
+				m.s.dispatch(driver.Event{
+					Kind:       driver.EventError,
+					ID:         it.ID,
+					Text:       "nsgo: HarmonyOS cannot restrict a web view's subresources yet, so the view loads nothing",
+					Data:       &driver.WebFailure{Err: errors.ErrUnsupported},
+					Navigation: &driver.WebNavigation{URL: refusedURL},
+				})
 			}
 			if v := m.views[it.ID]; v != nil {
 				v.web = cloneWebConfig(c)
@@ -645,7 +691,7 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 			}
 			if !m.droppedNative[it.Native().Component] {
 				m.droppedNative[it.Native().Component] = true
-				log.Printf("nsgo harmony: native component %q has no renderer", it.Native().Component)
+				logging.Warnf("nsgo harmony: native component %q has no renderer", it.Native().Component)
 			}
 			break
 		}
@@ -721,6 +767,10 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		m.o.op("ir", 0).str(it.Value)
 	case driver.ItemImageCacheLimit:
 		m.o.op("il", 0).num(float64(max(it.Bytes, 0)))
+	case driver.ItemTrimMemory:
+		// Pending HarmonyOS host rebuild with API 26 SDK; tracked in docs/roadmap.md.
+	case driver.ItemClearTextSelection:
+		// ArkUI draws selectable text itself; no selection to clear here yet.
 	case driver.ItemSelection:
 		m.o.op("sel", it.ID).num(float64(it.Selection.Start)).num(float64(it.Selection.End))
 	case driver.ItemFocus:
@@ -778,7 +828,11 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 	case driver.ItemReleaseAwake:
 		m.s.bridge.Call("releaseawake", int(it.Count))
 	case driver.ItemBiometricAvailability:
-		m.s.bridge.Call("bioavail", int(it.Count))
+		if it.On {
+			m.s.dispatch(driver.NoBiometric(it))
+		} else {
+			m.s.bridge.Call("bioavail", int(it.Count))
+		}
 	case driver.ItemBiometricAuthenticate:
 		m.s.bridge.Call("bioauth", int(it.Count), it.Value)
 	case driver.ItemPermission:
@@ -794,6 +848,19 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 				driver.AnswerPermission(it.Count, *it.Permission(),
 					func(string) int { return driver.PermissionUnavailable }, m.s.dispatch)
 			}
+		}
+	case driver.ItemSensor:
+		// No kit backs location or motion here yet, and the core gates
+		// neither on the environment: permissions answer unavailable and
+		// streams end at once, so nothing waits for a sample.
+		if it.Sensor() != nil && it.Sensor().Command != driver.SensorStop {
+			m.s.dispatch(driver.NoSensor(it))
+		}
+	case driver.ItemAuthSession:
+		// No browser session catches a redirect here yet: a start ends
+		// unavailable rather than leaving the sign-in pending.
+		if ev, ok := driver.NoAuthSession(it); ok {
+			m.s.dispatch(ev)
 		}
 	case driver.ItemOverlayPermission:
 		// Showing windows over other apps needs SYSTEM_FLOAT_WINDOW, which
@@ -821,7 +888,7 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		// once on the device too, so a view that never draws has a trace.
 		if !m.dropped[it.Kind] {
 			m.dropped[it.Kind] = true
-			log.Printf("nsgo harmony: mount item %v has no renderer yet (see items_test.go)", it.Kind)
+			logging.Warnf("nsgo harmony: mount item %v has no renderer yet (see items_test.go)", it.Kind)
 		}
 	}
 }
@@ -829,24 +896,9 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 // alert hands a native alert to the host, which shows it as the system's
 // dialog and answers with EventAlert carrying the alert's ID and the button.
 func (m *mounter) alert(a *driver.AlertConfig) {
-	type action struct {
-		Label string `json:"l"`
-		Role  uint8  `json:"r"`
-	}
-	out := struct {
-		ID      uint32   `json:"id"`
-		Title   string   `json:"t"`
-		Message string   `json:"m"`
-		Sheet   bool     `json:"s"`
-		Cancel  bool     `json:"c"`
-		Actions []action `json:"a"`
-	}{ID: a.ID, Title: a.Title, Message: a.Message, Sheet: a.Sheet, Cancel: a.Cancelable}
-	for _, act := range a.Actions {
-		out.Actions = append(out.Actions, action{Label: act.Label, Role: uint8(act.Role)})
-	}
-	data, err := json.Marshal(out)
+	data, err := marshalAlert(a, m.language)
 	if err != nil {
-		log.Printf("nsgo harmony: alert %d: %v", a.ID, err)
+		logging.Errorf("nsgo harmony: alert %d: %v", a.ID, err)
 		return
 	}
 	m.s.bridge.Call("alert", string(data))
@@ -987,7 +1039,8 @@ func (m *mounter) input(id driver.NodeID, c *driver.InputConfig) {
 		num(float64(c.Padding.Bottom)).num(float64(c.Padding.Left)).
 		boolean(c.HideIndicator).
 		str(f.Family).boolean(f.Italic).num(float64(c.Style.LineHeight)).
-		num(float64(c.Style.Align))
+		num(float64(c.Style.Align)).
+		num(float64(c.MaxLength)).num(float64(c.PasteBehavior))
 }
 
 // scrollTo scrolls a scroll view to offset, as the app asked.
@@ -1082,13 +1135,38 @@ func (m *mounter) reportBlur(id driver.NodeID) {
 	m.s.dispatch(driver.Event{Kind: driver.EventBlur, ID: id})
 }
 
-// edited reports the user changing text field id's text, and remembers the
-// value and its count so the engine's later values can be judged stale.
+// edited reports the user changing text field id's text, enforcing MaxLength
+// (in UTF-16 units) and syncing the clamped text back to the host when the
+// native field accepted more than the cap, and remembers the value and its
+// count so the engine's later values can be judged stale.
 func (m *mounter) edited(id driver.NodeID, text string) {
-	if v := m.views[id]; v != nil {
-		v.edits++
-		v.value = text
-		m.s.dispatch(driver.Event{Kind: driver.EventChangeText, ID: id, Text: text, Count: v.edits})
+	v := m.views[id]
+	if v == nil {
+		return
+	}
+	clamped := clampInputEdit(v.value, text, v.maxLength)
+	if clamped != text {
+		m.o.op("iv", id).str(clamped)
+		m.flush()
+		if clamped == v.value {
+			return
+		}
+	}
+	v.edits++
+	v.value = clamped
+	if m.s != nil && m.s.canDispatch() {
+		m.s.dispatch(driver.Event{Kind: driver.EventChangeText, ID: id, Text: clamped, Count: v.edits})
+	}
+}
+
+// pasted reports a native paste event on text field id.
+func (m *mounter) pasted(id driver.NodeID, text string) {
+	v := m.views[id]
+	if v == nil || v.disabled || v.readonly {
+		return
+	}
+	if m.s != nil && m.s.canDispatch() {
+		m.s.dispatch(driver.Event{Kind: driver.EventPaste, ID: id, Data: &driver.PasteEvent{Text: text}})
 	}
 }
 
@@ -1338,6 +1416,10 @@ func (m *mounter) webCookies(it *driver.MountItem) {
 	}
 	if it.Cookies() == nil {
 		m.s.dispatch(driver.Event{Kind: driver.EventWebCookies, Count: it.Count, Text: "harmonyos: empty web cookies request"})
+		return
+	}
+	if it.Cookies().DataStore != "" || it.Cookies().Op == driver.WebCookiesDelete {
+		m.s.dispatch(driver.Event{Kind: driver.EventWebCookies, Count: it.Count, Text: driver.NoWebDataStore})
 		return
 	}
 	if it.Cookies().Op == driver.WebCookiesSet && len(it.Cookies().Cookies) == 0 {

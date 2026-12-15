@@ -4,7 +4,7 @@ package ios
 
 import (
 	"errors"
-	"log"
+	"os"
 	"slices"
 	"strings"
 
@@ -12,6 +12,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 	"github.com/nsgo-dev/nsgo/internal/platform/objcblock"
@@ -51,6 +52,24 @@ func StartEmbedded(resources string) {
 	}
 	loadUIKit()
 	apple.RegisterFonts(embedOpts.Fonts)
+	// When the host calls NSGoStart() from application:didFinishLaunchingWithOptions:,
+	// register any BGTaskScheduler refresh/processing tasks permitted by its Info.plist.
+	apple.StartBackgroundRefresh(apple.BackgroundRefreshStorage{
+		DataDir: func() string {
+			data, _, _ := appDirs(embedOpts.ID, "")
+			if data != "" {
+				_ = os.MkdirAll(data, 0o755)
+			}
+			return data
+		},
+		Store: func() any {
+			data, _, _ := appDirs(embedOpts.ID, "")
+			if data == "" {
+				return nil
+			}
+			return engine.OpenFileStorage(data)
+		},
+	})
 	classContext = register("NSGoComponentContext", apple.Class("NSObject"), nil, []objc.MethodDef{
 		{Cmd: sel("emit:data:"), Fn: func(self objc.ID, _ objc.SEL, name, data objc.ID) {
 			if cx := contexts[self]; cx != nil {
@@ -168,7 +187,7 @@ func embedMethods() []objc.MethodDef {
 		{Cmd: sel("setParams:"), Fn: setter(func(e *embedState) *objc.ID { return &e.params }, func(s *surface, o objc.ID) {
 			params, _ := apple.GoJSON(o).(map[string]any)
 			if err := s.host.Channel.SetParams(params); err != nil {
-				log.Printf("nsgo: NSGoView params: %v", err)
+				logging.Errorf("nsgo: NSGoView params: %v", err)
 			}
 		})},
 		{Cmd: sel("dataDirectory"), Fn: getter(func(e *embedState) objc.ID { return e.dataDir })},
@@ -217,7 +236,7 @@ func embedMethods() []objc.MethodDef {
 		{Cmd: sel("send:data:"), Fn: func(self objc.ID, _ objc.SEL, name, data objc.ID) {
 			if s := embedded(self); s != nil {
 				if err := s.host.Channel.Send(apple.GoString(name), apple.GoJSON(data)); err != nil {
-					log.Printf("nsgo: NSGoView send: %v", err)
+					logging.Errorf("nsgo: NSGoView send: %v", err)
 				}
 			}
 		}},
@@ -238,7 +257,7 @@ func embedMethods() []objc.MethodDef {
 			}
 			n := apple.GoString(name)
 			if strings.HasPrefix(n, "nsgo/") {
-				log.Printf("nsgo: component names under nsgo/ are NSGo's own: %q is not registered", n)
+				logging.Warnf("nsgo: component names under nsgo/ are NSGo's own: %q is not registered", n)
 				return
 			}
 			old := s.embed.factories[n]
@@ -256,7 +275,7 @@ func embedInit(self objc.ID, cmd objc.SEL, frame apple.CGRect) objc.ID {
 		return 0
 	}
 	if embedApp == nil {
-		log.Print("nsgo: an NSGoView was made before NSGoStart: it stays empty")
+		logging.Warnf("nsgo: an NSGoView was made before NSGoStart: it stays empty")
 		return self
 	}
 	s := newSurface(embedApp, embedOpts)
@@ -334,7 +353,7 @@ func (s *surface) close() {
 	}
 	s.stops = nil
 	if s.engine != nil {
-		s.engine.Close()
+		s.terminateEngine()
 		engine.SyncStorage()
 	}
 	if relAll, ok := awakeReleaseAll.Get(); ok {

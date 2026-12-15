@@ -112,6 +112,9 @@ func boundsDidChangeNote() objc.ID {
 
 // registerInput registers the field and text view classes.
 func registerInput() {
+	if classField != 0 {
+		return
+	}
 	fieldMethods := []objc.MethodDef{
 		{Cmd: sel("controlTextDidChange:"), Fn: func(self objc.ID, _ objc.SEL, _ objc.ID) { inputOf(self).changed() }},
 		// The field editor tells its field of marked text too, which the
@@ -295,6 +298,7 @@ func (v *view) newInput() {
 
 // setEditor replaces an input's editor, keeping its text.
 func (v *view) setEditor(multiline, masked bool) {
+	registerInput()
 	in := v.input
 	text := ""
 	if in.field != 0 {
@@ -494,7 +498,9 @@ func (in *input) selectRange(r driver.TextRange) bool {
 }
 
 // replaceText sets the text without reporting it, keeping the caret
-// where it was, at the end if it was there.
+// where it was, at the end if it was there. The caret it leaves is the
+// app's, not the user's: a selection the app sets with the text lands
+// after it, and reporting this one would undo it.
 func (in *input) replaceText(text string) {
 	old := driver.UTF16Len(in.text())
 	caret, ok := in.selection()
@@ -511,7 +517,9 @@ func (in *input) replaceText(text string) {
 	}
 	in.applying = false
 	in.updatePlaceholder()
-	in.selectionChanged()
+	if r, ok := in.selection(); ok {
+		in.fs.SetSelection(r)
+	}
 }
 
 // styleLines styles a text view's lines after its text is replaced.
@@ -762,9 +770,11 @@ func usedTextHeight(tv objc.ID) float64 {
 	return 0
 }
 
-// selectionChanged reports the user's selection.
+// selectionChanged reports the user's selection. During an edit, which
+// moves the selection before its text changes, it waits: changed reports
+// the selection after the text.
 func (in *input) selectionChanged() {
-	if in == nil || in.applying || in.focusing || !in.fs.Events.Has(driver.EventSelectionChange) {
+	if in == nil || in.applying || in.focusing || in.editing || !in.fs.Events.Has(driver.EventSelectionChange) {
 		return
 	}
 	e := in.editor()

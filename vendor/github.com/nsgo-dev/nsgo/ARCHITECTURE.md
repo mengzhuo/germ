@@ -36,15 +36,19 @@ Apps import the public packages; `internal/` holds the implementation, which onl
 | `cloud` | — | Provider-neutral cloud key-value and file/snapshot storage: iCloud KV store and ubiquity files on macOS and iOS, Google Play Games Saved Games hook on Android, and isolated per-app in-memory testing in `nsgotest` ([cloud storage](docs/architecture/cloud.md)) |
 | `gamepad` | — | Connected game controllers (`Pads`) and per-frame button and axis readings (`State`) in the W3C Standard Gamepad layout on macOS, iOS, Windows, Linux, Android and the web |
 | `microphone` | — | Recording the default input (`Capture`) on macOS, iOS, Windows (WASAPI) and Linux (PulseAudio/ALSA), and WAV files (`RecordWAV`) on macOS, iOS, Windows, Linux and Android (in the runtime's foreground service, [Android recording](docs/architecture/android-recording.md)), reporting `ErrUnsupported` elsewhere |
+| `screencapture` | — | Listing displays (matching `Env.Displays` IDs) and other apps' windows, streaming BGRA frames (`Frames`) and recording H.264/HEVC `.mov`/`.mp4` files (`Record`) via ScreenCaptureKit and `AVAssetWriter` on macOS 14+, with a per-app headless fake in `nsgotest` and `ErrUnsupported` elsewhere |
 | `internal/audiosession` | — | iOS's one `AVAudioSession`, set by the highest level its holders ask for: videos, speech, `microphone` and audio's players and sounds ([sessions](docs/architecture/audio.md#sessions)) |
 | `updater`, `updater/locales`, `updater/updatekey` | `nsh/updater` | Updating the app the way its platform and channel do: Sparkle, WinSparkle, the appcast `nsgo build` signs with the key `updatekey` reads, or the App Store ([updates](docs/architecture/updates.md)) |
 | `widget` | — | Timelines of views that macOS and iOS widgets show, drawn by a SwiftUI extension the tool compiles, and Live Activities, which the extension draws on iOS and Android's runtime posts as Live Updates ([widgets](docs/architecture/tool.md#widgets)) |
+| `keyboard` | — | Portable types, session proxy and options for system-level custom keyboard extensions and input methods (`nsgo.RunKeyboard`, `keyboard.Session`, `keyboard.Handler`) on iOS (`com.apple.keyboard-service`), macOS (`InputMethodKit`) and Linux (`IBus`), reporting `keyboard.ErrUnsupported` elsewhere ([keyboard extensions](docs/architecture/keyboard.md)) |
 | `gameservices` | — | Provider-neutral platform game services: player sign-in, achievements, leaderboards and native Game Center / Play Games UI overlays, via `purego` GameKit on macOS/iOS/tvOS and Android's runtime bridge, reporting `ErrUnsupported` elsewhere ([game services](docs/architecture/gameservices.md)) |
+| `attest`, `attest/appattest` | — | Device attestation: Apple App Attest (`DCAppAttestService`) and DeviceCheck (`DCDevice`) through `purego` and `objcblock`, Android Play Integrity Standard API through the runtime bridge, `ErrUnsupported` elsewhere, plus a stdlib-only Go verifier (`attest/appattest`) for servers ([device attestation](docs/architecture/attest.md)) |
 | `miniprogram` | — | WeChat's and Douyin's mini program and mini game host APIs: launch options, sharing, hosted data and the friend ranking drawn by an open data context, ads, virtual payments, subscribe messages and the game club button, over the runtime's `nsgoMP.host`, gated by `Env.HasMiniProgramAPI` and reporting `ErrUnsupported` elsewhere ([mini programs](docs/architecture/miniprogram.md#host-apis)) |
 | `apple` | — | What an app calling an Apple framework NSGo does not wrap needs on macOS, iOS, tvOS and watchOS: GC-safe Objective-C blocks, the main thread and autorelease pools, forwarded to `internal/platform/objcblock` and `internal/platform/apple` and empty on other targets ([native code](docs/public/en/native-code.md#macos-ios-and-tvos)) |
 | `nativeext` | — | Versioned in-process desktop native extension ABI (`nsgo_nativeext_entry_v1`, `include/nsgo_nativeext.h`), YAML manifest & integrity verifier, opaque handle tables, engine-goroutine callback scheduling via `core.Scope.Post`, and purego/syscall loaders for macOS, Windows and Linux, reporting `ErrUnsupported` elsewhere ([native extensions](docs/architecture/native-extensions.md)) |
 | `nsgotest` | `nsh-testing` | App tests, headless or on a platform, and the agent `nsgo dev -automation` drives a running app through ([testing](docs/architecture/testing.md)) |
 | `automation` | — | Registers app-defined MCP tools for Go apps and libraries ([automation](docs/architecture/tool.md#automation)) |
+| `devtools`, `devtools/locales` | — | Plugin-style in-app DevTools hub and debug panel (floating dock pill, grouped dock rail, Elements, State, Profiler, Causal, Logs, command palette, messages, shared state and custom plugins) that runs without a dev server and strips out of release builds ([tool](docs/architecture/tool.md#dev-loop)) |
 | `internal/automation` | — (MyGo's `plugins/automation`) | The requests the nsgo tool sends a running dev build's agent ([automation](docs/architecture/tool.md#automation)) |
 | `internal/testhost` | `nsh-testing`'s agent | A backend's test host for `nsgotest`: the main thread, native input, screenshots |
 | `internal/appstartup` | — | Packaged startup identities shared by the tool and native backends without linking the runtime |
@@ -64,10 +68,13 @@ Apps import the public packages; `internal/` holds the implementation, which onl
 | `examples/gallery-miniprogram` | — | The gallery for mini programs: the components they show, on `base` in `ui`'s look, small enough for their 2 MB package, with tests |
 | `examples/minigame` | — | Catch the Star, the smallest mini game: a star to tap for 20 seconds, the best score in storage and no network, built for WeChat and Douyin, with tests |
 | `examples/orbit` | — | Six live native views on a ring in perspective, one animated angle turning the cards, a floor dial shader and the header, with tests |
+| `examples/feed` | — | An adaptive Material 3 community reader UI showcasing fade-through destinations, spring-swiped category tabs with a frame-clock indicator, layered parallax push/pop page transitions, a resizable master-detail split, and an interactive drag-to-dismiss bottom sheet, with tests |
 | `examples/widgets` | — | A counter whose macOS and iOS widgets show its count in each family, and whose Live Activity changes it, with tests |
+| `examples/keyboard` | — | A companion app and cross-platform Pinyin demo input method (`examples/keyboard/cmd/keyboard`) packaged for iOS, macOS and Linux, with `nsgotest.StartKeyboard` tests |
 | `examples/appclip` | — | A café whose iOS App Clip, a package of its own, orders at the table its link names, with tests |
 | `examples/hello` | — | A greeting in English and Chinese, built for every target but mini programs, whose 2 MB it is past, and an App Clip greeting the name its link gives, to try the packages and installers, with tests |
 | `examples/nativeext` | — | A desktop host exposing command and declarative UI contribution points to an in-process C native extension (`plugin/wordcount.c`), with lifecycle tests |
+| `examples/a11ycanvas` | — | The release-gate screen-reader fixture: a `Canvas` of `CanvasNode` controls (slider, tri-state checkbox, disclosure, disabled, busy, polite and assertive live regions, scroll/dismiss) and the buttons the [checklist](docs/architecture/accessibility.md#release-gate-real-screen-reader-verification-checklist) presses, with tests |
 | `targets` | — | The build target names `nsgo` accepts and their group expansion (`all`, `tui`, `miniprogram`, bare OS names), shared with external tools |
 | `toolplugin` | — | The contract of the tool's plugins, the Go tools an app's `go.mod` pins that join `build`, `dev`, `check` and `test` ([plugins](docs/architecture/tool.md#plugins)) |
 | `project` | — | `nsgo.yaml`'s typed configuration (`Config`), strict loader (`Load`) with validation and defaults without network or Git calls, and effective channel resolution (`Channel`), shared by `cmd/nsgo` and external tools |
@@ -77,22 +84,22 @@ Apps import the public packages; `internal/` holds the implementation, which onl
 
 ## Platforms
 
-Every target builds on macOS with Go; iOS, tvOS and watchOS also need Xcode, and x86_64 Android an NDK's clang.
+Every target builds on macOS with Go; iOS, tvOS and watchOS also need Xcode, and x86_64 Android an NDK's clang. Targets and major feature areas are classified into **Tier 1**, **Tier 2** and **Experimental** levels in [`support-tiers.yaml`](support-tiers.yaml) with explicit CI, testing, performance, compatibility, accessibility and release-blocking gates ([support tiers](docs/architecture/support-tiers.md)); **Experimental** targets and features never block core stable releases.
 
-| Target | Package | Reaches the system through | Status |
-| --- | --- | --- | --- |
-| Terminal | `internal/platform/tui` | tcell in pure Go on macOS, Windows and Linux; `nsgotui` | Cell text, views, editing and input; [limits](docs/architecture/terminal.md#backend) |
-| macOS | `internal/platform/macos` | purego and the Objective-C runtime; `CGO_ENABLED=0` | Runs |
-| iOS | `internal/platform/ios` | The same; cgo only to link with Xcode's linker, and for an embedded framework's one export | Runs in the simulator and on devices; App Clips in the simulator |
-| tvOS | `internal/platform/ios` | iOS's backend linked with tvOS's SDK (Go's `GOOS=ios`), the remote moving a focus | Runs in the simulator |
-| watchOS | `internal/platform/watchos` | A SwiftUI host the tool links into the Go executable (`GOOS=ios`, arm64 alone: Series 9, Ultra 2 and later), each view a node Go draws into with Core Graphics | Runs in the simulator |
-| Web | `internal/platform/web` | `syscall/js` in WebAssembly; DOM elements | Runs |
-| Windows | `internal/platform/windows` | `syscall` and COM: Direct2D, DirectWrite, WebView2, Media Foundation | Runs |
-| Linux | `internal/platform/linux` | GTK 4, Pango and Cairo loaded with purego; WebKitGTK and GStreamer | Runs |
-| Android | `internal/platform/android` | A Go executable the prebuilt Java runtime starts and talks to over pipes | Runs on arm64 devices and x86_64 emulators |
-| Mini programs: WeChat, QQ, Alipay, Douyin | `internal/platform/miniprogram` | `syscall/js` in WebAssembly in the logic layer; a runtime that hands the render layer a tree of views with `setData`, through each platform's APIs and markup | Experimental: runs in a stand-in host, unchecked in the platforms' tools, and larger apps exceed the platforms' 2 MB package |
-| Mini games: WeChat, Douyin | `internal/platform/miniprogram` with `nsgominigame` | The same WebAssembly, with Go painting every view onto the game's screen canvas, through WebGL 2 when the game compiles shaders | Experimental: neither platform's tool has run one yet |
-| HarmonyOS | `internal/platform/harmonyos` | `GOOS=js/wasm` in ArkWeb under an ArkTS host, which draws what it mounts with ArkUI `FrameNode`s | Experimental: runs on emulators, with optional HAP signing |
+| Target | Tier | Release gate | Package | Reaches the system through | Status |
+| --- | --- | --- | --- | --- | --- |
+| macOS | Tier 1 | Blocking | `internal/platform/macos` | purego and the Objective-C runtime; `CGO_ENABLED=0` | Runs |
+| iOS | Tier 1 | Blocking | `internal/platform/ios` | The same; cgo only to link with Xcode's linker, and for an embedded framework's one export | Runs in the simulator and on devices; App Clips in the simulator |
+| Android | Tier 1 | Blocking | `internal/platform/android` | A Go executable the prebuilt Java runtime starts and talks to over pipes | Runs on arm64 devices and x86_64 emulators |
+| Windows | Tier 1 | Blocking | `internal/platform/windows` | `syscall` and COM: Direct2D, DirectWrite, WebView2, Media Foundation | Runs |
+| Linux | Tier 1 | Blocking | `internal/platform/linux` | GTK 4, Pango and Cairo loaded with purego; WebKitGTK and GStreamer | Runs |
+| Web | Tier 1 | Blocking | `internal/platform/web` | `syscall/js` in WebAssembly; DOM elements | Runs |
+| tvOS | Tier 2 | Non-blocking | `internal/platform/ios` | iOS's backend linked with tvOS's SDK (Go's `GOOS=ios`), the remote moving a focus | Runs in the simulator |
+| watchOS | Tier 2 | Non-blocking | `internal/platform/watchos` | A SwiftUI host the tool links into the Go executable (`GOOS=ios`, arm64 alone: Series 9, Ultra 2 and later), each view a node Go draws into with Core Graphics | Runs in the simulator |
+| Terminal | Experimental | Non-blocking | `internal/platform/tui` | tcell in pure Go on macOS, Windows and Linux; `nsgotui` | Cell text, views, editing and input; [limits](docs/architecture/terminal.md#backend) |
+| Mini programs: WeChat, QQ, Alipay, Douyin | Experimental | Non-blocking | `internal/platform/miniprogram` | `syscall/js` in WebAssembly in the logic layer; a runtime that hands the render layer a tree of views with `setData`, through each platform's APIs and markup | Runs in a stand-in host, unchecked in the platforms' tools, and larger apps exceed the platforms' 2 MB package |
+| Mini games: WeChat, Douyin | Experimental | Non-blocking | `internal/platform/miniprogram` with `nsgominigame` | The same WebAssembly, with Go painting every view onto the game's screen canvas, through WebGL 2 when the game compiles shaders | Neither platform's tool has run one yet |
+| HarmonyOS | Experimental | Non-blocking | `internal/platform/harmonyos` | `GOOS=js/wasm` in ArkWeb under an ArkTS host, which draws what it mounts with ArkUI `FrameNode`s | Runs on emulators, with optional HAP signing |
 
 A mini program runs the engine in its logic layer, which has no DOM: text breaks into lines there on an offscreen canvas's widths, and the render layer draws views and lines where they were placed ([mini programs](docs/architecture/miniprogram.md)). Android runs the app as a second process because Go builds Android shared libraries only with cgo and the NDK, and executables without cgo for arm64 only. iOS forbids child processes, so it links in-process with Xcode. watchOS has no public UIKit or Core Animation, so its views are SwiftUI's in `cmd/nsgo/watch/Host.swift`, which places, clips and scrolls them; Go keeps their state, hit-tests touches, runs what animates on the host's frames, and builds only the views within a screen of what each scroll view shows, as a watch has the memory for a screen's views, not a page's.
 
@@ -134,20 +141,25 @@ Record a design question here, and confirm the answer with the user before choos
 - **Texts drawn into one layer on Apple platforms.** Core Animation spends about 10 µs a frame on each text layer that changes, so a table of 600 numbers changing every frame holds about 90 fps at 120 Hz on a Mac ([performance](docs/architecture/performance.md#keeping-frames-cheap), #51). Drawing a container's texts into one layer of its own reached 135–143 fps in #51's measurements, but its texts would no longer stack, clip, fade, move or transform as their views do, and with few texts it cost about 30 MB more. Draw texts so, and when?
 - **Bluetooth's first contract.** The [Bluetooth Low Energy](docs/architecture/bluetooth.md) design ([#58](https://github.com/nsgo-dev/nsgo/issues/58)) leaves five choices to an answer: is the first API central-only, or do advertising and the peripheral role join it; does a second scan replace the first or fail; do operation IDs and the negotiated MTU and write limits reach the public API or stay backend details; is Bluetooth one `AccessBluetooth` capability or separate scan and connect grants; and which background guarantees follow [#12](https://github.com/nsgo-dev/nsgo/issues/12): restored connections, scans, notification delivery, or all three under separate policies?
 - **Sizes on a TV.** `ui`'s sizes are constants on every device, but a TV is read from across a room. Since `core` scales nothing by device, does `ui` take larger sizes on a TV, or leave them to the app ([roadmap](docs/roadmap.md#apple-tv))?
-- **Remote push.** [Remote push](docs/architecture/remote-push.md#open-decisions) is designed but not built, and five choices block it: the public API's shape, whether `nsgo build` packages an FCM adapter for standalone apps, whether a background push runs app code with no view, whether data delivery takes a capability of its own beside `AccessNotifications`, and which provider metadata the API exposes, a press's ID among it. Which answers?
+- **Remote push.** [Remote push](docs/architecture/remote-push.md#open-decisions) is designed but not built. Decision 2 is settled (decided 2026-12-09, [#3111](https://github.com/nsgo-dev/nsgo/issues/3111)): FCM stays with `-embed` Gradle hosts and standalone `nsgo build` APKs ship no prebuilt FCM adapter. Four choices remain: the public API's shape, whether a background push runs app code with no view, whether data delivery takes a capability of its own beside `AccessNotifications`, and which provider metadata the API exposes, a press's ID among it. Which answers?
 - **Scenes an iOS app opens.** Each scene beyond an iPad app's first shows the main view in a tree of its own, opened as the user opens a window ([application](docs/architecture/application.md#ios)). An app opening a scene itself (`requestSceneSessionActivation`), showing a given view or document in it, and getting back what each scene showed through its session's user activity (`stateRestorationActivity`) need public API: does `desktop.OpenWindow` open a scene on an iPad, or does `mobile` take a scene API of its own, and what does a scene carry to say what it shows?
 - **Contacts and calendar.** [The design](docs/architecture/contacts-calendar.md#open-decisions) for #57 waits on five answers: whether the first release writes contacts and events or only picks and reads, whether contacts and calendar are separate capabilities and how contacts' limited and calendars' write-only access read through `core.Permission`, which contact fields, recurrence forms and attendee data are stable across platforms, whether the calendar reports the provider's changes or apps query again, and whether provider IDs are strings or handles that expire with an engine. Which, before building it?
 
 ## Verification
 
-`core`, `internal/driver` and `internal/engine` have headless tests; apps test themselves with `nsgotest`, and `nsgo test -target` runs them on each backend with its native input. The Windows and Linux backends' tests open a real window and check input, services and pixels.
+`core`, `internal/driver` and `internal/engine` have headless tests; apps test themselves with `nsgotest`, and `nsgo test -target` runs them on each backend with its native input. The Windows and Linux backends' tests open a real window and check input, services and pixels. [`platform-capabilities.yaml`](platform-capabilities.yaml) and `nsgotest.RunBackendContract` define and verify the cross-platform capability matrix and shared backend contracts ([platform capabilities](docs/architecture/platform-capabilities.md)).
 
 ## Subjects
 
 | Document | Read before changing |
 | --- | --- |
 | [Package layers](docs/architecture/layers.md) | A package's imports, or where new code belongs |
+| [Support tiers](docs/architecture/support-tiers.md) | Tier 1, Tier 2 and Experimental platform/feature levels (`support-tiers.yaml`), quality gates, release blockers, ownership and module-extraction boundaries |
+| [API stability](docs/architecture/api-stability.md) | Public package tiers (`api-stability.yaml`), deprecation rules or breaking API changes |
+| [Platform capabilities](docs/architecture/platform-capabilities.md) | The 12-target capability matrix (`platform-capabilities.yaml`), fallback contracts or shared backend contract tests |
+| [Accessibility](docs/architecture/accessibility.md) | The 12-target accessibility capability matrix (`accessibility-capabilities.yaml`), `CanvasNode` semantic-tree contract or screen-reader verification checklist |
 | [Core](docs/architecture/core.md) | The graph, elements, regions, layers, commit, storage or the mount protocol |
+| [Reactive props](docs/architecture/reactive-props.md) | The `X`/`XFunc` twin-field design decision, benchmarks, and `textFuncExceptions` burn-down plan |
 | [Styles](docs/architecture/styles.md) | `Style` or how a backend draws a view |
 | [Themes](docs/architecture/themes.md) | Themes, theme files or the gallery's look |
 | [Text](docs/architecture/text.md) | Text, a `TextEngine`, `Input` or selection |
@@ -169,6 +181,7 @@ Record a design question here, and confirm the answer with the user before choos
 | [Hosted views](docs/architecture/native-views.md) | `WebView`, `Video` or `Native` components |
 | [Audio playback](docs/architecture/audio.md) | The `audio` package, its native players and audio-session sharing |
 | [Game services](docs/architecture/gameservices.md) | The `gameservices` package, GameKit / Play Games hooks and `nsgotest`'s fake |
+| [Device attestation](docs/architecture/attest.md) | `attest`, `attest/appattest`, Apple App Attest / DeviceCheck, Android Play Integrity and `nsgotest`'s fake |
 | [Images](docs/architecture/images.md) | How backends load, cache, decode or play images |
 | [Canvas](docs/architecture/canvas.md) | `Canvas`, `Drawing` or a backend's canvas player |
 | [Animation](docs/architecture/animation.md) | Animated values, layout animations or a backend's frame clock |
@@ -191,5 +204,6 @@ Record a design question here, and confirm the answer with the user before choos
 | [Testing](docs/architecture/testing.md) | `nsgotest`, its steps or a backend's test host |
 | [Tool](docs/architecture/tool.md) | `nsgo`: the dev server, tests on targets, packages or signing |
 | [Native extensions](docs/architecture/native-extensions.md) | `nativeext`, the versioned in-process desktop C ABI, YAML extension manifests, handle ownership or resident unload semantics |
+| [Keyboard extensions](docs/architecture/keyboard.md) | `keyboard`, system custom keyboards and input methods on iOS, macOS and Linux, `nsgo.yaml`'s `keyboard` section or `nsgotest.StartKeyboard` |
 | [TSX](docs/architecture/tsx.md) | TSX, signed packages or the sandbox, which nsgo-tsx holds |
 | [NSGo and NSH](docs/architecture/nsh.md) | Porting NSH's work, departing from it or moving to its next release |

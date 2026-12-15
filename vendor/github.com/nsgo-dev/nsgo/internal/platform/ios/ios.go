@@ -7,7 +7,9 @@
 package ios
 
 import (
+	"errors"
 	"math"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -20,6 +22,8 @@ import (
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
 
+	"github.com/nsgo-dev/nsgo/desktop/locales"
+	"github.com/nsgo-dev/nsgo/internal/audiosession"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
@@ -47,12 +51,25 @@ type view struct {
 	native  objc.ID
 	layer   objc.ID // cached backing layer of native
 	events  driver.EventMask
-	// contentLayer draws a text's or a canvas's content.
-	contentLayer objc.ID
+	// contentLayer draws a text's or a canvas's content;
+	// selectionLayer highlights selected text ranges behind contentLayer;
+	// bgLayers draw inline span backgrounds behind selectionLayer.
+	contentLayer   objc.ID
+	selectionLayer objc.ID
+	bgLayers       []objc.ID
+	bgLayout       *apple.Layout
+	bgBox          driver.Bounds
 	// laidFrame is the frame contentLayer was last given, and needFrame
 	// the frame its content last needed (contentFrame), which a text's
-	// may be smaller than.
+	// may be smaller than. oversizedText caches whether needFrame exceeds
+	// the unclipped pixel budget.
 	laidFrame, needFrame apple.CGRect
+	oversizedText        bool
+	// up is the view the batches inserted v in, nil while v is out of the tree.
+	up *view
+	// transformed is set once the layer has drawn a transform or keyframes,
+	// and stays set while a transition back to identity may still play.
+	transformed bool
 	// rasterStep is how many times its pixels the content inside v draws
 	// at, as v's scale has it (rasterscale.go); 0 is 1.
 	rasterStep float64
@@ -93,8 +110,10 @@ type view struct {
 	bar         *navBar // a screen's system header
 	// headerWrap holds a header view in its screen's bar.
 	headerWrap objc.ID
+	drawMu     sync.Mutex      // guards drawing between main thread and async CALayer draws
 	drawing    *driver.Drawing // a canvas's
 	played     []driver.DrawOp // the ops it last drew, its bound arguments' values in place
+	canvas     any             // *apple.CanvasPaint, how it paints (content.go)
 	shader     any             // *apple.ShaderLayer, a shader view's (shader.go)
 	gpu        *apple.GPULayer // a GPU view's (gpu.go)
 	container  objc.ID         // what holds its children under an effect or for its clip, once it has one
@@ -112,6 +131,7 @@ type view struct {
 	// scrolls and notches are its scroll-only pans while it takes the
 	// wheel: a trackpad's two fingers and a mouse wheel's turns.
 	scrolls, notches objc.ID
+	hand             *handScroll // its hand off to its ScrollTarget
 
 	// A text's content, spans and selection, whether a view is an area,
 	// and the long press that selects in it.
@@ -189,6 +209,8 @@ type surface struct {
 	embed        *embedState
 	stops        []func()
 	closed       bool
+	quitLife     quitLifecycle
+	applyFn      func()
 	gestureEdges driver.SystemGestureEdge
 	appClipOffer appClipOffer
 	// A standalone app's scene (sceneWillConnect): window is the UIWindow it shows in, 0 while its scene is disconnected, and controller its root view controller. session is the persistent identifier of the scene session it shows, "" once the system discarded it. scene numbers a scene beyond the first for the tree the engine opens it (EventOpenScene), and tree is that tree's ID once attached; ending says the engine destroyed the tree.
@@ -205,27 +227,32 @@ type surface struct {
 	opening objc.ID
 	// appearance is the one the app forces, or the system's.
 	appearance driver.Appearance
-	// rtl is the app's direction (driver.ItemDirection), which its
-	// navigation slides and swipes back in and its UIKit views lay out in
-	// once directed.
+	// rtl and language are the app's direction and language (driver.ItemDirection),
+	// which its navigation slides and swipes back in and its UIKit views lay out
+	// in once directed.
 	rtl, directed bool
+	language      string
 	// stickyBound are the scroll views with sticky cells whose insets
 	// follow animated values.
-	stickyBound     scrollbar.StickyBindings[*view]
-	app             engine.App
-	id              string
-	native          objc.ID
-	engine          *engine.Engine
-	audio           audioHost // the engine's sounds and players, made with its first ItemAudio and closed with the surface
-	batches         queue.Batches
-	views           []*view // index is NodeID
-	pips            []*view // the views of mobile.PictureInPicture trees, which draw into their sessions' frames
-	videos          []*view
-	pipTimer        *time.Timer
-	pipFramePending bool
-	fingers         fingers // the touches reported
-	env             driver.Environment
-	envPin          func(driver.Environment) driver.Environment
+	stickyBound      scrollbar.StickyBindings[*view]
+	app              engine.App
+	id               string
+	native           objc.ID
+	engine           *engine.Engine
+	boundEngine      atomic.Pointer[engine.Engine]
+	surfaceLost      atomic.Bool
+	pendingPresent   uint64
+	presentScheduled bool
+	audio            audioHost // the engine's sounds and players, made with its first ItemAudio and closed with the surface
+	batches          queue.Batches
+	views            []*view // index is NodeID
+	pips             []*view // the views of mobile.PictureInPicture trees, which draw into their sessions' frames
+	videos           []*view
+	pipTimer         *time.Timer
+	pipFramePending  bool
+	fingers          fingers // the touches reported
+	env              driver.Environment
+	envPin           func(driver.Environment) driver.Environment
 
 	// resizedScrolls are checked after the current batch or animation step;
 	// scrollFollows are scroll views finishing a deferred ItemScrollTo across a shrinking layout motion.
@@ -285,6 +312,9 @@ type surface struct {
 
 	// What a batch touched, finished once its frames are set.
 	images, presenting []*view
+	// content tracks live content layers, viewport-clipped text slices, and
+	// views deferred until visible.
+	content apple.ContentTracker[*view]
 	// shading are the shader views to draw once the batch or the frame
 	// is applied.
 	shading []*view
@@ -383,6 +413,8 @@ var (
 
 	uiApplicationMain                           func(argc int, argv unsafe.Pointer, principal, delegate uintptr) int
 	uiReduceMotion, uiVoiceOver, uiDarkerColors func() bool
+	uiClosedCaptioning, uiMonoAudio             func() bool
+	uiDifferentiateWithoutColor, uiSwitchCtrl   func() bool
 	uiAccessibilityPost                         func(notification uint32, argument objc.ID)
 	announcement                                uint32 // UIAccessibilityAnnouncementNotification
 	traits                                      = map[string]uint64{}
@@ -399,6 +431,10 @@ func loadUIKit() {
 	purego.RegisterLibFunc(&uiReduceMotion, uikit, "UIAccessibilityIsReduceMotionEnabled")
 	purego.RegisterLibFunc(&uiVoiceOver, uikit, "UIAccessibilityIsVoiceOverRunning")
 	purego.RegisterLibFunc(&uiDarkerColors, uikit, "UIAccessibilityDarkerSystemColorsEnabled")
+	purego.RegisterLibFunc(&uiClosedCaptioning, uikit, "UIAccessibilityIsClosedCaptioningEnabled")
+	purego.RegisterLibFunc(&uiMonoAudio, uikit, "UIAccessibilityIsMonoAudioEnabled")
+	purego.RegisterLibFunc(&uiDifferentiateWithoutColor, uikit, "UIAccessibilityShouldDifferentiateWithoutColor")
+	purego.RegisterLibFunc(&uiSwitchCtrl, uikit, "UIAccessibilityIsSwitchControlRunning")
 	purego.RegisterLibFunc(&uiAccessibilityPost, uikit, "UIAccessibilityPostNotification")
 	loadAccessibility(uikit)
 
@@ -413,6 +449,7 @@ func loadUIKit() {
 	common = append(common, accessMethods()...)
 	common = append(common, focusMethods()...)
 	common = append(common, gestureMethods()...)
+	common = append(common, handScrollMethods()...)
 	common = append(common, navMethods()...)
 	registerGestures()
 	registerTouches()
@@ -485,6 +522,7 @@ func loadUIKit() {
 	classInput = register("NsgoInput", uiView, []*objc.Protocol{objc.GetProtocol("UITextFieldDelegate"),
 		objc.GetProtocol("UITextViewDelegate")}, append(common, inputMethods()...))
 	registerInput()
+	registerScrollGestures()
 	classScroll = register("NsgoScrollView", apple.Class("UIScrollView"),
 		[]*objc.Protocol{objc.GetProtocol("UIScrollViewDelegate")},
 		append(append(scrollMethods(), behaviorMethods()...), objc.MethodDef{Cmd: sel("scrollViewDidScroll:"), Fn: scrolled}))
@@ -496,13 +534,54 @@ func loadUIKit() {
 				// heard.
 				apple.WatchNotifications()
 				configureDownloads()
+				// BGTaskScheduler registers tasks only until launching ends.
+				apple.StartBackgroundRefresh(apple.BackgroundRefreshStorage{
+					DataDir: func() string {
+						var id, hostData string
+						if runner != nil {
+							id, hostData = runner.id, runner.host.DataDir
+						}
+						data, _, _ := appDirs(id, hostData)
+						if data != "" {
+							_ = os.MkdirAll(data, 0o755)
+						}
+						return data
+					},
+					Store: func() any {
+						var id, hostData string
+						if runner != nil {
+							id, hostData = runner.id, runner.host.DataDir
+						}
+						data, _, _ := appDirs(id, hostData)
+						if data == "" {
+							return nil
+						}
+						return engine.OpenFileStorage(data)
+					},
+				})
+				if !onTV() {
+					apple.StartSearchIndex()
+					startAppShortcuts()
+				}
 				return true
 			}},
+			// iOS suspends apps in the background and may end them without
+			// calling applicationWillTerminate:, so OnQuit runs as the app
+			// goes to the background too (idempotent with scene/notification
+			// observers).
+			{Cmd: sel("applicationDidEnterBackground:"), Fn: func(self objc.ID, _ objc.SEL, application objc.ID) {
+				if runner != nil {
+					lifecycleNow = driver.LifecycleBackground
+					runner.refresh()
+					runner.hideForBackground()
+				}
+			}},
 			// iOS ends the app, as the user swipes it away while it runs:
-			// its OnQuit handlers run, and its storage is written.
+			// its OnQuit handlers run (unless already run in this background
+			// stay), the engine closes, and its storage is written.
 			{Cmd: sel("applicationWillTerminate:"), Fn: func(self objc.ID, _ objc.SEL, application objc.ID) {
 				if runner != nil && runner.engine != nil {
-					runner.engine.Close()
+					runner.terminateEngine()
 				}
 				engine.SyncStorage()
 			}},
@@ -521,9 +600,13 @@ func loadUIKit() {
 		[]*objc.Protocol{objc.GetProtocol("UIWindowSceneDelegate")},
 		[]objc.MethodDef{{Cmd: sel("scene:willConnectToSession:options:"), Fn: sceneWillConnect},
 			{Cmd: sel("sceneDidDisconnect:"), Fn: sceneDidDisconnect},
-			{Cmd: sel("sceneDidBecomeActive:"), Fn: rebuildKeyMenus},
+			{Cmd: sel("sceneDidBecomeActive:"), Fn: sceneDidBecomeActive},
+			{Cmd: sel("sceneWillEnterForeground:"), Fn: sceneWillEnterForeground},
+			{Cmd: sel("sceneDidEnterBackground:"), Fn: sceneDidEnterBackground},
 			{Cmd: sel("scene:continueUserActivity:"), Fn: sceneContinueActivity},
-			{Cmd: sel("scene:openURLContexts:"), Fn: sceneOpenURLContexts}})
+			{Cmd: sel("scene:openURLContexts:"), Fn: sceneOpenURLContexts},
+			{Cmd: sel("windowScene:performActionForShortcutItem:completionHandler:"), Fn: scenePerformShortcutAction},
+			{Cmd: sel("windowScene:didUpdateCoordinateSpace:interfaceOrientation:traitCollection:"), Fn: sceneDidUpdateGeometry}})
 }
 
 func register(name string, super objc.Class, protocols []*objc.Protocol, methods []objc.MethodDef) objc.Class {
@@ -567,6 +650,11 @@ func newSurface(root engine.App, opts Options) *surface {
 		s.alerts = map[uint32]shownAlert{}
 	}
 	s.animator = driver.NewAnimator(func(e driver.Event) { s.engine.Dispatch(e) })
+	s.applyFn = func() {
+		if !s.closed && s.native != 0 && views[s.native] != nil {
+			s.applyQueued()
+		}
+	}
 	return s
 }
 
@@ -582,6 +670,7 @@ func runUIKit(opts Options) {
 func sceneWillConnect(self objc.ID, _ objc.SEL, scene, session, options objc.ID) {
 	takeConnectionActivities(options)
 	takeConnectionLinks(options)
+	takeConnectionShortcut(options)
 	id := sessionID(session)
 	s := sceneSurface(id)
 	switch {
@@ -696,6 +785,137 @@ func attachScene(cfg driver.SurfaceConfig) {
 func sceneDidDisconnect(self objc.ID, _ objc.SEL, scene objc.ID) {
 	if s := sceneSurface(sessionID(scene.Send(sel("session")))); s != nil {
 		s.detach()
+	}
+}
+
+func sceneDidBecomeActive(self objc.ID, cmd objc.SEL, scene objc.ID) {
+	if runner != nil {
+		runner.quitLife.enterForeground()
+	}
+	rebuildKeyMenus(self, cmd, scene)
+}
+
+func sceneWillEnterForeground(_ objc.ID, _ objc.SEL, _ objc.ID) {
+	if runner != nil {
+		runner.quitLife.enterForeground()
+	}
+}
+
+func sceneDidEnterBackground(_ objc.ID, _ objc.SEL, scene objc.ID) {
+	if runner == nil || !allOtherScenesBackgrounded(scene) {
+		return
+	}
+	lifecycleNow = driver.LifecycleBackground
+	runner.refresh()
+	runner.hideForBackground()
+}
+
+// allOtherScenesBackgrounded reports whether every connected UIWindowScene
+// other than enteringScene has left the foreground, so a multi-scene iPad app
+// runs OnQuit only when the whole app enters the background rather than when
+// one window moves behind another.
+func allOtherScenesBackgrounded(enteringScene objc.ID) bool {
+	app := objc.ID(apple.Class("UIApplication")).Send(sel("sharedApplication"))
+	if app == 0 || !objc.Send[bool](app, sel("respondsToSelector:"), sel("connectedScenes")) {
+		return true
+	}
+	const (
+		foregroundActive   = 0 // UISceneActivationStateForegroundActive
+		foregroundInactive = 1 // UISceneActivationStateForegroundInactive
+	)
+	windowSceneClass := apple.Class("UIWindowScene")
+	var anyForeground bool
+	apple.ForEach(app.Send(sel("connectedScenes")), func(scene objc.ID) {
+		if scene == enteringScene {
+			return
+		}
+		if windowSceneClass != 0 && !objc.Send[bool](scene, sel("isKindOfClass:"), windowSceneClass) {
+			return
+		}
+		state := objc.Send[int](scene, sel("activationState"))
+		if state == foregroundActive || state == foregroundInactive {
+			anyForeground = true
+		}
+	})
+	return !anyForeground
+}
+
+// withBackgroundTask wraps fn in a UIKit background task so OnQuit handlers'
+// QuitTimeout and storage sync finish before UIKit suspends the process.
+func withBackgroundTask(name string, fn func()) {
+	app := objc.ID(apple.Class("UIApplication")).Send(sel("sharedApplication"))
+	if app == 0 || !objc.Send[bool](app, sel("respondsToSelector:"), sel("beginBackgroundTaskWithName:expirationHandler:")) {
+		fn()
+		return
+	}
+	invalid := uintptr(apple.Global(uikitPath, "UIBackgroundTaskInvalid"))
+	var (
+		mu    sync.Mutex
+		id    = invalid
+		ended bool
+	)
+	end := func() {
+		mu.Lock()
+		if ended {
+			mu.Unlock()
+			return
+		}
+		ended = true
+		tid := id
+		id = invalid
+		mu.Unlock()
+		if tid != invalid {
+			app.Send(sel("endBackgroundTask:"), tid)
+		}
+	}
+	expired := objcblock.New(func(objc.Block) { end() })
+	tid := objc.Send[uintptr](app, sel("beginBackgroundTaskWithName:expirationHandler:"), apple.NSString(name), expired)
+	expired.Release()
+	if tid != invalid {
+		mu.Lock()
+		if ended {
+			mu.Unlock()
+			app.Send(sel("endBackgroundTask:"), tid)
+		} else {
+			id = tid
+			mu.Unlock()
+			defer end()
+		}
+	}
+	fn()
+}
+
+// hideForBackground runs OnQuit handlers and flushes storage once for the
+// current stay in the background on surfaces that own an engine (the primary
+// standalone surface and each embedded NSGoView).
+func (s *surface) hideForBackground() {
+	if s == nil || s.engine == nil || s.closed || s.scene != 0 {
+		return
+	}
+	s.quitLife.enterBackground(func() {
+		withBackgroundTask("NSGo quit", func() {
+			s.engine.Hide()
+			engine.SyncStorage()
+		})
+	})
+}
+
+// terminateEngine closes s.engine, skipping a second OnQuit run when OnQuit
+// already ran during the current background stay without returning to the
+// foreground.
+func (s *surface) terminateEngine() {
+	if s == nil || s.engine == nil {
+		return
+	}
+	s.quitLife.terminate(s.engine.Close, s.engine.CloseAfterHide)
+}
+
+// sceneDidUpdateGeometry schedules a surface layout pass when the window scene's
+// coordinate space, interface orientation or trait collection changes, including
+// 180-degree rotations where the view's bounds size stays unchanged.
+func sceneDidUpdateGeometry(_ objc.ID, _ objc.SEL, scene, _ objc.ID, _ int, _ objc.ID) {
+	if s := sceneSurface(sessionID(scene.Send(sel("session")))); s != nil {
+		s.layoutChanged()
 	}
 }
 
@@ -815,6 +1035,7 @@ func (s *surface) startEngine(test *testOpen) {
 		s.hud = newHud(s, s.perf)
 		s.startTicking()
 	}
+	s.quitLife.enterForeground()
 	s.engine = engine.Start(s, s.app, opts)
 	e := s.engine
 	apple.SetNotificationPress(e.Dispatch)
@@ -859,6 +1080,7 @@ func (iosEnvProbe) ProbeEnv(_ uint32, group driver.EnvLazy, env *driver.Environm
 		}
 		if group&driver.EnvLazyStore != 0 {
 			env.Purchases = apple.PurchasesAvailable()
+			env.AgeRange = !tv && apple.AgeRangeAvailable()
 			env.CanRequestReview = !tv && apple.ReviewAvailable()
 			env.CanUseGameServices = apple.GameServicesAvailable()
 			iosProbed.Or(uint32(driver.EnvLazyStore))
@@ -878,6 +1100,16 @@ func (iosEnvProbe) ProbeEnv(_ uint32, group driver.EnvLazy, env *driver.Environm
 		if group&driver.EnvLazyMedia != 0 {
 			env.HapticPatterns = !tv && hapticPatternsAvailable()
 			iosProbed.Or(uint32(driver.EnvLazyMedia))
+		}
+		if group&driver.EnvLazyAudio != 0 {
+			ok := !tv && apple.AudioAvailable()
+			env.Audio = ok
+			env.AudioSchedule = ok
+			env.AudioPlaybackControls = ok
+			if ok {
+				env.OtherAudioPlaying = audiosession.OtherAudioPlaying()
+			}
+			iosProbed.Or(uint32(driver.EnvLazyAudio))
 		}
 	})
 }
@@ -927,11 +1159,12 @@ func (s *surface) buildEnvironment(lazy bool) driver.Environment {
 	var lazyMask driver.EnvLazy
 	isTV := idiom == driver.IdiomTV
 
-	var purchasesOK, reviewOK, gameOK bool
+	var purchasesOK, ageRangeOK, reviewOK, gameOK bool
 	if lazy && probed&driver.EnvLazyStore == 0 {
 		lazyMask |= driver.EnvLazyStore
 	} else {
 		purchasesOK = apple.PurchasesAvailable()
+		ageRangeOK = !onTV() && apple.AgeRangeAvailable()
 		reviewOK = !onTV() && apple.ReviewAvailable()
 		gameOK = apple.GameServicesAvailable()
 	}
@@ -970,52 +1203,72 @@ func (s *surface) buildEnvironment(lazy bool) driver.Environment {
 		}
 	}
 
+	var otherAudio bool
+	if !isTV {
+		if lazy && probed&driver.EnvLazyAudio == 0 {
+			lazyMask |= driver.EnvLazyAudio
+		} else {
+			otherAudio = audiosession.OtherAudioPlaying()
+		}
+	}
+
 	env := driver.Environment{
-		DeviceName:  deviceName,
-		DeviceModel: deviceModel,
-		Displays:    displays,
-		DisplayID:   displayID,
+		DeviceName:          deviceName,
+		DeviceModel:         deviceModel,
+		HardwareConcurrency: runtime.NumCPU(),
+		DeviceMemoryGB:      apple.PhysicalMemoryGB(),
+		Displays:            displays,
+		DisplayID:           displayID,
 		SafeArea: driver.Edges{Top: driver.Points(in.Top), Right: driver.Points(in.Right),
 			Bottom: driver.Points(in.Bottom), Left: driver.Points(in.Left)},
-		KeyboardHeight:    s.keyboard,
-		KeyboardDuration:  s.keyboardDuration,
-		Dark:              objc.Send[int](traits, sel("userInterfaceStyle")) == dark,
-		FontScale:         float32(objc.Send[float64](body, sel("pointSize")) / 17),
-		TypeScale:         phoneTypeScale(idiom),
-		ReduceMotion:      uiReduceMotion(),
-		IncreaseContrast:  uiDarkerColors(),
-		ScreenReader:      uiVoiceOver(),
-		RTL:               rtl,
-		PixelRatio:        float32(scale),
-		Locale:            locale,
-		LocaleSettings:    apple.LocaleSettings(),
-		OS:                driver.OSIOS,
-		OSVersion:         osVersion(),
-		Idiom:             idiom,
-		Gamepads:          true,
-		CanRenderDrawings: true,
-		CanRequestReview:  reviewOK,
-		CloudStorage:      cloudOK,
-		VerticalBarEdge:   verticalBarEdge(traits),
-		Lifecycle:         appLifecycle(),
-		ThermalState:      thermal,
-		LowPowerMode:      lowPower,
-		Battery:           apple.ProcessBattery(),
-		AppClip:           appClip(),
-		OpenedURL:         openedURL,
-		Lazy:              lazyMask,
+		KeyboardHeight:            s.keyboard,
+		KeyboardDuration:          s.keyboardDuration,
+		Dark:                      objc.Send[int](traits, sel("userInterfaceStyle")) == dark,
+		FontScale:                 float32(objc.Send[float64](body, sel("pointSize")) / 17),
+		ReduceMotion:              uiReduceMotion(),
+		IncreaseContrast:          uiDarkerColors(),
+		ScreenReader:              uiVoiceOver(),
+		Captions:                  uiClosedCaptioning() || apple.CaptionsEnabled(),
+		MonoAudio:                 uiMonoAudio(),
+		DifferentiateWithoutColor: uiDifferentiateWithoutColor(),
+		DimFlashingLights:         apple.DimFlashingLightsEnabled(),
+		SwitchControl:             uiSwitchCtrl(),
+		RTL:                       rtl,
+		PixelRatio:                float32(scale),
+		Locale:                    locale,
+		LocaleSettings:            apple.LocaleSettings(),
+		OS:                        driver.OSIOS,
+		OSVersion:                 osVersion(),
+		Idiom:                     idiom,
+		Gamepads:                  true,
+		CanRenderDrawings:         true,
+		WideColor:                 objc.Send[int](traits, sel("displayGamut")) == 1,
+		CanRequestReview:          reviewOK,
+		CloudStorage:              cloudOK,
+		VerticalBarEdge:           verticalBarEdge(traits),
+		InterfaceOrientation:      s.interfaceOrientation(idiom),
+		Lifecycle:                 appLifecycle(),
+		ThermalState:              thermal,
+		LowPowerMode:              lowPower,
+		Battery:                   apple.ProcessBattery(),
+		AppClip:                   appClip(),
+		OpenedURL:                 openedURL,
+		Lazy:                      lazyMask,
 	}
 	applyCapabilities(&env, idiom, capabilities{
-		speech:        apple.SpeechAvailable(),
-		speak:         apple.SpeakAvailable(),
-		audio:         apple.AudioAvailable(),
-		camera:        cameraAvailable(),
-		signInApple:   apple.AppleSignInAvailable(),
-		purchases:     purchasesOK,
-		notifications: notifOK,
-		gpu:           gpuOK,
+		speech:           apple.SpeechAvailable(),
+		speak:            apple.SpeakAvailable(),
+		audio:            apple.AudioAvailable(),
+		camera:           cameraAvailable(),
+		signInApple:      apple.AppleSignInAvailable(),
+		purchases:        purchasesOK,
+		ageRange:         ageRangeOK,
+		notifications:    notifOK,
+		gpu:              gpuOK,
+		hardwareKeyboard: hardwareKeyboardAttached(),
 	})
 	env.HapticPatterns = hapticsOK
+	env.OtherAudioPlaying = otherAudio
 	env.CanUseGameServices = gameOK
 	env.HeaderHeight, env.LargeHeaderHeight = s.headers[0], s.headers[1]
 	return env
@@ -1065,8 +1318,17 @@ func (s *surface) refresh() {
 		return
 	}
 	if env := s.environmentLazy(); !env.Equal(s.env) {
+		darkChanged := env.Dark != s.env.Dark
+		rescale := env.PixelRatio != s.env.PixelRatio
 		s.env = env
 		s.engine.SetEnvironment(env)
+		if rescale {
+			s.rescale()
+			s.revisit()
+		}
+		if darkChanged && s.selecting != nil {
+			s.selecting.recolor()
+		}
 	}
 }
 
@@ -1077,10 +1339,13 @@ func (s *surface) observe() {
 	refresh := func(objc.ID) { s.refresh() }
 	s.stops = append(s.stops, apple.ObserveProcessPower(s.refresh))
 	s.stops = append(s.stops, apple.ObserveBattery(s.refresh))
+	s.stops = append(s.stops, apple.ObserveMediaAccessibility(s.refresh))
 	on := func(name objc.ID, fn func(objc.ID)) { s.stops = append(s.stops, apple.Observe(center, name, fn)) }
 	for _, name := range []string{"UIContentSizeCategoryDidChangeNotification",
 		"UIAccessibilityReduceMotionStatusDidChangeNotification", "UIAccessibilityDarkerSystemColorsStatusDidChangeNotification",
-		"UIAccessibilityVoiceOverStatusDidChangeNotification", "UIScreenModeDidChangeNotification",
+		"UIAccessibilityVoiceOverStatusDidChangeNotification", "UIAccessibilityClosedCaptioningStatusDidChangeNotification",
+		"UIAccessibilityMonoAudioStatusDidChangeNotification", "UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification",
+		"UIAccessibilitySwitchControlStatusDidChangeNotification", "UIScreenModeDidChangeNotification",
 		"UIScreenDidConnectNotification", "UIScreenDidDisconnectNotification"} {
 		on(apple.Global(uikitPath, name), refresh)
 	}
@@ -1110,12 +1375,30 @@ func (s *surface) observe() {
 				s.stopPictureInPictureTimer()
 				s.dirtyPictureInPictures()
 			}
+			if s.scene == 0 && (state == driver.LifecycleActive || name == "UIApplicationWillEnterForegroundNotification") {
+				s.quitLife.enterForeground()
+			}
 			s.refresh()
+			// iOS suspends an app in the background and may kill it without
+			// calling applicationWillTerminate:, so OnQuit handlers run and
+			// storage flushes as it goes there.
+			if state == driver.LifecycleBackground && s.scene == 0 {
+				s.hideForBackground()
+			}
 		})
 	}
 	on(apple.Global("/System/Library/Frameworks/Foundation.framework/Foundation", "NSCurrentLocaleDidChangeNotification"), refresh)
 	on(apple.Global(uikitPath, "UIKeyboardWillChangeFrameNotification"), func(note objc.ID) { s.keyboardMoved(note, false) })
 	on(apple.Global(uikitPath, "UIKeyboardWillHideNotification"), func(note objc.ID) { s.keyboardMoved(note, true) })
+	if s.scene == 0 {
+		on(apple.Global(uikitPath, "UIApplicationDidReceiveMemoryWarningNotification"), func(objc.ID) {
+			if s.engine != nil && !s.closed {
+				s.engine.Dispatch(driver.Event{Kind: driver.EventMemoryPressure, Index: int(driver.MemoryPressureCritical)})
+			}
+		})
+	}
+	on(apple.Global(gameControllerPath, "GCKeyboardDidConnectNotification"), refresh)
+	on(apple.Global(gameControllerPath, "GCKeyboardDidDisconnectNotification"), refresh)
 }
 
 // uiWindow is the window the surface shows in, 0 while it is in none.
@@ -1196,7 +1479,7 @@ func (s *surface) alert(a *driver.AlertConfig) {
 		add(act.Label, style, i)
 	}
 	if len(a.Actions) == 0 {
-		add("OK", actionCancel, -1)
+		add(locales.In(s.language).Ok(), actionCancel, -1)
 	}
 	if pop := ctrl.Send(sel("popoverPresentationController")); pop != 0 {
 		// iPad: an action sheet is a popover, anchored at the bottom
@@ -1288,12 +1571,50 @@ func (s *surface) NextWord(text string, offset int, dir int) int {
 	return apple.NextWord(text, offset, dir)
 }
 
+var errNativeSurfaceLost = errors.New("ios: native surface lost")
+
+func isWindowDestroyBatch(b *driver.MountBatch) bool {
+	return b != nil && len(b.Items) == 1 && b.Items[0].Kind == driver.ItemWindow &&
+		b.Items[0].Window() != nil && b.Items[0].Window().Action == driver.WindowDestroy
+}
+
+func (s *surface) surfaceEngine() *engine.Engine {
+	if eng := s.boundEngine.Load(); eng != nil {
+		return eng
+	}
+	return s.engine
+}
+
+// BindEngine implements engine.EngineBinder.
+func (s *surface) BindEngine(e *engine.Engine) {
+	s.boundEngine.Store(e)
+}
+
+// BarrierCapabilities implements engine.BarrierReporter.
+func (s *surface) BarrierCapabilities() engine.BarrierCapabilities {
+	return engine.BarrierCapabilities{Applied: true, Presented: true}
+}
+
 // Mount implements engine.Platform.
 func (s *surface) Mount(b *driver.MountBatch) {
-	driver.RetainBatchDrawings(b)
-	if s.batches.Push(b) {
-		s.native.Send(selPerformOnMain, selApply, objc.ID(0), false)
+	s.MountCommit(0, b)
+}
+
+// MountCommit implements engine.SequencedMounter.
+func (s *surface) MountCommit(seq uint64, b *driver.MountBatch) {
+	_ = s.MountCommitErr(seq, b)
+}
+
+// MountCommitErr implements engine.SequencedFallibleMounter.
+func (s *surface) MountCommitErr(seq uint64, b *driver.MountBatch) error {
+	if s.tree != 0 && s.surfaceLost.Load() && !isWindowDestroyBatch(b) {
+		return &engine.SurfaceFault{Surface: s.tree, Op: "mount", Err: errNativeSurfaceLost}
 	}
+	driver.RetainBatchDrawings(b)
+	if s.batches.PushCommit(seq, b) {
+		apple.OnMain(s.applyFn)
+	}
+	return nil
 }
 
 // SetPreferredFrameRate updates the surface's display link on the main thread.
@@ -1434,8 +1755,16 @@ func (s *surface) apply(b *driver.MountBatch) {
 			continue
 		case driver.ItemSetClipboard:
 			if pasteboard := generalPasteboard(); pasteboard != 0 {
-				pasteboard.Send(sel("setString:"), apple.NSString(it.Value))
+				generalWrite.setClipboard(pasteboard, it.Value, it.On, it.Time)
 			}
+			continue
+		case driver.ItemClearClipboard:
+			if pasteboard := generalPasteboard(); pasteboard != 0 {
+				generalWrite.clearClipboard(pasteboard, it.Value)
+			}
+			continue
+		case driver.ItemClearTextSelection:
+			s.clearSelection()
 			continue
 		case driver.ItemReadClipboard:
 			s.readClipboard(it)
@@ -1508,6 +1837,11 @@ func (s *surface) apply(b *driver.MountBatch) {
 				handle(s, it)
 			}
 			continue
+		case driver.ItemAgeRange:
+			if handle, ok := ageRanges.Get(); ok {
+				handle(s, it)
+			}
+			continue
 		case driver.ItemRequestReview:
 			if req, ok := reviews.Get(); ok {
 				req(s)
@@ -1550,7 +1884,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 			continue
 		case driver.ItemDirection:
-			s.rtl, s.directed = it.RTL, true
+			s.rtl, s.directed, s.language = it.RTL, true, it.Language
 			s.applyDirection()
 			// An embedding host owns its languages.
 			if !s.embedded {
@@ -1593,6 +1927,12 @@ func (s *surface) apply(b *driver.MountBatch) {
 		case driver.ItemImageCacheLimit:
 			if lim, ok := canvasImageLimit.Get(); ok {
 				lim(it.Bytes)
+			}
+			continue
+		case driver.ItemTrimMemory:
+			apple.TrimImageCache()
+			if trim, ok := canvasImageTrim.Get(); ok {
+				trim()
 			}
 			continue
 		case driver.ItemAnnounce:
@@ -1645,11 +1985,13 @@ func (s *surface) apply(b *driver.MountBatch) {
 		v := s.views[it.ID]
 		switch it.Kind {
 		case driver.ItemDelete:
+			v.up = nil
 			if v.bar != nil {
 				s.touchStack(s.stackOf(v))
 			}
 			s.delete(v, s.keepScreen(v) || s.vanish(v, lb))
 		case driver.ItemRemove:
+			v.up = nil
 			if v.bar != nil {
 				s.touchStack(s.stackOf(v))
 			}
@@ -1660,6 +2002,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 			apple.Msg(v.native, selRemoveFromSuperview)
 		case driver.ItemInsert:
+			v.up = s.views[it.Parent]
 			if v.kind == driver.KindModal && v.isSheet() {
 				// A sheet holds the modal's view, wherever the core puts it.
 				if v.sheet == nil {
@@ -1688,6 +2031,9 @@ func (s *surface) apply(b *driver.MountBatch) {
 			if p := s.views[it.Parent]; p.bar != nil {
 				// The header stays over the screen's content.
 				parent.Send(sel("bringSubviewToFront:"), p.bar.bar)
+				if p.bar.searchBar != 0 {
+					parent.Send(sel("bringSubviewToFront:"), p.bar.searchBar)
+				}
 			}
 			s.appear(v, lb, it.Parent)
 		case driver.ItemOverflow:
@@ -1843,6 +2189,9 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 			at := objc.Send[apple.CGPoint](v.native, selContentOffset)
 			v.native.Send(sel("setContentOffset:animated:"), to, it.Animated)
+			if !it.Animated && v.sc != nil {
+				v.sc.at = driver.Point{X: driver.Points(to.X), Y: driver.Points(to.Y)}
+			}
 			if flushedPrior && to == at && v.sc != nil {
 				v.scrollEvent(driver.EventScroll)
 			}
@@ -1859,6 +2208,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemViewProps:
 			v.setProps(it.ViewProps)
+			v.setScrollTarget(it.ViewProps.ScrollTarget)
 			p := it.ViewProps
 			if isTopmostCaptureProps(*v.viewProps()) {
 				if !slices.Contains(s.topmostCaptures, v) {
@@ -1872,7 +2222,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 			v.selActions = p.SelectionActionList()
 			if v.selColor != p.SelectionColor {
 				v.selColor = p.SelectionColor
-				v.redraw()
+				v.updateSelectionLayer()
 			}
 			v.setSelectable()
 			if v.kind == driver.KindText && v.selectable == driver.SelectableOn {
@@ -1902,6 +2252,10 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 			v.spans = it.Text.Spans
 			v.textChanged(it.Text.Text)
+			v.updateTextBackgrounds()
+			if v.selEnd > v.selStart || v.selectionLayer != 0 {
+				v.updateSelectionLayer()
+			}
 			v.redraw()
 		case driver.ItemInput:
 			v.configure(it.Input())
@@ -1965,6 +2319,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 			s.stepMotions(s.clock())
 		}
 		s.pullBackResizedScrolls()
+		s.revisit()
 		s.applyAnimated()
 	})
 	if sh := shaders.Load(); sh != nil {
@@ -2055,8 +2410,6 @@ func (s *surface) create(kind driver.ViewKind, id driver.NodeID) *view {
 	}
 	apple.Msg(v.native, selSetOpaque, 0)
 	switch kind {
-	case driver.KindText, driver.KindCanvas:
-		v.newContent()
 	case driver.KindImage:
 		if newImage, ok := images.Get(); ok {
 			v.image = newImage(s, v)
@@ -2116,6 +2469,7 @@ func (s *surface) delete(v *view, kept bool) {
 	}
 	delete(s.tops, v)
 	if b := v.bar; b != nil {
+		s.clearSearch(v)
 		if tw := titleWraps[b.titleWrap]; tw != nil && tw.screen == v {
 			tw.screen = nil
 		}
@@ -2158,6 +2512,9 @@ func (s *surface) delete(v *view, kept bool) {
 	apple.ForgetDecor(layer)
 	v.forgetContent()
 	forgetGate(v.pan)
+	if v.hand != nil {
+		v.hand.stopGlide(false)
+	}
 	v.layout.Release()
 	if v.image != nil {
 		v.image.Close()
@@ -2836,11 +3193,20 @@ func surfaceLayout(self objc.ID, cmd objc.SEL) {
 			s.keyboard = height
 		}
 		if env := s.environmentLazy(); !env.Equal(s.env) {
+			darkChanged := env.Dark != s.env.Dark
+			rescale := env.PixelRatio != s.env.PixelRatio
 			s.env = env
 			s.engine.ResizeWithEnvironment(size, g, env)
+			if rescale {
+				s.rescale()
+			}
+			if darkChanged && s.selecting != nil {
+				s.selecting.recolor()
+			}
 		} else {
 			s.engine.Resize(size, g)
 		}
+		s.revisit()
 		if keyboardChanged {
 			s.keepFocusedClear()
 		}
@@ -2856,18 +3222,45 @@ func surfaceApply(self objc.ID, _ objc.SEL, _ objc.ID) {
 	if v == nil {
 		return
 	}
-	s := v.surface
+	v.surface.applyQueued()
+}
+
+func (s *surface) applyQueued() {
 	done := s.measuring(true)
-	for _, b := range s.batches.Drain() {
+	eng := s.surfaceEngine()
+	var maxApplied uint64
+	commits := s.batches.DrainCommits()
+	for i, c := range commits {
+		b := c.Batch
+		if s.tree != 0 && !s.closed && !s.ending && s.native == 0 && !isWindowDestroyBatch(b) {
+			s.surfaceLost.Store(true)
+			for ; i < len(commits); i++ {
+				driver.ReleaseBatchDrawings(commits[i].Batch)
+			}
+			done()
+			if eng != nil {
+				eng.ReportSurfaceError(&engine.SurfaceFault{Surface: s.tree, Op: "mount", Err: errNativeSurfaceLost})
+			}
+			return
+		}
 		if s.perf != nil && !b.Sent.IsZero() {
 			s.perf.RecordLatency(time.Since(b.Sent))
 		}
 		driver.Apply(b, s.apply)
+		if c.Seq > 0 {
+			maxApplied = max(maxApplied, c.Seq)
+			if eng != nil {
+				eng.MarkApplied(eng.SurfaceID(), c.Seq)
+			}
+		}
 	}
 	done()
 	if s.ending {
 		s.endScene()
 		return
+	}
+	if maxApplied > 0 && !s.closed {
+		s.schedulePresent(maxApplied)
 	}
 	if s.hud != nil {
 		s.native.Send(sel("bringSubviewToFront:"), s.hud.panel)
@@ -2877,6 +3270,39 @@ func surfaceApply(self objc.ID, _ objc.SEL, _ objc.ID) {
 	if s.frameWanted.Load() && !s.ticking {
 		s.startTicking()
 	}
+}
+
+// schedulePresent reports MarkPresented on the main thread once Core Animation
+// commits the current UIKit transaction.
+func (s *surface) schedulePresent(seq uint64) {
+	eng := s.surfaceEngine()
+	if eng == nil || seq == 0 {
+		return
+	}
+	s.pendingPresent = max(s.pendingPresent, seq)
+	if s.presentScheduled {
+		return
+	}
+	if s.native == 0 || s.window == 0 {
+		doneSeq := s.pendingPresent
+		s.pendingPresent = 0
+		eng.MarkPresented(eng.SurfaceID(), doneSeq)
+		return
+	}
+	s.presentScheduled = true
+	tx := objc.ID(apple.Class("CATransaction"))
+	tx.Send(sel("begin"))
+	block := objcblock.New(func(objc.Block) {
+		s.presentScheduled = false
+		doneSeq := s.pendingPresent
+		s.pendingPresent = 0
+		if doneSeq > 0 && !s.closed {
+			eng.MarkPresented(eng.SurfaceID(), doneSeq)
+		}
+	})
+	tx.Send(sel("setCompletionBlock:"), block)
+	tx.Send(sel("commit"))
+	block.Release()
 }
 
 func scrolled(self objc.ID, _ objc.SEL, _ objc.ID) {
@@ -2896,6 +3322,9 @@ func scrolled(self objc.ID, _ objc.SEL, _ objc.ID) {
 	}
 	o := objc.Send[apple.CGPoint](self, selContentOffset)
 	offset := driver.Point{X: driver.Points(o.X), Y: driver.Points(o.Y)}
+	if v.sc != nil {
+		v.sc.at = offset
+	}
 	scrolled := v.surface.animator.Scroll(v.id, offset)
 	if v.sc != nil && v.surface.animator.Pulls(v.id) && v.surface.animator.Pull(v.id, v.pulled()) {
 		scrolled = true
@@ -2912,17 +3341,10 @@ func scrolled(self objc.ID, _ objc.SEL, _ objc.ID) {
 	if v.sc != nil {
 		v.updateHandle()
 	}
+	v.surface.revisit()
 	v.surface.followLargeTitle(v, offset.Y)
 	v.scrollEvent(driver.EventScroll)
 }
 
 // motionReduced uses a test's pinned preference for the renderer too; the system's environment is kept intact for future preference changes.
 func (s *surface) motionReduced() bool { return driver.Pinned(s.env, s.envPin).ReduceMotion }
-
-// phoneTypeScale is an iPhone's body text, 17 points, over the components' 13-point body, so a phone app reads at the size of the system's own; an iPad, a Mac and a TV keep the components' size.
-func phoneTypeScale(idiom driver.Idiom) float32 {
-	if idiom == driver.IdiomPhone {
-		return 17.0 / 13
-	}
-	return 1
-}

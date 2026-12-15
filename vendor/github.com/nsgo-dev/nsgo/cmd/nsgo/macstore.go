@@ -75,6 +75,7 @@ func buildMacStorePackage(ctx context.Context, p *project, app, dir, arch string
 
 // signMacStoreApp applies sandbox and profile signatures even when an app build omits its installer. It returns the team for installer signing.
 func signMacStoreApp(ctx context.Context, p *project, app string) (string, error) {
+	p = p.withCachedAppleProfiles("macos")
 	if len(p.Widgets) > 0 && (p.Sign.MacOSProfile == "" || p.Sign.WidgetsProfile == "") {
 		return "", fmt.Errorf("sandboxed widgets need sign.macos_profile and sign.widgets_profile granting app group %s", p.appGroup())
 	}
@@ -93,10 +94,16 @@ func signMacStoreApp(ctx context.Context, p *project, app string) (string, error
 		if p.Apple.SignInWithApple {
 			warnIn(ctx, "Sign in with Apple is left out: macOS grants it only with sign.macos_profile")
 		}
+		if p.Apple.AppAttest != "" {
+			warnIn(ctx, "App Attest is left out: macOS grants it only with sign.macos_profile")
+		}
 		if p.cloudEnabled() {
 			warnIn(ctx, "iCloud is left out: macOS grants it only with sign.macos_profile")
 		}
 		if err := signMacQuickLooks(ctx, p, app, "-"); err != nil {
+			return "", err
+		}
+		if err := signMacKeyboard(ctx, p, app, "-"); err != nil {
 			return "", err
 		}
 	} else {
@@ -123,8 +130,18 @@ func signMacStoreApp(ctx context.Context, p *project, app string) (string, error
 		if err := p.claimSignInWithApple(ents, granted); err != nil {
 			return "", err
 		}
+		if err := p.claimAppAttest(ents, granted); err != nil {
+			return "", err
+		}
 		if err := p.claimCloudEntitlements(ents, granted, team); err != nil {
 			return "", err
+		}
+		if len(p.Apple.KeychainAccessGroups) > 0 {
+			if _, has := ents[keychainAccessGroupsEntitlement]; !has {
+				if err := p.claimKeychainAccessGroups(ents, granted, p.ID, "the provisioning profile"); err != nil {
+					return "", err
+				}
+			}
 		}
 		if err := os.WriteFile(filepath.Join(app, "Contents", "embedded.provisionprofile"), data, 0o644); err != nil {
 			return "", err
@@ -141,6 +158,9 @@ func signMacStoreApp(ctx context.Context, p *project, app string) (string, error
 			if err := signMacStoreQuickLook(ctx, ext, app, team); err != nil {
 				return "", err
 			}
+		}
+		if err := signMacKeyboard(ctx, p, app, identity); err != nil {
+			return "", err
 		}
 	}
 	path, err := writeEntitlements(ents)

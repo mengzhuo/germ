@@ -37,6 +37,23 @@ func bindBackdrops() {
 	cbBackdropBeforePaint = newCallback(backdropBeforePaintCallback)
 }
 
+// attachBackdropClock connects the surface's frame clock to redraw backdrop
+// views when the surface is mapped and has a frame clock.
+func (w *window) attachBackdropClock() {
+	if w.surface == 0 {
+		return
+	}
+	bindBackdrops()
+	if clock := gtkWidgetGetFrameClock(w.surface); clock != 0 && clock != w.backdropClock {
+		if w.backdropClock != 0 && w.backdropClockHandler != 0 {
+			gSignalHandlerDisconnect(w.backdropClock, w.backdropClockHandler)
+			w.backdropClockHandler = 0
+		}
+		w.backdropClock = clock
+		w.backdropClockHandler = gSignalConnect(clock, "before-paint", cbBackdropBeforePaint, w.handle)
+	}
+}
+
 // snapshotBackdrop draws what is behind v through filters into snap,
 // clipped to sh.
 func (w *window) snapshotBackdrop(v *view, snap uintptr, sh *shape, filters []driver.Filter) {
@@ -46,10 +63,7 @@ func (w *window) snapshotBackdrop(v *view, snap uintptr, sh *shape, filters []dr
 	}
 	node, known := w.backdrops[v]
 	if w.backdropStop == nil {
-		if clock := gtkWidgetGetFrameClock(w.surface); clock != 0 && clock != w.backdropClock {
-			w.backdropClock = clock
-			gSignalConnect(clock, "before-paint", cbBackdropBeforePaint, w.handle)
-		}
+		w.attachBackdropClock()
 		if n := w.backdropOf(v, sh, filters); n != 0 {
 			if node != 0 {
 				gskRenderNodeUnref(node)
@@ -139,11 +153,37 @@ func (w *window) snapshotBehind(host *view, snap uintptr, reach float32) bool {
 	return true
 }
 
+// releaseBackdrop drops v's cached backdrop render node, if any.
+func (w *window) releaseBackdrop(v *view) {
+	if node, ok := w.backdrops[v]; ok {
+		if node != 0 {
+			gskRenderNodeUnref(node)
+		}
+		delete(w.backdrops, v)
+	}
+}
+
+// clearBackdrops unrefs every cached backdrop render node and disconnects the
+// frame clock's before-paint handler.
+func (w *window) clearBackdrops() {
+	if w.backdropClock != 0 && w.backdropClockHandler != 0 {
+		gSignalHandlerDisconnect(w.backdropClock, w.backdropClockHandler)
+	}
+	w.backdropClock, w.backdropClockHandler = 0, 0
+	for v, node := range w.backdrops {
+		if node != 0 {
+			gskRenderNodeUnref(node)
+		}
+		delete(w.backdrops, v)
+	}
+	w.backdrops = nil
+}
+
 // backdropBeforePaintCallback queues every view with backdrop filters to
 // draw in the frame starting, forgetting those gone or without them.
 func backdropBeforePaintCallback(clock, data uintptr) {
 	w := windowOf(data)
-	if w == nil || w.closing || clock != w.backdropClock {
+	if w == nil || w.closing.Load() || clock != w.backdropClock {
 		return
 	}
 	for v, node := range w.backdrops {

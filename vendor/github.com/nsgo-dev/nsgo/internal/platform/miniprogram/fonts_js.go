@@ -3,26 +3,29 @@
 package miniprogram
 
 import (
-	"log"
+	"context"
+	"strings"
 	"syscall/js"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 var _ driver.FontRegistrar = (*surface)(nil)
 
-// registerFonts loads the app's bundled font files from resources/ through the
-// platform's loadFontFace API and notifies the engine as each face becomes
-// available.
-func (s *surface) registerFonts(paths []string) {
+// registerFonts loads the app's bundled font files from resources/ (and any
+// resource subpackages) through read and the platform's loadFontFace API,
+// notifying the engine as each face becomes available.
+func (s *surface) registerFonts(paths []string, read func(context.Context, string) ([]byte, error)) {
 	for _, p := range paths {
-		data, ok := s.readResource(p)
-		if !ok {
-			log.Printf("nsgo: font %s: could not read resource", p)
+		rel := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(p, "asset:"), "/"), "resources/")
+		data, err := read(context.Background(), rel)
+		if err != nil {
+			logging.Errorf("nsgo: font %s: %v", p, err)
 			continue
 		}
 		if err := s.RegisterFont(data); err != nil {
-			log.Printf("nsgo: font %s: %v", p, err)
+			logging.Errorf("nsgo: font %s: %v", p, err)
 		}
 	}
 }
@@ -54,7 +57,7 @@ func (s *surface) loadFontSpec(spec fontFaceSpec) {
 		if !ok {
 			if res.Type() == js.TypeObject {
 				if msg := res.Get("errMsg"); msg.Type() == js.TypeString {
-					log.Printf("nsgo: font %s: %s", spec.Family, msg.String())
+					logging.Errorf("nsgo: font %s: %s", spec.Family, msg.String())
 				}
 			}
 			return
@@ -68,9 +71,21 @@ func (s *surface) loadFontSpec(spec fontFaceSpec) {
 	})
 }
 
-// readResource reads a file bundled under the mini program's resources/ folder.
+// readResource reads a file bundled under the mini program's resources/ folder
+// or the subpackage holding it.
 func (s *surface) readResource(p string) ([]byte, bool) {
-	for _, candidate := range resourceFileCandidates(p) {
+	candidates := resourceFileCandidates(p)
+	if s.assetRoots != nil {
+		rel := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(p, "asset:"), "/"), "resources/")
+		if rel != "" {
+			roots := s.assetRoots(rel)
+			candidates = make([]string, len(roots))
+			for i, root := range roots {
+				candidates[i] = root + rel
+			}
+		}
+	}
+	for _, candidate := range candidates {
 		if data, ok := s.readFile(candidate); ok && len(data) > 0 {
 			return data, true
 		}

@@ -2,12 +2,11 @@
 package backend
 
 import (
-	"log"
-
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/dev"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/restart"
 )
 
@@ -46,9 +45,9 @@ type Options struct {
 	Appearance core.Appearance
 	// Simulate is the OS a web build runs as: --nsgo-os. Other platforms ignore it.
 	Simulate core.OS
-	// InstanceKey scopes the Windows and Linux instance lock; empty keeps one per app ID.
+	// InstanceKey scopes the desktop single-instance lock; empty keeps one per app ID.
 	InstanceKey string
-	// LaunchFiles replaces the Windows and Linux command-line file scan; nil keeps the default.
+	// LaunchFiles replaces the desktop command-line file scan; nil keeps the default.
 	LaunchFiles func(args []string) []string
 	// HideDock starts the app out of the Dock (macOS).
 	HideDock bool
@@ -63,6 +62,8 @@ type Options struct {
 	// TitleBar and TitleBarHeight open the main window with its title bar so (nsgo.WindowTitleBar).
 	TitleBar       core.TitleBarStyle
 	TitleBarHeight core.Points
+	// NativeInactiveAppearance is the main window's (nsgo.WindowNativeInactiveAppearance).
+	NativeInactiveAppearance bool
 	// Parent is the window NewView's view is made in (Windows).
 	Parent uintptr
 }
@@ -84,14 +85,19 @@ func Run(root engine.App, app func(*core.Scope), o Options) {
 	}
 	// nsgo dev ends with the app it started, so a restart there only quits.
 	if core.Restarting() && !dev.Build {
-		if restart.Looping() {
-			log.Printf("nsgo: not restarting: the app restarted again within %v of its restart", restart.LoopWindow)
-		} else if err := core.StartAgain(launchArgs); err != nil {
-			log.Printf("nsgo: cannot restart: %v", err)
-		}
+		startAgain()
 	}
 	// A panic unwinding Run still needs the output file when the runtime prints it.
 	stopCrashReports()
+}
+
+// startAgain starts the app again once it asked to restart and quit, refusing a restart loop.
+func startAgain() {
+	if restart.Looping() {
+		logging.Errorf("nsgo: not restarting: the app restarted again within %v of its restart", restart.LoopWindow)
+	} else if err := core.StartAgain(launchArgs); err != nil {
+		logging.Errorf("nsgo: cannot restart: %v", err)
+	}
 }
 
 // resolveSize puts o's starting content size under its constraints.

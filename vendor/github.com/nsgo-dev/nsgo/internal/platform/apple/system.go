@@ -16,16 +16,20 @@ import (
 )
 
 var (
-	dispatchAsyncF       func(queue, context, work uintptr)
 	machTime             func() uint64
-	poolPush             func() uintptr
-	poolPop              func(uintptr)
+	poolPushAddr         uintptr
+	poolPopAddr          uintptr
 	mainQueue            uintptr
-	mainWork             uintptr
+	mainRunLoop          uintptr
+	cfCommonModes        uintptr
+	symCFRunLoopPerform  uintptr
+	symCFRunLoopWakeUp   uintptr
+	mainWork             objc.Block
 	msgSend              uintptr
 	setQOS               func(class uint32, priority int32) int32
 	mainMu               sync.Mutex
 	mainFuncs            []func()
+	mainScheduled        bool
 	selAddObserver       = sel("addObserverForName:object:queue:usingBlock:")
 	selMainQueue         = sel("mainQueue")
 	selCount             = sel("count")
@@ -37,15 +41,20 @@ var (
 	classCATransaction   objc.ID
 )
 
-func loadSystem() {
+func loadSystem(cf uintptr) {
 	lib := load("/usr/lib/libSystem.B.dylib")
-	purego.RegisterLibFunc(&dispatchAsyncF, lib, "dispatch_async_f")
 	purego.RegisterLibFunc(&machTime, lib, "mach_absolute_time")
 	mainQueue = symbol(lib, "_dispatch_main_q")
-	mainWork = purego.NewCallback(func(uintptr) { runMain() })
+	var cfRunLoopGetMain func() uintptr
+	purego.RegisterLibFunc(&cfRunLoopGetMain, cf, "CFRunLoopGetMain")
+	mainRunLoop = cfRunLoopGetMain()
+	cfCommonModes = constant(cf, "kCFRunLoopCommonModes")
+	symCFRunLoopPerform = symbol(cf, "CFRunLoopPerformBlock")
+	symCFRunLoopWakeUp = symbol(cf, "CFRunLoopWakeUp")
+	mainWork = objcblock.New(func(objc.Block) { runMainStep() })
 	runtimeLib := load("/usr/lib/libobjc.A.dylib")
-	purego.RegisterLibFunc(&poolPush, runtimeLib, "objc_autoreleasePoolPush")
-	purego.RegisterLibFunc(&poolPop, runtimeLib, "objc_autoreleasePoolPop")
+	poolPushAddr = symbol(runtimeLib, "objc_autoreleasePoolPush")
+	poolPopAddr = symbol(runtimeLib, "objc_autoreleasePoolPop")
 	msgSend = symbol(runtimeLib, "objc_msgSend")
 	objectGetClass = symbol(runtimeLib, "object_getClass")
 	purego.RegisterLibFunc(&setQOS, lib, "pthread_set_qos_class_self_np")
@@ -84,7 +93,7 @@ func Msg(id objc.ID, sel objc.SEL, args ...uintptr) uintptr {
 		r, _, _ := purego.SyscallN(msgSend, uintptr(id), uintptr(sel), args[0], args[1], args[2], args[3])
 		return r
 	}
-	var all [8]uintptr
+	var all [12]uintptr
 	if len(args) > len(all)-2 {
 		panic("apple: too many arguments to Msg")
 	}
@@ -99,24 +108,85 @@ func MsgBool(id objc.ID, sel objc.SEL, args ...uintptr) bool {
 	return byte(Msg(id, sel, args...)) != 0
 }
 
+func scheduleMain() {
+	purego.SyscallN(symCFRunLoopPerform, mainRunLoop, cfCommonModes, uintptr(mainWork))
+	purego.SyscallN(symCFRunLoopWakeUp, mainRunLoop)
+}
+
 // OnMain runs fn on the main thread after what is queued there already.
 // It never waits, so any goroutine may call it.
+//
+// Work is scheduled on the main CFRunLoop in kCFRunLoopCommonModes rather
+// than _dispatch_main_q so a nested Cocoa modal or event-tracking run loop
+// cannot stall queued peer closures or newly posted OnMain / OnMainSync work.
 func OnMain(fn func()) {
 	mainMu.Lock()
 	mainFuncs = append(mainFuncs, fn)
-	first := len(mainFuncs) == 1
+	schedule := !mainScheduled
+	if schedule {
+		mainScheduled = true
+	}
 	mainMu.Unlock()
-	if first {
-		dispatchAsyncF(mainQueue, 0, mainWork)
+	if schedule {
+		scheduleMain()
 	}
 }
 
+// IsMainThread reports whether the caller is currently executing on the main thread.
+func IsMainThread() bool {
+	return objc.Send[bool](objc.ID(Class("NSThread")), objc.RegisterName("isMainThread"))
+}
+
+// OnMainSync runs fn on the main thread and waits until it returns. When the
+// caller is already on the main thread, fn runs inline.
+func OnMainSync(fn func()) {
+	if IsMainThread() {
+		fn()
+		return
+	}
+	done := make(chan struct{})
+	OnMain(func() {
+		defer close(done)
+		fn()
+	})
+	<-done
+}
+
+// runMainStep pops and runs a single queued main-thread closure, re-scheduling
+// the run-loop wakeup beforehand when more closures remain so entering a nested
+// run loop inside fn still lets subsequent closures execute.
+func runMainStep() {
+	mainMu.Lock()
+	if len(mainFuncs) == 0 {
+		mainScheduled = false
+		mainMu.Unlock()
+		return
+	}
+	fn := mainFuncs[0]
+	mainFuncs[0] = nil
+	mainFuncs = mainFuncs[1:]
+	more := len(mainFuncs) > 0
+	if !more {
+		mainFuncs = nil
+		mainScheduled = false
+	}
+	mainMu.Unlock()
+	if more {
+		scheduleMain()
+	}
+	WithPool(fn)
+}
+
+// runMain drains all currently queued main-thread closures inline. Unit tests
+// that do not run the main CFRunLoop call it directly to flush OnMain work.
 func runMain() {
 	mainMu.Lock()
 	fns := mainFuncs
 	mainFuncs = nil
+	mainScheduled = false
 	mainMu.Unlock()
-	for _, fn := range fns {
+	for i, fn := range fns {
+		fns[i] = nil
 		fn()
 	}
 }
@@ -125,6 +195,15 @@ func runMain() {
 // Objective-C calls off the main thread.
 func withPool(fn func()) {
 	WithPool(fn)
+}
+
+func poolPush() uintptr {
+	pool, _, _ := purego.SyscallN(poolPushAddr)
+	return pool
+}
+
+func poolPop(pool uintptr) {
+	purego.SyscallN(poolPopAddr, pool)
 }
 
 // WithPool runs fn on one OS thread inside an autorelease pool, for
@@ -137,9 +216,9 @@ func WithPool(fn func()) {
 	fn()
 }
 
-// WithoutAnimation runs fn with Core Animation's implicit animations off,
-// so layers a backend adds itself change at once.
-func WithoutAnimation(fn func()) {
+// BeginWithoutAnimation opens a Core Animation transaction with implicit
+// actions disabled; pair every call with EndTransaction.
+func BeginWithoutAnimation() {
 	tx := classCATransaction
 	if tx == 0 {
 		tx = objc.ID(Class("CATransaction"))
@@ -147,8 +226,19 @@ func WithoutAnimation(fn func()) {
 	}
 	Msg(tx, selBegin)
 	Msg(tx, selSetDisableActions, 1)
+}
+
+// EndTransaction commits the transaction BeginWithoutAnimation opened.
+func EndTransaction() {
+	Msg(classCATransaction, selCommit)
+}
+
+// WithoutAnimation runs fn with Core Animation's implicit animations off,
+// so layers a backend adds itself change at once.
+func WithoutAnimation(fn func()) {
+	BeginWithoutAnimation()
 	fn()
-	Msg(tx, selCommit)
+	EndTransaction()
 }
 
 // Observe calls fn on the main thread each time center posts name, until
@@ -428,11 +518,26 @@ func pinLanguage(defaults, id objc.ID, lang string) {
 
 // BundleName returns the app's name in lang as its bundle's
 // InfoPlist.strings says it, in the localization that suits lang best;
-// "" when the bundle names it in none.
+// "" when the bundle names it in none. It reads the file once per
+// language: every title of the menu bar asks for the name, and the bundle
+// stays as it is while the app runs.
 func BundleName(lang string) string {
 	if lang == "" {
 		return ""
 	}
+	if name, ok := bundleNames.Load(lang); ok {
+		return name.(string)
+	}
+	name := readBundleName(lang)
+	bundleNames.Store(lang, name)
+	return name
+}
+
+// bundleNames holds BundleName's answer for each language asked.
+var bundleNames sync.Map
+
+// readBundleName reads BundleName's answer from the bundle.
+var readBundleName = func(lang string) string {
 	bundle := objc.ID(Class("NSBundle")).Send(sel("mainBundle"))
 	prefs := objc.ID(Class("NSArray")).Send(sel("arrayWithObject:"), NSString(lang))
 	locs := objc.ID(Class("NSBundle")).Send(sel("preferredLocalizationsFromArray:forPreferences:"),

@@ -8,11 +8,11 @@ import (
 	"hash/crc32"
 	"image"
 	"image/png"
-	"log"
 	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +24,7 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/automation"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/testhost"
 )
 
@@ -78,8 +79,9 @@ type target struct {
 	surface testhost.Surface
 	// source is the first native surface, which owns the engine's barrier.
 	source testhost.Surface
-	// owner is the target that follows all of this app's surfaces.
-	owner *target
+	// owner is the target that follows all of this app's surfaces; surfaceID is this surface's ID when owner != nil.
+	owner     *target
+	surfaceID uint32
 	// live is set for a running app's surface the automation follows (automation.go), whose model also drops the alerts the user answers.
 	live bool
 	// quiet reports whether the last settle came to quiet before settleWait.
@@ -94,6 +96,10 @@ type target struct {
 	lost string
 	// transitionsEnding is the engine's TransitionEnds, which it sets as the app starts; mu guards it.
 	transitionsEnding func() bool
+	// stepFrames is the engine's StepFrame, which it sets as the app starts; mu guards it.
+	stepFrames func() bool
+	// pressDownWaiters receives press-down readiness notifications for surfaces without testhost.PressHoldSurface; mu guards it.
+	pressDownWaiters []chan struct{}
 	// appScope is the scope the platform renders the app under, on the engine's graph, which App.Post posts to; a.root is the test's own graph, for storage and the model's callbacks. The engine's goroutine sets it, which may be after Open returns, as on Windows and Android.
 	appScope *core.Scope
 	// windowed is set where the host has the app open its windows itself (testhost.WindowHost): the app's own surface, 0, then shows no view, and the model follows the main window, numbered main once its opening came, 0 before and once it closed. The own surface's batches apply aside, for what they ask of the platform and the application menu, which ownMenu keeps. mu guards main.
@@ -110,6 +116,10 @@ type target struct {
 	answered map[core.Permission]bool
 	taken    map[takenRequest]func(driver.Event)
 	applying uint32
+	// popup is the surface whose batch showed the context menu last (applying), in whose window the platform shows it.
+	popup uint32
+	// frameRates keeps the last preferred frame rate range reported for each surface ID; mu guards it.
+	frameRates map[uint32]core.FrameRateRange
 }
 
 // takenRequest names a request a surface's batch carries: its surface's number and the request's.
@@ -121,6 +131,19 @@ func (t *target) root() *target {
 		return t.owner
 	}
 	return t
+}
+
+// traySurface returns the native surface that drives tray clicks for this app,
+// preferring the app's root surface where desktop backends host tray icons.
+func (t *target) traySurface() (testhost.TraySurface, bool) {
+	root := t.root()
+	if s, ok := root.source.(testhost.TraySurface); ok {
+		return s, true
+	}
+	if s, ok := root.surface.(testhost.TraySurface); ok {
+		return s, true
+	}
+	return nil, false
 }
 
 // syncAnswers reads from the model which permissions the test answers in the platform's place (App.Permissions), for take, on the test's goroutine.
@@ -229,6 +252,9 @@ func destroys(b *driver.MountBatch) bool {
 
 // surfaceEvent queues edits and input reports alongside the surface's batches.
 func (t *target) surfaceEvent(surface uint32, ev driver.Event) {
+	if ev.Kind == driver.EventPressDown || ev.Kind == driver.EventMouseDown || (ev.Kind == driver.EventTouch && ev.Phase == driver.GestureBegan) {
+		t.signalPressDown()
+	}
 	switch ev.Kind {
 	case driver.EventScroll, driver.EventFocus, driver.EventBlur, driver.EventChangeText, driver.EventSelectionChange:
 	case driver.EventAlert:
@@ -281,7 +307,7 @@ func (t *target) applyLive(b *driver.MountBatch) {
 		for _, u := range dropped {
 			driver.ReleaseBatchDrawings(u.batch)
 		}
-		log.Printf("nsgo: the automation stopped following a surface: %s", why)
+		logging.Warnf("nsgo: the automation stopped following a surface: %s", why)
 		fail(automation.Failed, "the automation stopped following the window: "+why)
 	}()
 	t.a.apply(b)
@@ -331,28 +357,34 @@ func (a *App) startTarget(view func(cx *core.Scope) core.Node, fn func(app *core
 		Clock: a.Clock, Storage: a.store, Secrets: a.Secrets,
 	})
 	a.t.Cleanup(func() {
-		// A native context menu tracks outside the test's graph and its window stays open, so one left open would take the next test's first input. Cancel it before disposing the graph, even if its close event has not reached the model yet.
-		if t.surface != nil && a.popupID != 0 {
-			_ = t.surface.ChoosePopup(0)
-		}
-		t.releaseHeld()
 		a.root.Dispose()
 		t.releaseUpdates()
 		a.releaseSurfaceDrawings()
 	})
 	a.seed()
+	a.start = a.Clock.Now()
 	a.anim = driver.NewAnimator(func(driver.Event) {})
 	t.syncAnswers()
+	opts := a.targetOptions(t)
+	opts.Cleanup = a.t.Cleanup
+	opts.Errorf = a.t.Errorf
 	s, err := h.Open(func(cx *core.Scope) core.Node {
 		t.mu.Lock()
 		t.appScope = cx
 		t.mu.Unlock()
 		return app(cx)
-	}, a.targetOptions(t))
+	}, opts)
 	if err != nil {
 		a.t.Fatalf("nsgotest: the platform cannot open the app: %v", err)
 	}
 	t.source, t.surface = s, s
+	// Release input before the engine's cleanup. In particular, a native context menu can still be tracking outside the graph even if its close event has not reached the model yet.
+	a.t.Cleanup(func() {
+		if a.popupID != 0 {
+			_ = t.popupSurface().ChoosePopup(0)
+		}
+		t.releaseHeld()
+	})
 	// The first batch can take longer than a step's quiet time to come,
 	// as on Windows, where the window opens first; with windows, the main window's first, which comes once the platform opened it, unless the app's own surface opened none.
 	for deadline := time.Now().Add(settleWait); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
@@ -387,6 +419,34 @@ func (a *App) targetOptions(t *target) testhost.Options {
 			done(files)
 		})
 	}
+	pickFiles := func(r driver.FilesRequest, done func([]driver.File)) {
+		a.PostTest(func() {
+			var files []driver.File
+			if a.PickFiles != nil {
+				files = a.PickFiles(filePick(r))
+			}
+			done(files)
+		})
+	}
+	pickDirectories := func(r driver.DirectoriesRequest, done func([]driver.Directory)) {
+		a.PostTest(func() {
+			var dirs []driver.Directory
+			if a.PickDirectories != nil {
+				dirs = a.PickDirectories(directoryPick(r))
+			}
+			a.recordPersistedDirectories(r, dirs)
+			done(dirs)
+		})
+	}
+	saveFile := func(r driver.SaveRequest, done func(string)) {
+		a.PostTest(func() {
+			if a.SaveFile == nil {
+				done("")
+				return
+			}
+			done(a.SaveFile(fileSave(r)))
+		})
+	}
 	// The test sets TakePhoto after Start, so the answer reads it as each request comes, on the test's goroutine; without one the user cancels, as headless.
 	takePhoto := func(r driver.PickRequest, done func(*driver.PickedFile, error)) {
 		a.PostTest(func() {
@@ -416,18 +476,27 @@ func (a *App) targetOptions(t *target) testhost.Options {
 		Updater:      a.updater,
 		Environment:  a.environmentPin(),
 		Size:         size, Windows: t.windowed, Storage: a.store, Secrets: a.Secrets, Host: a.host, Clock: clock,
-		FPS:        os.Getenv("NSGO_TEST_FPS") != "",
-		Observe:    t.observe,
-		Event:      t.surfaceEvent,
-		PickImages: pickImages,
-		TakePhoto:  takePhoto,
-		ScanCode:   scanCode,
-		DiskSpace:  a.diskSpace,
-		UserDirs:   a.targetUserDirs(),
-		Answer:     t.take,
+		FPS:             os.Getenv("NSGO_TEST_FPS") != "",
+		Observe:         t.observe,
+		Event:           t.surfaceEvent,
+		FrameRate:       t.observeFrameRate,
+		PickImages:      pickImages,
+		PickFiles:       pickFiles,
+		PickDirectories: pickDirectories,
+		SaveFile:        saveFile,
+		TakePhoto:       takePhoto,
+		ScanCode:        scanCode,
+		DiskSpace:       a.diskSpace,
+		UserDirs:        a.targetUserDirs(),
+		Answer:          t.take,
 		TransitionEnds: func(pending func() bool) {
 			t.mu.Lock()
 			t.transitionsEnding = pending
+			t.mu.Unlock()
+		},
+		StepFrame: func(step func() bool) {
+			t.mu.Lock()
+			t.stepFrames = step
 			t.mu.Unlock()
 		},
 	}
@@ -533,6 +602,9 @@ func (t *target) applySurface(u targetUpdate) {
 			a.apply(u.batch)
 		}
 		a.closeSurface(u.surface)
+		t.mu.Lock()
+		delete(t.frameRates, u.surface)
+		t.mu.Unlock()
 		if u.main {
 			t.mainClosed()
 		}
@@ -550,10 +622,30 @@ func (t *target) applySurface(u targetUpdate) {
 		return
 	}
 	if s.model.target == nil {
-		s.model.target = &target{a: s.model, owner: t, surface: t.windowSurface(u.surface)}
+		s.model.target = &target{a: s.model, owner: t, surfaceID: u.surface, surface: t.windowSurface(u.surface)}
 	}
 	a.applyAside(u.batch)
 	s.model.applySurface(u.batch)
+}
+
+func (t *target) observeFrameRate(surface uint32, rate core.FrameRateRange) {
+	t.mu.Lock()
+	if t.frameRates == nil {
+		t.frameRates = map[uint32]core.FrameRateRange{}
+	}
+	t.frameRates[surface] = rate
+	t.mu.Unlock()
+}
+
+func (t *target) preferredFrameRate() core.FrameRateRange {
+	root := t.root()
+	root.mu.Lock()
+	defer root.mu.Unlock()
+	id := t.surfaceID
+	if t.owner == nil && root.windowed {
+		id = root.main
+	}
+	return root.frameRates[id]
 }
 
 func (t *target) windowSurface(id uint32) testhost.Surface {
@@ -828,11 +920,24 @@ func (t *target) reveal(v *View) driver.Point {
 
 func (t *target) storage() core.Storage { return t.a.root.Storage() }
 
-// menu takes a menu step with the platform's own menus: a platform that
-// shows none skips the test.
-func (t *target) menu(step func(testhost.Surface) error) {
+// popupSurface is the surface whose window shows the context menu, a panel's or another window's as well as the main one's, or the one native steps act on when that window is gone.
+func (t *target) popupSurface() testhost.Surface {
+	if t.windowed {
+		if t.popup == 0 {
+			return t.source
+		}
+		if s := t.windowSurface(t.popup); s != nil {
+			return s
+		}
+	}
+	return t.surface
+}
+
+// menu takes a menu step on s with the platform's own menus: a platform
+// that shows none skips the test.
+func (t *target) menu(s testhost.Surface, step func(testhost.Surface) error) {
 	t.a.t.Helper()
-	if err := step(t.surface); errors.Is(err, testhost.ErrNoMenu) {
+	if err := step(s); errors.Is(err, testhost.ErrNoMenu) {
 		t.a.t.Skipf("nsgotest: %s: %v", t.a.stepName, err)
 	} else {
 		t.check(err)
@@ -858,10 +963,13 @@ func (t *target) takeFrames() {
 		return
 	}
 	limit := t.a.Clock.Now().Add(settleLimit)
+	frame := t.a.frameInterval()
 	for t.a.Clock.Now().Before(limit) {
-		t.a.Clock.Advance(driver.FrameInterval)
-		t.surface.Sync()
+		t.a.Clock.Advance(frame)
+		t.stepFrame()
+		t.syncSurface()
 		t.drain()
+		t.a.stepAllLayoutMotions()
 		if !ending() {
 			break
 		}
@@ -869,9 +977,55 @@ func (t *target) takeFrames() {
 	t.settle()
 }
 
-// advance moves the test's clock, which the app's timers run on, by d:
-// a frame at a time, settling between, when run, else at once. The
-// platform's own animations run in real time.
+func (t *target) stepFrame() bool {
+	root := t.root()
+	root.mu.Lock()
+	step := root.stepFrames
+	root.mu.Unlock()
+	if step == nil {
+		return false
+	}
+	return step()
+}
+
+func (t *target) syncSurface() {
+	if t.surface != nil {
+		t.surface.Sync()
+		return
+	}
+	if t.source != nil {
+		t.source.Sync()
+	}
+}
+
+func (t *target) expectPressDown() (<-chan struct{}, func()) {
+	ch := make(chan struct{})
+	t.mu.Lock()
+	t.pressDownWaiters = append(t.pressDownWaiters, ch)
+	t.mu.Unlock()
+	cancel := func() {
+		t.mu.Lock()
+		if i := slices.Index(t.pressDownWaiters, ch); i >= 0 {
+			t.pressDownWaiters = slices.Delete(t.pressDownWaiters, i, i+1)
+		}
+		t.mu.Unlock()
+	}
+	return ch, cancel
+}
+
+func (t *target) signalPressDown() {
+	t.mu.Lock()
+	waiters := t.pressDownWaiters
+	t.pressDownWaiters = nil
+	t.mu.Unlock()
+	for _, ch := range waiters {
+		close(ch)
+	}
+}
+
+// advance moves the test's clock, which the app's timers and deterministic
+// display frames run on, by d: a frame at a time, stepping any pending frame
+// and syncing between steps, when run, else at once.
 func (t *target) advance(d time.Duration, run bool) {
 	if t.owner != nil {
 		t.owner.advance(d, run)
@@ -885,23 +1039,36 @@ func (t *target) advance(d time.Duration, run bool) {
 	}
 	if !run {
 		t.a.Clock.Jump(d)
+		t.stepFrame()
+		t.syncSurface()
+		t.drain()
+		t.a.stepAllLayoutMotions()
 		t.settle()
 		return
 	}
+	frame := t.a.frameInterval()
 	for d > 0 {
-		step := min(d, driver.FrameInterval)
+		step := min(d, frame)
 		t.a.Clock.Advance(step)
 		d -= step
-		// What the step's timers posted runs before the next step, so
-		// the timers it sets (an interval's next run) fall due in time.
-		t.surface.Sync()
+		// Drive the pending display frame and wait for the engine's commit so
+		// timers, frame callbacks and layout motions advance deterministically
+		// with the manual clock, matching headless elapse.
+		t.stepFrame()
+		t.syncSurface()
 		t.drain()
+		t.a.stepAllLayoutMotions()
 	}
 	t.settle()
 }
 
 func (a *App) environmentPin() testhost.EnvironmentPin {
-	return testhost.EnvironmentPin{Full: a.env, VerticalBarEdge: a.verticalBarEdge, Locale: a.locale}
+	return testhost.EnvironmentPin{
+		Full:                 a.env,
+		VerticalBarEdge:      a.verticalBarEdge,
+		InterfaceOrientation: a.interfaceOrientation,
+		Locale:               a.locale,
+	}
 }
 
 func (t *target) setEnvironment() {
@@ -923,14 +1090,26 @@ func (t *target) press(at driver.Point, hold time.Duration, mods driver.Modifier
 	t.check(t.surface.Press(at, hold, mods))
 }
 
-// pressWhile holds a press for hold, running during once the finger is
-// down.
+// pressWhile holds a press for hold, running during once press-down has been
+// delivered and synced to the engine.
 func (t *target) pressWhile(at driver.Point, hold time.Duration, during func()) {
+	if s, ok := t.surface.(testhost.PressHoldSurface); ok {
+		t.check(s.PressWhile(at, hold, driver.Modifiers{}, during))
+		return
+	}
+	down, cancel := t.root().expectPressDown()
+	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- t.surface.Press(at, hold, driver.Modifiers{}) }()
-	time.Sleep(hold / 2)
-	during()
-	t.check(<-done)
+	select {
+	case <-down:
+		t.syncSurface()
+		during()
+		t.check(<-done)
+	case err := <-done:
+		t.check(err)
+		during()
+	}
 }
 
 func (t *target) rightClick(at driver.Point) { t.check(t.surface.RightClick(at)) }
@@ -981,11 +1160,17 @@ func (t *target) selectRange(v *View, start, end int) {
 }
 
 // ime checks a composition step: a machine without an input method skips
-// the test.
+// the test unless NSGO_REQUIRE_IME=1 is set, which fails instead of skipping
+// so provisioned CI runners never silently drop IME coverage (#3823).
 func (t *target) ime(err error) {
 	t.a.t.Helper()
 	if errors.Is(err, testhost.ErrNoInputMethod) {
+		if testhost.RequireInputMethod() {
+			t.a.t.Fatalf("nsgotest: %s: %v (%s=1 disallows skipping)", t.a.stepName, err, testhost.RequireInputMethodEnv)
+			return
+		}
 		t.a.t.Skipf("nsgotest: %s: %v", t.a.stepName, err)
+		return
 	}
 	t.check(err)
 }
@@ -1023,10 +1208,12 @@ func (t *target) hold(key string, down bool) {
 
 // releaseHeld lets every key KeyDown or KeyCodeDown and mouse button MouseDown still holds come up as the test ends, every other key, by name or by position, before any modifier, so neither the platform nor, on the web, the page keeps one held into the next app the test process opens, such as a later subtest's, and each key comes up with the modifiers it went down with. A key or button a window that has closed held is gone with it; such an up's error is ignored.
 func (t *target) releaseHeld() {
+	released := false
 	if s, ok := t.surface.(testhost.MouseButtonSurface); ok {
 		for b := driver.MouseButtonLeft; b <= driver.MouseButtonForward; b++ {
 			if at, held := t.heldButtons[b]; held {
 				_ = s.MouseUp(at, b, driver.Modifiers{})
+				released = true
 			}
 		}
 	}
@@ -1040,6 +1227,7 @@ func (t *target) releaseHeld() {
 			for _, name := range names {
 				if modifierKey(name) == modifiers {
 					_ = byName.KeyUp(t.held[name])
+					released = true
 				}
 			}
 		}
@@ -1047,12 +1235,18 @@ func (t *target) releaseHeld() {
 			for _, code := range codes {
 				if modifierKey(t.heldCodes[code]) == modifiers {
 					_ = byCode.KeyCodeUp(code, t.heldCodes[code])
+					released = true
 				}
 			}
 		}
 	}
 	t.held = nil
 	t.heldCodes = nil
+	if released && t.surface != nil {
+		// Wait for the engine to deliver the trailing up events before the
+		// following test cleanup closes it.
+		t.surface.Sync()
+	}
 }
 
 // holdCode presses the physical position code, with the key name the US layout puts there for a host whose layout names no key there, and holds it, or lets it come up, where the surface presses positions (testhost.KeyCodeSurface); elsewhere the test skips.
@@ -1123,6 +1317,43 @@ func (t *target) scroll(v *View, d driver.Points) {
 		delta = driver.Point{X: d}
 	}
 	t.check(t.surface.Scroll(at, delta))
+}
+
+// fling delivers a fast touch swipe across v's viewport when the target
+// implements testhost.SwipeSurface, returning true if handled. It syncs the
+// engine once without waiting for fling momentum to rest so callers can drive
+// mid-fling direction reversals.
+func (t *target) fling(v *View, d driver.Points) bool {
+	s, ok := t.surface.(testhost.SwipeSurface)
+	if !ok {
+		return false
+	}
+	box := v.Bounds()
+	var from, to driver.Point
+	if v.Scroll.Horizontal {
+		y := box.Origin.Y + box.Size.Height/2
+		lo := box.Origin.X + box.Size.Width*0.20
+		hi := box.Origin.X + box.Size.Width*0.75
+		if d > 0 {
+			from, to = driver.Point{X: hi, Y: y}, driver.Point{X: lo, Y: y}
+		} else {
+			from, to = driver.Point{X: lo, Y: y}, driver.Point{X: hi, Y: y}
+		}
+	} else {
+		x := box.Origin.X + box.Size.Width/2
+		lo := box.Origin.Y + box.Size.Height*0.20
+		hi := box.Origin.Y + box.Size.Height*0.75
+		if d > 0 {
+			from, to = driver.Point{X: x, Y: hi}, driver.Point{X: x, Y: lo}
+		} else {
+			from, to = driver.Point{X: x, Y: lo}, driver.Point{X: x, Y: hi}
+		}
+	}
+	const flingStep driver.Points = 40 // ~2,500 pt/s at 16 ms touch cadence
+	t.check(s.Swipe([]driver.Point{from, to}, flingStep))
+	t.sync(time.Now().Add(settleWait))
+	t.drain()
+	return true
 }
 
 // scrollIntoView scrolls scroll on the platform until match is within scroll's
@@ -1232,7 +1463,7 @@ func (a *App) capturePNG() ([]byte, bool) {
 	if err != nil {
 		a.t.Fatalf("nsgotest: capture: %v", err)
 	}
-	return append([]byte(nil), png...), fallback
+	return bytes.Clone(png), fallback
 }
 
 // Capture captures the app as the platform shows it and decodes its PNG. On macOS, iOS and tvOS its pixels are sRGB, regardless of the display's color space. Headless runs skip the test because they have no native pixels.
@@ -1262,12 +1493,11 @@ func (a *App) Screenshot(name string) {
 	png, fallback := a.capturePNG()
 	encoded := base64.RawURLEncoding.EncodeToString([]byte(name))
 	// The tool saves it: the app may run on a phone, or in a browser. A device's log keeps lines of a few kilobytes, so it goes in chunks, each with the PNG's length and CRC-32, which the tool checks the joined chunks against: a log that drops or cuts lines, as HarmonyOS's hilog does when it throttles an app, fails the test instead of saving a corrupt image.
-	data := base64.StdEncoding.EncodeToString(png)
 	sum := fmt.Sprintf("%d:%08x", len(png), crc32.ChecksumIEEE(png))
 	if fallback {
 		sum += ":fallback"
 	}
-	// A target whose console cannot carry the chunks, as an iPhone's, has the tool copy the PNG from a file instead.
+	// A target whose console cannot carry the chunks, as an iPhone's or Android device's, has the tool copy the PNG from a file instead.
 	if dir := os.Getenv("NSGO_TEST_SCREENSHOT_DIR"); dir != "" {
 		file, err := writeScreenshotFile(dir, png)
 		if err == nil {
@@ -1276,6 +1506,7 @@ func (a *App) Screenshot(name string) {
 		}
 		a.t.Logf("nsgotest: screenshot %q: %v; printing it instead", name, err)
 	}
+	data := base64.StdEncoding.EncodeToString(png)
 	const chunk = 3000
 	n := (len(data) + chunk - 1) / chunk
 	for i := range n {
@@ -1286,14 +1517,18 @@ func (a *App) Screenshot(name string) {
 // screenshotFiles numbers the screenshot files a test process writes.
 var screenshotFiles atomic.Int64
 
-// writeScreenshotFile saves png under dir, a directory relative to the home directory, and returns the file's path relative to it.
+// writeScreenshotFile saves png under dir, a directory relative to the app's container root (the home directory on iOS and desktop, or the parent of NSGO_CACHE_DIR / NSGO_DATA_DIR on Android), and returns the file's path relative to it.
 func writeScreenshotFile(dir string, png []byte) (string, error) {
-	home, err := os.UserHomeDir()
+	root, err := screenshotFileRoot()
 	if err != nil {
 		return "", err
 	}
+	return writeScreenshotFileAt(root, dir, png)
+}
+
+func writeScreenshotFileAt(root, dir string, png []byte) (string, error) {
 	file := filepath.Join(dir, fmt.Sprintf("shot-%d-%d.png", os.Getpid(), screenshotFiles.Add(1)))
-	path := filepath.Join(home, file)
+	path := filepath.Join(root, file)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
@@ -1301,6 +1536,24 @@ func writeScreenshotFile(dir string, png []byte) (string, error) {
 		return "", err
 	}
 	return filepath.ToSlash(file), nil
+}
+
+// screenshotFileRoot returns the app's writable container root for NSGO_TEST_SCREENSHOT_DIR.
+func screenshotFileRoot() (string, error) {
+	return screenshotFileRootFor(runtime.GOOS, os.Getenv, os.UserHomeDir)
+}
+
+func screenshotFileRootFor(goos string, getenv func(string) string, userHomeDir func() (string, error)) (string, error) {
+	if goos == "android" {
+		// Go's os.UserHomeDir falls back to /sdcard on Android when HOME is unset, which scoped storage forbids apps from writing. The Android runtime passes NSGO_CACHE_DIR (<dataDir>/cache) and NSGO_DATA_DIR (<dataDir>/files), whose parent matches run-as's working directory.
+		if dir := getenv("NSGO_CACHE_DIR"); dir != "" {
+			return filepath.Dir(filepath.Clean(dir)), nil
+		}
+		if dir := getenv("NSGO_DATA_DIR"); dir != "" {
+			return filepath.Dir(filepath.Clean(dir)), nil
+		}
+	}
+	return userHomeDir()
 }
 
 // screenshotPNG settles and captures the app as the platform shows it.

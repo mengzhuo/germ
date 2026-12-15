@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/draw"
 	"image/gif"
 	"image/jpeg"
@@ -26,6 +27,7 @@ import (
 	"math"
 	"time"
 
+	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/webp"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -56,7 +58,7 @@ const (
 	// stop at the last of them.
 	MaxFrames = 600
 	// MaxAnimationBytes is the most bytes an animation's frames take:
-	// larger animations decode their first frame only.
+	// larger animations downscale their decoded frames to fit.
 	MaxAnimationBytes = 48 << 20
 )
 
@@ -81,6 +83,7 @@ const (
 	GIF
 	WebP
 	SVG
+	KTX2
 )
 
 func (f Format) String() string {
@@ -95,6 +98,8 @@ func (f Format) String() string {
 		return "WebP"
 	case SVG:
 		return "SVG"
+	case KTX2:
+		return "KTX2"
 	}
 	return "unknown"
 }
@@ -113,6 +118,8 @@ const (
 // draws an SVG oversampled.
 type Options struct {
 	Layout Layout
+	// Straight, when true, preserves unpremultiplied (straight) RGB and alpha channels instead of premultiplying RGB by alpha.
+	Straight bool
 	// Cover, when positive, draws an SVG with its shorter side Cover
 	// pixels long: given a view's longer side in pixels, the raster is
 	// never enlarged however the view fits it (NSH's
@@ -124,6 +131,9 @@ type Options struct {
 	// Oversample pixels per point and at most MaxOversampledSide a side
 	// (svg::rasterize_oversampled).
 	Scale float32
+	// Still, when true, decodes only the first frame of animated GIF, WebP
+	// and APNG images without decoding or allocating later frames.
+	Still bool
 }
 
 // Image is a decoded image: one frame, or the frames of an animation, each
@@ -166,6 +176,8 @@ func Sniff(data []byte) Format {
 		return GIF
 	case len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && string(data[8:12]) == "WEBP":
 		return WebP
+	case driver.IsKTX2(data):
+		return KTX2
 	case sniffSVG(data):
 		return SVG
 	}
@@ -181,14 +193,31 @@ func Decode(data []byte, opts Options) (img *Image, err error) {
 	}()
 	format := Sniff(data)
 	switch format {
-	case PNG, JPEG:
-		img, err = decodeStill(data, format)
+	case PNG:
+		img, err = decodePNG(data, opts.Straight, opts.Still)
+	case JPEG:
+		img, err = decodeStill(data, format, opts.Straight)
 	case GIF:
-		img, err = decodeGIF(data)
+		img, err = decodeGIF(data, opts.Still)
+		if err == nil && opts.Straight {
+			unpremultiplyFrames(img.Frames)
+		}
 	case WebP:
-		img, err = decodeWebP(data)
+		img, err = decodeWebP(data, opts.Straight, opts.Still)
+	case KTX2:
+		var comp *driver.CompressedImage
+		comp, err = driver.ParseKTX2(data)
+		if err == nil {
+			img, err = FromCompressed(comp, RGBA)
+			if err == nil && opts.Straight {
+				unpremultiplyFrames(img.Frames)
+			}
+		}
 	case SVG:
 		img, err = decodeSVG(data, opts)
+		if err == nil && opts.Straight {
+			unpremultiplyFrames(img.Frames)
+		}
 	default:
 		return nil, ErrFormat
 	}
@@ -223,6 +252,8 @@ func Size(data []byte) (size driver.Size, err error) {
 		cfg, err = gif.DecodeConfig(bytes.NewReader(data))
 	case WebP:
 		cfg, err = webp.DecodeConfig(bytes.NewReader(data))
+	case KTX2:
+		return driver.KTX2Size(data)
 	case SVG:
 		s, err := SVGSize(data)
 		if err != nil {
@@ -240,7 +271,7 @@ func Size(data []byte) (size driver.Size, err error) {
 }
 
 // decodeStill decodes a PNG or a JPEG.
-func decodeStill(data []byte, format Format) (*Image, error) {
+func decodeStill(data []byte, format Format, straight bool) (*Image, error) {
 	decodeConfig, decode := png.DecodeConfig, png.Decode
 	if format == JPEG {
 		decodeConfig, decode = jpeg.DecodeConfig, jpeg.Decode
@@ -256,7 +287,7 @@ func decodeStill(data []byte, format Format) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	return still(m), nil
+	return still(m, straight), nil
 }
 
 // checkBitmap refuses a bitmap without pixels or over MaxBitmapPixels.
@@ -271,14 +302,73 @@ func checkBitmap(w, h int) error {
 }
 
 // still makes a one-frame Image of m.
-func still(m image.Image) *Image {
-	rgba := premultiplied(m)
-	w, h := rgba.Rect.Dx(), rgba.Rect.Dy()
+func still(m image.Image, straight bool) *Image {
+	b := m.Bounds()
+	w, h := b.Dx(), b.Dy()
+	var pix []byte
+	if straight {
+		pix = straightRGBA(m)
+	} else {
+		pix = premultiplied(m).Pix
+	}
 	return &Image{
 		Width:  w,
 		Height: h,
 		Size:   driver.Size{Width: driver.Points(w), Height: driver.Points(h)},
-		Frames: []Frame{{Pix: rgba.Pix}},
+		Frames: []Frame{{Pix: pix}},
+	}
+}
+
+func straightRGBA(m image.Image) []byte {
+	b := m.Bounds()
+	w, h := b.Dx(), b.Dy()
+	out := make([]byte, w*h*4)
+	switch img := m.(type) {
+	case *image.NRGBA:
+		row := w * 4
+		for y := range h {
+			off := img.PixOffset(b.Min.X, b.Min.Y+y)
+			copy(out[y*row:(y+1)*row], img.Pix[off:off+row])
+		}
+		return out
+	case *image.NRGBA64:
+		for y := range h {
+			for x := range w {
+				off := img.PixOffset(b.Min.X+x, b.Min.Y+y)
+				di := (y*w + x) * 4
+				out[di+0] = img.Pix[off+0]
+				out[di+1] = img.Pix[off+2]
+				out[di+2] = img.Pix[off+4]
+				out[di+3] = img.Pix[off+6]
+			}
+		}
+		return out
+	default:
+		for y := range h {
+			for x := range w {
+				c := color.NRGBAModel.Convert(m.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+				di := (y*w + x) * 4
+				out[di+0] = c.R
+				out[di+1] = c.G
+				out[di+2] = c.B
+				out[di+3] = c.A
+			}
+		}
+		return out
+	}
+}
+
+func unpremultiplyFrames(frames []Frame) {
+	for _, f := range frames {
+		pix := f.Pix
+		for i := 0; i+3 < len(pix); i += 4 {
+			a := pix[i+3]
+			if a > 0 && a < 255 {
+				pix[i+0] = uint8(min((uint32(pix[i+0])*255+uint32(a)/2)/uint32(a), 255))
+				pix[i+1] = uint8(min((uint32(pix[i+1])*255+uint32(a)/2)/uint32(a), 255))
+				pix[i+2] = uint8(min((uint32(pix[i+2])*255+uint32(a)/2)/uint32(a), 255))
+			}
+		}
 	}
 }
 
@@ -304,4 +394,46 @@ func frameDelay(d time.Duration) time.Duration {
 		return 100 * time.Millisecond
 	}
 	return d
+}
+
+// animationOutputSize returns the frame dimensions (outW, outH) that fit
+// keep frames within MaxAnimationBytes while preserving aspect ratio.
+func animationOutputSize(w, h, keep int) (int, int) {
+	if keep <= 1 || w <= 0 || h <= 0 {
+		return w, h
+	}
+	if int64(keep)*int64(w)*int64(h)*4 <= MaxAnimationBytes {
+		return w, h
+	}
+	maxFramePixels := MaxAnimationBytes / (int64(keep) * 4)
+	if maxFramePixels <= 1 {
+		return 1, 1
+	}
+	scale := math.Sqrt(float64(maxFramePixels) / (float64(w) * float64(h)))
+	outW := max(1, int(math.Floor(float64(w)*scale)))
+	outH := max(1, int(math.Floor(float64(h)*scale)))
+	if outH == 1 && int64(outW) > maxFramePixels {
+		outW = int(maxFramePixels)
+	} else if outW == 1 && int64(outH) > maxFramePixels {
+		outH = int(maxFramePixels)
+	}
+	for int64(outW)*int64(outH) > maxFramePixels && (outW > 1 || outH > 1) {
+		if outW >= outH && outW > 1 {
+			outW--
+		} else if outH > 1 {
+			outH--
+		}
+	}
+	return outW, outH
+}
+
+// snapshotFrame returns a copy of canvas's pixels, downscaled to outW×outH
+// when smaller than canvas.
+func snapshotFrame(canvas *image.RGBA, outW, outH int) []byte {
+	if canvas.Bounds().Dx() == outW && canvas.Bounds().Dy() == outH {
+		return bytes.Clone(canvas.Pix)
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, outW, outH))
+	xdraw.BiLinear.Scale(dst, dst.Rect, canvas, canvas.Rect, xdraw.Src, nil)
+	return dst.Pix
 }

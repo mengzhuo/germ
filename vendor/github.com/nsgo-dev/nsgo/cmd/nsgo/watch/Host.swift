@@ -14,6 +14,7 @@ import AuthenticationServices
 import AVFAudio
 import EventKit
 import CoreBluetooth
+import WatchKit
 
 // MARK: The bridge
 
@@ -47,6 +48,10 @@ struct Bridge {
 	/// Digital Crown rotation: phase (0 began, 1 changed, 2 ended/idle),
 	/// delta in crown units since the last report, and velocity in units/sec.
 	var crown: @convention(c) (UInt8, Double, Double) -> Void
+	/// A WKApplicationRefreshBackgroundTask started for runID.
+	var bgRefresh: @convention(c) (UInt64) -> Void
+	/// The system expired the WKApplicationRefreshBackgroundTask for runID.
+	var bgRefreshStop: @convention(c) (UInt64) -> Void
 }
 
 var bridge: Bridge?
@@ -55,7 +60,7 @@ var bridge: Bridge?
 /// order.
 @_cdecl("nsgo_watch_connect")
 public func nsgoWatchConnect(_ fns: UnsafePointer<UnsafeRawPointer>, _ n: Int) {
-	guard n >= 12 else { return }
+	guard n >= 14 else { return }
 	bridge = Bridge(
 		size: unsafeBitCast(fns[0], to: (@convention(c) (Double, Double, Double, Double, Double, Double, Double, UInt32) -> Void).self),
 		touch: unsafeBitCast(fns[1], to: (@convention(c) (UInt8, Double, Double, Double) -> Void).self),
@@ -68,7 +73,10 @@ public func nsgoWatchConnect(_ fns: UnsafePointer<UnsafeRawPointer>, _ n: Int) {
 		snapshot: unsafeBitCast(fns[8], to: (@convention(c) (UnsafePointer<UInt8>?, Int) -> Void).self),
 		auth: unsafeBitCast(fns[9], to: (@convention(c) (UInt32, UInt8, UnsafePointer<UInt8>?, Int) -> Void).self),
 		permission: unsafeBitCast(fns[10], to: (@convention(c) (UInt32, UInt8) -> Void).self),
-		crown: unsafeBitCast(fns[11], to: (@convention(c) (UInt8, Double, Double) -> Void).self))
+		crown: unsafeBitCast(fns[11], to: (@convention(c) (UInt8, Double, Double) -> Void).self),
+		bgRefresh: unsafeBitCast(fns[12], to: (@convention(c) (UInt64) -> Void).self),
+		bgRefreshStop: unsafeBitCast(fns[13], to: (@convention(c) (UInt64) -> Void).self))
+	Store.shared.onAlertAnswer = { id, index in bridge?.alert(id, index) }
 }
 
 /// nsgo_watch_main runs the app on the calling thread, the main thread,
@@ -81,7 +89,8 @@ public func nsgoWatchMain() {
 /// nsgo_watch_apply applies a batch of ops Go wrote (Store.apply), on the
 /// main thread.
 @_cdecl("nsgo_watch_apply")
-public func nsgoWatchApply(_ data: UnsafePointer<UInt8>, _ n: Int) {
+public func nsgoWatchApply(_ data: UnsafePointer<UInt8>?, _ n: Int) {
+	guard let data, n > 0 else { return }
 	Store.shared.apply(Reader(base: data, count: n))
 }
 
@@ -394,39 +403,57 @@ final class Permissions: NSObject, CBCentralManagerDelegate {
 // MARK: The tree
 
 /// Reader reads what Go's writer wrote: little-endian numbers and
-/// length-prefixed UTF-8.
+/// length-prefixed UTF-8. Every read checks bounds against count and throws
+/// Truncated on a short or malformed buffer.
 struct Reader {
+	struct Truncated: Error {}
+
 	let base: UnsafePointer<UInt8>
 	let count: Int
 	var at = 0
 
-	var more: Bool { at < count }
-
-	mutating func u8() -> UInt8 {
-		defer { at += 1 }
-		return base[at]
+	init(base: UnsafePointer<UInt8>, count: Int) {
+		self.base = base
+		self.count = max(count, 0)
 	}
 
-	mutating func u32() -> UInt32 {
+	var remaining: Int { count - at }
+	var more: Bool { at < count }
+
+	private mutating func take(_ n: Int) throws -> UnsafePointer<UInt8> {
+		guard n >= 0, n <= count - at else { throw Truncated() }
+		let p = base + at
+		at += n
+		return p
+	}
+
+	mutating func u8() throws -> UInt8 {
+		return try take(1).pointee
+	}
+
+	mutating func u32() throws -> UInt32 {
+		let p = try take(4)
 		var v: UInt32 = 0
-		memcpy(&v, base + at, 4)
-		at += 4
+		memcpy(&v, p, 4)
 		return UInt32(littleEndian: v)
 	}
 
-	mutating func f64() -> Double {
+	mutating func f64() throws -> Double {
+		let p = try take(8)
 		var v: UInt64 = 0
-		memcpy(&v, base + at, 8)
-		at += 8
+		memcpy(&v, p, 8)
 		return Double(bitPattern: UInt64(littleEndian: v))
 	}
 
-	mutating func rect() -> CGRect { CGRect(x: f64(), y: f64(), width: f64(), height: f64()) }
+	mutating func rect() throws -> CGRect {
+		try CGRect(x: f64(), y: f64(), width: f64(), height: f64())
+	}
 
-	mutating func string() -> String {
-		let n = Int(u32())
-		defer { at += n }
-		return String(decoding: UnsafeBufferPointer(start: base + at, count: n), as: UTF8.self)
+	mutating func string() throws -> String {
+		guard let n = Int(exactly: try u32()) else { throw Truncated() }
+		if n == 0 { return "" }
+		let p = try take(n)
+		return String(decoding: UnsafeBufferPointer(start: p, count: n), as: UTF8.self)
 	}
 }
 
@@ -552,6 +579,13 @@ struct Alert: Identifiable {
 	var root: Node?
 	var ticking = false
 	var alert: Alert?
+	@ObservationIgnored var alertQueue: [Alert] = []
+	@ObservationIgnored var alertAnsweredID: UInt32?
+	@ObservationIgnored var alertPendingDismissID: UInt32?
+	@ObservationIgnored var alertDismissing = false
+	@ObservationIgnored var alertPresentDelay: TimeInterval = 0.35
+	@ObservationIgnored private var alertDismissGen: UInt64 = 0
+	@ObservationIgnored var onAlertAnswer: (UInt32, Int32) -> Void = { _, _ in }
 	/// crownMode is 0 when SwiftUI's ScrollViews own the Digital Crown, 1 for
 	/// continuous wheel/pan views, and 2 for detent value-turning views.
 	var crownMode: UInt8 = 0
@@ -570,155 +604,166 @@ struct Alert: Identifiable {
 
 	func apply(_ r: Reader) {
 		var r = r
-		while r.more {
-			guard let op = Op(rawValue: r.u8()) else { return }
-			switch op {
-			case .create:
-				let id = r.u32()
-				nodes[id] = Node(id: id, kind: Kind(rawValue: r.u8()) ?? .view)
-			case .insert:
-				let id = r.u32(), parent = r.u32(), before = r.u32()
-				guard let n = nodes[id], let p = nodes[parent] else { continue }
-				detach(n)
-				// Before is the sibling n goes under; 0 puts it on top.
-				if before != 0, let i = p.children.firstIndex(where: { $0.id == before }) {
-					p.children.insert(n, at: i)
-				} else {
-					p.children.append(n)
-				}
-				n.parent = p
-			case .remove:
-				if let n = nodes[r.u32()] { detach(n) }
-			case .delete:
-				let id = r.u32()
-				if focusedField == id { focusedField = 0 }
-				if let n = nodes.removeValue(forKey: id) {
-					clearSticky(n)
+		do {
+			while r.more {
+				guard let op = Op(rawValue: try r.u8()) else { return }
+				switch op {
+				case .create:
+					let id = try r.u32()
+					let kind = Kind(rawValue: try r.u8()) ?? .view
+					nodes[id] = Node(id: id, kind: kind)
+				case .insert:
+					let id = try r.u32(), parent = try r.u32(), before = try r.u32()
+					guard let n = nodes[id], let p = nodes[parent] else { continue }
 					detach(n)
+					// Before is the sibling n goes under; 0 puts it on top.
+					if before != 0, let i = p.children.firstIndex(where: { $0.id == before }) {
+						p.children.insert(n, at: i)
+					} else {
+						p.children.append(n)
+					}
+					n.parent = p
+				case .remove:
+					let id = try r.u32()
+					if let n = nodes[id] { detach(n) }
+				case .delete:
+					let id = try r.u32()
+					if focusedField == id { focusedField = 0 }
+					if let n = nodes.removeValue(forKey: id) {
+						clearSticky(n)
+						detach(n)
+					}
+				case .frame:
+					let id = try r.u32(), f = try r.rect()
+					if let n = nodes[id], n.frame != f { n.frame = f }
+				case .look:
+					let id = try r.u32()
+					let opacity = try r.f64(), hidden = try r.u8() != 0, clips = try r.u8() != 0
+					let radii = try RectangleCornerRadii(topLeading: r.f64(), bottomLeading: r.f64(), bottomTrailing: r.f64(), topTrailing: r.f64())
+					let inset = try EdgeInsets(top: r.f64(), leading: r.f64(), bottom: r.f64(), trailing: r.f64())
+					let t = try CGAffineTransform(a: r.f64(), b: r.f64(), c: r.f64(), d: r.f64(), tx: r.f64(), ty: r.f64())
+					guard let n = nodes[id] else { continue }
+					if n.opacity != opacity { n.opacity = opacity }
+					if n.hidden != hidden { n.hidden = hidden }
+					if n.clips != clips { n.clips = clips }
+					if n.radii != radii { n.radii = radii }
+					if n.inset != inset { n.inset = inset }
+					if n.transform != t { n.transform = t }
+				case .ink:
+					let id = try r.u32(), draws = try r.u8() != 0, ink = try r.rect()
+					guard let n = nodes[id] else { continue }
+					if n.draws != draws { n.draws = draws }
+					if n.ink != ink { n.ink = ink }
+					n.version += 1
+				case .redraw:
+					let id = try r.u32()
+					nodes[id]?.version += 1
+				case .scroll:
+					let id = try r.u32(), horizontal = try r.u8() != 0, indicator = try r.u8() != 0
+					let content = try CGSize(width: r.f64(), height: r.f64())
+					guard let n = nodes[id] else { continue }
+					let axisChanged = n.horizontal != horizontal
+					if axisChanged { n.horizontal = horizontal }
+					if n.indicator != indicator { n.indicator = indicator }
+					if n.content != content { n.content = content }
+					if axisChanged && !n.stickyCells.isEmpty { pinSticky(n) }
+				case .scrollTo:
+					let id = try r.u32(), x = try r.f64(), y = try r.f64(), animated = try r.u8() != 0
+					guard let n = nodes[id] else { continue }
+					let pt = CGPoint(x: x, y: y)
+					// ScrollPosition measures a point from where the content rests, as Go does.
+					if animated {
+						withAnimation { n.position.scrollTo(point: pt) }
+					} else {
+						n.position.scrollTo(point: pt)
+						n.offset = pt
+						if !n.stickyCells.isEmpty { pinSticky(n) }
+					}
+				case .input:
+					let id = try r.u32(), placeholder = try r.string(), secure = try r.u8() != 0, disabled = try r.u8() != 0, text = try r.string()
+					guard let n = nodes[id] else { continue }
+					n.placeholder = placeholder
+					n.secure = secure
+					n.disabled = disabled
+					if n.text != text { n.text = text }
+				case .focus:
+					let id = try r.u32()
+					if let n = nodes[id] {
+						n.focused = true
+						if n.kind == .input { focusedField = id }
+					}
+				case .blur:
+					let id = try r.u32()
+					if let n = nodes[id] {
+						n.focused = false
+					}
+					if focusedField == id { focusedField = 0 }
+				case .alert:
+					let id = try r.u32(), title = try r.string(), message = try r.string()
+					guard let count = Int(exactly: try r.u32()), count <= r.remaining / 5 else { return }
+					var actions: [(String, UInt8)] = []
+					actions.reserveCapacity(count)
+					for _ in 0..<count { actions.append((try r.string(), try r.u8())) }
+					enqueueAlert(Alert(id: id, title: title, message: message, actions: actions))
+				case .root:
+					let n = nodes[try r.u32()]
+					if root !== n { root = n }
+				case .cull:
+					let id = try r.u32(), culled = try r.u8() != 0
+					if let n = nodes[id], n.culled != culled { n.culled = culled }
+				case .dismiss:
+					let id = try r.u32()
+					dismissAlert(id)
+				case .lock:
+					let id = try r.u32(), locked = try r.u8() != 0
+					if let n = nodes[id], n.locked != locked { n.locked = locked }
+				case .access:
+					let id = try r.u32(), flags = try r.u8(), traits = try r.u32()
+					let label = try r.string(), hint = try r.string(), value = try r.string()
+					guard let n = nodes[id] else { continue }
+					if n.a11yFlags != flags { n.a11yFlags = flags }
+					if n.a11yTraits != traits { n.a11yTraits = traits }
+					if n.a11yLabel != label { n.a11yLabel = label }
+					if n.a11yHint != hint { n.a11yHint = hint }
+					if n.a11yValue != value { n.a11yValue = value }
+				case .authSession:
+					let id = try r.u32(), command = try r.u8()
+					if command == 1 {
+						let url = try r.string(), scheme = try r.string(), host = try r.string(), path = try r.string(), ephemeral = try r.u8() != 0
+						authSessions.open(id, url: url, scheme: scheme, host: host, path: path, ephemeral: ephemeral)
+					} else if command == 2 {
+						authSessions.cancel(id)
+					} else {
+						return
+					}
+				case .permission:
+					let id = try r.u32(), kind = try r.u8(), ask = try r.u8() != 0
+					permissions.handle(id, kind: kind, ask: ask)
+				case .stickyCells:
+					let id = try r.u32()
+					guard let count = Int(exactly: try r.u32()), count <= r.remaining / 20 else { return }
+					var cells: [StickyCell] = []
+					cells.reserveCapacity(count)
+					for _ in 0..<count {
+						cells.append(try StickyCell(cell: r.u32(), start: r.f64(), end: r.f64()))
+					}
+					guard let n = nodes[id] else { continue }
+					setSticky(n, cells: cells)
+				case .retire:
+					let id = try r.u32()
+					if focusedField == id { focusedField = 0 }
+					if let n = nodes[id] {
+						n.leaving = true
+						n.focused = false
+						n.locked = true
+					}
+				case .crown:
+					let mode = try r.u8()
+					if crownMode != mode { crownMode = mode }
 				}
-			case .frame:
-				let id = r.u32(), f = r.rect()
-				if let n = nodes[id], n.frame != f { n.frame = f }
-			case .look:
-				let id = r.u32()
-				let opacity = r.f64(), hidden = r.u8() != 0, clips = r.u8() != 0
-				let radii = RectangleCornerRadii(topLeading: r.f64(), bottomLeading: r.f64(), bottomTrailing: r.f64(), topTrailing: r.f64())
-				let inset = EdgeInsets(top: r.f64(), leading: r.f64(), bottom: r.f64(), trailing: r.f64())
-				let t = CGAffineTransform(a: r.f64(), b: r.f64(), c: r.f64(), d: r.f64(), tx: r.f64(), ty: r.f64())
-				guard let n = nodes[id] else { continue }
-				if n.opacity != opacity { n.opacity = opacity }
-				if n.hidden != hidden { n.hidden = hidden }
-				if n.clips != clips { n.clips = clips }
-				if n.radii != radii { n.radii = radii }
-				if n.inset != inset { n.inset = inset }
-				if n.transform != t { n.transform = t }
-			case .ink:
-				let id = r.u32(), draws = r.u8() != 0, ink = r.rect()
-				guard let n = nodes[id] else { continue }
-				if n.draws != draws { n.draws = draws }
-				if n.ink != ink { n.ink = ink }
-				n.version += 1
-			case .redraw:
-				nodes[r.u32()]?.version += 1
-			case .scroll:
-				let id = r.u32(), horizontal = r.u8() != 0, indicator = r.u8() != 0
-				let content = CGSize(width: r.f64(), height: r.f64())
-				guard let n = nodes[id] else { continue }
-				let axisChanged = n.horizontal != horizontal
-				if axisChanged { n.horizontal = horizontal }
-				if n.indicator != indicator { n.indicator = indicator }
-				if n.content != content { n.content = content }
-				if axisChanged && !n.stickyCells.isEmpty { pinSticky(n) }
-			case .scrollTo:
-				let id = r.u32(), x = r.f64(), y = r.f64(), animated = r.u8() != 0
-				guard let n = nodes[id] else { continue }
-				let pt = CGPoint(x: x, y: y)
-				// ScrollPosition measures a point from where the content rests, as Go does.
-				if animated {
-					withAnimation { n.position.scrollTo(point: pt) }
-				} else {
-					n.position.scrollTo(point: pt)
-					n.offset = pt
-					if !n.stickyCells.isEmpty { pinSticky(n) }
-				}
-			case .input:
-				let id = r.u32(), placeholder = r.string(), secure = r.u8() != 0, disabled = r.u8() != 0
-				guard let n = nodes[id] else { continue }
-				n.placeholder = placeholder
-				n.secure = secure
-				n.disabled = disabled
-				let text = r.string()
-				if n.text != text { n.text = text }
-			case .focus:
-				let id = r.u32()
-				if let n = nodes[id] {
-					n.focused = true
-					if n.kind == .input { focusedField = id }
-				}
-			case .blur:
-				let id = r.u32()
-				if let n = nodes[id] {
-					n.focused = false
-				}
-				if focusedField == id { focusedField = 0 }
-			case .alert:
-				let id = r.u32(), title = r.string(), message = r.string()
-				var actions: [(String, UInt8)] = []
-				for _ in 0..<r.u8() { actions.append((r.string(), r.u8())) }
-				alert = Alert(id: id, title: title, message: message, actions: actions)
-			case .root:
-				let n = nodes[r.u32()]
-				if root !== n { root = n }
-			case .cull:
-				let id = r.u32(), culled = r.u8() != 0
-				if let n = nodes[id], n.culled != culled { n.culled = culled }
-			case .dismiss:
-				if alert?.id == r.u32() { alert = nil }
-			case .lock:
-				let id = r.u32(), locked = r.u8() != 0
-				if let n = nodes[id], n.locked != locked { n.locked = locked }
-			case .access:
-				let id = r.u32(), flags = r.u8(), traits = r.u32()
-				let label = r.string(), hint = r.string(), value = r.string()
-				guard let n = nodes[id] else { continue }
-				if n.a11yFlags != flags { n.a11yFlags = flags }
-				if n.a11yTraits != traits { n.a11yTraits = traits }
-				if n.a11yLabel != label { n.a11yLabel = label }
-				if n.a11yHint != hint { n.a11yHint = hint }
-				if n.a11yValue != value { n.a11yValue = value }
-			case .authSession:
-				let id = r.u32(), command = r.u8()
-				if command == 1 {
-					let url = r.string(), scheme = r.string(), host = r.string(), path = r.string(), ephemeral = r.u8() != 0
-					authSessions.open(id, url: url, scheme: scheme, host: host, path: path, ephemeral: ephemeral)
-				} else if command == 2 {
-					authSessions.cancel(id)
-				}
-			case .permission:
-				let id = r.u32(), kind = r.u8(), ask = r.u8() != 0
-				permissions.handle(id, kind: kind, ask: ask)
-			case .stickyCells:
-				let id = r.u32()
-				let count = Int(r.u32())
-				var cells: [StickyCell] = []
-				cells.reserveCapacity(count)
-				for _ in 0..<count {
-					cells.append(StickyCell(cell: r.u32(), start: r.f64(), end: r.f64()))
-				}
-				guard let n = nodes[id] else { continue }
-				setSticky(n, cells: cells)
-			case .retire:
-				let id = r.u32()
-				if focusedField == id { focusedField = 0 }
-				if let n = nodes[id] {
-					n.leaving = true
-					n.focused = false
-					n.locked = true
-				}
-			case .crown:
-				let mode = r.u8()
-				if crownMode != mode { crownMode = mode }
 			}
+		} catch {
+			return
 		}
 	}
 
@@ -764,6 +809,92 @@ struct Alert: Identifiable {
 		if let p = n.parent {
 			p.children.removeAll { $0 === n }
 			n.parent = nil
+		}
+	}
+
+	/// enqueueAlert presents next immediately when idle, or queues it behind
+	/// the currently showing or dismissing alert so every alert runs its callback.
+	func enqueueAlert(_ next: Alert) {
+		if alert == nil && !alertDismissing {
+			alertAnsweredID = nil
+			alertPendingDismissID = nil
+			alert = next
+		} else {
+			alertQueue.append(next)
+		}
+	}
+
+	/// answerAlert reports the chosen button index (or -1 for the default OK)
+	/// once and schedules the next queued alert after dismissal settles.
+	func answerAlert(_ id: UInt32, index: Int32) {
+		guard alert?.id == id || alertPendingDismissID == id, alertAnsweredID != id else { return }
+		alertAnsweredID = id
+		alertPendingDismissID = nil
+		alertDismissing = true
+		if alert?.id == id { alert = nil }
+		onAlertAnswer(id, index)
+		scheduleNextAlert()
+	}
+
+	/// dismissedAlert handles SwiftUI clearing isPresented. It defers reporting
+	/// -1 to the next main-queue turn so a button action firing in the same
+	/// event tick still wins over an implicit dismissal.
+	func dismissedAlert() {
+		guard let current = alert else { return }
+		let id = current.id
+		alert = nil
+		guard alertAnsweredID != id else { return }
+		alertPendingDismissID = id
+		alertDismissing = true
+		DispatchQueue.main.async { [self] in
+			finishPendingDismiss(id)
+		}
+	}
+
+	func finishPendingDismiss(_ id: UInt32) {
+		guard alertPendingDismissID == id else { return }
+		alertPendingDismissID = nil
+		guard alertAnsweredID != id else { return }
+		alertAnsweredID = id
+		onAlertAnswer(id, -1)
+		scheduleNextAlert()
+	}
+
+	/// dismissAlert handles opDismiss from Go (testSurface.Answer), clearing
+	/// the matching active or queued alert without answering a second time.
+	func dismissAlert(_ id: UInt32) {
+		if alert?.id == id || alertPendingDismissID == id {
+			alertAnsweredID = id
+			alertPendingDismissID = nil
+			alertDismissing = true
+			if alert?.id == id { alert = nil }
+			scheduleNextAlert()
+		} else {
+			alertQueue.removeAll { $0.id == id }
+		}
+	}
+
+	func presentNextAlert() {
+		alertDismissGen &+= 1
+		alertDismissing = false
+		if alert == nil, !alertQueue.isEmpty {
+			alertAnsweredID = nil
+			alertPendingDismissID = nil
+			alert = alertQueue.removeFirst()
+		}
+	}
+
+	private func scheduleNextAlert() {
+		alertDismissGen &+= 1
+		let gen = alertDismissGen
+		let run = { [self] in
+			guard alertDismissGen == gen else { return }
+			presentNextAlert()
+		}
+		if alertPresentDelay <= 0 {
+			DispatchQueue.main.async(execute: run)
+		} else {
+			DispatchQueue.main.asyncAfter(deadline: .now() + alertPresentDelay, execute: run)
 		}
 	}
 }
@@ -1067,6 +1198,8 @@ struct Root: View {
 	@Environment(\.accessibilityReduceMotion) private var reduceMotion
 	@Environment(\.colorSchemeContrast) private var contrast
 	@Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+	@Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+	@Environment(\.accessibilitySwitchControlEnabled) private var switchControl
 	@Environment(\.scenePhase) private var phase
 	@Environment(\.dynamicTypeSize) private var typeSize
 	@State private var touching = false
@@ -1109,15 +1242,23 @@ struct Root: View {
 			.onChange(of: reduceMotion) { report(geo) }
 			.onChange(of: contrast) { report(geo) }
 			.onChange(of: voiceOver) { report(geo) }
+			.onChange(of: differentiateWithoutColor) { report(geo) }
+			.onChange(of: switchControl) { report(geo) }
 			.onChange(of: typeSize) { report(geo) }
 		}
 		.coordinateSpace(.named("nsgo"))
 		.ignoresSafeArea()
-		.alert(store.alert?.title ?? "", isPresented: Binding(get: { store.alert != nil }, set: { if !$0 { store.alert = nil } }),
+		.alert(store.alert?.title ?? "", isPresented: Binding(get: { store.alert != nil }, set: { if !$0 { store.dismissedAlert() } }),
 			presenting: store.alert) { a in
-			ForEach(Array(a.actions.enumerated()), id: \.offset) { i, action in
-				Button(action.0, role: action.1 == 2 ? .destructive : action.1 == 1 ? .cancel : nil) {
-					bridge?.alert(a.id, Int32(i))
+			if a.actions.isEmpty {
+				Button("OK", role: .cancel) {
+					store.answerAlert(a.id, index: -1)
+				}
+			} else {
+				ForEach(Array(a.actions.enumerated()), id: \.offset) { i, action in
+					Button(action.0, role: action.1 == 2 ? .destructive : action.1 == 1 ? .cancel : nil) {
+						store.answerAlert(a.id, index: Int32(i))
+					}
 				}
 			}
 		} message: { a in
@@ -1129,7 +1270,8 @@ struct Root: View {
 	}
 
 	/// report sends the surface's size, scale, safe area and traits: dark
-	/// (1), reduce motion (2) and VoiceOver (4), with the text size's
+	/// (1), reduce motion (2), VoiceOver (4), contrast (8), differentiate
+	/// without color (16) and switch control (32), with the text size's
 	/// step from the default in the bits above 8.
 	func report(_ geo: GeometryProxy) {
 		store.size = geo.size
@@ -1140,6 +1282,8 @@ struct Root: View {
 		if reduceMotion { flags |= 2 }
 		if contrast == .increased { flags |= 8 }
 		if voiceOver { flags |= 4 }
+		if differentiateWithoutColor { flags |= 16 }
+		if switchControl { flags |= 32 }
 		let steps: [DynamicTypeSize] = [.xSmall, .small, .medium, .large, .xLarge, .xxLarge, .xxxLarge,
 			.accessibility1, .accessibility2, .accessibility3, .accessibility4, .accessibility5]
 		let step = (steps.firstIndex(of: typeSize) ?? 3) - 3
@@ -1148,7 +1292,88 @@ struct Root: View {
 	}
 }
 
+/// WatchBackgroundRefresh manages WKApplicationRefreshBackgroundTask runs
+/// and reschedules periodic refreshes from UserDefaults.
+final class WatchBackgroundRefresh: @unchecked Sendable {
+	static let shared = WatchBackgroundRefresh()
+	private static let intervalKey = "NSGoBackgroundRefreshInterval"
+	private let lock = NSLock()
+	private var nextID: UInt64 = 0
+	private var tasks: [UInt64: WKApplicationRefreshBackgroundTask] = [:]
+
+	func schedule(delayMs: Int64) {
+		let defaults = UserDefaults.standard
+		if delayMs <= 0 {
+			defaults.removeObject(forKey: Self.intervalKey)
+			return
+		}
+		let seconds = Double(delayMs) / 1000.0
+		defaults.set(seconds, forKey: Self.intervalKey)
+		WKApplication.shared().scheduleBackgroundRefresh(
+			withPreferredDate: Date(timeIntervalSinceNow: seconds),
+			userInfo: nil
+		) { _ in }
+	}
+
+	func start(_ task: WKApplicationRefreshBackgroundTask) {
+		lock.lock()
+		nextID += 1
+		let id = nextID
+		tasks[id] = task
+		lock.unlock()
+		task.expirationHandler = {
+			bridge?.bgRefreshStop(id)
+		}
+		if let bg = bridge?.bgRefresh {
+			bg(id)
+		} else {
+			finish(id: id)
+		}
+	}
+
+	func finish(id: UInt64) {
+		lock.lock()
+		let task = tasks.removeValue(forKey: id)
+		lock.unlock()
+		let interval = UserDefaults.standard.double(forKey: Self.intervalKey)
+		if interval > 0 {
+			WKApplication.shared().scheduleBackgroundRefresh(
+				withPreferredDate: Date(timeIntervalSinceNow: interval),
+				userInfo: nil
+			) { _ in }
+		}
+		task?.setTaskCompletedWithSnapshot(false)
+	}
+}
+
+/// nsgo_watch_schedule_refresh schedules the next WKApplicationRefreshBackgroundTask
+/// delayMs milliseconds from now, or stops rescheduling when delayMs <= 0.
+@_cdecl("nsgo_watch_schedule_refresh")
+public func nsgoWatchScheduleRefresh(_ delayMs: Int64) {
+	WatchBackgroundRefresh.shared.schedule(delayMs: delayMs)
+}
+
+/// nsgo_watch_finish_refresh completes a running WKApplicationRefreshBackgroundTask
+/// and schedules the next refresh while an interval stands.
+@_cdecl("nsgo_watch_finish_refresh")
+public func nsgoWatchFinishRefresh(_ id: UInt64) {
+	WatchBackgroundRefresh.shared.finish(id: id)
+}
+
+final class WatchDelegate: NSObject, WKApplicationDelegate {
+	func handle(_ backgroundTasks: Set<WKRefreshBackgroundTask>) {
+		for task in backgroundTasks {
+			if let refresh = task as? WKApplicationRefreshBackgroundTask {
+				WatchBackgroundRefresh.shared.start(refresh)
+			} else {
+				task.setTaskCompletedWithSnapshot(false)
+			}
+		}
+	}
+}
+
 struct NSGoWatchApp: App {
+	@WKApplicationDelegateAdaptor(WatchDelegate.self) private var delegate
 	var body: some Scene {
 		WindowGroup { Root() }
 	}

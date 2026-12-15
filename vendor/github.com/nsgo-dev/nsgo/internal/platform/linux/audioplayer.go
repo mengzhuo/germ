@@ -4,14 +4,14 @@ package linux
 
 import (
 	"context"
-	"log"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
 
@@ -20,13 +20,14 @@ import (
 // on the GTK thread, or a looping one's decoded track through the sound mixer
 // (audiotrack.go).
 type linuxPlayer struct {
-	owner  *window
-	audio  *linuxAudio
-	id     uint32
-	source driver.ImageSource
-	stream uintptr // GStreamer playbin pipeline
-	bus    uintptr // playbin's GstBus
-	file   audioPlayerFile
+	owner      *window
+	audio      *linuxAudio
+	id         uint32
+	source     driver.ImageSource
+	stream     uintptr // GStreamer playbin pipeline
+	bus        uintptr // playbin's GstBus
+	monoFilter uintptr // capsfilter inside playbin's audio-filter bin
+	file       audioPlayerFile
 
 	streamPlaying  bool
 	streamSeekable bool
@@ -94,7 +95,7 @@ var audioRateWarning sync.Once
 
 func warnAudioRate(rate float32) {
 	if rate != 1 {
-		audioRateWarning.Do(func() { log.Print("nsgo: Linux audio players play at 1×") })
+		audioRateWarning.Do(func() { logging.Warnf("nsgo: Linux audio players play at 1×") })
 	}
 }
 
@@ -159,10 +160,10 @@ func (p *linuxPlayer) command(req *driver.AudioRequest) {
 
 func (p *linuxPlayer) setStreamVolume() {
 	var value gValue
-	gValueInit(uintptr(unsafe.Pointer(&value)), gTypeDouble)
+	gValueInit(&value, gTypeDouble)
 	gValueSetDouble(&value, float64(p.volume))
 	gObjectSetProperty(p.stream, cstr("volume"), &value)
-	gValueUnset(uintptr(unsafe.Pointer(&value)))
+	gValueUnset(&value)
 }
 
 // setStreamLoop is a no-op for playbin because playbin loops by seeking in tick
@@ -262,10 +263,20 @@ func (p *linuxPlayer) openFile(source string) {
 		return
 	}
 	var value gValue
-	gValueInit(uintptr(unsafe.Pointer(&value)), gTypeString)
+	gValueInit(&value, gTypeString)
 	gValueSetString(&value, cstr(trackURI(source)))
 	gObjectSetProperty(pipeline, cstr("uri"), &value)
-	gValueUnset(uintptr(unsafe.Pointer(&value)))
+	gValueUnset(&value)
+
+	var gerr uintptr
+	filterDesc := "audioconvert ! capsfilter name=mono caps=\"" + monoCapsString(p.audio.mono) + "\" ! audioconvert"
+	if filter := gstParseBin(cstr(filterDesc), 1, &gerr); filter != 0 {
+		p.monoFilter = gstBinGetByName(filter, cstr("mono"))
+		gObjectSetPtr(pipeline, cstr("audio-filter"), filter, 0)
+		gstObjectUnref(filter)
+	} else if gerr != 0 {
+		gErrorFree(gerr)
+	}
 
 	p.stream, p.bus = pipeline, bus
 	p.streamPlaying, p.streamSeekable, p.streamEnded = false, false, false
@@ -349,7 +360,9 @@ func (p *linuxPlayer) tick(now time.Time) bool {
 		switch {
 		case asyncDone:
 			var nAudio int32
-			gObjectGet(p.stream, uintptr(unsafe.Pointer(cstr("n-audio"))), uintptr(unsafe.Pointer(&nAudio)), 0)
+			key := cstr("n-audio")
+			gObjectGet(p.stream, key, &nAudio, uintptr(0))
+			runtime.KeepAlive(key)
 			if nAudio <= 0 {
 				p.fail(driver.AudioDecode, "the audio source has no audio stream")
 				return false
@@ -470,7 +483,8 @@ func (p *linuxPlayer) pause() {
 		p.streamPlaying = false
 	}
 	p.buffer(false)
-	p.report(driver.AudioPaused)
+	p.owner.audioReport(p.id, driver.AudioEvent{Phase: driver.AudioPaused, PauseReason: driver.AudioPauseApp,
+		Position: p.position, Duration: p.duration, Seeks: p.appliedSeeks, Laps: p.laps})
 }
 
 func (p *linuxPlayer) applySeek() {
@@ -541,11 +555,19 @@ func (p *linuxPlayer) resetStream() {
 
 // dropStream frees the GStreamer playbin pipeline and leaves the player's state as it is.
 func (p *linuxPlayer) dropStream() {
+	if p.monoFilter != 0 {
+		gstObjectUnref(p.monoFilter)
+		p.monoFilter = 0
+	}
 	if p.stream != 0 {
 		freePlayerPipeline(p.stream, p.bus)
 		p.stream, p.bus = 0, 0
 	}
 	p.seeking, p.streamPlaying, p.streamSeekable, p.streamEnded = false, false, false, false
+}
+
+func (p *linuxPlayer) setMono(on bool) {
+	setCapsFilterMono(p.monoFilter, on)
 }
 
 // freePlayerPipeline stops a GStreamer playbin pipeline and releases its bus and pipeline references.

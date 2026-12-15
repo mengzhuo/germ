@@ -49,6 +49,10 @@ const (
 	// VerticalAlignMiddle puts its middle half the font's x height above
 	// the baseline.
 	VerticalAlignMiddle
+	// VerticalAlignCenter puts its middle at the vertical center of the
+	// surrounding font's ascent and descent box, (ascent - descent) / 2
+	// above the baseline.
+	VerticalAlignCenter
 )
 
 // TextDecoration draws lines on text; the values combine.
@@ -290,9 +294,11 @@ const (
 	// top left to bottom right, and top right to bottom left.
 	CursorNwseResize
 	CursorNeswResize
+	// CursorCount is the number of Cursor values; keep it last.
+	CursorCount
 )
 
-var cursorNames = [...]string{
+var cursorNames = [CursorCount]string{
 	"auto", "default", "pointer", "text", "wait", "progress", "help", "crosshair",
 	"move", "grab", "grabbing", "not-allowed", "zoom-in", "zoom-out",
 	"col-resize", "row-resize", "none", "nwse-resize", "nesw-resize",

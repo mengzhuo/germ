@@ -327,7 +327,11 @@ func (w *window) windowCommand(c *driver.WindowCommand) {
 		untrackLiveWindow(w.surfaceID, w)
 		w.destroying = true
 		w.visible = false
-		destroyWindow.Call(w.hwnd)
+		w.endPopupForDestroy()
+		w.cancelDialogs()
+		if w.hwnd != 0 {
+			destroyWindowFn(w.hwnd)
+		}
 	case driver.WindowSetTitleBar:
 		if c.TitleBar != w.chrome.titleBar || c.Height != w.chrome.height {
 			w.chrome.titleBar, w.chrome.height = c.TitleBar, c.Height
@@ -360,20 +364,29 @@ func (w *window) windowCommand(c *driver.WindowCommand) {
 		w.cancelPanelFrame()
 		w.destroying = true
 		w.visible = false
-		postMessageW.Call(w.hwnd, wmClose, 0, 0)
+		w.endPopupForDestroy()
+		w.cancelDialogs()
+		if w.hwnd != 0 {
+			postMessageW.Call(w.hwnd, wmClose, 0, 0)
+		}
 	case driver.WindowShow:
 		w.visible, w.focused = true, false
 		if !w.parentVisible() {
 			break
 		}
 		if w.kind == driver.SurfacePanel {
-			w.anchor, w.anchorBounds, w.placement = c.Anchor, c.AnchorBounds, c.Placement
+			w.anchor, w.blurTray, w.anchorBounds, w.placement, w.align = c.Anchor, c.BlurTray, c.AnchorBounds, c.Placement, c.Align
 			if w.dock.Edge != driver.WindowPlaceDefault {
 				if !w.placeDockedPanel() {
 					break
 				}
+			} else if w.anchor != 0 || w.placement != driver.WindowPlaceDefault {
+				w.panelFramed = false
+				w.placePanel(w.anchor, w.anchorBounds, w.placement, w.align)
+			} else if !w.panelFramed {
+				w.placePanel(w.anchor, w.anchorBounds, w.placement, w.align)
 			} else {
-				w.placePanel(w.anchor, w.anchorBounds, w.placement)
+				w.cancelPanelFrame()
 			}
 			// Placement can apply another batch through the native resize.
 			if !w.visible || w.destroying || w.hwnd == 0 {
@@ -387,6 +400,7 @@ func (w *window) windowCommand(c *driver.WindowCommand) {
 	case driver.WindowHide:
 		w.cancelPanelFrame()
 		w.visible = false
+		w.blurTray = 0
 		showWindow.Call(w.hwnd, swHide)
 	case driver.WindowSetFrame:
 		w.setWindowFrame(c.Frame)
@@ -400,12 +414,18 @@ func (w *window) windowCommand(c *driver.WindowCommand) {
 			break
 		}
 		if w.kind == driver.SurfacePanel {
+			w.blurTray = c.BlurTray
 			if w.dock.Edge != driver.WindowPlaceDefault {
 				if !w.placeDockedPanel() {
 					break
 				}
+			} else if w.anchor != 0 || w.placement != driver.WindowPlaceDefault {
+				w.panelFramed = false
+				w.placePanel(w.anchor, w.anchorBounds, w.placement, w.align)
+			} else if !w.panelFramed {
+				w.placePanel(w.anchor, w.anchorBounds, w.placement, w.align)
 			} else {
-				w.placePanel(w.anchor, w.anchorBounds, w.placement)
+				w.cancelPanelFrame()
 			}
 			if !w.visible || w.destroying || w.hwnd == 0 {
 				break
@@ -450,11 +470,14 @@ func (w *window) windowCommand(c *driver.WindowCommand) {
 		}
 	case driver.WindowSetAnchor:
 		if w.kind == driver.SurfacePanel {
-			w.anchorBounds, w.placement = c.AnchorBounds, c.Placement
+			w.anchor, w.anchorBounds, w.placement, w.align = 0, c.AnchorBounds, c.Placement, c.Align
+			if c.Placement != driver.WindowPlaceDefault {
+				w.panelFramed = false
+			}
 			// Moving a panel that shows changes neither the z-order nor the focus.
 			if w.visible && w.placement != driver.WindowPlaceDefault {
 				w.cancelPanelFrame()
-				w.placeBeside(w.anchorBounds, w.placement)
+				w.placeBeside(w.anchorBounds, w.placement, w.align)
 			}
 		}
 	}
@@ -1005,7 +1028,7 @@ func (w *window) ncActivate(wParam, lParam uintptr) uintptr {
 	return r
 }
 
-// drawCaptionButtons draws the caption buttons over the app, with the title bar hidden, at the right of a client area width pixels wide: NSGo's rounded squares in the middle of the bar, or with WindowControlsSystem Windows 11's full-height rectangles flush with the edge, the close one red under the pointer. It draws in pixels, so the glyphs' lines fall on whole ones.
+// drawCaptionButtons draws the caption buttons over the app, with the title bar hidden, at the right of a client area width pixels wide: NSGo's rounded squares in the middle of the bar, or with WindowControlsSystem Windows 11's full-height rectangles flush with the edge and its Segoe Fluent Icons glyphs (drawCaptionSymbol), the close one red under the pointer. It draws in pixels, so the glyphs' lines fall on whole ones.
 func (p *painter) drawCaptionButtons(width int32) {
 	w := p.w
 	if !w.buttons() {
@@ -1020,8 +1043,9 @@ func (p *painter) drawCaptionButtons(width int32) {
 	button, buttonHeight, top := g.Width, g.Height, g.Top
 	glyph := w.px(captionGlyphSize)
 	stroke := float32(max(w.px(1), 1))
+	system := c.controls == driver.WindowControlsSystem
 	radius := float32(0)
-	if c.controls != driver.WindowControlsSystem {
+	if !system {
 		radius = float32(w.px(8))
 	}
 	for i, b := range caption.Buttons {
@@ -1033,9 +1057,13 @@ func (p *painter) drawCaptionButtons(width int32) {
 		bg := caption.Background(b, c.controls, hovered, pressed, dark)
 		p.fillRounded(rectF{float32(r.Left), float32(r.Top), float32(r.Right), float32(r.Bottom)}, radius, bg)
 		fg := caption.Foreground(b, hovered, w.captionEnabled(code), c.inactive, dark)
+		if system && p.drawCaptionSymbol(r, systemCaptionGlyph(code, w.zoomed()), glyph, fg) {
+			continue
+		}
 		left, glyphTop := float32(r.Left+(button-glyph)/2), float32(top+(buttonHeight-glyph)/2)
-		if code == htMinButton {
-			// The minus sits a little low, as its glyph reads.
+		if code == htMinButton && !system {
+			// NSGo's minus sits a little low, as its glyph reads; Windows
+			// 11's ChromeMinimize is centered.
 			glyphTop += float32(w.px(2))
 		}
 		size := float32(glyph)
@@ -1121,8 +1149,8 @@ func shortcutOf(e *driver.MenuEntry) string {
 	return driver.MenuShortcutKey(*e, false)
 }
 
-// menuKeys gathers the shortcuts of entries' items, but the editing
-// roles': the focused field handles those keys itself.
+// menuKeys gathers the shortcuts of entries' items, skipping editing roles
+// without OnSelect (ID == 0), whose keys the focused field handles itself.
 func (w *window) menuKeys(entries []driver.MenuEntry) {
 	for i := range entries {
 		e := &entries[i]
@@ -1131,7 +1159,7 @@ func (w *window) menuKeys(entries []driver.MenuEntry) {
 		case len(e.Items) > 0:
 			w.menuKeys(e.Items)
 		default:
-			if k := shortcutOf(e); k != "" && !e.Role.EditsText() {
+			if k := shortcutOf(e); k != "" && (!e.Role.EditsText() || e.ID != 0) {
 				if _, taken := w.chrome.keys[k]; !taken {
 					w.chrome.keys[k] = menuRef{e.ID, e.Role, e.NotInText}
 				}
@@ -1148,6 +1176,9 @@ func (w *window) menuPopups() bool {
 
 // popupApplicationMenu shows entries of the application menu as a popup from the window's top leading corner, where a menu bar's menus drop from, with its first item selected, as the keys that open it open a bar's menu. It replaces a context menu tracking, as popupMenu does.
 func (w *window) popupApplicationMenu(entries []driver.MenuEntry) {
+	if !w.modalAlive() {
+		return
+	}
 	var at driver.Point
 	if w.rtl {
 		var client rect
@@ -1155,10 +1186,10 @@ func (w *window) popupApplicationMenu(entries []driver.MenuEntry) {
 		at = w.point(client.Right, 0)
 	}
 	if w.popupTracking {
-		endMenu.Call()
+		endMenuFn()
 	}
 	w.popups = append(w.popups, popupRequest{entries: entries, at: at, keyboard: true})
-	postMessageW.Call(w.hwnd, wmPopup, 0, 0)
+	modalPostMessageFn(w.hwnd, wmPopup, 0, 0)
 }
 
 // menuChar takes the character of Alt with a key (WM_SYSCHAR) in a window whose menu pops up: the top-level menu it is the mnemonic of opens, or a command there is chosen, as a menu bar's would. It reports whether one was; DefWindowProc keeps the others, such as Alt+Space's window menu. WM_SYSCHAR is the keyboard layout's character, so a label in any script matches.
@@ -1423,7 +1454,7 @@ func (w *window) menuCommand(command uint16) {
 // there is one.
 func (w *window) menuShortcut(key string) bool {
 	ref, ok := w.chrome.keys[key]
-	if ok && ref.notInText && w.editing() {
+	if ok && (ref.notInText || ref.role.EditsText()) && w.editing() {
 		return false // the field's or the page's key
 	}
 	if ok {

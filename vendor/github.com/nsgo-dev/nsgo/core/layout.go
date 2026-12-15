@@ -626,8 +626,9 @@ func (t *Tree) layout() {
 	if relaid := t.relayoutBoundaries(); relaid {
 		t.layoutRuns++
 		if !t.view.layoutDirty {
-			if anchored(t.view) {
-				t.placeHoisted(t.view) // anchors may have moved
+			if t.hoistedDirty || anchored(t.view) {
+				t.hoistedDirty = false
+				t.placeHoisted(t.view) // anchors or hidden states may have changed
 			}
 			if len(t.frames) > 0 {
 				t.placeFrames() // so may frames
@@ -653,6 +654,7 @@ func (t *Tree) layout() {
 	t.setFrame(t.view, Bounds{Size: t.size})
 	t.syncFrames(t.view)
 	t.placeFollowers(true)
+	t.hoistedDirty = false
 	t.placeHoisted(t.view)
 	if len(t.frames) > 0 {
 		t.placeFrames()
@@ -690,6 +692,10 @@ func (t *Tree) layoutRoot(root *node, space Size, fill bool) {
 // syncFrames sets the frames of n's children from their layouts, and
 // what depends on them, through n's subtree. n's own frame is set.
 func (t *Tree) syncFrames(n *node) {
+	t.syncFramesWalk(n, false)
+}
+
+func (t *Tree) syncFramesWalk(n *node, ancestorMoved bool) {
 	if end := n.owner.BeginWork(); end != nil {
 		defer end()
 	}
@@ -702,6 +708,9 @@ func (t *Tree) syncFrames(n *node) {
 	}
 	n.layoutDirty = false
 	n.synced = n.layoutRounds()
+	if n.style.Position != Static {
+		ancestorMoved = false
+	}
 	mirror := n.rtl && n.scroll != nil && n.scroll.config.Horizontal
 	for _, c := range n.flatChildren() {
 		l := c.roundedLayout()
@@ -727,6 +736,12 @@ func (t *Tree) syncFrames(n *node) {
 		if shown {
 			c.hidden = hidden
 			t.mark(c)
+			if !hidden && !c.created {
+				t.reorder(n)
+			}
+			if len(t.view.hosted) > 0 {
+				t.hoistedDirty = true
+			}
 		}
 		if c.hidden {
 			f = Bounds{}
@@ -734,18 +749,23 @@ func (t *Tree) syncFrames(n *node) {
 		if c.follow != nil {
 			f = t.laidFollower(c, f)
 		}
+		originMoved := f.Origin != c.frame.Origin
 		t.setFrame(c, f)
-		// A positioned view is the containing block of what is absolute
-		// inside it, so all of its subtree is rounded through it: when
-		// layout rounded nothing under it since, its children's frames
-		// relative to it stand, wherever it moved, as NSH's frame walk
-		// skips a subtree moved by whole pixels. A static one's absolute
-		// views are placed past it, by its ancestors' frames.
-		if !shown && !c.layoutDirty && c.style.Position != Static && c.synced == c.layoutRounds() &&
+		if len(c.children) == 0 && c.contentBox == nil {
+			if c.text != nil || c.input != nil || c.scroll != nil {
+				t.syncContent(c)
+			}
+			c.layoutDirty = false
+			c.synced = c.layoutRounds()
+			continue
+		}
+		// A positioned view is the containing block of what is absolute inside it, so all of its subtree is rounded through it: when layout rounded nothing under it since, its children's frames relative to it stand, wherever it moved, as NSH's frame walk skips a subtree moved by whole pixels. A static one's absolute views are placed past it, by its ancestors' frames, so it can skip only when neither it nor any static ancestor moved.
+		if !shown && !c.layoutDirty && c.contentBox == nil && c.synced == c.layoutRounds() &&
+			(c.style.Position != Static || !ancestorMoved && !originMoved) &&
 			!t.syncContent(c) {
 			continue
 		}
-		t.syncFrames(c)
+		t.syncFramesWalk(c, ancestorMoved || originMoved)
 	}
 }
 

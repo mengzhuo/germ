@@ -1,5 +1,7 @@
 package layout
 
+import "slices"
+
 // Node is a box layout reads and writes. The caller implements it over its
 // own tree; layout never keeps a Node beyond the call that received it
 // except in the State of its containing block (see [State.Hoisted]).
@@ -29,6 +31,8 @@ type stateExtra struct {
 	// collected, which the next one collects into: a table's absolutely
 	// placed cells allocated a list per row each layout.
 	spare []oofCandidate
+	// flexItems reuses the flex item slice for containers with more than 16 children so large lists avoid per-commit allocations and sync.Pool GC eviction without growing leaf nodes or small containers.
+	flexItems []flexItem
 	// grid is the detailed grid information of a grid container, which
 	// positions its out-of-flow children against grid areas.
 	grid *gridInfo
@@ -351,7 +355,7 @@ func outputFromOuterSize(size Size[float32]) layoutOutput { return layoutOutput{
 // clone copies o so that its candidate list is not shared.
 func (o layoutOutput) clone() layoutOutput {
 	if len(o.oofCandidates) > 0 {
-		o.oofCandidates = append([]oofCandidate(nil), o.oofCandidates...)
+		o.oofCandidates = slices.Clone(o.oofCandidates)
 	}
 	return o
 }

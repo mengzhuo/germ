@@ -37,6 +37,10 @@ type (
 	// AlertAction is one button of an alert.
 	AlertAction = driver.AlertAction
 	// AlertConfig is a native alert: a title, a message and its buttons.
+	// When Actions is empty, Scope.ShowAlert supplies one localized dismissal
+	// button in the app's language (from desktop/locales), makes the alert
+	// cancelable, and calls done with -1 when that button is pressed or the
+	// alert is dismissed.
 	AlertConfig = driver.AlertConfig
 	// AlertRole says what an alert's button does.
 	AlertRole = driver.AlertRole
@@ -74,16 +78,16 @@ type (
 	// DecayConfig slows a value from Velocity (units per second; the value's
 	// current velocity when 0) by Deceleration per millisecond (0.998 when 0).
 	DecayConfig = driver.DecayConfig
-	// AtlasSprite is a recorded source rectangle, transform and opacity.
+	// AtlasSprite is a recorded source rectangle, transform and multiply color.
 	AtlasSprite = driver.AtlasSprite
 	// AtlasSprites is the sprite list recorded by a DrawAtlas operation.
 	AtlasSprites = driver.AtlasSprites
+	// AtlasTransform is a 2×3 affine transform for one DrawAtlas sprite.
+	AtlasTransform = driver.AtlasTransform
 	// DrawKind is a drawing operation.
 	DrawKind = driver.DrawKind
 	// DrawOp is one operation; Kind says which fields it uses.
 	DrawOp = driver.DrawOp
-	// RSXform scales, rotates and translates one DrawAtlas sprite.
-	RSXform = driver.RSXform
 	// ShaderPaint is a compiled program with its uniforms and images, which
 	// Drawing.DrawShader and Drawing.SetShader shade with
 	// (ShaderProgram.Paint).
@@ -191,16 +195,24 @@ type (
 	Idiom = driver.Idiom
 	// Pointer is the precision of the primary pointing device, matching CSS's pointer media feature: Env.Pointer.
 	Pointer = driver.Pointer
+	// PointerKind is the kind of pointing device that started a gesture.
+	PointerKind = driver.PointerKind
 	// Lifecycle is whether the app is in use: Env.Lifecycle.
 	Lifecycle = driver.Lifecycle
 	// ThermalState is the thermal pressure the system reports.
 	ThermalState = driver.ThermalState
 	// LowPowerMode is the system's energy-saving setting.
 	LowPowerMode = driver.LowPowerMode
+	// MemoryPressure is the severity of a system memory pressure event (Scope.OnMemoryPressure).
+	MemoryPressure = driver.MemoryPressure
 	// Battery is the device's charge and charging state: Env.Battery.
 	Battery = driver.Battery
 	// BatteryState says whether the device draws power from its battery.
 	BatteryState = driver.BatteryState
+	// DynamicColors is the system's color scheme taken from the wallpaper, in both appearances: Env.DynamicColors.
+	DynamicColors = driver.DynamicColors
+	// ColorScheme is Material 3's color roles in one appearance, as DynamicColors holds them.
+	ColorScheme = driver.ColorScheme
 	// Geometry is how a fold or hinge divides a surface: Env.Geometry.
 	Geometry = driver.Geometry
 	// Region is a part of a surface an app can lay out in.
@@ -217,12 +229,20 @@ type (
 	// ImageScales is a set of ImageScaleValues: the variants an image asset
 	// ships in.
 	ImageScales = driver.ImageScales
-	// ImageSource is where an image comes from: a URI (https, file path, file:, data:), bytes, such as a file embedded with go:embed, pixels the app draws (Pixels and Version), or a retained offscreen canvas drawing (Offscreen).
+	// CompressedFormat identifies the block-compressed layout of a CompressedImage.
+	CompressedFormat = driver.CompressedFormat
+	// CompressedLevel holds one mipmap level of a CompressedImage.
+	CompressedLevel = driver.CompressedLevel
+	// CompressedImage holds a GPU block-compressed 2D texture (BC1/BC3/BC7, ETC2, or ASTC 4x4) for ImageSource.Compressed.
+	CompressedImage = driver.CompressedImage
+	// ImageSource is where an image comes from: a URI (https, file path, file:, data:), bytes, such as a file embedded with go:embed (including KTX2), a GPU block-compressed texture (Compressed), pixels the app draws (Pixels and Version), or a retained offscreen canvas drawing (Offscreen).
 	ImageSource = driver.ImageSource
 	// OffscreenCanvas is a recorded 2D drawing snapshot attached to an ImageSource by OffscreenImage.Source.
 	OffscreenCanvas = driver.OffscreenCanvas
 	// ImageSampling selects the filter used when scaling raster images.
 	ImageSampling = driver.ImageSampling
+	// ImageColorSpace selects the color space of an image source's pixels or a canvas image draw.
+	ImageColorSpace = driver.ImageColorSpace
 	// Interpolation maps a node through piecewise-linear ranges.
 	Interpolation = driver.Interpolation
 	// KeyboardAppearance is the look of iOS's keyboard; the default follows the
@@ -306,6 +326,8 @@ type (
 	WebInputFeatures = driver.WebInputFeatures
 	// WebSubresources is what a web view's pages may load besides the top-level page (WebView.Subresources): the http, https, ws and wss URLs of Hosts, patterns as Access.WebHosts writes them, and the URLs of Schemes, such as "data" and "blob".
 	WebSubresources = driver.WebSubresources
+	// WebProxy routes a web view's network traffic through an HTTP, HTTPS or SOCKS5 proxy server (WebView.Proxy), with optional hosts or domain patterns to bypass.
+	WebProxy = driver.WebProxy
 	// WebSnapshot is what Ref.Snapshot renders of a web view's page.
 	WebSnapshot = driver.WebSnapshot
 	// PasteEvent is what the user pasted into an input, read from the clipboard as they pasted: its HTML when the clipboard holds it, its plain text (empty without any), files with their bytes, such as an image copied in another app, and the file: URLs of local files copied in a file manager, which FileFromURL opens.
@@ -413,6 +435,10 @@ type (
 	WebNavigation = driver.WebNavigation
 	// WebSource is what a web view shows: the page at Src, or HTML, whose relative links resolve against BaseURL, instead when it is set. With neither Src nor HTML it loads about:blank and reports the usual load and navigation events, clearing any previous page.
 	WebSource = driver.WebSource
+	// WebViewCapabilities describes what WebView storage, navigation, subresource, custom-scheme and proxy boundaries this platform host enforces.
+	WebViewCapabilities = driver.WebViewCapabilities
+	// WindowCapabilities describes what desktop windows and panels the app opens can do on this platform and session: the core's part of desktop.WindowCapabilities, which apps use.
+	WindowCapabilities = driver.WindowCapabilities
 	// WindowFrame is where a window moves and how large it becomes, in
 	// points from the main screen's top left.
 	WindowFrame = driver.WindowFrame
@@ -456,8 +482,7 @@ type (
 	// File is a file the user picked: its name, type, size, modification
 	// time and where it is on disk.
 	File = driver.File
-	// Directory is a folder the user picked, read as an fs.FS: its name,
-	// and where it is on disk where it has a path.
+	// Directory is a folder the user picked, read as an fs.FS: its name, and where it is on disk where it has a path. One picked with PickDirectoriesOptions.Write is Writable, and its Create, Mkdir, Rename and Remove write into it.
 	Directory = driver.Directory
 	// SharedFile is a file the app hands another app, with OpenFile or
 	// Share: its path on disk (or, for Share, its bytes in Data), and the
@@ -542,6 +567,9 @@ const (
 	LowPowerUnknown = driver.LowPowerUnknown
 	LowPowerOff     = driver.LowPowerOff
 	LowPowerOn      = driver.LowPowerOn
+
+	MemoryPressureWarning  = driver.MemoryPressureWarning
+	MemoryPressureCritical = driver.MemoryPressureCritical
 
 	BatteryUnknown   = driver.BatteryUnknown
 	BatteryUnplugged = driver.BatteryUnplugged
@@ -986,6 +1014,7 @@ const (
 	CursorNwseResize = driver.CursorNwseResize
 	CursorNeswResize = driver.CursorNeswResize
 	CursorNone       = driver.CursorNone
+	cursorCount      = driver.CursorCount
 )
 
 const (
@@ -1119,6 +1148,14 @@ const (
 )
 
 const (
+	PointerUnknown  = driver.PointerUnknown
+	PointerMouse    = driver.PointerMouse
+	PointerTouch    = driver.PointerTouch
+	PointerPen      = driver.PointerPen
+	PointerTouchpad = driver.PointerTouchpad
+)
+
+const (
 	DefaultPanSlop  = driver.DefaultPanSlop
 	DefaultFontSize = driver.DefaultFontSize
 )
@@ -1152,6 +1189,7 @@ const (
 	VerticalAlignTextTop    = driver.VerticalAlignTextTop
 	VerticalAlignTextBottom = driver.VerticalAlignTextBottom
 	VerticalAlignMiddle     = driver.VerticalAlignMiddle
+	VerticalAlignCenter     = driver.VerticalAlignCenter
 )
 
 const (

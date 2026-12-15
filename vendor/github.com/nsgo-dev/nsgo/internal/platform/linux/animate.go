@@ -40,8 +40,7 @@ func (v *view) shownStyle() *driver.ViewStyle {
 		s = &v.transition.shown
 	}
 	if v.animated != nil {
-		out := v.animated.Apply(*s)
-		return &out
+		return new(v.animated.Apply(*s))
 	}
 	return s
 }
@@ -58,9 +57,9 @@ func (w *window) setStyle(v *view, s *driver.ViewStyle) {
 	if canTransition {
 		from = *w.styleOf(v)
 	}
-	if s.Animation != v.style.Animation || !styled {
+	if !s.Animation.Equal(v.style.Animation) || !styled {
 		v.keyframeStart = time.Now()
-		if s.Animation.Keyframes != 0 {
+		if s.Animation.Active() && !w.motionReduced() {
 			w.animate(v)
 		}
 	}
@@ -107,7 +106,7 @@ func (w *window) animate(v *view) {
 
 // startClock ticks every frame until nothing animates: no transition or scroll, no animator run, no layout animation, no animated image and no frame the app waits for. It ticks from the surface's GdkFrameClock, at the display's rate, and while that clock stands still, as it does for a window not shown, a timer checking it every stallMillis ticks in its place, so animations still end and the app's frames still come.
 func (w *window) startClock() {
-	if !w.ticking && !w.closing {
+	if !w.ticking && !w.closing.Load() {
 		w.tickID = gtkWidgetAddTickCallback(w.surface, cbTick, w.handle, 0)
 		w.watchID = gTimeoutAdd(stallMillis, cbTickWatch, w.handle)
 		w.ticked = time.Now()
@@ -197,7 +196,7 @@ func (w *window) monotonic(now time.Time) time.Duration { return now.Sub(w.epoch
 // tickCallback is a frame of the surface's GdkFrameClock, in its update phase: it moves every animation to now and runs the frame the app waits for at the clock's frame time.
 func tickCallback(widget, clock, data uintptr) int32 {
 	w := windowOf(data)
-	if w == nil || w.closing {
+	if w == nil || w.closing.Load() {
 		return 0
 	}
 	w.ticked = time.Now()
@@ -212,7 +211,7 @@ func tickCallback(widget, clock, data uintptr) int32 {
 // tickWatchCallback ticks in the frame clock's place while it has not ticked for stallMillis.
 func tickWatchCallback(data uintptr) int32 {
 	w := windowOf(data)
-	if w == nil || w.closing {
+	if w == nil || w.closing.Load() {
 		return 0
 	}
 	if time.Since(w.ticked) >= stallMillis*time.Millisecond {
@@ -256,13 +255,26 @@ func (w *window) step(v *view, now time.Time) bool {
 			keep = true
 		}
 	}
-	if a := v.style.Animation; a.Keyframes != 0 {
+	if a := v.style.Animation; a.Active() && !w.motionReduced() {
 		w.moved(v)
 		if _, running := a.At(now.Sub(v.keyframeStart)); running {
 			keep = true
 		}
 	}
-	if velocity, ok := v.wheel.Settled(now); ok {
+	if m := v.wheeling; m != nil {
+		if v.scroll.Behavior.NoScroll {
+			w.interruptScroll(v)
+		} else {
+			at, done := scrollbar.WheelOffset(m, now)
+			if done {
+				v.wheeling = nil
+			}
+			w.scrollTo(v, at)
+		}
+	}
+	if v.wheeling != nil {
+		keep = true // the wheel settles once its eased movement ends
+	} else if velocity, ok := v.wheel.Settled(now); ok {
 		w.settle(v, velocity)
 	} else if v.wheel.Turning() && v.scrolling == nil {
 		keep = true

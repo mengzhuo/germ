@@ -121,7 +121,7 @@ func (t *Tree) acceptDevGeometry(snapshot driver.GeometrySnapshot) {
 			return
 		}
 		sig.Update(func(boxes []highlightBox) []highlightBox {
-			out := append([]highlightBox(nil), boxes...)
+			out := slices.Clone(boxes)
 			for i := range out {
 				if n := out[i].target; n != nil && !n.deleted && t.node(n.id) == n {
 					out[i].bounds = transformBounds(space, app[n.id])
@@ -214,9 +214,9 @@ func (t *Tree) devCommittedGeometryFrame() driver.GeometrySnapshot {
 		if n == nil || n.deleted || n.scroll == nil {
 			continue
 		}
-		at := n.scroll.offset.Y
+		at := n.scroll.Offset.Y
 		if n.scroll.config.Horizontal {
-			at = n.scroll.offset.X
+			at = n.scroll.Offset.X
 		}
 		for _, cell := range n.scroll.sticky {
 			shift := shifts[cell.Cell]
@@ -241,7 +241,7 @@ func (t *Tree) devCommittedGeometryFrame() driver.GeometrySnapshot {
 			v.Parent = parent.id
 		}
 		if n.scroll != nil {
-			v.Offset = n.scroll.offset
+			v.Offset = n.scroll.Offset
 		}
 		views[n.id] = v
 	}

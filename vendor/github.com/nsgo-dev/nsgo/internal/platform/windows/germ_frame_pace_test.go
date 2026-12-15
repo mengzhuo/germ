@@ -7,14 +7,14 @@ import (
 	"time"
 )
 
-// A 2 Hz cursor blink must not run the 60 Hz frame clock: frameDue is the
-// pacing decision, tested without a window.
-func TestFrameDue(t *testing.T) {
+// A low frameRate must not draw on compositor frames that arrive too soon:
+// frameRateDue is the cap, tested without a window.
+func TestFrameRateDue(t *testing.T) {
 	now := time.Now()
 	cases := []struct {
 		name string
 		last time.Time
-		rate float64
+		rate int
 		want bool
 	}{
 		{"no rate runs every frame", now, 0, true},
@@ -25,8 +25,8 @@ func TestFrameDue(t *testing.T) {
 		{"60 Hz, 20ms later", now.Add(-20 * time.Millisecond), 60, true},
 	}
 	for _, c := range cases {
-		if got := frameDue(c.last, now, c.rate); got != c.want {
-			t.Errorf("%s: frameDue = %v, want %v", c.name, got, c.want)
+		if got := frameRateDue(c.last, now, c.rate); got != c.want {
+			t.Errorf("%s: frameRateDue = %v, want %v", c.name, got, c.want)
 		}
 	}
 }

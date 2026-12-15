@@ -55,8 +55,7 @@ func (c *styleIntern) intern(s *Style) *Style {
 	}
 	// Styles carrying per-node AnimatedStyle or CustomCursor buffers stay private.
 	if s.Animated != nil || s.CursorImage != nil {
-		cp := *s
-		return &cp
+		return new(*s)
 	}
 	if c.last0 != nil && sameStyle(c.last0, s) {
 		return c.last0
@@ -105,6 +104,14 @@ func (c *styleIntern) put(h uint64, s *Style) {
 	}
 	c.now[h] = b
 	c.nowCount++
+}
+
+func (c *styleIntern) clear() {
+	c.now = nil
+	c.old = nil
+	c.nowCount = 0
+	c.last0 = nil
+	c.last1 = nil
 }
 
 // cloneImmutable copies s and detaches slices/nested pointers so external
@@ -181,8 +188,7 @@ func (rt *runtime) internStyle(s *Style) *Style {
 		if s == nil || isZeroStyle(s) {
 			return &zeroStyle
 		}
-		cp := *s
-		return &cp
+		return new(*s)
 	}
 	return rt.styles.intern(s)
 }
@@ -248,12 +254,12 @@ func sameStyle(a, b *Style) bool {
 		a.OutlineStyle != b.OutlineStyle || a.Opacity != b.Opacity || a.Visibility != b.Visibility ||
 		a.Overflow != b.Overflow || a.OverflowX != b.OverflowX || a.OverflowY != b.OverflowY ||
 		a.ShadowColor != b.ShadowColor || a.ShadowOffset != b.ShadowOffset || a.ShadowRadius != b.ShadowRadius ||
-		a.GlassEffect != b.GlassEffect || a.GlassInteractive != b.GlassInteractive ||
+		a.BackdropMaterial != b.BackdropMaterial || a.GlassEffect != b.GlassEffect || a.GlassInteractive != b.GlassInteractive ||
 		a.BlendMode != b.BlendMode || a.TintColor != b.TintColor || a.Cursor != b.Cursor ||
 		a.ObjectPosition != b.ObjectPosition || a.VerticalAlign != b.VerticalAlign ||
 		a.Transform != b.Transform || a.TransformOrigin != b.TransformOrigin || a.TransformOriginZ != b.TransformOriginZ ||
 		a.Perspective != b.Perspective || a.BackfaceHidden != b.BackfaceHidden ||
-		a.Transition != b.Transition || a.Animation != b.Animation ||
+		a.Transition != b.Transition || !a.Animation.Equal(b.Animation) ||
 		a.Animated != b.Animated || a.CursorImage != b.CursorImage {
 		return false
 	}
@@ -419,6 +425,7 @@ func writeStyleHash(h *maphash.Hash, s *Style) {
 	maphash.WriteComparable(h, s.ShadowColor)
 	maphash.WriteComparable(h, s.ShadowOffset)
 	maphash.WriteComparable(h, s.ShadowRadius)
+	maphash.WriteComparable(h, s.BackdropMaterial)
 	maphash.WriteComparable(h, s.GlassEffect)
 	maphash.WriteComparable(h, s.GlassInteractive)
 	maphash.WriteComparable(h, s.BlendMode)
@@ -432,7 +439,11 @@ func writeStyleHash(h *maphash.Hash, s *Style) {
 	maphash.WriteComparable(h, s.Perspective)
 	maphash.WriteComparable(h, s.BackfaceHidden)
 	maphash.WriteComparable(h, s.Transition)
-	maphash.WriteComparable(h, s.Animation)
+	maphash.WriteComparable(h, s.Animation.Duration)
+	maphash.WriteComparable(h, s.Animation.Delay)
+	maphash.WriteComparable(h, s.Animation.Easing)
+	maphash.WriteComparable(h, s.Animation.Iterations)
+	s.Animation.Keyframes.WriteHash(h)
 
 	maphash.WriteComparable(h, s.Color)
 	h.WriteString(s.FontFamily)
@@ -577,6 +588,14 @@ type layoutStyleIntern struct {
 	last1    *layout.Style
 }
 
+func (c *layoutStyleIntern) clear() {
+	c.now = nil
+	c.old = nil
+	c.nowCount = 0
+	c.last0 = nil
+	c.last1 = nil
+}
+
 func (b layoutStyleBucket) find(s *layout.Style) *layout.Style {
 	if b.first != nil && b.first.Equal(s) {
 		return b.first
@@ -695,8 +714,7 @@ func hashLayoutStyle(seed maphash.Seed, s *layout.Style) uint64 {
 
 func (rt *runtime) internLayoutStyle(s *layout.Style) *layout.Style {
 	if rt == nil {
-		cp := *s
-		return &cp
+		return new(*s)
 	}
 	return rt.layoutStyles.intern(s)
 }
@@ -708,26 +726,24 @@ func (rt *runtime) internViewStyle(vs driver.ViewStyle) *driver.ViewStyle {
 	// Effects and CursorImage carry freshly-allocated pointers that cannot match
 	// by struct equality; caching them would only retain dead entries.
 	if rt == nil || vs.Effects != nil || vs.CursorImage != nil {
-		cp := vs
-		return &cp
+		return new(vs)
 	}
-	if cached, ok := rt.viewStyles.get(vs); ok {
+	if cached, ok := rt.viewStyles.Get(vs); ok {
 		return cached
 	}
 	cp := vs
-	rt.viewStyles.put(vs, &cp)
+	rt.viewStyles.Put(vs, &cp)
 	return &cp
 }
 
 func (rt *runtime) internTextFields(tf textFields) *textFields {
 	if rt == nil {
-		cp := tf
-		return &cp
+		return new(tf)
 	}
-	if cached, ok := rt.textFieldCache.get(tf); ok {
+	if cached, ok := rt.textFieldCache.Get(tf); ok {
 		return cached
 	}
 	cp := tf
-	rt.textFieldCache.put(tf, &cp)
+	rt.textFieldCache.Put(tf, &cp)
 	return &cp
 }

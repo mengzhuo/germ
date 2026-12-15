@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -122,12 +123,84 @@ type AudioPlayerOptions struct {
 	ProgressInterval time.Duration
 	// OnBuffer receives whether playback waits for data.
 	OnBuffer func(buffering bool)
+	// OnPause runs when the player pauses, with AudioPauseApp for the app's Pause or AudioPauseSystem when the system paused it (an interruption, audio focus loss, lost route, or leaving the foreground).
+	OnPause func(reason AudioPauseReason)
 	// OnEnd runs each time the player plays to its end; never while it loops.
 	OnEnd func()
 	// OnError receives why the player failed, an AudioError.
 	OnError func(err error)
 	// AudioSession is what the player does to other apps' audio while it plays: by default it mixes with them and, on iOS, the Ring/Silent switch silences it; with AudioSessionPlayback or AudioSessionMixWithOthers it plays in silent mode, the first pausing other apps' audio.
 	AudioSession AudioSession
+}
+
+// AudioInterruptionKind says whether a system audio interruption began or ended: the core's part of audio.InterruptionKind, which apps use.
+type AudioInterruptionKind uint8
+
+const (
+	// AudioInterruptionBegan: the system interrupted audio (a call, Siri, audio focus loss, or a browser interruption).
+	AudioInterruptionBegan AudioInterruptionKind = iota + 1
+	// AudioInterruptionEnded: the interruption ended; AudioInterruption.ShouldResume says the system advises resuming playback.
+	AudioInterruptionEnded
+)
+
+// String returns "began", "ended", or "none".
+func (k AudioInterruptionKind) String() string {
+	switch k {
+	case AudioInterruptionBegan:
+		return "began"
+	case AudioInterruptionEnded:
+		return "ended"
+	}
+	return "none"
+}
+
+// AudioInterruption reports a system audio interruption: the core's part of audio.Interruption, which apps use.
+type AudioInterruption struct {
+	Kind AudioInterruptionKind
+	// ShouldResume is true on AudioInterruptionEnded when the system advises resuming playback.
+	ShouldResume bool
+}
+
+// AudioRouteChange reports why the system's audio output route changed: the core's part of audio.RouteChange, which apps use.
+type AudioRouteChange uint8
+
+const (
+	// AudioRouteDeviceUnavailable: the active output device went away (headphones unplugged, Bluetooth disconnected, or Android becoming noisy).
+	AudioRouteDeviceUnavailable AudioRouteChange = iota + 1
+	// AudioRouteNewDevice: a new audio output device became available or the default output changed.
+	AudioRouteNewDevice
+)
+
+// String returns "device-unavailable", "new-device", or "none".
+func (c AudioRouteChange) String() string {
+	switch c {
+	case AudioRouteDeviceUnavailable:
+		return "device-unavailable"
+	case AudioRouteNewDevice:
+		return "new-device"
+	}
+	return "none"
+}
+
+// AudioPauseReason says why an AudioPlayer paused: the core's part of audio.PauseReason, which apps use.
+type AudioPauseReason uint8
+
+const (
+	// AudioPauseApp: the app paused the player.
+	AudioPauseApp AudioPauseReason = iota + 1
+	// AudioPauseSystem: the system paused the player (an interruption, audio focus loss, lost route, or leaving the foreground).
+	AudioPauseSystem
+)
+
+// String returns "app", "system", or "none".
+func (r AudioPauseReason) String() string {
+	switch r {
+	case AudioPauseApp:
+		return "app"
+	case AudioPauseSystem:
+		return "system"
+	}
+	return "none"
 }
 
 // audioIDs numbers sounds and players for the whole process, so a late event of one that closed finds no other.
@@ -167,8 +240,9 @@ func (cx *Scope) SetSoundLimits(limits SoundLimits) error {
 	return nil
 }
 
-// audioState is an engine's sounds and players.
+// audioState is an engine's sounds, players and audio event observers.
 type audioState struct {
+	rt *runtime
 	// buffers are the decoded sounds and those decoding, by surface and source: the Sounds of one source share one.
 	buffers map[soundKey]*soundBuffer
 	limits  SoundLimits
@@ -178,6 +252,90 @@ type audioState struct {
 	// sounds and players are what the platform may report of, by ID.
 	sounds  map[uint32]*soundBuffer
 	players map[uint32]*AudioPlayer
+	// mono mixes sounds, players and pull PCM outputs down to mono across the engine; monoTrees tracks which surfaces have been synced.
+	mono      atomic.Bool
+	monoTrees map[*Tree]bool
+	// observed tracks which surfaces have been asked to report system audio events.
+	observed map[*Tree]bool
+	// allowed reports whether the platform currently allows audio output (false on the web until a trusted gesture).
+	allowed *Signal[bool]
+	// otherAudio reports whether another app is playing audio the system advises silencing background music for.
+	otherAudio *Signal[bool]
+	// Listeners for audio system events, owned directly by the scope passed to the registration function.
+	interruptions      []*audioInterruptionHandler
+	routeChanges       []*audioRouteHandler
+	otherAudioHandlers []*audioOtherHandler
+	allowedHandlers    []*audioAllowedHandler
+}
+
+type audioInterruptionHandler struct {
+	owner *Scope
+	fn    func(AudioInterruption)
+}
+
+type audioRouteHandler struct {
+	owner *Scope
+	fn    func(AudioRouteChange)
+}
+
+type audioOtherHandler struct {
+	owner *Scope
+	fn    func(bool)
+}
+
+type audioAllowedHandler struct {
+	owner *Scope
+	fn    func()
+}
+
+// SetAudioMonoOutput implements audio.SetMonoOutput.
+func (cx *Scope) SetAudioMonoOutput(on bool) {
+	if cx == nil || cx.rt == nil || cx.denied(serviceAudio, "") {
+		return
+	}
+	st := cx.rt.audioState()
+	st.mono.Store(on)
+	if t := cx.tree(); t != nil && Untracked(cx, cx.Env().CanPlayAudio) {
+		st.sendMono(t, on)
+	}
+	for t, sent := range st.monoTrees {
+		if sent != on {
+			st.sendMono(t, on)
+		}
+	}
+}
+
+func (st *audioState) syncMono(t *Tree) {
+	if t == nil || t.root.Disposed() {
+		return
+	}
+	on := st.mono.Load()
+	sent, ok := st.monoTrees[t]
+	if !ok {
+		if st.monoTrees == nil {
+			st.monoTrees = map[*Tree]bool{}
+		}
+		st.monoTrees[t] = false
+		t.root.addCleanup(func() { delete(st.monoTrees, t) })
+	}
+	if on && !sent {
+		st.sendMono(t, true)
+	}
+}
+
+func (st *audioState) sendMono(t *Tree, on bool) {
+	if t == nil || t.root.Disposed() {
+		return
+	}
+	if st.monoTrees == nil {
+		st.monoTrees = map[*Tree]bool{}
+	}
+	if _, ok := st.monoTrees[t]; !ok {
+		t.root.addCleanup(func() { delete(st.monoTrees, t) })
+	}
+	enableService(t, driver.AudioEnabler.EnableAudio)
+	st.monoTrees[t] = on
+	t.sendAudio(0, driver.AudioRequest{Command: driver.AudioSetMono, Mono: on})
 }
 
 type soundKey struct {
@@ -188,17 +346,223 @@ type soundKey struct {
 
 func (rt *runtime) audioState() *audioState {
 	if rt.audio == nil {
-		rt.audio = &audioState{buffers: map[soundKey]*soundBuffer{}, sounds: map[uint32]*soundBuffer{},
-			players: map[uint32]*AudioPlayer{}, limits: defaultSoundLimits}
+		allowed := true
+		otherAudio := false
+		if rt.tree != nil {
+			allowed = !rt.tree.reported.AudioRequiresGesture
+			otherAudio = rt.tree.reported.OtherAudioPlaying
+		}
+		rt.audio = &audioState{
+			rt:         rt,
+			buffers:    map[soundKey]*soundBuffer{},
+			sounds:     map[uint32]*soundBuffer{},
+			players:    map[uint32]*AudioPlayer{},
+			observed:   map[*Tree]bool{},
+			limits:     defaultSoundLimits,
+			allowed:    NewSignal(rt.root, allowed),
+			otherAudio: NewSignal(rt.root, otherAudio),
+		}
 	}
 	return rt.audio
 }
 
-// audioEvent hands a platform's report to the sound or player it is of.
+func (cx *Scope) observeAudio() {
+	t := cx.tree()
+	if t == nil || t.root.Disposed() {
+		return
+	}
+	st := cx.rt.audioState()
+	if st.observed[t] {
+		return
+	}
+	st.observed[t] = true
+	t.root.addCleanup(func() { delete(st.observed, t) })
+	enableService(t, driver.AudioEnabler.EnableAudio)
+	t.sendAudio(0, driver.AudioRequest{Command: driver.AudioObserve})
+}
+
+// OnAudioInterruption is the core's part of audio.OnInterruption, which apps use: fn runs on the engine's goroutine while cx lives when the system interrupts audio or the interruption ends.
+func (cx *Scope) OnAudioInterruption(fn func(AudioInterruption)) {
+	if fn == nil || cx.Disposed() || cx.denied(serviceAudio, "") {
+		return
+	}
+	cx.observeAudio()
+	st := cx.rt.audioState()
+	h := &audioInterruptionHandler{owner: cx, fn: fn}
+	st.interruptions = append(st.interruptions, h)
+	cx.addCleanup(func() {
+		st.interruptions = slices.DeleteFunc(st.interruptions, func(e *audioInterruptionHandler) bool { return e == h })
+	})
+}
+
+// OnAudioRouteChange is the core's part of audio.OnRouteChange, which apps use: fn runs on the engine's goroutine while cx lives when the system's audio output route changes (headphones unplugged or a new device).
+func (cx *Scope) OnAudioRouteChange(fn func(AudioRouteChange)) {
+	if fn == nil || cx.Disposed() || cx.denied(serviceAudio, "") {
+		return
+	}
+	cx.observeAudio()
+	st := cx.rt.audioState()
+	h := &audioRouteHandler{owner: cx, fn: fn}
+	st.routeChanges = append(st.routeChanges, h)
+	cx.addCleanup(func() {
+		st.routeChanges = slices.DeleteFunc(st.routeChanges, func(e *audioRouteHandler) bool { return e == h })
+	})
+}
+
+// OtherAudioPlaying is the core's part of audio.OtherAudioPlaying, which apps use: whether another app is playing audio the system advises silencing secondary music for (iOS secondaryAudioShouldBeSilencedHint, Android AudioManager.isMusicActive), false elsewhere. Reading it tracks the state in the current reactive scope.
+func (cx *Scope) OtherAudioPlaying() bool {
+	if cx.denied(serviceAudio, "") {
+		return false
+	}
+	Untracked(cx, func() bool {
+		cx.Env().resolve(driver.EnvLazyAudio)
+		return false
+	})
+	cx.observeAudio()
+	return cx.rt.audioState().otherAudio.Get()
+}
+
+// OnOtherAudioChange is the core's part of audio.OnOtherAudioChange, which apps use: fn runs on the engine's goroutine while cx lives whenever OtherAudioPlaying changes.
+func (cx *Scope) OnOtherAudioChange(fn func(playing bool)) {
+	if fn == nil || cx.Disposed() || cx.denied(serviceAudio, "") {
+		return
+	}
+	Untracked(cx, func() bool {
+		cx.Env().resolve(driver.EnvLazyAudio)
+		return false
+	})
+	cx.observeAudio()
+	st := cx.rt.audioState()
+	h := &audioOtherHandler{owner: cx, fn: fn}
+	st.otherAudioHandlers = append(st.otherAudioHandlers, h)
+	cx.addCleanup(func() {
+		st.otherAudioHandlers = slices.DeleteFunc(st.otherAudioHandlers, func(e *audioOtherHandler) bool { return e == h })
+	})
+}
+
+// AudioAllowed is the core's part of audio.Allowed, which apps use: true at once outside the web; on the web, false until the first trusted user gesture enables audio output. Reading it tracks the state in the current reactive scope.
+func (cx *Scope) AudioAllowed() bool {
+	if cx.denied(serviceAudio, "") {
+		return false
+	}
+	cx.observeAudio()
+	return cx.rt.audioState().allowed.Get()
+}
+
+// OnAudioAllowed is the core's part of audio.OnAllowed, which apps use: fn runs once on the engine's goroutine while cx lives once audio output is allowed (in a later turn when already allowed, or after the first trusted user gesture on the web).
+func (cx *Scope) OnAudioAllowed(fn func()) {
+	if fn == nil || cx.Disposed() || cx.denied(serviceAudio, "") {
+		return
+	}
+	cx.observeAudio()
+	st := cx.rt.audioState()
+	if st.allowed.GetUntracked() {
+		if cx.rt.post != nil {
+			cx.Post(fn)
+		}
+		return
+	}
+	h := &audioAllowedHandler{owner: cx, fn: fn}
+	st.allowedHandlers = append(st.allowedHandlers, h)
+	cx.addCleanup(func() {
+		st.allowedHandlers = slices.DeleteFunc(st.allowedHandlers, func(e *audioAllowedHandler) bool { return e == h })
+	})
+}
+
+func (st *audioState) deliverInterruption(ev AudioInterruption) {
+	if st.rt.tree == nil || ev.Kind == 0 {
+		return
+	}
+	for _, h := range slices.Clone(st.interruptions) {
+		if !h.owner.Disposed() {
+			st.rt.tree.within(h.owner, func() { h.fn(ev) })
+		}
+	}
+}
+
+func (st *audioState) deliverRouteChange(change AudioRouteChange) {
+	if st.rt.tree == nil || change == 0 {
+		return
+	}
+	for _, h := range slices.Clone(st.routeChanges) {
+		if !h.owner.Disposed() {
+			st.rt.tree.within(h.owner, func() { h.fn(change) })
+		}
+	}
+}
+
+func (st *audioState) setOtherAudio(playing bool) {
+	if st.otherAudio.GetUntracked() == playing {
+		return
+	}
+	st.otherAudio.Set(playing)
+	st.notifyOtherAudio(playing)
+}
+
+func (st *audioState) notifyOtherAudio(playing bool) {
+	if st.rt.tree == nil {
+		return
+	}
+	for _, h := range slices.Clone(st.otherAudioHandlers) {
+		if !h.owner.Disposed() {
+			st.rt.tree.within(h.owner, func() { h.fn(playing) })
+		}
+	}
+}
+
+func (st *audioState) setAllowed(allowed bool) {
+	prev := st.allowed.GetUntracked()
+	if prev != allowed {
+		st.allowed.Set(allowed)
+	}
+	if !allowed {
+		return
+	}
+	st.notifyAllowed()
+}
+
+func (st *audioState) notifyAllowed() {
+	if st.rt.tree == nil || len(st.allowedHandlers) == 0 {
+		return
+	}
+	handlers := st.allowedHandlers
+	st.allowedHandlers = nil
+	for _, h := range handlers {
+		if !h.owner.Disposed() {
+			st.rt.tree.within(h.owner, h.fn)
+		}
+	}
+}
+
+// audioEvent hands a platform's report to the sound, player, or audio event listeners it is of.
 func (rt *runtime) audioEvent(ev driver.Event) {
-	st := rt.audio
 	report, _ := ev.Data.(*driver.AudioEvent)
-	if st == nil || report == nil {
+	if report == nil {
+		return
+	}
+	switch report.Phase {
+	case driver.AudioInterrupted:
+		if st := rt.audio; st != nil {
+			st.deliverInterruption(AudioInterruption{
+				Kind:         AudioInterruptionKind(report.Interruption.Kind),
+				ShouldResume: report.Interruption.ShouldResume,
+			})
+		}
+		return
+	case driver.AudioRouteChanged:
+		if st := rt.audio; st != nil {
+			st.deliverRouteChange(AudioRouteChange(report.RouteChange))
+		}
+		return
+	case driver.AudioOtherAudio:
+		rt.audioState().setOtherAudio(report.OtherAudio)
+		return
+	case driver.AudioAllowed:
+		rt.audioState().setAllowed(true)
+		return
+	}
+	st := rt.audio
+	if st == nil {
 		return
 	}
 	if b := st.sounds[ev.Count]; b != nil {
@@ -274,18 +638,24 @@ func audioUnplayable(cx *Scope, src *AudioSource) (func(string) error, error) {
 
 // soundBuffer is one sound the platform decoded, or decodes, which the Sounds over it share.
 type soundBuffer struct {
-	rt          *runtime
-	id          uint32
-	key         soundKey
-	loaded      bool
-	maxDuration time.Duration
-	duration    time.Duration
-	bytes       int64
+	rt              *runtime
+	id              uint32
+	key             soundKey
+	source          driver.ImageSource
+	loaded          bool
+	evicted         bool
+	reloading       bool
+	maxBytes        int64
+	maxDecodedBytes int64
+	maxDuration     time.Duration
+	duration        time.Duration
+	bytes           int64
 	// open counts the Sounds over it that are not closed.
 	open int
 	// waits are the loads waiting for it to decode.
-	waits     []*soundWait
-	playbacks map[uint32]*Playback
+	waits        []*soundWait
+	playbacks    map[uint32]*Playback
+	pendingPlays []driver.AudioRequest
 }
 
 type soundWait struct {
@@ -337,7 +707,7 @@ func (cx *Scope) LoadSound(src AudioSource, done func(*Sound, error)) {
 		key.source = "sha256:" + hex.EncodeToString(sum[:])
 	}
 	b := st.buffers[key]
-	if b != nil && b.loaded {
+	if b != nil && (b.loaded || b.evicted || b.reloading) {
 		s := b.newSound(owner, "")
 		if done != nil {
 			owner.Post(func() { done(s, nil) })
@@ -349,15 +719,24 @@ func (cx *Scope) LoadSound(src AudioSource, done func(*Sound, error)) {
 			fail(audioFail(AudioQuotaExceeded, "the sound count limit was reached"))
 			return
 		}
-		b = &soundBuffer{rt: cx.rt, id: audioIDs.Add(1), key: key, maxDuration: limits.MaxDuration}
+		audioSrc := driver.ImageSource{URI: src.URI, Data: src.Data}
+		driver.SetImageSourceCheck(&audioSrc, check)
+		b = &soundBuffer{
+			rt:              cx.rt,
+			id:              audioIDs.Add(1),
+			key:             key,
+			source:          audioSrc,
+			maxBytes:        limits.MaxEncodedBytes,
+			maxDecodedBytes: limits.MaxDecodedBytes,
+			maxDuration:     limits.MaxDuration,
+		}
 		st.buffers[key], st.sounds[b.id] = b, b
 		if restricted {
 			st.restrictedSounds++
 		}
-		audioSrc := driver.ImageSource{URI: src.URI, Data: src.Data}
-		driver.SetImageSourceCheck(&audioSrc, check)
 		// Each sound and player starts by loading or opening, so the backend links its audio from these alone.
 		enableService(t, driver.AudioEnabler.EnableAudio)
+		st.syncMono(t)
 		t.sendAudio(b.id, driver.AudioRequest{Command: driver.AudioLoad, Source: audioSrc,
 			MaxBytes: limits.MaxEncodedBytes, MaxDuration: limits.MaxDuration, MaxDecodedBytes: limits.MaxDecodedBytes})
 	}
@@ -372,7 +751,7 @@ func (cx *Scope) LoadSound(src AudioSource, done func(*Sound, error)) {
 
 // abandoned drops a load whose loads all went before it decoded.
 func (b *soundBuffer) abandoned() {
-	if b.loaded {
+	if b.loaded || b.evicted || b.reloading {
 		return
 	}
 	for _, w := range b.waits {
@@ -401,8 +780,32 @@ func (b *soundBuffer) drop() {
 		st.decoded -= b.bytes
 	}
 	b.waits = nil
+	b.pendingPlays = nil
 	b.endPlaybacks()
-	b.key.tree.sendAudio(b.id, driver.AudioRequest{Command: driver.AudioUnload})
+	if !b.evicted {
+		b.key.tree.sendAudio(b.id, driver.AudioRequest{Command: driver.AudioUnload})
+	}
+}
+
+// trimMemory unloads decoded sound buffers that have no active playbacks,
+// keeping open Sound handles intact so a later Play reloads transparently.
+func (st *audioState) trimMemory() {
+	if st == nil {
+		return
+	}
+	for _, b := range st.buffers {
+		if !b.loaded || b.evicted || !b.key.tree.reported.AudioPlaybackControls || len(b.playbacks) > 0 {
+			continue
+		}
+		b.evicted = true
+		b.loaded = false
+		st.decoded -= b.bytes
+		if b.key.restricted {
+			st.restrictedDecoded -= b.bytes
+		}
+		b.bytes = 0
+		b.key.tree.sendAudio(b.id, driver.AudioRequest{Command: driver.AudioUnload})
+	}
 }
 
 // newSound is a Sound over b that owner closes as it goes.
@@ -421,7 +824,11 @@ func (b *soundBuffer) event(e *driver.AudioEvent) {
 		}
 		return
 	}
-	if b.loaded {
+	if b.loaded || b.evicted {
+		return
+	}
+	if b.reloading {
+		b.eventReload(e)
 		return
 	}
 	st := b.rt.audioState()
@@ -472,6 +879,51 @@ func (b *soundBuffer) event(e *driver.AudioEvent) {
 	}
 }
 
+func (b *soundBuffer) eventReload(e *driver.AudioEvent) {
+	st := b.rt.audioState()
+	var failed bool
+	switch e.Phase {
+	case driver.AudioLoaded:
+		if e.Cut || e.Duration > b.maxDuration ||
+			e.Bytes < 0 || e.Bytes > st.limits.MaxDecodedBytes-st.decoded ||
+			b.key.restricted && e.Bytes > driver.MaxDecodedBytes-st.restrictedDecoded {
+			failed = true
+			b.key.tree.sendAudio(b.id, driver.AudioRequest{Command: driver.AudioUnload})
+		}
+	case driver.AudioFailure:
+		failed = true
+	default:
+		return
+	}
+	b.reloading = false
+	pending := b.pendingPlays
+	b.pendingPlays = nil
+	if failed {
+		b.evicted = true
+		b.endPlaybacks()
+		return
+	}
+	b.loaded, b.duration, b.bytes = true, e.Duration, e.Bytes
+	st.decoded += e.Bytes
+	if b.key.restricted {
+		st.restrictedDecoded += e.Bytes
+	}
+	if b.open == 0 {
+		b.drop()
+		return
+	}
+	for _, req := range pending {
+		if req.Playback != 0 {
+			p := b.playbacks[req.Playback]
+			if p == nil {
+				continue
+			}
+			req.Volume, req.Rate, req.Pan = p.volume, p.rate, p.pan
+		}
+		b.key.tree.sendAudio(b.id, req)
+	}
+}
+
 // Play starts a playback of the sound, over those playing, within a frame: it is a command in the batch of the turn that calls it. It returns the playback, to change, stop or watch alone; one of a closed sound, or on a backend that cannot address playbacks, is already ended. A playback that cannot be heard, the device muted or one the backend drops at its limit, is no error.
 func (s *Sound) Play(v SoundVoice) *Playback {
 	p := &Playback{}
@@ -483,22 +935,46 @@ func (s *Sound) Play(v SoundVoice) *Playback {
 	if v.Muted {
 		volume = 0
 	}
+	b.key.tree.root.Env().resolve(driver.EnvLazyAudio)
 	if b.key.tree.reported.AudioPlaybackControls {
-		*p = Playback{sound: b, id: audioIDs.Add(1), ended: NewSignal(b.rt.root, false), volume: volume, rate: rate, pan: pan}
+		*p = Playback{sound: b, id: audioIDs.Add(1), ended: NewSignal(b.rt.root, false), paused: NewSignal(b.rt.root, false), volume: volume, rate: rate, pan: pan}
 		if b.playbacks == nil {
 			b.playbacks = map[uint32]*Playback{}
 		}
 		b.playbacks[p.id] = p
 	}
-	b.key.tree.sendAudio(b.id, driver.AudioRequest{Command: driver.AudioPlay, Playback: p.id, Volume: volume, Rate: rate, Pan: pan, StartAt: v.StartAt, Loop: v.Loop,
-		MaxPlaybacks: b.rt.audioState().limits.MaxPlaybacks, Restricted: b.key.restricted})
+	req := driver.AudioRequest{Command: driver.AudioPlay, Playback: p.id, Volume: volume, Rate: rate, Pan: pan, StartAt: v.StartAt, Loop: v.Loop,
+		MaxPlaybacks: b.rt.audioState().limits.MaxPlaybacks, Restricted: b.key.restricted}
+	if b.evicted || b.reloading {
+		if b.evicted {
+			st := b.rt.audioState()
+			delete(st.sounds, b.id)
+			b.id = audioIDs.Add(1)
+			st.sounds[b.id] = b
+			b.evicted = false
+			b.reloading = true
+			b.key.tree.sendAudio(b.id, driver.AudioRequest{
+				Command:         driver.AudioLoad,
+				Source:          b.source,
+				MaxBytes:        b.maxBytes,
+				MaxDuration:     b.maxDuration,
+				MaxDecodedBytes: b.maxDecodedBytes,
+			})
+		}
+		b.pendingPlays = append(b.pendingPlays, req)
+		return p
+	}
+	b.key.tree.sendAudio(b.id, req)
 	return p
 }
 
 // Stop stops every playback of the sound's source.
 func (s *Sound) Stop() {
 	if !s.closed {
-		s.buffer.key.tree.sendAudio(s.buffer.id, driver.AudioRequest{Command: driver.AudioStop})
+		s.buffer.pendingPlays = nil
+		if !s.buffer.evicted {
+			s.buffer.key.tree.sendAudio(s.buffer.id, driver.AudioRequest{Command: driver.AudioStop})
+		}
 		s.buffer.endPlaybacks()
 	}
 }
@@ -563,6 +1039,7 @@ type AudioPlayer struct {
 	// sought says Seek moved it after it ended.
 	sought             bool
 	state              AudioPlayerState
+	pauseReason        AudioPauseReason
 	position, duration time.Duration
 	volume, rate       float32
 	loop, muted        bool
@@ -624,6 +1101,7 @@ func (p *AudioPlayer) open() {
 	audioSrc := driver.ImageSource{URI: p.src.URI, Data: p.src.Data}
 	driver.SetImageSourceCheck(&audioSrc, p.check)
 	enableService(p.tree, driver.AudioEnabler.EnableAudio)
+	p.rt.audioState().syncMono(p.tree)
 	p.tree.sendAudio(p.id, driver.AudioRequest{Command: driver.AudioOpen, Source: audioSrc,
 		Volume: p.effectiveVolume(), Rate: p.rate, Loop: p.loop, LoopStart: max(0, p.opts.LoopStart), Session: p.opts.AudioSession, ProgressInterval: p.opts.ProgressInterval,
 		Position: p.position})
@@ -754,6 +1232,9 @@ func (p *AudioPlayer) Duration() time.Duration { return p.duration }
 // State returns where the player is.
 func (p *AudioPlayer) State() AudioPlayerState { return p.state }
 
+// PauseReason returns why the player paused while in AudioPlayerPaused: AudioPauseApp for the app's Pause, AudioPauseSystem when paused by the system, or zero otherwise (including after Preload).
+func (p *AudioPlayer) PauseReason() AudioPauseReason { return p.pauseReason }
+
 // Close stops the player and releases the platform's; its callbacks, Play's among them, never run after it. Calling it again does nothing.
 func (p *AudioPlayer) Close() {
 	if p.closed {
@@ -818,7 +1299,7 @@ func (p *AudioPlayer) event(e *driver.AudioEvent) {
 			p.call(func() { f(e.Duration) })
 		}
 	case driver.AudioPlaying:
-		p.state, p.playing = AudioPlayerPlaying, true
+		p.state, p.playing, p.pauseReason = AudioPlayerPlaying, true, 0
 		plays := p.plays
 		p.plays = nil
 		for _, done := range plays {
@@ -828,9 +1309,20 @@ func (p *AudioPlayer) event(e *driver.AudioEvent) {
 		if p.state == AudioPlayerEnded || p.state == AudioPlayerFailed {
 			return
 		}
-		p.state, p.wanted, p.playing = AudioPlayerPaused, false, false
+		reason := AudioPauseReason(e.PauseReason)
+		if reason == 0 {
+			if p.wanted {
+				reason = AudioPauseSystem
+			} else {
+				reason = AudioPauseApp
+			}
+		}
+		p.state, p.wanted, p.playing, p.pauseReason = AudioPlayerPaused, false, false, reason
 		p.take(e)
 		p.progressed()
+		if f := p.opts.OnPause; f != nil {
+			p.call(func() { f(reason) })
+		}
 	case driver.AudioProgress:
 		if p.take(e) {
 			p.progressed()
@@ -846,7 +1338,7 @@ func (p *AudioPlayer) event(e *driver.AudioEvent) {
 			p.call(func() { f(e.Buffering) })
 		}
 	case driver.AudioEnded:
-		p.state, p.wanted, p.playing, p.sought = AudioPlayerEnded, false, false, false
+		p.state, p.wanted, p.playing, p.sought, p.pauseReason = AudioPlayerEnded, false, false, false, 0
 		if p.duration > 0 {
 			p.position = p.duration
 		}
@@ -855,7 +1347,7 @@ func (p *AudioPlayer) event(e *driver.AudioEvent) {
 			p.call(f)
 		}
 	case driver.AudioFailure:
-		p.state, p.wanted, p.playing = AudioPlayerFailed, false, false
+		p.state, p.wanted, p.playing, p.pauseReason = AudioPlayerFailed, false, false, 0
 		code := AudioError(e.Error)
 		if code == "" {
 			code = AudioFailed

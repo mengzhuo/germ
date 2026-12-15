@@ -200,9 +200,7 @@ func (g *agent) serve(id uint32, a *App, title string) {
 	f := &followed{g: g, key: key, winID: id, hasWinID: true, seq: g.nextSeq, app: a, opened: true, kind: driver.SurfaceWindow, title: title}
 	g.surfaces[key] = f
 	g.byWindow[id] = f
-	if id > g.nextID {
-		g.nextID = id
-	}
+	g.nextID = max(g.nextID, id)
 	g.mu.Unlock()
 }
 
@@ -329,6 +327,9 @@ func (g *agent) Do(request []byte) []byte {
 	} else if req.Method == automation.ListAppTools {
 		result, err := g.appTool(req)
 		answer = automation.Reply(req.ID, result, err)
+	} else if req.Method == automation.ListAppResources {
+		result, err := g.appResource(req)
+		answer = automation.Reply(req.ID, result, err)
 	} else {
 		g.work.Lock()
 		result, err := g.do(req)
@@ -340,6 +341,9 @@ func (g *agent) Do(request []byte) []byte {
 }
 
 func (g *agent) do(req automation.Request) (any, *automation.Error) {
+	if req.Method == automation.ReadAppResource {
+		return g.appResource(req)
+	}
 	params := automation.Params[req.Method]
 	switch req.Method {
 	case automation.Status, automation.Logs, automation.Reload, automation.Record, automation.Export:

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"errors"
@@ -9,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -21,7 +21,8 @@ type wasmEncoding struct {
 }
 
 var (
-	wasmBrotliLevel = 9
+	// Quality 8 halves level 9's 32 MiB hash table and is about 20% faster, for a module about 0.5% larger.
+	wasmBrotliLevel = 8
 	wasmGzipLevel   = gzip.BestCompression
 )
 
@@ -34,33 +35,134 @@ var wasmEncodings = [...]wasmEncoding{
 	}},
 }
 
-// writeWebWasmCopies leaves smaller representations beside the original
-// module for servers that negotiate content encoding.
-func writeWebWasmCopies(path string, data []byte) error {
-	for _, encoding := range wasmEncodings {
-		var out bytes.Buffer
-		writer := encoding.compress(&out)
-		_, err := writer.Write(data)
-		if err := errors.Join(err, writer.Close()); err != nil {
-			return err
-		}
-		if out.Len() < len(data) {
-			if err := os.WriteFile(path+encoding.extension, out.Bytes(), 0o644); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+// wasmCopies names the client-decoded compressed module files written beside
+// the plain wasm for static hosts that do not negotiate Content-Encoding.
+type wasmCopies struct {
+	gzipPath   string
+	gzipSize   int64
+	brotliPath string
+	brotliSize int64
 }
 
-// webFiles serves the module's encoded representation at its original URL
-// and leaves other files to http.FileServer.
+// writeWebWasmCopies leaves smaller representations beside the original
+// module: .br and .gz for servers that negotiate content encoding, and
+// .gzip or .brotli for static hosts where the loader decodes the response.
+// The module streams from path, so a large one is not held in memory.
+func writeWebWasmCopies(path, compress string) (wasmCopies, error) {
+	var copies wasmCopies
+	info, err := os.Stat(path)
+	if err != nil {
+		return wasmCopies{}, err
+	}
+	base := filepath.Base(path)
+	for _, encoding := range wasmEncodings {
+		static := ""
+		switch {
+		case encoding.name == "gzip" && (compress == "" || compress == "gzip"):
+			static = path + ".gzip"
+		case encoding.name == "br" && compress == "brotli":
+			static = path + ".brotli"
+		}
+		size, err := compressFile(path, info.Size(), path+encoding.extension, static, encoding.compress)
+		if err != nil {
+			return wasmCopies{}, err
+		}
+		switch {
+		case size == 0:
+		case encoding.name == "gzip" && static != "":
+			copies.gzipPath = base + ".gzip"
+			copies.gzipSize = size
+		case encoding.name == "br" && static != "":
+			copies.brotliPath = base + ".brotli"
+			copies.brotliSize = size
+		}
+	}
+	return copies, nil
+}
+
+// compressFile compresses src into dst, and into static when it is not
+// empty, without holding either file in memory. It reports the compressed
+// size, or 0 and no files when compression does not make the module
+// smaller.
+func compressFile(src string, srcSize int64, dst, static string, compress func(io.Writer) io.WriteCloser) (int64, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	out, err := os.CreateTemp(filepath.Dir(dst), ".nsgo-wasm-*")
+	if err != nil {
+		return 0, err
+	}
+	defer os.Remove(out.Name())
+	writers := []io.Writer{out}
+	var extra *os.File
+	if static != "" {
+		extra, err = os.CreateTemp(filepath.Dir(static), ".nsgo-wasm-*")
+		if err != nil {
+			out.Close()
+			return 0, err
+		}
+		defer os.Remove(extra.Name())
+		writers = append(writers, extra)
+	}
+	w := compress(io.MultiWriter(writers...))
+	_, err = io.Copy(w, in)
+	err = errors.Join(err, w.Close(), out.Close())
+	if extra != nil {
+		err = errors.Join(err, extra.Close())
+	}
+	if err != nil {
+		return 0, err
+	}
+	info, err := os.Stat(out.Name())
+	if err != nil {
+		return 0, err
+	}
+	if info.Size() >= srcSize {
+		return 0, nil
+	}
+	names := []string{out.Name()}
+	if extra != nil {
+		names = append(names, extra.Name())
+	}
+	for _, name := range names {
+		if err := os.Chmod(name, 0o644); err != nil {
+			return 0, err
+		}
+	}
+	if err := os.Rename(out.Name(), dst); err != nil {
+		return 0, err
+	}
+	if extra != nil {
+		if err := os.Rename(extra.Name(), static); err != nil {
+			return 0, err
+		}
+	}
+	return info.Size(), nil
+}
+
+// webFiles negotiates encoded modules and data chunks from the release
+// manifest and leaves other files to http.FileServer.
 func webFiles(dir string) http.Handler {
 	root := http.Dir(dir)
 	files := http.FileServer(root)
 	var config webApp
 	if data, err := os.ReadFile(dir + "/nsgo.json"); err == nil {
 		_ = json.Unmarshal(data, &config)
+	}
+	var chunkFiles map[string]struct{}
+	if chunks := config.WasmChunks; config.Release && chunks != nil {
+		chunkFiles = make(map[string]struct{}, len(chunks.Boot)+len(chunks.Lazy)+len(chunks.Data))
+		for _, chunk := range chunks.Boot {
+			chunkFiles[chunk.Wasm] = struct{}{}
+		}
+		for _, chunk := range chunks.Lazy {
+			chunkFiles[chunk.Wasm] = struct{}{}
+		}
+		for _, chunk := range chunks.Data {
+			chunkFiles[chunk.File] = struct{}{}
+		}
 	}
 	base := config.Base
 	if parsed, err := url.Parse(base); err == nil {
@@ -69,9 +171,9 @@ func webFiles(dir string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if base != "" && base != "/" && strings.HasPrefix(r.URL.Path, base) {
 			clone := r.Clone(r.Context())
-			u := *r.URL
+			u := r.URL.Clone()
 			u.Path, u.RawPath = "/"+strings.TrimPrefix(r.URL.Path, base), ""
-			clone.URL = &u
+			clone.URL = u
 			r = clone
 		}
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.Contains(r.Header.Get("Accept"), "text/html") {
@@ -90,7 +192,9 @@ func webFiles(dir string) http.Handler {
 				}
 			}
 		}
-		if strings.HasSuffix(r.URL.Path, ".wasm") && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		path := strings.TrimPrefix(r.URL.Path, "/")
+		_, chunk := chunkFiles[path]
+		if config.Release && (path == config.Wasm || chunk) && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			w.Header().Add("Vary", "Accept-Encoding")
 			if serveEncodedWasm(w, r, root) {
 				return

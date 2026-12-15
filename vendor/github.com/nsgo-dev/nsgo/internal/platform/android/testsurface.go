@@ -3,6 +3,7 @@
 package android
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -120,6 +121,14 @@ func (t *testSurface) Drag(path []driver.Point) error {
 	return t.do(map[string]any{"op": "drag", "path": path})
 }
 
+func (t *testSurface) Swipe(path []driver.Point, step driver.Points) error {
+	op := map[string]any{"op": "swipe", "path": path}
+	if step > 0 {
+		op["step"] = step
+	}
+	return t.do(op)
+}
+
 func (t *testSurface) Pinch(at driver.Point, scales []float32) error {
 	return t.do(map[string]any{"op": "pinch", "x": at.X, "y": at.Y, "scales": scales})
 }
@@ -203,6 +212,11 @@ func (t *testSurface) SelectTab(id driver.NodeID, index int) error {
 	return t.do(map[string]any{"op": "select-tab", "id": id, "index": index})
 }
 
+// EndWebProcess ends the renderer process of the web view id through WebViewRenderProcess.terminate (API 29+), as the system does to reclaim memory.
+func (t *testSurface) EndWebProcess(id driver.NodeID) error {
+	return t.do(map[string]any{"op": "end-web-process", "id": id})
+}
+
 func (t *testSurface) Answer(id uint32, index int) error {
 	return t.do(map[string]any{"op": "answer", "id": id, "index": index})
 }
@@ -216,9 +230,19 @@ func (t *testSurface) Screenshot() ([]byte, error) {
 }
 
 func (t *testSurface) Sync() {
-	if t.s.engine != nil {
-		t.s.engine.Sync()
+	if eng := t.s.surfaceEngine(); eng != nil {
+		eng.Sync()
 	}
+}
+
+func (t *testSurface) WaitApplied(ctx context.Context) error {
+	eng := t.s.surfaceEngine()
+	return eng.WaitApplied(ctx, 0)
+}
+
+func (t *testSurface) WaitPresented(ctx context.Context) error {
+	eng := t.s.surfaceEngine()
+	return eng.WaitPresented(ctx, 0)
 }
 
 // Animating compares where every view is, how far it scrolled and how opaque it is with the last look: anything that moved animates.

@@ -55,8 +55,9 @@ type nativeOps struct {
 }
 
 type gpuOps struct {
-	set   func(*window, *view, driver.GPUViewConfig)
-	close func(*window, *view)
+	set      func(*window, *view, driver.GPUViewConfig)
+	close    func(*window, *view)
+	closeAll func(*window)
 }
 
 var (
@@ -152,6 +153,7 @@ func (*window) EnableWebView() {
 	webOnce.Do(func() {
 		cbWebLoadChanged = newCallback(webLoadChangedCallback)
 		cbWebLoadFailed = newCallback(webLoadFailedCallback)
+		cbWebProcessTerminated = newCallback(webProcessTerminatedCallback)
 		cbWebNavigationChanged = newCallback(webNavigationChangedCallback)
 		cbWebHistoryChanged = newCallback(webHistoryChangedCallback)
 		cbWebResourceStarted = newCallback(webResourceStartedCallback)
@@ -226,8 +228,9 @@ func (*window) EnableGPU() {
 		cbGPUUnrealize = newCallback(gpuUnrealizeCallback)
 		cbGPUFlush = newCallback(gpuFlushCallback)
 		gpus.Store(&gpuOps{
-			set:   (*window).setGPU,
-			close: (*window).closeGPU,
+			set:      (*window).setGPU,
+			close:    (*window).closeGPU,
+			closeAll: (*window).closeAllGPU,
 		})
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,8 +48,9 @@ const embedHeader = `// NSGo.h: the NSGo app {{name}} in {{platform}} app's own 
 NS_ASSUME_NONNULL_BEGIN
 
 /// Starts the app's Go code. Call it once on the main thread, as the app
-/// launches and before the first NSGoView: it returns once the app is
-/// ready.
+/// launches (inside application:didFinishLaunchingWithOptions:) and before the
+/// first NSGoView: it returns once the app is ready and registers any
+/// BGTaskScheduler tasks permitted by the host's Info.plist.
 void NSGoStart(void);
 
 /// A view of the host's own that the app shows with a Native element of
@@ -466,8 +468,8 @@ func writeIOSFrameworkHeaders(root, module, header string) error {
 	return nil
 }
 
-// aarManifest is the library's manifest, which a host's build merges into its own: the runtime starts the app from the native library directory, so native libraries must be extracted, the provider of the files the app hands other apps is named after the host's package, the receiver of scheduled notifications' alarms hears the boot to set them again, and the device's libraries the app uses (androidLibraries) are declared without being required. An app that shows overlays over other apps (androidOverlay), background motion, dataSync or media playback declares those foreground services with their permissions, which no other library does.
-func aarManifest(overlay bool, libraries []string, backgroundMotion, dataSync, mediaPlayback bool) string {
+// aarManifest is the library's manifest, which a host's build merges into its own: the runtime starts the app from the native library directory, so native libraries must be extracted, the provider of the files the app hands other apps is named after the host's package, the receiver of scheduled notifications' alarms hears the boot to set them again, and the device's libraries the app uses (androidLibraries) are declared without being required. An app that shows overlays over other apps (androidOverlay), background motion, dataSync, media playback or background refresh declares those services with their permissions, which no other library does, and an app with widgets their receivers (apk.AARWidgets).
+func aarManifest(overlay bool, libraries []string, backgroundMotion, dataSync, mediaPlayback, backgroundRefresh, backgroundProcessing bool, widgetReceivers string) string {
 	perms, services := "", ""
 	hasFGS := false
 	hasPostNotifications := false
@@ -525,6 +527,21 @@ func aarManifest(overlay bool, libraries []string, backgroundMotion, dataSync, m
 		services += `
         <service android:name="` + apk.MediaPlaybackService + `" android:exported="false" android:foregroundServiceType="mediaPlayback" />`
 	}
+	// The manifest asks for RECEIVE_BOOT_COMPLETED already, which persists the job.
+	if backgroundRefresh || backgroundProcessing {
+		var meta strings.Builder
+		if backgroundRefresh {
+			meta.WriteString(`
+            <meta-data android:name="dev.oneo.nsgo.background.refresh" android:value="true" />`)
+		}
+		if backgroundProcessing {
+			meta.WriteString(`
+            <meta-data android:name="dev.oneo.nsgo.background.processing" android:value="true" />`)
+		}
+		services += `
+        <service android:name="` + apk.BackgroundRefreshService + `" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE">` + meta.String() + `
+        </service>`
+	}
 	var uses strings.Builder
 	for _, lib := range libraries {
 		fmt.Fprintf(&uses, "\n        <uses-library android:name=%q android:required=\"false\" />", lib)
@@ -561,7 +578,7 @@ func aarManifest(overlay bool, libraries []string, backgroundMotion, dataSync, m
             </intent-filter>
         </receiver>
         <receiver android:name="dev.oneo.nsgo.LiveUpdateReceiver" android:exported="false" />
-        <receiver android:name="dev.oneo.nsgo.SensorRegionReceiver" android:exported="false" />` + services + uses.String() + `
+        <receiver android:name="dev.oneo.nsgo.SensorRegionReceiver" android:exported="false" />` + services + widgetReceivers + uses.String() + `
     </application>
 </manifest>
 `
@@ -569,7 +586,8 @@ func aarManifest(overlay bool, libraries []string, backgroundMotion, dataSync, m
 
 // buildAndroidAAR writes <dir>/<name>.aar for a host app's Gradle build:
 // the Java runtime's classes as a jar, the app's executable for goarch as
-// libnsgo.so and its resources as assets.
+// libnsgo.so, its resources as assets, and its widgets' receivers,
+// provider classes and res/ sources.
 func buildAndroidAAR(ctx context.Context, p *project, dir, goarch string) error {
 	tmp, err := os.MkdirTemp("", "nsgo-aar-")
 	if err != nil {
@@ -594,6 +612,19 @@ func buildAndroidAAR(ctx context.Context, p *project, dir, goarch string) error 
 		return err
 	}
 	defer f.Close()
+	return writeAndroidAAR(f, p, androidruntime.ClassesJar, libraries, abi, app, ghostty)
+}
+
+// writeAndroidAAR writes the AAR of buildAndroidAAR with runtimeJar as the Java runtime's classes, the app's executable app for abi and the Ghostty library, if any.
+func writeAndroidAAR(f io.Writer, p *project, runtimeJar []byte, libraries []string, abi string, app []byte, ghostty apk.File) error {
+	widgets, err := p.androidLibraryWidgets(runtimeJar)
+	if err != nil {
+		return err
+	}
+	classes, err := apk.AppendJar(runtimeJar, widgets.Classes)
+	if err != nil {
+		return err
+	}
 	z := zip.NewWriter(f)
 	registerBestDeflate(z)
 	add := func(name string, data []byte) error {
@@ -607,9 +638,9 @@ func buildAndroidAAR(ctx context.Context, p *project, dir, goarch string) error 
 		name string
 		data []byte
 	}{
-		{"AndroidManifest.xml", []byte(aarManifest(p.androidOverlay(), libraries, p.Android.BackgroundMotion, p.Android.DataSync, p.Android.MediaPlayback))},
-		{"classes.jar", androidruntime.ClassesJar},
-		{"R.txt", nil},
+		{"AndroidManifest.xml", []byte(aarManifest(p.androidOverlay(), libraries, p.Android.BackgroundMotion, p.Android.DataSync, p.Android.MediaPlayback, p.Background.Refresh, p.Background.Processing, widgets.Receivers))},
+		{"classes.jar", classes},
+		{"R.txt", widgets.Symbols},
 		{"jni/" + abi + "/libnsgo.so", app},
 	} {
 		if err := add(e.name, e.data); err != nil {
@@ -618,6 +649,11 @@ func buildAndroidAAR(ctx context.Context, p *project, dir, goarch string) error 
 	}
 	if ghostty.Name != "" {
 		if err := add("jni/"+strings.TrimPrefix(ghostty.Name, "lib/"), ghostty.Data); err != nil {
+			return err
+		}
+	}
+	for _, res := range widgets.Resources {
+		if err := add(res.Name, res.Data); err != nil {
 			return err
 		}
 	}

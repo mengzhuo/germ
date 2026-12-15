@@ -20,32 +20,62 @@ import (
 // appleUpload identifies the main bundle from the actual store package.
 type appleUpload struct {
 	bundle, version, build, platform string
+	hasExportCompliance              bool
 }
 
 func publishApple(ctx context.Context, target string, args []string) error {
-	flags := flag.NewFlagSet("publish "+target, flag.ExitOnError)
+	_, _, _, err := publishAppleResult(ctx, target, args)
+	return err
+}
+
+func publishAppleResult(ctx context.Context, target string, args []string) (out *publishOutput, jsonOutput bool, help bool, err error) {
+	flags := flag.NewFlagSet("publish "+target, flag.ContinueOnError)
+	flags.BoolVar(&jsonOutput, "json", false, "write a machine-readable JSON result object to stdout; progress stays on stderr")
+	sessionPath := flags.String("session", "", "path to cached Apple web session JSON `file` for agreement preflight (default: NSGO_APPLE_WEB_SESSION or user cache)")
+	paid := flags.Bool("paid", false, "warn when the Paid Applications Agreement is not active")
+	checkRole := flags.Bool("check-role", false, "verify the configured App Store Connect API key's role via a cached Apple web session before uploading")
+	appleID := flags.String("apple-id", "", "Apple ID `email` whose cached web session -check-role uses (default: NSGO_APPLE_ID or last signed-in session)")
+	appleProvider := flags.String("apple-provider", "", "App Store Connect `provider` ID or public provider ID to select for -check-role (default: NSGO_APPLE_PROVIDER)")
+	var o applePublishOptions
+	flags.StringVar(&o.groups, "group", "", "comma-separated TestFlight beta `groups` (names or IDs) to distribute the build to")
+	flags.StringVar(&o.testers, "tester", "", "comma-separated individual TestFlight tester `emails` to assign the build to")
+	flags.StringVar(&o.testFlightFile, "testflight", "", "TestFlight YAML `file` declaring beta groups and testers to sync idempotently")
+	flags.StringVar(&o.listings, "listings", "", "store listings `directory` for TestFlight What to Test notes, beta descriptions and review details")
+	usesNonExempt := flags.Bool("uses-non-exempt-encryption", false, "answer App Store Connect export compliance when Info.plist omits ITSAppUsesNonExemptEncryption")
+	submit := flags.Bool("submit", true, "submit for Beta App Review when distributing to external groups")
+	notify := flags.Bool("notify", true, "notify TestFlight testers automatically when the build is ready")
+	flags.BoolVar(&o.dryRun, "dry-run", false, "validate the package, TestFlight configuration and App Store Connect state without uploading or making changes")
 	ext := ".ipa"
 	if target == "macos" {
 		ext = ".pkg"
 	}
-	if err := parseCommand(flags, args, 1); err != nil {
-		return err
+	help, err = parseStoreFlagSet(flags, args, 1)
+	if help || err != nil {
+		return nil, jsonOutput, help, err
+	}
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "uses-non-exempt-encryption":
+			o.usesNonExemptEncryption = usesNonExempt
+		case "submit":
+			o.submitForReview = submit
+		case "notify":
+			o.notify = notify
+		}
+	})
+	if (*appleID != "" || *appleProvider != "") && !*checkRole {
+		return nil, jsonOutput, false, usageError(fmt.Errorf("%s: -apple-id and -apple-provider require -check-role", flags.Name()))
 	}
 	if file := flags.Arg(0); !strings.EqualFold(filepath.Ext(file), ext) {
-		return fmt.Errorf("%s: give the signed %s file from a store build", flags.Name(), ext)
+		return nil, jsonOutput, false, usageError(fmt.Errorf("%s: give the signed %s file from a store build", flags.Name(), ext))
 	}
-	if runtime.GOOS != "darwin" {
-		return fmt.Errorf("%s runs on macOS with Xcode", flags.Name())
+	if (!o.dryRun || target == "macos") && runtime.GOOS != "darwin" {
+		return nil, jsonOutput, false, fmt.Errorf("%s runs on macOS with Xcode", flags.Name())
 	}
 	file, err := filepath.Abs(flags.Arg(0))
 	if err != nil {
-		return err
+		return nil, jsonOutput, false, err
 	}
-	uploader, err := newAppleUploader()
-	if err != nil {
-		return err
-	}
-	defer uploader.close()
 	var build appleUpload
 	if target == "ios" {
 		build, err = readAppleIPA(ctx, file)
@@ -53,9 +83,63 @@ func publishApple(ctx context.Context, target string, args []string) error {
 		build, err = readApplePkg(ctx, file)
 	}
 	if err != nil {
-		return fmt.Errorf("%s: %w", rel(file), err)
+		return nil, jsonOutput, false, validationError(fmt.Errorf("%s: %w", rel(file), err))
 	}
-	return uploader.publish(ctx, file, build)
+	var p *project
+	if loaded, loadErr := load("."); loadErr == nil {
+		p = loaded
+	} else if !errors.Is(loadErr, os.ErrNotExist) {
+		return nil, jsonOutput, false, validationError(loadErr)
+	}
+	plan, err := buildTestFlightPlan(o, p, build)
+	if err != nil {
+		return nil, jsonOutput, false, validationError(err)
+	}
+	uploader, err := newAppleUploader()
+	if err != nil {
+		return nil, jsonOutput, false, err
+	}
+	defer uploader.close()
+	if *checkRole {
+		keyID := uploader.keyID
+		id, prov := *appleID, *appleProvider
+		uploader.roleCheck = func(ctx context.Context) error {
+			_, err := verifyConfiguredAppleAPIKeyRole(ctx, appleAPIKeyRoleCheckOptions{
+				keyID:         keyID,
+				steps:         []applePublishStep{applePublishStepUploads},
+				appleID:       id,
+				appleProvider: prov,
+			})
+			return err
+		}
+	}
+	webClient, strict, err := loadOptionalAppleWebAgreementsClient(*sessionPath)
+	if err != nil {
+		return nil, jsonOutput, false, err
+	}
+	uploader.webAgreements = webClient
+	uploader.webAgreementsStrict = strict
+	uploader.paidApp = *paid
+	if !uploader.paidApp && p != nil && p.Apple.Purchases {
+		uploader.paidApp = true
+	}
+	res, warnings, err := uploader.publishWithPlanResult(ctx, file, build, plan)
+	if err != nil {
+		return nil, jsonOutput, false, err
+	}
+	action := "upload"
+	if plan.dryRun {
+		action = "validate"
+	}
+	return &publishOutput{
+		SchemaVersion: publishJSONSchemaVersion,
+		OK:            true,
+		Command:       "publish " + target,
+		Action:        action,
+		DryRun:        plan.dryRun,
+		AppStore:      &res,
+		Warnings:      warnings,
+	}, jsonOutput, false, nil
 }
 
 func readAppleIPA(ctx context.Context, file string) (appleUpload, error) {
@@ -158,5 +242,6 @@ func readAppleUploadPlist(ctx context.Context, r io.Reader, platform string) (ap
 			return appleUpload{}, errors.New("IPA must target iOS devices")
 		}
 	}
-	return appleUpload{bundle: bundle, version: version, build: build, platform: platform}, nil
+	_, hasExportCompliance := dict["ITSAppUsesNonExemptEncryption"]
+	return appleUpload{bundle: bundle, version: version, build: build, platform: platform, hasExportCompliance: hasExportCompliance}, nil
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"sync"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -37,6 +38,7 @@ const (
 	GIF
 	WebP
 	SVG
+	KTX2
 )
 
 type Layout uint8
@@ -47,9 +49,11 @@ const (
 )
 
 type Options struct {
-	Layout Layout
-	Cover  int
-	Scale  float32
+	Layout   Layout
+	Straight bool
+	Cover    int
+	Scale    float32
+	Still    bool
 }
 
 type Image struct {
@@ -65,15 +69,36 @@ type Frame struct {
 	Delay time.Duration
 }
 
-func Sniff([]byte) Format                             { return Unknown }
-func Decode([]byte, Options) (*Image, error)          { return nil, ErrFormat }
-func Size([]byte) (driver.Size, error)                { return driver.Size{}, ErrFormat }
-func SVGSize([]byte) (driver.Size, error)             { return driver.Size{}, ErrFormat }
-func Wait(context.Context) (func(), error)            { return func() {}, nil }
-func FromPixels(*image.RGBA, Layout) *Image           { return nil }
-func AsPNG(src driver.ImageSource) driver.ImageSource { return src }
+func Sniff([]byte) Format                                            { return Unknown }
+func Plays([]byte) int                                               { return 0 }
+func Decode([]byte, Options) (*Image, error)                         { return nil, ErrFormat }
+func Size([]byte) (driver.Size, error)                               { return driver.Size{}, ErrFormat }
+func SVGSize([]byte) (driver.Size, error)                            { return driver.Size{}, ErrFormat }
+func Wait(context.Context) (func(), error)                           { return func() {}, nil }
+func FromPixels(*image.RGBA, Layout) *Image                          { return nil }
+func FromCompressed(*driver.CompressedImage, Layout) (*Image, error) { return nil, ErrFormat }
+func AsPNG(src driver.ImageSource) driver.ImageSource                { return src }
 func RasterizeSVG(*driver.SVG, int, int, driver.Color, Layout) (*Image, error) {
 	return nil, ErrFormat
+}
+
+type GPUTextureData struct {
+	Width     uint32
+	Height    uint32
+	MipLevels uint32
+	Levels    [][]byte
+}
+
+func SplitTextureSourceOps(frame driver.GPUFrame) (driver.GPUFrame, []driver.GPUResourceOp) {
+	return frame, nil
+}
+func RunTextureSource(context.Context, *sync.WaitGroup, uint32, driver.NodeID, uint32, driver.GPUResourceOp, uint32, func(context.Context, driver.ImageSource) ([]byte, error), func(driver.GPUFrame), func(*driver.GPUEvent)) {
+}
+func DecodeGPUTexture([]byte, driver.GPUTextureFormat, driver.GPUAlphaMode, uint32, bool, uint32) (GPUTextureData, driver.GPUErrorCode, string, error) {
+	return GPUTextureData{}, driver.GPUErrorFailed, driver.ImageDecode, ErrFormat
+}
+func BuildGPUTextureUploadOps(driver.GPUID, driver.GPUTextureSourceDesc, GPUTextureData) []driver.GPUResourceOp {
+	return nil
 }
 func FitPremultiplied([]byte, int, int, int, int) []byte { return nil }
 func TintPremultiplied([]byte, Layout, driver.Color)     {}

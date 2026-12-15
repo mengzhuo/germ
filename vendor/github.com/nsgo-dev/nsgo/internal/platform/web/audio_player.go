@@ -19,6 +19,8 @@ type webAudioPlayer struct {
 	id                                                      uint32
 	source                                                  driver.ImageSource
 	el                                                      js.Value
+	elSource                                                js.Value
+	elURL                                                   string
 	objectURL                                               string
 	listeners                                               listeners
 	timer                                                   js.Value
@@ -49,7 +51,7 @@ func (p *webAudioPlayer) apply(r *driver.AudioRequest) {
 	case driver.AudioResume:
 		p.resume()
 	case driver.AudioPause:
-		p.pause()
+		p.pauseWith(driver.AudioPauseApp)
 	case driver.AudioSeek:
 		p.seek(r.Position)
 	case driver.AudioSet:
@@ -116,6 +118,7 @@ func (p *webAudioPlayer) preload() bool {
 	}
 	el := p.audio.doc.Call("createElement", "audio")
 	p.el = el
+	p.elURL = url
 	el.Set("preload", "auto")
 	p.settings()
 	p.listen("loadedmetadata", func() {
@@ -142,7 +145,7 @@ func (p *webAudioPlayer) preload() bool {
 	})
 	p.listen("pause", func() {
 		if p.wanted && el.Get("paused").Bool() && !el.Get("ended").Bool() {
-			p.paused()
+			p.paused(driver.AudioPauseSystem)
 		}
 	})
 	p.listen("seeked", p.progress)
@@ -331,6 +334,10 @@ func (p *webAudioPlayer) resume() {
 		p.position = 0
 		p.el.Set("currentTime", 0)
 	}
+	if p.audio.mono && p.audio.activated {
+		p.output()
+		p.attachMonoElement()
+	}
 	p.wanted = true
 	p.generation++
 	run := p.generation
@@ -395,7 +402,7 @@ func (p *webAudioPlayer) startNode() {
 	node, gain := a.output.Call("createBufferSource"), a.output.Call("createGain")
 	node.Set("buffer", p.track)
 	node.Call("connect", gain)
-	gain.Call("connect", a.output.Get("destination"))
+	gain.Call("connect", a.destination())
 	p.node, p.gain = node, gain
 	p.settings()
 	p.nodeEnded = js.FuncOf(func(js.Value, []js.Value) any {
@@ -453,24 +460,25 @@ func (p *webAudioPlayer) stopNode() {
 	p.node, p.gain = js.Undefined(), js.Undefined()
 }
 
-func (p *webAudioPlayer) pause() {
+func (p *webAudioPlayer) pauseWith(reason driver.AudioPauseReason) {
 	if p.failed || p.ended {
 		return
 	}
-	p.paused()
+	p.paused(reason)
 	if p.el.Truthy() {
 		p.el.Call("pause")
 	}
 	p.stopNode()
 }
 
-func (p *webAudioPlayer) paused() {
+func (p *webAudioPlayer) paused(reason driver.AudioPauseReason) {
 	p.generation++
 	p.readPosition()
 	p.wanted, p.playing = false, false
 	p.stopTimer()
 	p.buffer(false)
-	p.report(driver.AudioPaused)
+	p.audio.report(p.id, driver.AudioEvent{Phase: driver.AudioPaused, PauseReason: reason, Duration: p.duration, Position: p.position,
+		Seeks: p.seeks, Laps: p.laps, Buffering: p.buffering})
 }
 
 func (p *webAudioPlayer) seek(position time.Duration) {
@@ -580,7 +588,40 @@ func (p *webAudioPlayer) release() {
 	p.releaseElement()
 }
 
+// attachMonoElement routes a same-origin, blob or data HTMLAudioElement through the output's master gain so mono output applies to streamed players too without CORS-muting cross-origin streams.
+func (p *webAudioPlayer) attachMonoElement() {
+	if !p.audio.mono || !p.el.Truthy() || p.elSource.Truthy() || !p.audio.output.Truthy() {
+		return
+	}
+	if p.audio.output.Get("createMediaElementSource").Type() != js.TypeFunction || !p.sameOriginElement() {
+		return
+	}
+	defer func() { _ = recover() }()
+	src := p.audio.output.Call("createMediaElementSource", p.el)
+	src.Call("connect", p.audio.destination())
+	p.elSource = src
+}
+
+func (p *webAudioPlayer) sameOriginElement() bool {
+	if p.elURL == "" {
+		return false
+	}
+	defer func() { _ = recover() }()
+	base := js.Global().Get("URL").New(p.audio.doc.Get("baseURI"))
+	u := js.Global().Get("URL").New(p.elURL, base)
+	switch u.Get("protocol").String() {
+	case "blob:", "data:":
+		return true
+	}
+	return u.Get("origin").String() == base.Get("origin").String()
+}
+
 func (p *webAudioPlayer) releaseElement() {
+	if p.elSource.Truthy() {
+		p.elSource.Call("disconnect")
+		p.elSource = js.Undefined()
+	}
+	p.elURL = ""
 	if !p.el.Truthy() {
 		return
 	}

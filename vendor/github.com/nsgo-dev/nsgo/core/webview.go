@@ -1,16 +1,21 @@
 package core
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
-	"log"
 	"maps"
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // WebView shows a web page in the platform's web view, which fills the view and takes its own pointer, wheel and keyboard input. Pages reach the app with window.nsgo.postMessage(data), which OnMessage and OnMessageFrom receive from the pages MessageOrigins allows; Ref.PostMessage dispatches a MessageEvent on the page's window.
@@ -34,6 +39,10 @@ type WebView struct {
 	Headers map[string]string
 	// Incognito keeps website data in memory for this view, apart from the app's other web views, on Apple platforms, Windows, Linux and HarmonyOS. Android has one cookie store and one set of website data per app, so there it only keeps the view from the HTTP cache, DOM storage and saved form data. It is read when the native view is first made; changing it afterwards has no effect.
 	Incognito bool
+	// DataStore names a persistent website data store (profile) kept apart from the app's default store and from every other name on macOS 14+, iOS 17+, Windows and Linux: cookies, localStorage, IndexedDB and caches survive restarts and are shared only by web views with the same DataStore. Empty uses the app's default shared store, and Incognito takes precedence over DataStore. Check Env.HasIsolatedWebDataStore (or Env.WebViewCapabilities().IsolatedDataStore) before relying on named profiles: on Android, HarmonyOS, the web and Apple platforms before macOS 14 / iOS 17, setting a non-empty DataStore without Incognito fails closed, refusing to load the page and reporting OnError wrapping ErrWebDataStoreUnsupported (errors.ErrUnsupported) rather than silently sharing the default store. It is read when the native view is first made; changing it afterwards has no effect.
+	DataStore string
+	// Proxy routes this web view's network traffic through an HTTP, HTTPS or SOCKS5 proxy (such as WebProxy{URL: "socks5://127.0.0.1:1080"}) on macOS 14+, iOS 17+, Windows and Linux. Because these platforms attach proxy settings to the data store or network session, a proxy set with a DataStore applies to every view sharing that store (pass the same Proxy on each, as Windows reads it when the store's environment first starts); a proxy set without DataStore or Incognito uses an ephemeral store of its own so views on the default store stay direct. Apple's Network.framework always connects directly to loopback IP literals (127.0.0.1, ::1), while Windows and Linux route loopback addresses through the proxy unless listed in Bypass. Android, HarmonyOS, the web and Apple platforms before macOS 14 / iOS 17 cannot route a single view through a proxy and report OnError (wrapping errors.ErrUnsupported) without loading the page, as does an invalid proxy URL on any platform. It is read when the native view is first made; changing it afterwards has no effect.
+	Proxy WebProxy
 	// NoScroll keeps the user from scrolling the page; NoJavaScript keeps
 	// pages from running scripts.
 	NoScroll     bool
@@ -59,6 +68,8 @@ type WebView struct {
 	Media WebMedia
 	// Subresources, when set, are the only subresources the pages may load, refused by the platform as they start: scripts, stylesheets, images, fonts, media, fetch and XMLHttpRequest, WebSockets and frames, whatever page the view shows. The top-level page is not one; Access holds where it goes. An empty WebSubresources lets a page load nothing; nil keeps the platform's own behavior. It is read when the native view is first made, as Incognito is. Platforms differ in what they hold to it: Windows and Android always load data: and blob: URLs, which WebView2 and Android WebView raise no request for, and Android WebSockets (docs/architecture/native-views.md#subresources).
 	Subresources *WebSubresources
+	// PreserveState opts into checkpointing and restoring non-sensitive navigation history across native view detach and reattach on Android (such as Activity recreation). Ignored when Incognito is true; form inputs and private page data are never persisted, and a failed restore falls back to loading Source. Defaults to false.
+	PreserveState bool
 	// Class is Tailwind CSS classes, as View's.
 	Class     string
 	Style     Style
@@ -74,7 +85,7 @@ type WebView struct {
 	// Windows and Linux. It may load the URL in this view or open it
 	// elsewhere. The platform creates no window, even without a callback.
 	OnOpenWindow func(WebWindowRequest)
-	// OnError receives a *WebError. A load cut short, by StopLoading, a new source, another navigation or a download it turned into, is no error.
+	// OnError receives a *WebError. A load cut short, by StopLoading, a new source, another navigation or a download it turned into, is no error. When the engine's process showing the page ends, as when the system reclaims its memory, on the platforms that report it ([web views](https://nsgo.dev/docs/web-views.md)), the error wraps ErrWebProcessGone, pending Evaluates end with it, and the view loads its page again, unless the process ended again before that page finished loading.
 	OnError func(err error)
 	// MessageOrigins are the origins whose pages reach OnMessage and OnMessageFrom, written as WebMessage.Origin is ("https://example.com"), or "*" for any. Without them only pages of the source's own origin do: Src's, or for HTML BaseURL's, and "null" for HTML without one. "null" is the origin of every page without one of its own, a data: URL a frame sent the view to as much as the source's HTML, so "null", by default or listed, lets in only the source's page; "*" lets in every page. Only the page posts, never a frame in it, on every platform; a frame reaches the app through the page, with window.parent.postMessage, whose event tells the page the frame's origin.
 	MessageOrigins []string
@@ -145,11 +156,21 @@ type webNode struct {
 	dropped bool
 	// refused is the source Access refused last.
 	refused string
+	// capRefused is the capability refusal key reported last, so repeated
+	// commits do not re-emit the same unsupported error. blocked and blockErr
+	// record when the current configuration is held closed by a missing
+	// platform capability.
+	capRefused string
+	blocked    bool
+	blockErr   error
 	// evals are the Evaluates waiting for their pages' answers, by the
-	// marker their answers start with. The closure decodes raw with
-	// driver.WebEvaluateAnswer when err is nil, so encoding/json links
-	// only into apps that call Ref.Evaluate.
-	evals map[string]func(raw string, err error)
+	// marker their answers start with.
+	evals   map[string]*webEval
+	evalSeq uint64
+	// retiredEvals remembers markers of recently timed-out, cancelled or
+	// navigated-away evaluations so late page replies are swallowed rather
+	// than leaked to OnMessage or OnMessageFrom.
+	retiredEvals []string
 	// held is the button Ref.SendInput's last WebDown pressed and no WebUp has released.
 	held MouseButton
 }
@@ -184,11 +205,11 @@ func (t *Tree) mountWebView(cx *Scope, parent *node, w WebView) {
 	n.ownExtra().web = &webNode{
 		config: driver.WebConfig{Source: w.Source, InjectedJavaScript: w.InjectedJavaScript,
 			InjectedJavaScriptBeforeContent: w.InjectedJavaScriptBeforeContent, UserAgent: w.UserAgent, UserAgentSuffix: w.UserAgentSuffix,
-			Headers: cloneWebHeaders(w.Headers), Incognito: w.Incognito,
+			Headers: cloneWebHeaders(w.Headers), Incognito: w.Incognito, DataStore: w.DataStore, Proxy: w.Proxy.Clone(),
 			SchemeHandlers: webSchemesOf(cx),
 			NoScroll:       w.NoScroll, NoJavaScript: w.NoJavaScript, PinchZoom: w.PinchZoom, BackForwardGestures: w.BackForwardGestures,
 			Mobile: w.Mobile,
-			Media:  w.Media, Muted: w.Muted, Subresources: cloneSubresources(w.Subresources)},
+			Media:  w.Media, Muted: w.Muted, Subresources: cloneSubresources(w.Subresources), PreserveState: w.PreserveState},
 		loadStart: w.OnLoadStart, load: w.OnLoad, navigation: w.OnNavigationStateChange,
 		loadError: w.OnError, openWindow: w.OnOpenWindow, message: w.OnMessage, messageFrom: w.OnMessageFrom, download: w.OnDownload,
 		origins: messageOrigins(w.MessageOrigins),
@@ -230,7 +251,7 @@ func messageOrigins(origins []string) []string {
 		case o == "*" || o == "null":
 			out = append(out, o)
 		case w == "null":
-			log.Printf("nsgo: WebView.MessageOrigins: %q is no origin, such as https://example.com", o)
+			logging.Warnf("nsgo: WebView.MessageOrigins: %q is no origin, such as https://example.com", o)
 		default:
 			out = append(out, w)
 		}
@@ -289,7 +310,7 @@ func (t *Tree) restrictWeb(n *node, c *driver.WebConfig) {
 					t.rt.refusals = map[service]bool{}
 				}
 				t.rt.refusals[key] = true
-				log.Printf("nsgo: a web view's %s needs the %q capability's media", m.name, AccessWebView)
+				logging.Warnf("nsgo: a web view's %s needs the %q capability's media", m.name, AccessWebView)
 			}
 		}
 	}
@@ -335,7 +356,7 @@ func (t *Tree) dispatchWeb(n *node, ev driver.Event) {
 	switch ev.Kind {
 	case driver.EventLoadStart:
 		// The page that would answer is going.
-		t.endEvals(n, errWebPageLeft)
+		t.endEvals(n, ErrWebPageLeft)
 		call(wn.loadStart)
 	case driver.EventLoad:
 		call(wn.load)
@@ -346,6 +367,10 @@ func (t *Tree) dispatchWeb(n *node, ev driver.Event) {
 			t.within(n.owner, func() { wn.openWindow(r) })
 		}
 	case driver.EventError:
+		if f, ok := ev.Data.(*driver.WebFailure); ok && f != nil && errors.Is(f.Err, driver.ErrWebProcessGone) {
+			// The page that would answer is gone.
+			t.endEvals(n, ErrWebProcessGone)
+		}
 		if wn.loadError != nil {
 			failure := driver.WebFailure{}
 			switch f := ev.Data.(type) {
@@ -356,8 +381,12 @@ func (t *Tree) dispatchWeb(n *node, ev driver.Event) {
 			case driver.WebFailure:
 				failure = f
 			}
+			errVal := failure.Err
+			if ev.Text == driver.NoWebDataStore {
+				errVal = ErrWebDataStoreUnsupported
+			}
 			t.within(n.owner, func() {
-				wn.loadError(&WebError{URL: nav.URL, Message: ev.Text, Domain: failure.Domain, Code: failure.Code, Err: failure.Err})
+				wn.loadError(&WebError{URL: nav.URL, Message: ev.Text, Domain: failure.Domain, Code: failure.Code, Err: errVal})
 			})
 		}
 	case driver.EventDownload:
@@ -375,7 +404,7 @@ func (t *Tree) dispatchWeb(n *node, ev driver.Event) {
 				if ev.MainFrame {
 					from = "a page of " + ev.Origin
 				}
-				log.Printf("nsgo: a web view dropped a message from %s, which its MessageOrigins do not allow", from)
+				logging.Warnf("nsgo: a web view dropped a message from %s, which its MessageOrigins do not allow", from)
 			}
 			return
 		}
@@ -399,7 +428,7 @@ func (wn *webNode) events() driver.EventMask {
 	bit(driver.EventLoadStart, wn.loadStart != nil || len(wn.evals) > 0)
 	bit(driver.EventLoad, wn.load != nil)
 	bit(driver.EventNavigationStateChange, wn.navigation != nil)
-	bit(driver.EventError, wn.loadError != nil)
+	bit(driver.EventError, wn.loadError != nil || len(wn.evals) > 0)
 	bit(driver.EventMessage, wn.message != nil || wn.messageFrom != nil || len(wn.evals) > 0)
 	bit(driver.EventDownload, wn.download != nil)
 	bit(driver.EventWebOpenWindow, wn.openWindow != nil)
@@ -442,6 +471,19 @@ func (r *Ref) Load(src WebSource) {
 		}
 	}
 	src = driver.ResolveWebSource(src)
+	eff := wn.config
+	if r.t.rt.restricted {
+		if a := accessOf(r.n.owner); a != nil {
+			eff.Restricted = true
+			eff.Hosts = strings.Join(a.WebHosts(), " ")
+			eff.Schemes = strings.Join(webSchemes(a), " ")
+		}
+	}
+	if _, webErr := webCapabilityError(r.n.owner.Env(), &eff, src); webErr != nil {
+		r.t.endEvals(r.n, webErr)
+		r.t.reportWebError(r.n, webErr)
+		return
+	}
 	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemWebCommand, ID: r.n.id,
 		WebCommand: driver.WebLoad, Payload: &src})
 	r.t.changed = true
@@ -472,7 +514,7 @@ func (r *Ref) SendInput(in WebInput) {
 		return
 	}
 	if r.t.rt.restricted && refusal(accessOf(r.n.owner), AccessRequest{Permission: AccessWebView, Method: AccessInput}) != nil {
-		log.Printf("nsgo: a web view's trusted input needs the %q capability's input", AccessWebView)
+		logging.Warnf("nsgo: a web view's trusted input needs the %q capability's input", AccessWebView)
 		return
 	}
 	env := r.n.owner.Env()
@@ -484,7 +526,7 @@ func (r *Ref) SendInput(in WebInput) {
 		in.Button = web.held
 	}
 	if !Untracked(r.n.owner, func() bool { return env.CanSendWebInput(in) }) {
-		log.Printf("nsgo: this platform's web views take no such trusted input: %+v", in)
+		logging.Warnf("nsgo: this platform's web views take no such trusted input: %+v", in)
 		return
 	}
 	switch in.Kind {
@@ -528,46 +570,270 @@ func WebWheel(x, y, dx, dy Points) WebInput {
 	return WebInput{Kind: driver.WebInputWheel, Point: Point{X: x, Y: y}, Delta: Point{X: dx, Y: dy}}
 }
 
-// errWebPageLeft ends an Evaluate whose page left before it answered.
-var errWebPageLeft = errors.New("nsgo: the web view's page left before the script answered")
+// WebEvaluateTimeout is how long Ref.Evaluate waits for a script to answer
+// when no context deadline is provided.
+const WebEvaluateTimeout = 30 * time.Second
+
+var (
+	// ErrWebPageLeft ends a pending Ref.Evaluate when the web view navigates away
+	// before the script answers.
+	ErrWebPageLeft = errors.New("nsgo: the web view's page left before the script answered")
+
+	// ErrWebViewClosed ends a pending Ref.Evaluate when the web view is unmounted
+	// or closed before the script answers, or when Evaluate is called on an
+	// unmounted or closed ref.
+	ErrWebViewClosed = errors.New("nsgo: the web view closed before the script answered")
+
+	// ErrWebEvaluateTimeout ends a pending Ref.Evaluate when the script does not
+	// answer within WebEvaluateTimeout. It matches context.DeadlineExceeded via
+	// errors.Is.
+	ErrWebEvaluateTimeout error = fmt.Errorf("nsgo: the web view script did not answer in time: %w", context.DeadlineExceeded)
+
+	// ErrWebDataStoreUnsupported reports that the active target cannot isolate
+	// named WebView.DataStore profiles or named-store website data operations.
+	// It carries CodeUnavailable and matches errors.ErrUnsupported via errors.Is.
+	ErrWebDataStoreUnsupported error = &Error{
+		Code:    CodeUnavailable,
+		Message: driver.NoWebDataStore,
+		Err:     errors.ErrUnsupported,
+	}
+
+	// ErrWebRestrictionUnsupported reports that the active target cannot
+	// enforce a requested WebView security restriction (such as custom URL
+	// scheme handlers, subresource restrictions on an external URL, per-view
+	// proxies, or restricted navigation filtering on external URLs on the web).
+	// It carries CodeUnavailable and matches errors.ErrUnsupported via errors.Is.
+	ErrWebRestrictionUnsupported error = &Error{
+		Code:    CodeUnavailable,
+		Message: "nsgo: this platform cannot enforce the requested web view restriction",
+		Err:     errors.ErrUnsupported,
+	}
+
+	// ErrWebProcessGone is wrapped by the *WebError OnError receives when the engine's process showing the page ended: it crashed, or the system ended it to reclaim memory, as iOS does to background apps' web views. It also ends a pending Ref.Evaluate.
+	ErrWebProcessGone = driver.ErrWebProcessGone
+
+	errWebNoJS = errors.New("nsgo: the web view runs no JavaScript")
+)
 
 // evalMarker starts a page's answer to an Evaluate, before its random
 // key, so no message of the page's own is taken for one. It is plain text:
 // a platform's bridge may read the message as a C string.
 const evalMarker = "nsgo-evaluate:"
 
-// Evaluate runs script in the web view's page, as an expression, and
-// calls done on the engine's goroutine, while the web view lives, with
-// its result as JSON, or the
-// error it threw: a promise it returns is awaited, undefined is null, and
-// what JSON cannot hold (a function, a cycle) is an error. The answer
-// comes through the page's channel to the app, as OnMessage's, on every
-// backend with web views. A page that leaves first ends it with an error,
-// as does a view with NoJavaScript, and a view that goes never answers.
+const maxRetiredEvals = 64
+
+type webEval struct {
+	t      *Tree
+	n      *node
+	marker string
+	seq    uint64
+	done   func(json string, err error)
+	// decode keeps driver.WebEvaluateAnswer referenced only from Evaluate paths,
+	// so encoding/json links only into apps that call Ref.Evaluate/EvaluateContext.
+	decode func(string) (string, error)
+
+	settled atomic.Bool
+
+	mu        sync.Mutex
+	stopTimer func() bool
+	stopCtx   func() bool
+}
+
+func (e *webEval) setStopTimer(stop func() bool) {
+	e.mu.Lock()
+	if e.settled.Load() {
+		e.mu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		return
+	}
+	e.stopTimer = stop
+	e.mu.Unlock()
+}
+
+func (e *webEval) setStopCtx(stop func() bool) {
+	e.mu.Lock()
+	if e.settled.Load() {
+		e.mu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		return
+	}
+	e.stopCtx = stop
+	e.mu.Unlock()
+}
+
+func (e *webEval) stopWatchers() {
+	e.mu.Lock()
+	stopTimer, stopCtx := e.stopTimer, e.stopCtx
+	e.stopTimer, e.stopCtx = nil, nil
+	e.mu.Unlock()
+	if stopTimer != nil {
+		stopTimer()
+	}
+	if stopCtx != nil {
+		stopCtx()
+	}
+}
+
+// failAsync settles e with err on the engine's goroutine from a timer,
+// context watcher or deferred commit path.
+func (e *webEval) failAsync(err error) {
+	if e.settled.Load() {
+		return
+	}
+	rt := e.t.rt
+	if rt != nil && rt.post != nil {
+		rt.post(func() { e.finish("", err) })
+		return
+	}
+	e.finish("", err)
+}
+
+// finish settles e on the engine's goroutine, invoking done at most once.
+func (e *webEval) finish(raw string, err error) {
+	if !e.settled.CompareAndSwap(false, true) {
+		return
+	}
+	e.stopWatchers()
+	n, wn := e.n, e.n.web
+	if wn != nil {
+		if wn.evals != nil {
+			if cur, ok := wn.evals[e.marker]; ok && cur == e {
+				delete(wn.evals, e.marker)
+				if len(wn.evals) == 0 {
+					wn.evals = nil
+					if !n.deleted {
+						e.t.touch(n)
+					}
+				}
+			}
+		}
+		if err != nil && !n.deleted {
+			wn.retireEval(e.marker)
+		}
+	}
+	if err == nil && e.decode != nil {
+		raw, err = e.decode(raw)
+	}
+	owner := n.owner
+	if owner == nil || owner.Disposed() {
+		owner = e.t.root
+	}
+	done := e.done
+	e.done = nil
+	e.t.within(owner, func() { done(raw, err) })
+}
+
+func (wn *webNode) retireEval(marker string) {
+	if len(wn.retiredEvals) >= maxRetiredEvals {
+		copy(wn.retiredEvals, wn.retiredEvals[1:])
+		wn.retiredEvals[len(wn.retiredEvals)-1] = marker
+		return
+	}
+	wn.retiredEvals = append(wn.retiredEvals, marker)
+}
+
+func (wn *webNode) consumeRetiredEval(marker string) bool {
+	if i := slices.Index(wn.retiredEvals, marker); i >= 0 {
+		wn.retiredEvals = slices.Delete(wn.retiredEvals, i, i+1)
+		return true
+	}
+	return false
+}
+
+// Evaluate runs script in the web view's page, as an expression, and calls
+// done exactly once on the engine's goroutine with its result as JSON or an
+// error: a promise it returns is awaited, undefined is null, and what JSON
+// cannot hold (a function, a cycle) is an error. The answer comes through the
+// page's channel to the app, as OnMessage's, on every backend with web views.
+// Evaluate settles with an error if the target lacks web views
+// (errors.ErrUnsupported), if NoJavaScript is set, if the page navigates away
+// (ErrWebPageLeft), if the web view closes or unmounts (ErrWebViewClosed), or
+// if no answer arrives within WebEvaluateTimeout (ErrWebEvaluateTimeout).
+// Use EvaluateContext for explicit cancellation or a custom deadline.
 func (r *Ref) Evaluate(script string, done func(json string, err error)) {
-	if r.n == nil || r.n.deleted || r.n.web == nil {
+	r.EvaluateContext(context.Background(), script, done)
+}
+
+// EvaluateContext is Evaluate bounded by ctx. When ctx is cancelled or its
+// deadline expires before the page answers, done is called once with ctx.Err()
+// and any late reply is ignored. When ctx has no deadline, WebEvaluateTimeout
+// bounds the wait so a vanished bridge or never-resolving Promise cannot hang
+// indefinitely.
+func (r *Ref) EvaluateContext(ctx context.Context, script string, done func(json string, err error)) {
+	if done == nil {
+		return
+	}
+	if r == nil || r.n == nil || r.n.deleted {
+		done("", ErrWebViewClosed)
+		return
+	}
+	if r.n.web == nil {
 		done("", errors.New("nsgo: Evaluate on no web view"))
 		return
 	}
 	n, wn := r.n, r.n.web
-	if wn.config.NoJavaScript {
-		done("", errors.New("nsgo: the web view runs no JavaScript"))
+	if n.owner == nil || n.owner.Disposed() {
+		done("", ErrWebViewClosed)
 		return
 	}
+	if ctx != nil && ctx.Err() != nil {
+		done("", ctx.Err())
+		return
+	}
+	if wn.config.NoJavaScript {
+		done("", errWebNoJS)
+		return
+	}
+	if wn.blocked && wn.blockErr != nil {
+		done("", wn.blockErr)
+		return
+	}
+	if !Untracked(n.owner, n.owner.Env().HasWebView) {
+		done("", fmt.Errorf("nsgo: web views are not supported on this platform: %w", errors.ErrUnsupported))
+		return
+	}
+
 	marker := fmt.Sprintf("%s%016x%016x:", evalMarker, rand.Uint64(), rand.Uint64())
+	wn.evalSeq++
+	ev := &webEval{
+		t:      r.t,
+		n:      n,
+		marker: marker,
+		seq:    wn.evalSeq,
+		done:   done,
+		decode: driver.WebEvaluateAnswer,
+	}
 	if wn.evals == nil {
-		wn.evals = map[string]func(string, error){}
+		wn.evals = map[string]*webEval{}
 		r.t.touch(n)
 	}
-	t := r.t
-	wn.evals[marker] = func(raw string, err error) {
-		if err == nil {
-			raw, err = driver.WebEvaluateAnswer(raw)
-		}
-		if !n.owner.Disposed() {
-			t.within(n.owner, func() { done(raw, err) })
+	wn.evals[marker] = ev
+
+	hasDeadline := false
+	if ctx != nil {
+		_, hasDeadline = ctx.Deadline()
+		if ctx.Done() != nil {
+			stopCtx := context.AfterFunc(ctx, func() {
+				err := ctx.Err()
+				if err == nil {
+					err = context.Canceled
+				}
+				ev.failAsync(err)
+			})
+			ev.setStopCtx(stopCtx)
 		}
 	}
+	if !hasDeadline && r.t != nil && r.t.rt != nil && r.t.rt.clock != nil {
+		stopTimer := r.t.rt.clock.AfterFunc(WebEvaluateTimeout, func() {
+			ev.failAsync(ErrWebEvaluateTimeout)
+		})
+		ev.setStopTimer(stopTimer)
+	}
+
 	r.webCommand(driver.WebInjectJavaScript, driver.WebEvaluateScript(script, marker))
 }
 
@@ -604,10 +870,11 @@ func (r *Ref) Snapshot(opts WebSnapshot, done func(png []byte, err error)) {
 }
 
 // answerEval hands a page's answer to the Evaluate it is for, and
-// reports whether text was one.
+// reports whether text was an evaluation reply (including a late reply for a
+// retired evaluation, which is swallowed rather than passed to OnMessage).
 func (t *Tree) answerEval(n *node, text string) bool {
 	wn := n.web
-	if len(wn.evals) == 0 || !strings.HasPrefix(text, evalMarker) {
+	if (len(wn.evals) == 0 && len(wn.retiredEvals) == 0) || !strings.HasPrefix(text, evalMarker) {
 		return false
 	}
 	i := strings.IndexByte(text[len(evalMarker):], ':')
@@ -615,28 +882,203 @@ func (t *Tree) answerEval(n *node, text string) bool {
 		return false
 	}
 	marker := text[:len(evalMarker)+i+1]
-	done, ok := wn.evals[marker]
-	if !ok {
-		return false
+	if ev, ok := wn.evals[marker]; ok {
+		ev.finish(text[len(marker):], nil)
+		return true
 	}
-	delete(wn.evals, marker)
-	if len(wn.evals) == 0 {
-		wn.evals = nil
+	return wn.consumeRetiredEval(marker)
+}
+
+// endEvals ends the Evaluates n waits for with err, in call order.
+func (t *Tree) endEvals(n *node, err error) {
+	wn := n.web
+	if wn == nil || len(wn.evals) == 0 {
+		return
+	}
+	pending := make([]*webEval, 0, len(wn.evals))
+	for _, ev := range wn.evals {
+		pending = append(pending, ev)
+	}
+	slices.SortFunc(pending, func(a, b *webEval) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	wn.evals = nil
+	if !n.deleted {
 		t.touch(n)
 	}
-	done(text[len(marker):], nil)
+	for _, ev := range pending {
+		ev.finish("", err)
+	}
+}
+
+// endEvalsDeferred schedules pending Evaluates on n to fail with err on the
+// next engine turn, safe to invoke during Commit.
+func (t *Tree) endEvalsDeferred(n *node, err error) {
+	wn := n.web
+	if wn == nil || len(wn.evals) == 0 {
+		return
+	}
+	pending := make([]*webEval, 0, len(wn.evals))
+	for _, ev := range wn.evals {
+		pending = append(pending, ev)
+	}
+	slices.SortFunc(pending, func(a, b *webEval) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	for _, ev := range pending {
+		ev.failAsync(err)
+	}
+}
+
+// reportWebError delivers err to n's OnError callback on the next engine turn
+// (or directly when no poster is configured), skipping disposed owners.
+func (t *Tree) reportWebError(n *node, err error) {
+	if n == nil || n.web == nil || n.web.loadError == nil || err == nil {
+		return
+	}
+	owner := n.owner
+	cb := n.web.loadError
+	if t.rt != nil && t.rt.post != nil {
+		t.rt.post(func() {
+			if owner == nil || !owner.Disposed() {
+				t.within(owner, func() { cb(err) })
+			}
+		})
+		return
+	}
+	if owner == nil || !owner.Disposed() {
+		t.within(owner, func() { cb(err) })
+	}
+}
+
+// enforceWebCapabilities checks c against the configured platform WebView
+// capabilities. When a requested storage or security boundary cannot be
+// enforced, it neutralizes c so nothing loads unsafely, reports the *WebError
+// once via OnError, and returns true.
+func (t *Tree) enforceWebCapabilities(n *node, c *driver.WebConfig) bool {
+	wn := n.web
+	key, webErr := webCapabilityError(n.owner.Env(), c, c.Source)
+	if webErr == nil {
+		if !t.checking {
+			wn.blocked = false
+			wn.blockErr = nil
+			wn.capRefused = ""
+		}
+		return false
+	}
+	c.Source = driver.WebSource{Src: "about:blank"}
+	c.DataStore = ""
+	c.Proxy = driver.WebProxy{}
+	c.Subresources = nil
+	c.SchemeHandlers = nil
+	if !t.checking {
+		wn.blocked = true
+		wn.blockErr = webErr
+		if wn.capRefused != key {
+			wn.capRefused = key
+			t.endEvalsDeferred(n, webErr)
+			t.reportWebError(n, webErr)
+		}
+	}
 	return true
 }
 
-// endEvals ends the Evaluates n waits for with err.
-func (t *Tree) endEvals(n *node, err error) {
-	evals := n.web.evals
-	if len(evals) == 0 {
-		return
+// webCapabilityError returns a *WebError wrapping ErrWebDataStoreUnsupported or
+// ErrWebRestrictionUnsupported when env has been configured with a WebView host
+// that cannot enforce a requested storage or security restriction for c and src.
+func webCapabilityError(env *Env, c *driver.WebConfig, src driver.WebSource) (string, *WebError) {
+	if env == nil || !env.configured || !env.hasWebView.GetUntracked() {
+		return "", nil
 	}
-	n.web.evals = nil
-	t.touch(n)
-	for _, done := range evals {
-		done("", err)
+	caps := env.webViewCapabilities.GetUntracked()
+	targetURL := src.Src
+	if targetURL == "" {
+		targetURL = src.BaseURL
 	}
+	// 1. Named persistent DataStore isolation. Incognito takes precedence.
+	if !c.Incognito && c.DataStore != "" && !caps.IsolatedDataStore {
+		return "datastore:" + c.DataStore + ":" + targetURL, &WebError{
+			URL:     targetURL,
+			Message: driver.NoWebDataStore,
+			Err:     ErrWebDataStoreUnsupported,
+		}
+	}
+	// 2. Per-view network proxy.
+	if c.Proxy.URL != "" && !caps.Proxy {
+		return "proxy:" + c.Proxy.URL + ":" + targetURL, &WebError{
+			URL:     targetURL,
+			Message: "nsgo: this platform does not support per-view web view proxies, so the view loads nothing",
+			Err:     ErrWebRestrictionUnsupported,
+		}
+	}
+	// 3. App-owned custom URL scheme handlers (ServeScheme / ServeSchemeRequest).
+	if len(c.SchemeHandlers) > 0 && !caps.HandleSchemes {
+		return "schemes:" + targetURL, &WebError{
+			URL:     targetURL,
+			Message: "nsgo: this platform does not support custom web view URL scheme handlers, so the view loads nothing",
+			Err:     ErrWebRestrictionUnsupported,
+		}
+	}
+	// 4. Subresource allowlist (WebView.Subresources). On the web, srcdoc HTML
+	// (and restricted data:text/html decoded to srcdoc) receives a CSP meta
+	// element; external URLs cannot be restricted. On other targets lacking
+	// RestrictSubresources (HarmonyOS, older Android runtimes), neither HTML
+	// nor URL sources can enforce Subresources.
+	isBlank := src.HTML == "" && (src.Src == "" || strings.EqualFold(src.Src, "about:blank"))
+	if c.Subresources != nil && !caps.RestrictSubresources {
+		isWebSrcdoc := env.hostUntracked() == OSWeb && (src.HTML != "" || (c.Restricted && isHTMLDataURL(src.Src)))
+		if !isWebSrcdoc && !isBlank {
+			return "subresources:" + targetURL, &WebError{
+				URL:     targetURL,
+				Message: "nsgo: this platform cannot restrict subresources for this web view source, so the view loads nothing",
+				Err:     ErrWebRestrictionUnsupported,
+			}
+		}
+	}
+	// 5. Restricted navigation allowlists / page-scheme policies on external
+	// URLs where the host cannot intercept subsequent in-frame navigations.
+	if c.Restricted && !caps.FilterNavigation && restrictsWebNavigation(c) {
+		isSrcdoc := src.HTML != "" || isHTMLDataURL(src.Src)
+		if !isSrcdoc && !isBlank {
+			return "navigation:" + targetURL, &WebError{
+				URL:     targetURL,
+				Message: "nsgo: this platform cannot enforce restricted navigation or scheme policies on external URLs, so the view loads nothing",
+				Err:     ErrWebRestrictionUnsupported,
+			}
+		}
+	}
+	return "", nil
+}
+
+// restrictsWebNavigation reports whether c narrows allowed navigation hosts
+// (omitting "*") or page schemes (omitting any of about, blob, data).
+func restrictsWebNavigation(c *driver.WebConfig) bool {
+	if !c.Restricted {
+		return false
+	}
+	if !slices.Contains(strings.Fields(c.Hosts), "*") {
+		return true
+	}
+	schemes := strings.Fields(c.Schemes)
+	for _, ps := range driver.PageSchemes {
+		if !slices.ContainsFunc(schemes, func(s string) bool { return strings.EqualFold(s, ps) }) {
+			return true
+		}
+	}
+	return false
+}
+
+// isHTMLDataURL reports whether rawURL is a data: URL with an HTML media type
+// that the web target decodes through its guarded srcdoc pipeline.
+func isHTMLDataURL(rawURL string) bool {
+	if len(rawURL) < 5 || !strings.EqualFold(rawURL[:5], "data:") {
+		return false
+	}
+	meta, _, ok := strings.Cut(rawURL[5:], ",")
+	if !ok {
+		return false
+	}
+	mediaType, _, _ := strings.Cut(meta, ";")
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	return mediaType == "text/html" || mediaType == "application/xhtml+xml"
 }

@@ -129,20 +129,12 @@ func (w *window) updateDecorationLayout() {
 	if w.limits.header == 0 {
 		return
 	}
-	layout := ":minimize,maximize,close"
-	if settings := gtkSettingsGetDefault(); settings != 0 {
-		var text uintptr
-		gObjectGet(settings, cstr("gtk-decoration-layout"), &text, uintptr(0))
-		if text != 0 {
-			layout = goString(text)
-			gFree(text)
-		}
-	}
+	layout := sessionDecorationLayout()
 	gtkHeaderBarSetDecorationLayout(w.limits.header, cstr(decorationLayout(layout, w.chrome.constraints)))
 }
 
 func limitsMapped(_, data uintptr) {
-	if w := windowOf(data); w != nil && !w.closing {
+	if w := windowOf(data); w != nil && !w.closing.Load() {
 		w.updateDecorationLayout()
 		w.applyMaximumHints()
 	}
@@ -180,7 +172,7 @@ func limitsXEvent(_, xevent, _ uintptr) int32 {
 	windowHandles.Range(func(_, value any) bool {
 		w := value.(*window)
 		c := w.chrome.constraints
-		if w.closing || !w.limits.watched || c.MaxWidth <= 0 && c.MaxHeight <= 0 && !w.limits.maximum || gtkWidgetGetRealized(w.win) == 0 {
+		if w.closing.Load() || !w.limits.watched || c.MaxWidth <= 0 && c.MaxHeight <= 0 && !w.limits.maximum || gtkWidgetGetRealized(w.win) == 0 {
 			return true
 		}
 		if _, xid, ok := w.x11Window(); ok && xid == target {
@@ -193,7 +185,7 @@ func limitsXEvent(_, xevent, _ uintptr) int32 {
 }
 
 func decorationLayoutChanged(_, _, data uintptr) {
-	if w := windowOf(data); w != nil && !w.closing {
+	if w := windowOf(data); w != nil && !w.closing.Load() {
 		w.updateDecorationLayout()
 	}
 }
@@ -243,6 +235,10 @@ func (w *window) applyMaximumHints() {
 	before := hints
 	const maximum = 1 << 5 // PMaxSize
 	if (c.MaxWidth > 0 || c.MaxHeight > 0) && gtkWindowIsFullscreen(w.win) == 0 {
+		if gtkWidgetGetWidth(w.surface) <= 0 || gtkWidgetGetHeight(w.surface) <= 0 {
+			// Mapped again by setTitlebar but not laid out yet: the new GdkSurface is 1x1 and the content has no allocation, so the frame cannot be measured, and a maximum from them would leave it out and clamp a resize the window manager handles meanwhile. allocateSurface applies the maximum once the window is laid out.
+			return
+		}
 		surface := gtkNativeGetSurface(w.win)
 		scale := max(gtkWidgetGetScaleFactor(w.win), 1)
 		width := max(gdkSurfaceGetWidth(surface)-gtkWidgetGetWidth(w.surface), 0)

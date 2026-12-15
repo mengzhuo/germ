@@ -17,6 +17,7 @@ var (
 	webImageKeep          driver.Service[func(*surface, string)]
 	webImageRelease       driver.Service[func(*surface, string)]
 	webImageLimit         driver.Service[func(*surface, int64)]
+	webImageTrim          driver.Service[func(*surface)]
 	webCanvasImages       driver.Service[func(*surface, *view) func(driver.ImageSource, bool) (js.Value, float64, bool)]
 	webCanvasTextures     driver.Service[func(*surface, *view) func(driver.ImageSource) canvasmesh.Texture]
 	webRenderDrawings     driver.Service[func(*surface, uint32, *driver.RenderDrawingRequest)]
@@ -29,9 +30,11 @@ var (
 	webAudioClose         driver.Service[func(*surface)]
 	webPermissions        driver.Service[func(*surface, uint32, driver.PermissionRequest)]
 	webSensors            driver.Service[func(*surface, *driver.MountItem)]
+	webSensorsClose       driver.Service[func(*surface)]
 	webSpeeches           driver.Service[func(*surface, *driver.MountItem)]
 	webSpeaks             driver.Service[func(*surface, *driver.MountItem)]
 	webCameras            driver.Service[func(*surface, *driver.MountItem)]
+	webCameraClose        driver.Service[func(*surface)]
 	webNotifications      driver.Service[func(*surface, *driver.MountItem)]
 	webNotificationsClose driver.Service[func(*surface)]
 	webCaptures           driver.Service[func(*surface, driver.NodeID, uint32)]
@@ -44,6 +47,7 @@ var (
 	webAwakeRelease       driver.Service[func(*surface, uint32)]
 	webAwakeClear         driver.Service[func(*surface)]
 	webAlerts             driver.Service[func(*surface, *driver.AlertConfig)]
+	webAlertsClose        driver.Service[func(*surface)]
 )
 
 // EnableImages implements driver.ImageEnabler.
@@ -52,6 +56,7 @@ func (*surface) EnableImages() {
 	webImageKeep.Enable((*surface).keepCanvasImage)
 	webImageRelease.Enable((*surface).releaseCanvasImage)
 	webImageLimit.Enable((*surface).setImageCacheLimit)
+	webImageTrim.Enable((*surface).trimImageCaches)
 }
 
 // EnableImageSizes implements driver.ImageSizeEnabler.
@@ -64,6 +69,7 @@ func (*surface) EnableCanvasImages() {
 	webImageKeep.Enable((*surface).keepCanvasImage)
 	webImageRelease.Enable((*surface).releaseCanvasImage)
 	webImageLimit.Enable((*surface).setImageCacheLimit)
+	webImageTrim.Enable((*surface).trimImageCaches)
 }
 
 // EnableCanvasVertices implements driver.CanvasVerticesEnabler.
@@ -90,11 +96,19 @@ func (*surface) EnableClipboardImages() { webClipboardImages.Enable((*surface).s
 // EnableAudio implements driver.AudioEnabler.
 func (*surface) EnableAudio() {
 	webAudios.Enable(func(s *surface, it *driver.MountItem) {
-		if s.audio == nil && (it.Audio().Command == driver.AudioLoad || it.Audio().Command == driver.AudioOpen || it.Audio().Command == driver.AudioReadLatency) {
+		r := it.Audio()
+		if r.Command == driver.AudioObserve {
+			if s.audioGesture && !s.audioAllowedSent {
+				s.audioAllowedSent = true
+				s.engine.Dispatch(driver.Event{Kind: driver.EventAudio, Data: &driver.AudioEvent{Phase: driver.AudioAllowed}})
+			}
+			return
+		}
+		if s.audio == nil && (r.Command == driver.AudioLoad || r.Command == driver.AudioOpen || r.Command == driver.AudioReadLatency) {
 			s.audio = newWebAudio(s.doc, s.engine.Dispatch, s.audioGesture)
 		}
 		if s.audio != nil {
-			s.audio.handle(it.Count, it.Audio())
+			s.audio.handle(it.Count, r)
 		}
 	})
 	webAudioActivate.Enable((*surface).activateAudio)
@@ -105,7 +119,10 @@ func (*surface) EnableAudio() {
 func (*surface) EnablePermissions() { webPermissions.Enable((*surface).permission) }
 
 // EnableSensors implements driver.SensorEnabler.
-func (*surface) EnableSensors() { webSensors.Enable((*surface).sensor) }
+func (*surface) EnableSensors() {
+	webSensors.Enable((*surface).sensor)
+	webSensorsClose.Enable((*surface).closeSensors)
+}
 
 // EnableSpeech implements driver.SpeechEnabler.
 func (*surface) EnableSpeech() {
@@ -130,6 +147,7 @@ func (*surface) EnableCamera() {
 			s.takePhoto(*it.Pick(), it.Count)
 		}
 	})
+	webCameraClose.Enable((*surface).closeCamera)
 }
 
 // EnableNotifications implements driver.NotificationEnabler.
@@ -179,4 +197,7 @@ func (*surface) EnableAwake() {
 }
 
 // EnableAlerts implements driver.AlertEnabler.
-func (*surface) EnableAlerts() { webAlerts.Enable((*surface).showAlert) }
+func (*surface) EnableAlerts() {
+	webAlerts.Enable((*surface).showAlert)
+	webAlertsClose.Enable((*surface).closeAlerts)
+}

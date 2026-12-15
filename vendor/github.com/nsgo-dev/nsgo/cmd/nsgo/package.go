@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -40,7 +41,7 @@ func registerBestDeflate(zw *zip.Writer) {
 // zip.Deflate for everything else.
 func zipMethodFor(name string) uint16 {
 	switch strings.ToLower(path.Ext(name)) {
-	case ".br", ".gz", ".png", ".jpg", ".jpeg", ".webp", ".zip", ".woff2":
+	case ".br", ".brotli", ".gz", ".gzip", ".png", ".jpg", ".jpeg", ".webp", ".zip", ".woff2":
 		return zip.Store
 	}
 	return zip.Deflate
@@ -84,11 +85,14 @@ func writeZip(dir, dst, prefix string) error {
 		if err != nil {
 			return err
 		}
-		data, err := os.ReadFile(p)
+		src, err := os.Open(p)
 		if err != nil {
 			return err
 		}
-		_, err = w.Write(data)
+		_, err = io.Copy(w, src)
+		if closeErr := src.Close(); err == nil {
+			err = closeErr
+		}
 		return err
 	})
 	if err != nil {
@@ -109,6 +113,22 @@ func hashedName(name string, data []byte) string {
 	return strings.TrimSuffix(name, ext) + "." + hex.EncodeToString(sum[:])[:10] + ext
 }
 
+// hashedFileName names the file at file by its content, as hashedName
+// does, without holding the whole file in memory.
+func hashedFileName(name, file string) (string, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	ext := path.Ext(name)
+	return strings.TrimSuffix(name, ext) + "." + hex.EncodeToString(h.Sum(nil))[:10] + ext, nil
+}
+
 // hashed matches the names hashedName gives: a content hash before the
 // extension, or at the end of a name without one.
 var hashed = regexp.MustCompile(`\.[0-9a-f]{10}(\.[A-Za-z0-9]+)?(/|$)`)
@@ -123,8 +143,11 @@ type webManifest struct {
 	// other languages, by BCP 47 tag.
 	NameLocalized      map[string]string `json:"name_localized,omitempty"`
 	ShortNameLocalized map[string]string `json:"short_name_localized,omitempty"`
+	Description        string            `json:"description,omitempty"`
+	Lang               string            `json:"lang,omitempty"`
 	StartURL           string            `json:"start_url"`
 	Display            string            `json:"display"`
+	Orientation        string            `json:"orientation,omitempty"`
 	BackgroundColor    string            `json:"background_color,omitempty"`
 	ThemeColor         string            `json:"theme_color,omitempty"`
 	Icons              []webIcon         `json:"icons,omitempty"`
@@ -136,7 +159,7 @@ type webIcon struct {
 	Type  string `json:"type"`
 }
 
-// appearanceColor is the color a site's page and manifest start in.
+// appearanceColor is the default color for a site's pinned appearance.
 func appearanceColor(appearance string) string {
 	switch appearance {
 	case "dark":
@@ -147,17 +170,43 @@ func appearanceColor(appearance string) string {
 	return ""
 }
 
+// webThemeColors returns the launch background for a pinned appearance,
+// falling back to its default color. For automatic appearance the second
+// color is nonempty only when the dark background differs.
+func (p *project) webThemeColors() (light, dark string) {
+	if s := p.LaunchScreen; s != nil && s.Background != "" {
+		switch p.Appearance {
+		case "dark":
+			if s.Dark.Background != "" {
+				return s.Dark.Background, ""
+			}
+			return s.Background, ""
+		case "light":
+			return s.Background, ""
+		}
+		if s.Dark.Background != "" && !strings.EqualFold(s.Dark.Background, s.Background) {
+			return s.Background, s.Dark.Background
+		}
+		return s.Background, ""
+	}
+	return appearanceColor(p.Appearance), ""
+}
+
 // writeWebManifest writes dir/manifest.webmanifest for p with its icons.
 func writeWebManifest(p *project, dir string, icons []webIcon) error {
-	color := appearanceColor(p.Appearance)
-	m := webManifest{ID: p.ID, Name: p.Name, ShortName: p.Name, StartURL: ".", Display: "standalone",
-		BackgroundColor: color, ThemeColor: color, Icons: icons}
-	// An installed app's splash screen is its launch screen.
-	if s := p.LaunchScreen; s != nil && s.Background != "" {
-		m.BackgroundColor = s.Background
-		if p.Appearance == "dark" && s.Dark.Background != "" {
-			m.BackgroundColor = s.Dark.Background
-		}
+	color, _ := p.webThemeColors()
+	m := webManifest{
+		ID:              p.ID,
+		Name:            p.Name,
+		ShortName:       p.Name,
+		Description:     strings.TrimSpace(p.Web.Description),
+		Lang:            p.I18n.Source,
+		StartURL:        ".",
+		Display:         "standalone",
+		Orientation:     p.Web.Orientation,
+		BackgroundColor: color,
+		ThemeColor:      color,
+		Icons:           icons,
 	}
 	n, err := p.appNames()
 	if err != nil {
@@ -216,15 +265,13 @@ func serveSite(ctx context.Context, dir string) error {
 		}
 		files.ServeHTTP(w, r)
 	})}
-	go func() {
-		<-ctx.Done()
-		srv.Close()
-	}()
+	stop := context.AfterFunc(ctx, func() { srv.Close() })
+	defer stop()
 	url := fmt.Sprintf("http://%s/", ln.Addr())
 	note("%s (interrupt to stop)", link(url))
 	name, args := openCommand(url)
 	exec.Command(name, args...).Start()
-	if err := srv.Serve(ln); err != http.ErrServerClosed {
+	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil

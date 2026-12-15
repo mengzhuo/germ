@@ -140,14 +140,15 @@ type video struct {
 
 	playback videoplay.State
 
-	config     driver.VideoConfig
-	configured bool
-	frame      *videoFrame
-	natural    [2]uint32 // the picture's size in pixels
-	pumping    bool
-	wantFrame  time.Time // a paused video waits for a frame until then
-	progressAt time.Time
-	scrubbing  bool
+	config       driver.VideoConfig
+	configured   bool
+	frame        *videoFrame
+	natural      [2]uint32 // the picture's size in pixels
+	pumping      bool
+	wantFrame    time.Time // a paused video waits for a frame until then
+	progressAt   time.Time
+	scrubbing    bool
+	controlPause bool
 }
 
 // videoFrame is a frame in a texture shared with Direct2D.
@@ -189,6 +190,7 @@ func (vd *video) configure(c *driver.VideoConfig) {
 	}
 	apply := vd.playback.Configure(reopen || c.Paused != old.Paused)
 	if apply {
+		vd.controlPause = false
 		vd.playing = !c.Paused && !vd.failed
 	}
 	if e := vd.engine; e != nil {
@@ -255,14 +257,15 @@ func (vd *video) open() {
 
 // videoURL returns the URL Media Foundation opens source at: "asset:"
 // paths under root, a URL when it has a scheme, else a file path. ok is
-// false for an asset without a root.
+// false for an asset without a root or an invalid/escaping asset path.
 func videoURL(source, root string) (location string, ok bool) {
 	path := source
-	if p, isAsset := strings.CutPrefix(source, "asset:"); isAsset {
-		if root == "" {
+	if driver.HasSchemePrefix(source, "asset") {
+		p, err := driver.ResolveAssetPath(root, source)
+		if err != nil {
 			return "", false
 		}
-		path = filepath.Join(root, filepath.FromSlash(strings.TrimLeft(p, "/")))
+		path = p
 	} else if strings.Contains(source, "://") {
 		return source, true
 	}
@@ -288,7 +291,7 @@ func (vd *video) stop() {
 		e.release()
 		vd.engine = nil
 	}
-	vd.loaded, vd.failed, vd.buffering = false, false, false
+	vd.loaded, vd.failed, vd.buffering, vd.controlPause = false, false, false, false
 	vd.playback = videoplay.State{}
 	vd.natural = [2]uint32{}
 	vd.wantFrame, vd.progressAt = time.Time{}, time.Time{}
@@ -407,11 +410,20 @@ func (vd *video) playbackChanged() {
 		return
 	}
 	if uint32(vd.engine.call(meIsEnded)) != 0 {
+		vd.controlPause = false
 		vd.playback.Ended(vd.config.Repeat, seconds(finite(vd.engine.getDouble(meGetCurrentTime))))
 		vd.playing = false
 		return
 	}
-	vd.playing = vd.playingNow()
+	playing := vd.playingNow()
+	if !playing && !vd.config.Paused && !vd.controlPause {
+		// Media Foundation delivers MF_MEDIA_ENGINE_EVENT_PAUSE right before
+		// MF_MEDIA_ENGINE_EVENT_ENDED at natural EOF while IsEnded is still 0;
+		// do not report that spontaneous pause as a control-bar pause.
+		return
+	}
+	vd.controlPause = false
+	vd.playing = playing
 	if ev, ok := vd.playback.Changed(vd.playing, vd.config.Paused, driver.VideoPauseControls); ok {
 		vd.report(ev)
 	}
@@ -523,8 +535,10 @@ func (vd *video) barAt(x, y, width, height float32) bool {
 func (vd *video) press(x, width float32) {
 	if e := vd.engine; e != nil && x < videoButton {
 		if vd.playingNow() {
+			vd.controlPause = true
 			e.call(mePause)
 		} else {
+			vd.controlPause = false
 			if uint32(e.call(meIsEnded)) != 0 {
 				vd.seekTo(0, true)
 			}

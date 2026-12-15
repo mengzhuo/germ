@@ -27,10 +27,11 @@ import (
 
 // selection is the surface's selection: an area's model over its texts.
 type selection struct {
-	area   *view
-	texts  []*view
-	frames []driver.Bounds // the texts' content boxes in the area
-	model  driver.SelectionModel
+	area    *view
+	texts   []*view
+	frames  []driver.Bounds // the texts' content boxes in the area
+	model   driver.SelectionModel
+	applied apple.SelectionSync[*view, *apple.Layout]
 	// down says the button pressed in the area is down, and dragging that
 	// its drag selects; a press on a press target in the area (a button,
 	// a link) goes to it as well, until the drag passes selectPressSlop
@@ -68,6 +69,9 @@ var classSelectionHelper objc.Class
 // builds AppKit's Look Up, Translate, Share and Speech items for a selection's
 // secondary-click menu without taking focus, hit tests or VoiceOver.
 func registerSelection() {
+	if classSelectionHelper != 0 {
+		return
+	}
 	no := func(objc.ID, objc.SEL) bool { return false }
 	classSelectionHelper = register("NsgoSelectionHelper", apple.Class("NSTextView"), nil, []objc.MethodDef{
 		{Cmd: sel("hitTest:"), Fn: func(objc.ID, objc.SEL, apple.CGPoint) objc.ID { return 0 }},
@@ -169,12 +173,19 @@ func (s *selection) pointAt(loc apple.CGPoint) driver.Point {
 	return driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)}
 }
 
+func (s *selection) sameApplied() bool {
+	return s.applied.Matches(&s.model, s, func(i int) (*view, *apple.Layout, driver.Bounds) {
+		return s.texts[i], s.texts[i].layout, s.frames[i]
+	})
+}
+
 // drag extends the selection to where the drag is.
 func (s *selection) drag() {
-	old := s.texts
 	s.list()
-	s.model.Drag(s, s.pointAt(s.at))
-	s.show(old)
+	if !s.model.Drag(s, s.pointAt(s.at)) && s.sameApplied() {
+		return
+	}
+	s.show()
 }
 
 // scroller returns the scroll view around the area, if any.
@@ -187,14 +198,12 @@ func (s *selection) scroller() *view {
 	return nil
 }
 
-// show has each text draw its part of the selection.
-func (s *selection) show(old []*view) {
-	for _, v := range old {
-		v.setSelected(0, 0)
-	}
-	for _, r := range s.model.Ranges(s) {
-		s.texts[r.Text].setSelected(r.Start, r.End)
-	}
+// show updates only texts whose selected range changed and reports the
+// selection to the area when it changed.
+func (s *selection) show() {
+	s.applied.Apply(s.model.Ranges(s), s.model.Focus(s), func(i int) (*view, *apple.Layout, driver.Bounds) {
+		return s.texts[i], s.texts[i].layout, s.frames[i]
+	}, (*view).setSelected)
 	s.tell(s.model.Extent(s))
 }
 
@@ -234,7 +243,7 @@ func (v *view) setSelected(start, end int) {
 	}
 	if v.selStart != start || v.selEnd != end {
 		v.selStart, v.selEnd = start, end
-		v.redraw()
+		v.updateSelectionLayer()
 	}
 }
 
@@ -287,7 +296,6 @@ func (s *surface) selectPress(event objc.ID) bool {
 		s.selecting = &selection{area: area}
 	}
 	sl := s.selecting
-	old := sl.texts
 	sl.list()
 	const shift = 1 << 17
 	extend := objc.Send[uint](event, sel("modifierFlags"))&shift != 0
@@ -297,7 +305,7 @@ func (s *surface) selectPress(event objc.ID) bool {
 	// before the first drag event, from where the last drag ended.
 	sl.from = eventLocation(event)
 	sl.at = sl.from
-	sl.show(old)
+	sl.show()
 	s.window.Send(selMakeFirstResponer, s.native)
 	return press == nil
 }
@@ -418,19 +426,18 @@ func (s *surface) refreshSelection() {
 		s.clearSelection()
 		return
 	}
-	old := sl.texts
 	sl.list()
-	sl.model.TextsChanged(sl)
-	sl.show(old)
+	if !sl.model.TextsChanged(sl) && sl.sameApplied() {
+		return
+	}
+	sl.show()
 }
 
 func (s *surface) clearSelection() {
 	if s.selecting == nil {
 		return
 	}
-	for _, v := range s.selecting.texts {
-		v.setSelected(0, 0)
-	}
+	s.selecting.applied.Clear((*view).setSelected)
 	s.selecting.tell(driver.Bounds{})
 	s.selecting = nil
 }
@@ -457,10 +464,11 @@ func surfaceSelectAll(self objc.ID, _ objc.SEL, _ objc.ID) {
 	if s.selecting == nil {
 		return
 	}
-	old := s.selecting.texts
 	s.selecting.list()
-	s.selecting.model.SelectAll(s.selecting)
-	s.selecting.show(old)
+	if !s.selecting.model.SelectAll(s.selecting) && s.selecting.sameApplied() {
+		return
+	}
+	s.selecting.show()
 }
 
 // surfaceResign clears the selection as another view takes the focus.
@@ -663,6 +671,7 @@ func (s *surface) lookUpSelection(event objc.ID) bool {
 
 func (s *surface) ensureSelectionHelper() objc.ID {
 	if s.selHelper == 0 {
+		registerSelection()
 		h := objc.ID(classSelectionHelper).Send(selAlloc).Send(sel("initWithFrame:"), apple.Rect(0, 0, 1, 1))
 		h.Send(selSetEditable, false)
 		h.Send(sel("setSelectable:"), true)
@@ -832,14 +841,27 @@ func (v *view) selectionColor() (color uintptr, owned bool) {
 	return objc.Send[uintptr](ns, sel("CGColor")), false
 }
 
-// drawSelection fills the highlight behind a text's glyphs.
-func (v *view) drawSelection(ctx uintptr) {
-	if v.selEnd <= v.selStart {
+// updateSelectionLayer keeps v's selection highlight CAShapeLayer in sync
+// with its selected range without dirtying its text contentLayer.
+func (v *view) updateSelectionLayer() {
+	if v.selEnd <= v.selStart || v.layout == nil {
+		apple.DropSelectionLayer(&v.selectionLayer)
 		return
 	}
+	rects := v.layout.SelectionRects(v.selStart, v.selEnd, boxRect(v.box))
 	color, owned := v.selectionColor()
-	apple.FillRects(ctx, v.layout.SelectionRects(v.selStart, v.selEnd, boxRect(v.box)), color)
+	apple.UpdateSelectionLayer(&v.selectionLayer, v.attachContentLayer, contentActions, selectionZ, v.contentScale(), rects, color)
 	if owned {
 		apple.Release(color)
 	}
+}
+
+// recolor refreshes system-colored selection highlights after an appearance change.
+// nsgo:allow-duplicate The native view type belongs to its backend; selection tracking lives in apple.SelectionSync.
+func (s *selection) recolor() {
+	s.applied.ForEach(func(v *view) {
+		if v.selColor == 0 && v.selectionLayer != 0 {
+			v.updateSelectionLayer()
+		}
+	})
 }

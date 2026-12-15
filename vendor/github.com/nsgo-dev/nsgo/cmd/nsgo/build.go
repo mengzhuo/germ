@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/cmd/nsgo/harmony"
+	"github.com/nsgo-dev/nsgo/cmd/nsgo/internal/wasmsplit"
 )
 
 // buildAll writes one directory per target: <output>/<name>-<version>-<target>.
@@ -41,14 +42,30 @@ func buildAll(ctx context.Context, p *project) error {
 		return err
 	}
 	if p.buildEmbed {
+		if p.androidChannel != "" {
+			return errors.New("-android-channel cannot be used with -embed")
+		}
 		if buildTargets, err = embedOnly(buildTargets); err != nil {
 			return err
 		}
 	} else if p.channel() == channelStore {
-		buildTargets = universalStoreTargets(buildTargets)
+		buildTargets = universalStoreTargetsFor(buildTargets, p.androidChannel == "")
+	}
+	if p.androidChannel != "" {
+		if _, err := p.resolveAndroidChannels(); err != nil {
+			return err
+		}
+		if err := checkAndroidChannelTargets(buildTargets); err != nil {
+			return err
+		}
 	}
 	if err := p.checkStoreCompliance(buildTargets); err != nil {
 		return err
+	}
+	if slices.Contains(buildTargets, "web") {
+		if err := p.checkWebPublicOutput(); err != nil {
+			return err
+		}
 	}
 	jobs, err := p.buildJobs(len(buildTargets))
 	if err != nil {
@@ -56,6 +73,9 @@ func buildAll(ctx context.Context, p *project) error {
 	}
 	started := time.Now()
 	header(p.Name, p.Version, strings.Join(buildTargets, ", "))
+	if slices.ContainsFunc(buildTargets, androidTarget) {
+		warnAndroidRuntimeDrift(ctx, p)
+	}
 	if p.buildAll {
 		// Say what all left out that the build does not add.
 		var out []string
@@ -253,9 +273,10 @@ func openDir(dir string) {
 	}
 	err := exec.Command(opener, dir).Run()
 	// explorer exits with 1 even when it opens dir.
-	var exit *exec.ExitError
-	if runtime.GOOS == "windows" && errors.As(err, &exit) {
-		err = nil
+	if runtime.GOOS == "windows" {
+		if _, ok := errors.AsType[*exec.ExitError](err); ok {
+			err = nil
+		}
 	}
 	if err != nil {
 		warn("could not open %s: %v", rel(dir), err)
@@ -324,9 +345,13 @@ func goAndXcodeTargets() []string {
 // universalStoreTargets replaces the architectures of each combined store
 // package in place in the build order, keeping the other targets in order.
 func universalStoreTargets(targets []string) []string {
+	return universalStoreTargetsFor(targets, true)
+}
+
+func universalStoreTargetsFor(targets []string, combineAndroid bool) []string {
 	mac := slices.Contains(targets, "macos_universal") ||
 		slices.Contains(targets, "macos_arm64") && slices.Contains(targets, "macos_x64")
-	android := slices.Contains(targets, "android_arm64") && slices.Contains(targets, "android_x64")
+	android := combineAndroid && slices.Contains(targets, "android_arm64") && slices.Contains(targets, "android_x64")
 	var out []string
 	for _, target := range targets {
 		switch target {
@@ -511,18 +536,30 @@ func buildTarget(ctx context.Context, p *project, target, dir string) error {
 			}
 			return p.releaseAssets(archive, bundle)
 		}
-		deb, pkg, err := buildLinuxPackages(ctx, p, dir, goArch(arch))
-		if err != nil {
-			return err
+		var deb, pkg string
+		if p.writesLinuxPackage(linuxPackageDeb) || p.writesLinuxPackage(linuxPackageArch) {
+			var err error
+			deb, pkg, err = buildLinuxPackages(ctx, p, dir, goArch(arch),
+				p.writesLinuxPackage(linuxPackageDeb), p.writesLinuxPackage(linuxPackageArch))
+			if err != nil {
+				return err
+			}
 		}
-		appImage, zsync, err := buildAppImage(ctx, p, dir, goArch(arch))
-		if err != nil {
-			return err
+		var appImage, zsync string
+		if p.writesLinuxPackage(linuxPackageAppImage) {
+			var err error
+			appImage, zsync, err = buildAppImage(ctx, p, dir, goArch(arch))
+			if err != nil {
+				return err
+			}
 		}
 		return p.releaseInstaller(target, deb, pkg, appImage, zsync)
 	case "android_universal":
 		return releaseAndroidBundle(ctx, p, dir, target, "arm64", "amd64")
 	case "android_arm64", "android_x64":
+		if p.androidChannel != "" {
+			return releaseAndroidChannels(ctx, p, dir, target, goArch(arch))
+		}
 		if p.channel() == channelStore {
 			return releaseAndroidBundle(ctx, p, dir, target, goArch(arch))
 		}
@@ -689,6 +726,9 @@ func signUniversalAdHoc(ctx context.Context, p *project, app string) error {
 	if err := signMacQuickLooks(ctx, p, app, "-"); err != nil {
 		return err
 	}
+	if err := signMacKeyboard(ctx, p, app, "-"); err != nil {
+		return err
+	}
 	err := filepath.WalkDir(filepath.Join(app, "Contents"), func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil || entry.IsDir() || !strings.HasSuffix(path, ".dylib") {
 			return walkErr
@@ -818,14 +858,34 @@ func goBuildCommand(ctx context.Context, p *project, out string, env []string, e
 			tags = append(tags, "nsgoautomation")
 		}
 	}
+	if p.embedsDevPanel() {
+		tags = append(tags, "nsgodevtools")
+	}
 	tags = uniqueTags(tags)
 	if p.devToken != "" {
 		token, err := p.devTokenFile()
 		if err != nil {
 			return nil, nil, err
 		}
-		done = func() { os.Remove(token) }
+		prevDone := done
+		done = func() {
+			os.Remove(token)
+			prevDone()
+		}
 		files["zz_nsgo_devtoken.go"] = token
+	}
+	if p.embedsDevPanel() {
+		panel, err := p.devPanelFile()
+		if err != nil {
+			done()
+			return nil, nil, err
+		}
+		prevDone := done
+		done = func() {
+			os.Remove(panel)
+			prevDone()
+		}
+		files["zz_nsgo_devpanel.go"] = panel
 	}
 	var baseOverlay string
 	if len(files) > 0 {
@@ -878,6 +938,7 @@ func goBuildCommand(ctx context.Context, p *project, out string, env []string, e
 	}
 	if p.Release && !p.devClient && !p.testBinary && len(p.Plugins) == 0 && len(listed) > 0 {
 		feats := listedPackagesCoreFeatures(listed, files)
+		p.coreFeatures = &feats
 		if !feats.selectionFormat {
 			tags = append(tags, "nsgo_noselectionformat")
 		}
@@ -889,6 +950,8 @@ func goBuildCommand(ctx context.Context, p *project, out string, env []string, e
 		}
 		if !feats.shaders && !(slices.Contains(tags, "nsgominigame") && p.MiniGame.WebGL != nil && *p.MiniGame.WebGL) {
 			tags = append(tags, "nsgo_noshader")
+		} else if !feats.kageCompile {
+			tags = append(tags, "nsgo_nokage")
 		}
 		if !feats.grid {
 			tags = append(tags, "nsgo_nogrid")
@@ -917,6 +980,11 @@ func goBuildCommand(ctx context.Context, p *project, out string, env []string, e
 		if !feats.imageDecode {
 			tags = append(tags, "nsgo_noimagedecode")
 		}
+	}
+	if p.Release && !p.devClient && !p.testBinary && len(p.Plugins) == 0 && bundlesGhosttyFile(extra.target, listed) {
+		// The tool stages libghostty-vt beside the executable, which the
+		// terminal finds first; embedding it too would carry it twice.
+		tags = append(tags, ghosttyFileTag)
 	}
 	tags = uniqueTags(tags)
 	args = append(args, tagsArgs(tags)...)
@@ -969,6 +1037,17 @@ func listedPackagesUseNet(pkgs []licensePackage) bool {
 		}
 	}
 	return false
+}
+
+// listedLinksPackage reports whether the app's listed packages include importPath.
+func listedLinksPackage(pkgs []licensePackage, importPath string) bool {
+	return slices.ContainsFunc(pkgs, func(p licensePackage) bool { return p.ImportPath == importPath })
+}
+
+// bundlesGhosttyFile reports whether the tool stages libghostty-vt beside
+// target's executable, as it does for a desktop app that links the terminal.
+func bundlesGhosttyFile(target string, listed []licensePackage) bool {
+	return slices.Contains(desktopNativeTargets, target) && listedLinksPackage(listed, ghosttyPackage)
 }
 
 func listedPackagesUseJSONv2(pkgs []licensePackage) bool {
@@ -1080,6 +1159,7 @@ type coreFeatureUsage struct {
 	tailwind        bool
 	customCursor    bool
 	shaders         bool
+	kageCompile     bool
 	grid            bool
 	scanCode        bool
 	buttonBusy      bool
@@ -1118,12 +1198,15 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 		[]byte("MustCompileWGSL"),
 		[]byte("CompileShader"),
 		[]byte("MustCompileShader"),
+		[]byte("LoadShaderIR"),
+		[]byte("MustLoadShaderIR"),
 		[]byte("ShaderTransition"),
 		[]byte("ScreenTransition"),
 		[]byte("ShaderEffect"),
 		[]byte("ScreenEffect"),
 		[]byte("ShaderPaint"),
 		[]byte("Shader"),
+		[]byte("EffortPicker"),
 	}
 	gridNeedles := [][]byte{
 		[]byte("DisplayGrid"),
@@ -1217,10 +1300,10 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 		return false
 	}
 	isFrameworkLocales := func(p string) bool {
-		if !strings.HasSuffix(p, "/locales") || !strings.HasPrefix(p, nsgoModule+"/") {
+		rest, ok := strings.CutPrefix(p, nsgoModule+"/")
+		if !ok || !strings.HasSuffix(p, "/locales") {
 			return false
 		}
-		rest := strings.TrimPrefix(p, nsgoModule+"/")
 		for _, root := range []string{"core/", "base/", "ui/", "desktop/", "mobile/"} {
 			if strings.HasPrefix(rest, root) {
 				return true
@@ -1231,14 +1314,15 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 	var out coreFeatureUsage
 	allSet := func() bool {
 		return out.selectionFormat && out.tailwind && out.customCursor &&
-			out.shaders && out.grid && out.scanCode && out.buttonBusy && out.hostBridge &&
+			out.shaders && out.kageCompile && out.grid && out.scanCode && out.buttonBusy && out.hostBridge &&
 			out.authSession && out.speak && out.webView && out.glass && out.imageDecode
 	}
-	scanFile := func(path string, checkSel, checkTW, checkCur, checkShader, checkGrid, checkScan, checkBusy, checkHost, checkAuth, checkSpeak, checkWebView, checkGlass, checkImg bool) {
+	scanFile := func(path string, checkSel, checkTW, checkCur, checkShader, checkKage, importsCore, importsGPU, checkGrid, checkScan, checkBusy, checkHost, checkAuth, checkSpeak, checkWebView, checkGlass, checkImg bool) {
 		if (!checkSel || out.selectionFormat) &&
 			(!checkTW || out.tailwind) &&
 			(!checkCur || out.customCursor) &&
 			(!checkShader || out.shaders) &&
+			(!checkKage || out.kageCompile) &&
 			(!checkGrid || out.grid) &&
 			(!checkScan || out.scanCode) &&
 			(!checkBusy || out.buttonBusy) &&
@@ -1263,6 +1347,9 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 			}
 			if checkShader {
 				out.shaders = true
+			}
+			if checkKage {
+				out.kageCompile = true
 			}
 			if checkGrid {
 				out.grid = true
@@ -1304,6 +1391,9 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 		}
 		if checkShader && !out.shaders && containsAny(data, shaderNeedles) {
 			out.shaders = true
+		}
+		if checkKage && !out.kageCompile && fileCallsKageCompiler(data, importsCore, importsGPU) {
+			out.kageCompile = true
 		}
 		if checkGrid && !out.grid && containsAny(data, gridNeedles) {
 			out.grid = true
@@ -1348,7 +1438,7 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 		// Core, root, internal packages, framework locale catalogs and third-party
 		// packages that do not import NSGo do not decide whether an app uses
 		// optional features.
-		if p == corePath || p == nsgoModule || strings.HasPrefix(p, nsgoModule+"/internal/") || isFrameworkLocales(p) || !importsNSGo(pkg) {
+		if p == corePath || strings.HasPrefix(p, corePath+"/internal/") || p == nsgoModule || strings.HasPrefix(p, nsgoModule+"/internal/") || isFrameworkLocales(p) || !importsNSGo(pkg) {
 			continue
 		}
 		// base/textview is imported by ui (for ui.TextView) even when an app never
@@ -1369,6 +1459,9 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 		checkTW := !inFramework
 		checkCur := !inFramework
 		checkShader := !inFramework
+		checkKage := !inFramework
+		importsCore := slices.Contains(pkg.Imports, corePath)
+		importsGPU := slices.Contains(pkg.Imports, nsgoModule+"/gpu")
 		checkGrid := !inFramework
 		checkScan := !inFramework
 		checkBusy := !inFramework
@@ -1389,14 +1482,14 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 					path = mapped
 				}
 			}
-			scanFile(path, fSel, checkTW, checkCur, checkShader, checkGrid, checkScan, checkBusy, checkHost, checkAuth, checkSpeak, checkWebView, checkGlass, checkImg)
+			scanFile(path, fSel, checkTW, checkCur, checkShader, checkKage, importsCore, importsGPU, checkGrid, checkScan, checkBusy, checkHost, checkAuth, checkSpeak, checkWebView, checkGlass, checkImg)
 		}
 		if !pkg.DepOnly {
 			for name, mapped := range overlayFiles {
 				if !strings.HasSuffix(name, ".go") {
 					continue
 				}
-				scanFile(mapped, checkSel, checkTW, checkCur, checkShader, checkGrid, checkScan, checkBusy, checkHost, checkAuth, checkSpeak, checkWebView, checkGlass, checkImg)
+				scanFile(mapped, checkSel, checkTW, checkCur, checkShader, checkKage, importsCore, importsGPU, checkGrid, checkScan, checkBusy, checkHost, checkAuth, checkSpeak, checkWebView, checkGlass, checkImg)
 			}
 		}
 	}
@@ -1474,6 +1567,27 @@ func (p *project) devTokenFile() (string, error) {
 		return "", err
 	}
 	_, err = fmt.Fprintf(f, "// Written by nsgo: nsgo dev's token for this run's server.\n\npackage main\n\nimport \"os\"\n\nfunc init() { os.Setenv(\"NSGO_DEV_TOKEN\", %q) }\n", p.devToken)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+// devPanelFile writes a main-package overlay file that imports package devtools
+// for its side effect, mounting the in-app debug panel without modifying app source.
+func (p *project) devPanelFile() (string, error) {
+	if err := os.MkdirAll(p.cache(), 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(p.cache(), "devpanel-*.go")
+	if err != nil {
+		return "", err
+	}
+	_, err = fmt.Fprint(f, "// Written by nsgo: embed the in-app DevTools debug panel.\n\npackage main\n\nimport _ \"github.com/nsgo-dev/nsgo/devtools\"\n")
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -1642,6 +1756,9 @@ func buildMacApp(ctx context.Context, p *project, dir, arch string) (string, err
 	if err := addMacQuickLook(ctx, p, app, arch); err != nil {
 		return "", err
 	}
+	if err := addMacKeyboard(ctx, p, app, arch); err != nil {
+		return "", err
+	}
 	if err := addMacStoreKit(ctx, p, app, arch); err != nil {
 		return "", err
 	}
@@ -1707,6 +1824,9 @@ func buildLinux(ctx context.Context, p *project, dir, arch string) error {
 		return err
 	}
 	if err := addDesktopLibraries(ctx, p, dir, "linux", arch); err != nil {
+		return err
+	}
+	if err := addLinuxKeyboard(ctx, p, dir, arch); err != nil {
 		return err
 	}
 	return p.addCommands(ctx, "linux_"+goArchName(arch), dir)
@@ -1906,11 +2026,31 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 	}
 	wasm := filepath.Join(dir, "app.wasm")
 	env := []string{"GOOS=js", "GOARCH=wasm"}
-	offline := !dev && p.Web.Offline
-	var published []string
+	offline := !dev && p.Web.Offline.Enabled
+	var precached, runtimeCached []string
 	publish := func(name string) {
 		if offline {
-			published = append(published, name)
+			precached = append(precached, name)
+		}
+	}
+	cacheCompressed := func(plain, gzipPath, brotliPath string, precache bool) {
+		if !offline {
+			return
+		}
+		add := func(name string) {
+			if precache {
+				precached = append(precached, name)
+			} else {
+				runtimeCached = append(runtimeCached, name)
+			}
+		}
+		if gzipPath != "" {
+			add(gzipPath)
+		} else {
+			if brotliPath != "" {
+				add(brotliPath)
+			}
+			add(plain)
 		}
 	}
 	if !dev {
@@ -1919,8 +2059,37 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 		p.site, p.pluginWeb = true, nil
 		defer func() { p.site, p.pluginWeb = false, nil }()
 	}
-	if err := goBuild(ctx, p, wasm, env); err != nil {
-		return err
+	lazySpecs, _ := wasmLazySpecs(ctx, p, env, nil)
+	wantSplit := shouldSplitWeb(p, lazySpecs)
+	if wantSplit {
+		if err := goBuildWith(ctx, p, wasm, env, buildExtra{}, "-s=false"); err != nil {
+			return err
+		}
+	} else {
+		if err := goBuild(ctx, p, wasm, env); err != nil {
+			return err
+		}
+	}
+	var splitRes *wasmsplit.Result
+	if wantSplit {
+		stage(ctx, "splitting the web module")
+		raw, err := os.ReadFile(wasm)
+		if err != nil {
+			return err
+		}
+		splitRes, err = wasmsplit.Split(raw, wasmsplit.Options{
+			Mode:            wasmSplitMode(p.Wasm),
+			MaxWasmBytes:    p.Wasm.MaxChunkBytes,
+			ExternalizeData: p.Wasm.ExternalizeData,
+			KeepNames:       dev,
+			LazyChunks:      lazySpecs,
+		})
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(wasm, splitRes.Primary, 0o644); err != nil {
+			return err
+		}
 	}
 	stage(ctx, "writing the site")
 	var goroot string
@@ -1945,8 +2114,7 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 	if err != nil {
 		return err
 	}
-	page := map[string]any{"Name": p.Name, "Reload": dev, "Base": html.EscapeString(base),
-		"Color": appearanceColor(p.Appearance), "Appearance": p.Appearance}
+	page := p.webPage(base, dev)
 	// app is nsgo.json: what the loader needs to show the app.
 	info, err := os.Stat(wasm)
 	if err != nil {
@@ -2004,32 +2172,112 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 		if app.Host, err = write("host.js", data); err != nil {
 			return err
 		}
+		page["Host"] = app.Host
 	}
 	if dev {
 		if err := copyResources(p, dir); err != nil {
 			return err
 		}
 	} else {
-		data, err := os.ReadFile(wasm)
+		app.Wasm, err = hashedFileName("app.wasm", wasm)
 		if err != nil {
 			return err
 		}
-		app.Wasm = hashedName("app.wasm", data)
 		path := filepath.Join(dir, app.Wasm)
 		if err := os.Rename(wasm, path); err != nil {
 			return err
 		}
 		stage(ctx, "compressing the web module")
-		if err := writeWebWasmCopies(path, data); err != nil {
+		copies, err := writeWebWasmCopies(path, p.Web.Compress)
+		if err != nil {
 			return err
 		}
-		publish(app.Wasm)
+		app.WasmGzip, app.WasmGzipSize = copies.gzipPath, copies.gzipSize
+		app.WasmBrotli, app.WasmBrotliSize = copies.brotliPath, copies.brotliSize
+		cacheCompressed(app.Wasm, app.WasmGzip, app.WasmBrotli, true)
 		if app.Resources, err = copyHashedResources(p, dir); err != nil {
 			return err
 		}
-		for _, name := range app.Resources {
-			publish(name)
+		for rel, name := range app.Resources {
+			if !offline {
+				continue
+			}
+			if p.Web.Offline.Precaches("resources/" + rel) {
+				precached = append(precached, name)
+			} else {
+				runtimeCached = append(runtimeCached, name)
+			}
 		}
+	}
+	if splitRes != nil && (len(splitRes.BootChunks) > 0 || len(splitRes.LazyChunks) > 0 || len(splitRes.DataChunks) > 0) {
+		chunks := &webWasmChunks{Mode: string(splitRes.Mode), Traps: wasmTrapMap(splitRes.UnloadedTraps)}
+		writeChunkWasm := func(baseName string, raw []byte, precache bool) (webWasmChunkFile, error) {
+			name := baseName
+			if !dev {
+				name = hashedName(baseName, raw)
+			}
+			full := filepath.Join(dir, name)
+			if err := os.WriteFile(full, raw, 0o644); err != nil {
+				return webWasmChunkFile{}, err
+			}
+			entry := webWasmChunkFile{Wasm: name, WasmSize: int64(len(raw))}
+			if !dev {
+				copies, err := writeWebWasmCopies(full, p.Web.Compress)
+				if err != nil {
+					return webWasmChunkFile{}, err
+				}
+				entry.WasmGzip, entry.WasmBrotli = copies.gzipPath, copies.brotliPath
+				cacheCompressed(entry.Wasm, entry.WasmGzip, entry.WasmBrotli, precache)
+			}
+			return entry, nil
+		}
+		for _, bc := range splitRes.BootChunks {
+			entry, err := writeChunkWasm(bc.Name+".wasm", bc.Bytes, true)
+			if err != nil {
+				return err
+			}
+			chunks.Boot = append(chunks.Boot, entry)
+		}
+		if len(splitRes.LazyChunks) > 0 {
+			chunks.Lazy = make(map[string]webWasmChunkFile, len(splitRes.LazyChunks))
+			for _, lc := range splitRes.LazyChunks {
+				entry, err := writeChunkWasm("chunk-"+lc.Name+".wasm", lc.Bytes, p.Web.Offline.Precaches("chunks/"+lc.Name))
+				if err != nil {
+					return err
+				}
+				chunks.Lazy[lc.Name] = entry
+			}
+		}
+		for _, dc := range splitRes.DataChunks {
+			name := dc.Name + ".nsgd"
+			if !dev {
+				name = hashedName(name, dc.Bytes)
+			}
+			full := filepath.Join(dir, name)
+			if err := os.WriteFile(full, dc.Bytes, 0o644); err != nil {
+				return err
+			}
+			entry := webDataChunkFile{File: name, Size: int64(len(dc.Bytes))}
+			if !dev {
+				copies, err := writeWebWasmCopies(full, p.Web.Compress)
+				if err != nil {
+					return err
+				}
+				entry.Gzip, entry.Brotli = copies.gzipPath, copies.brotliPath
+				cacheCompressed(entry.File, entry.Gzip, entry.Brotli, true)
+			}
+			chunks.Data = append(chunks.Data, entry)
+		}
+		app.WasmChunks = chunks
+	}
+	switch {
+	case app.WasmGzip != "":
+		page["WasmPreload"] = app.WasmGzip
+	case app.WasmBrotli != "":
+		page["WasmPreload"] = app.WasmBrotli
+	default:
+		page["WasmPreload"] = app.Wasm
+		page["WasmPreloadType"] = "application/wasm"
 	}
 	if img != nil {
 		if page["Icon"], err = write("icon.png", scaledPNG(img, 256)); err != nil {
@@ -2044,6 +2292,11 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 		return err
 	}
 	page["Launch"] = launch
+	meta, err := p.webPageMeta(base, write)
+	if err != nil {
+		return err
+	}
+	page["Meta"] = meta
 	if !dev {
 		var icons []webIcon
 		for _, size := range []int{192, 512} {
@@ -2097,26 +2350,39 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
-	if err != nil || !offline {
+	if err != nil {
 		return err
 	}
-	return writeOfflineWorker(dir, append(published, "index.html"))
+	if offline {
+		if err := writeOfflineWorker(dir, append(precached, "index.html"), runtimeCached); err != nil {
+			return err
+		}
+	}
+	if p.testBinary {
+		return nil
+	}
+	return copyWebPublic(p, dir)
 }
 
 // webApp is a site's nsgo.json, which names the files of the app for the
 // loader, relative to itself.
 type webApp struct {
-	UpdateChannel string `json:"updateChannel,omitempty"`
-	Version       string `json:"version,omitempty"`
-	Release       bool   `json:"release,omitempty"`
-	Base          string `json:"base,omitempty"`
-	Wasm          string `json:"wasm"`
-	WasmSize      int64  `json:"wasmSize"`
-	Exec          string `json:"exec"`
-	Worker        string `json:"worker,omitempty"`
-	Loader        string `json:"loader"`
-	Host          string `json:"host,omitempty"`
-	Storage       string `json:"storage,omitempty"`
+	UpdateChannel  string         `json:"updateChannel,omitempty"`
+	Version        string         `json:"version,omitempty"`
+	Release        bool           `json:"release,omitzero"`
+	Base           string         `json:"base,omitempty"`
+	Wasm           string         `json:"wasm"`
+	WasmSize       int64          `json:"wasmSize"`
+	WasmGzip       string         `json:"wasmGzip,omitempty"`
+	WasmGzipSize   int64          `json:"wasmGzipSize,omitzero"`
+	WasmBrotli     string         `json:"wasmBrotli,omitempty"`
+	WasmBrotliSize int64          `json:"wasmBrotliSize,omitzero"`
+	WasmChunks     *webWasmChunks `json:"wasmChunks,omitempty"`
+	Exec           string         `json:"exec"`
+	Worker         string         `json:"worker,omitempty"`
+	Loader         string         `json:"loader"`
+	Host           string         `json:"host,omitempty"`
+	Storage        string         `json:"storage,omitempty"`
 	// Scripts are the scripts the plugins have the page's realm run, in
 	// order: the loader runs them in the realm before the app starts, so a
 	// Content-Security-Policy needs no 'unsafe-eval'
@@ -2196,20 +2462,87 @@ mount(null, null, { config: ` + config + ` })` + register + `.catch((e) => {
 `)
 }
 
+// webPage returns the initial indexHTML template data for p.
+func (p *project) webPage(base string, dev bool) map[string]any {
+	color, darkColor := p.webThemeColors()
+	var head []string
+	if len(p.Web.Head) > 0 {
+		head = make([]string, len(p.Web.Head))
+		for i, tag := range p.Web.Head {
+			head[i] = tag.HTML()
+		}
+	}
+	return map[string]any{
+		"Name":       p.Name,
+		"Title":      p.Web.Title,
+		"Lang":       html.EscapeString(p.I18n.Source),
+		"Reload":     dev,
+		"Base":       html.EscapeString(base),
+		"Head":       head,
+		"Color":      color,
+		"DarkColor":  darkColor,
+		"Appearance": p.Appearance,
+	}
+}
+
 var indexHTML = template.Must(template.New("index").Parse(`<!doctype html>
-<html>
+<html{{if .Lang}} lang="{{.Lang}}"{{end}}>
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<title>{{.Name}}</title>
 {{- if .Base}}
 <base href="{{.Base}}">
+{{- end}}
+{{- range .Head}}
+{{.}}
+{{- end}}
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+{{$title := or .Title .Name}}<title>{{html $title}}</title>
+{{- with .Meta}}
+{{- if .Description}}
+<meta name="description" content="{{.Description}}">
+{{- end}}
+{{- if .URL}}
+<link rel="canonical" href="{{.URL}}">
+{{- end}}
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="{{html $.Name}}">
+<meta property="og:title" content="{{html $title}}">
+{{- if .Description}}
+<meta property="og:description" content="{{.Description}}">
+{{- end}}
+{{- if .URL}}
+<meta property="og:url" content="{{.URL}}">
+{{- end}}
+{{- if .Image}}
+<meta property="og:image" content="{{.Image}}">
+{{- if .ImageType}}
+<meta property="og:image:type" content="{{.ImageType}}">
+{{- end}}
+{{- if and .ImageWidth .ImageHeight}}
+<meta property="og:image:width" content="{{.ImageWidth}}">
+<meta property="og:image:height" content="{{.ImageHeight}}">
+{{- end}}
+{{- end}}
+{{- if .Locale}}
+<meta property="og:locale" content="{{.Locale}}">
+{{- end}}
+<meta name="twitter:card" content="{{.TwitterCard}}">
+<meta name="twitter:title" content="{{html $title}}">
+{{- if .Description}}
+<meta name="twitter:description" content="{{.Description}}">
+{{- end}}
+{{- if .Image}}
+<meta name="twitter:image" content="{{.Image}}">
+{{- end}}
 {{- end}}
 {{- if .Appearance}}
 <meta name="color-scheme" content="{{.Appearance}}">
 {{- end}}
 {{- if .Color}}
-<meta name="theme-color" content="{{.Color}}">
+<meta name="theme-color" content="{{.Color}}"{{if .DarkColor}} media="(prefers-color-scheme: light)"{{end}}>
+{{- end}}
+{{- if .DarkColor}}
+<meta name="theme-color" content="{{.DarkColor}}" media="(prefers-color-scheme: dark)">
 {{- end}}
 {{- if .Icon}}
 <link rel="icon" href="{{.Icon}}">
@@ -2225,6 +2558,18 @@ var indexHTML = template.Must(template.New("index").Parse(`<!doctype html>
 {{- if .DarkImage}}
 <link rel="preload" as="image" href="{{.DarkImage}}" media="(prefers-color-scheme: dark)">
 {{- end}}
+{{- end}}
+{{- if .WasmPreload}}
+<link rel="preload" href="{{.WasmPreload}}" as="fetch"{{if .WasmPreloadType}} type="{{.WasmPreloadType}}"{{end}} crossorigin>
+{{- end}}
+{{- if .Module}}
+<link rel="modulepreload" href="{{.Module}}">
+{{- end}}
+{{- if .Loader}}
+<link rel="modulepreload" href="{{.Loader}}">
+{{- end}}
+{{- if .Host}}
+<link rel="modulepreload" href="{{.Host}}">
 {{- end}}
 <link rel="stylesheet" href="{{.Style}}">
 <script src="{{.Exec}}"></script>
@@ -2323,6 +2668,7 @@ func writePlist(path string, p *project, t *template.Template, extra string) err
 	return os.WriteFile(path, []byte(plist), 0o644)
 }
 
+// plistHead is the start of every Apple app's Info.plist, with apple.info as InfoPlist holds it; iosPlistHead's holds it as RefreshInfoPlist does.
 const plistHead = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -2339,6 +2685,9 @@ const plistHead = `<?xml version="1.0" encoding="UTF-8"?>
 {{- end}}
 {{- end}}
 `
+
+// iosPlistHead is plistHead for iOS and tvOS, with what background.refresh adds to apple.info.
+var iosPlistHead = strings.Replace(plistHead, "{{- range $key, $value := .InfoPlist}}", "{{- range $key, $value := .RefreshInfoPlist}}", 1)
 
 var macPlist = template.Must(template.New("mac").Parse(plistHead + `	<key>LSMinimumSystemVersion</key><string>{{.MacOSMinimum}}</string>
 	<key>NSHighResolutionCapable</key><true/>

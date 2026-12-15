@@ -10,6 +10,7 @@
 package watchos
 
 import (
+	"bytes"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -20,6 +21,7 @@ import (
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
 
+	_ "github.com/nsgo-dev/nsgo/desktop/locales"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
@@ -90,7 +92,7 @@ type surface struct {
 	frameWanted atomic.Bool
 	ticks       atomic.Bool
 	ticking     bool
-	alerts      map[uint32][]driver.AlertAction
+	alerts      watchAlerts
 	// focused is the field the system's text input edits.
 	focused *view
 
@@ -112,8 +114,8 @@ func init() {
 
 var (
 	s *surface
-	// nsgo_watch_apply, tick and snapshot, Host.swift's.
-	applyFn, tickFn, snapshotFn uintptr
+	// nsgo_watch_apply, tick, snapshot, and background refresh hooks, Host.swift's.
+	applyFn, tickFn, snapshotFn, scheduleRefreshFn, finishRefreshFn uintptr
 	// snapshot is the PNG the host last rendered (hostSnapshot).
 	snapshot []byte
 	// referenceDate is Foundation's, which the host's dates count from.
@@ -122,7 +124,7 @@ var (
 
 func hostSnapshot(data *byte, n int) {
 	if n > 0 {
-		snapshot = append([]byte(nil), unsafe.Slice(data, n)...)
+		snapshot = bytes.Clone(unsafe.Slice(data, n))
 	}
 }
 
@@ -142,7 +144,7 @@ func Run(root engine.App, opts Options) {
 }
 
 func newSurface(root engine.App, opts Options) *surface {
-	s := &surface{opts: opts, app: root, alerts: map[uint32][]driver.AlertAction{}}
+	s := &surface{opts: opts, app: root}
 	s.initTree(time.Now())
 	s.animator = driver.NewAnimator(func(e driver.Event) { s.engine.Dispatch(e) })
 	return s
@@ -172,6 +174,8 @@ func runHost() {
 	}
 	connect, main := sym("nsgo_watch_connect"), sym("nsgo_watch_main")
 	applyFn, tickFn, snapshotFn = sym("nsgo_watch_apply"), sym("nsgo_watch_tick"), sym("nsgo_watch_snapshot")
+	scheduleRefreshFn, finishRefreshFn = sym("nsgo_watch_schedule_refresh"), sym("nsgo_watch_finish_refresh")
+	s.connectBackgroundRefresh()
 	table := []uintptr{
 		purego.NewCallback(hostSize),
 		purego.NewCallback(hostTouch),
@@ -185,6 +189,8 @@ func runHost() {
 		purego.NewCallback(hostAuth),
 		purego.NewCallback(hostPermission),
 		purego.NewCallback(hostCrown),
+		purego.NewCallback(hostBackgroundRefresh),
+		purego.NewCallback(hostBackgroundRefreshStop),
 	}
 	purego.SyscallN(connect, uintptr(unsafe.Pointer(&table[0])), uintptr(len(table)))
 	// The table is copied; the callbacks live as long as the process.
@@ -246,6 +252,8 @@ func (s *surface) environment(scale float64, safe driver.Edges, flags uint32) dr
 	thermal, lowPower := apple.ProcessPower()
 	env := buildEnvironment(scale, safe, flags, locale, rtl, apple.LocaleSettings(), osVersion(), s.env.Lifecycle)
 	env.DeviceModel = apple.ModelIdentifier()
+	env.HardwareConcurrency = runtime.NumCPU()
+	env.DeviceMemoryGB = apple.PhysicalMemoryGB()
 	env.ThermalState = thermal
 	env.LowPowerMode = lowPower
 	env.Battery = apple.ProcessBattery()
@@ -341,7 +349,11 @@ func (s *surface) RequestFrame() {
 	}
 }
 
-func (s *surface) SubmitGPU(driver.GPUFrame) {}
+func (s *surface) SubmitGPU(frame driver.GPUFrame) {
+	if frame.OnComplete != nil {
+		frame.OnComplete()
+	}
+}
 
 // tick starts or stops the host's display frames.
 func (s *surface) tick(on bool) {
@@ -995,33 +1007,14 @@ func (v *view) scrollEvent(kind driver.EventKind) {
 
 // alert shows a, answered by hostAlert.
 func (s *surface) alert(a *driver.AlertConfig) {
-	s.alerts[a.ID] = a.Actions
-	s.w.op(opAlert, driver.NodeID(a.ID))
-	s.w.str(a.Title)
-	s.w.str(a.Message)
-	s.w.byte(byte(len(a.Actions)))
-	for _, act := range a.Actions {
-		s.w.str(act.Label)
-		var role byte
-		switch act.Role {
-		case driver.AlertCancel:
-			role = 1
-		case driver.AlertDestructive:
-			role = 2
-		}
-		s.w.byte(role)
-	}
+	s.alerts.show(&s.w, a)
 }
 
 func hostAlert(id uint32, index int32) {
 	if s == nil || !s.inputGate.allowDirect(s.test != nil) {
 		return
 	}
-	if _, ok := s.alerts[id]; !ok {
-		return
-	}
-	delete(s.alerts, id)
-	s.engine.Dispatch(driver.Event{Kind: driver.EventAlert, Count: id, Index: int(index)})
+	s.alerts.answer(id, index, s.engine.Dispatch)
 }
 
 // hostAuth copies the callback or failure while the host's UTF-8 is alive.

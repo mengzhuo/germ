@@ -101,27 +101,34 @@ func FrameRate(hz int) Option {
 	return func(o *options) { o.platform.FrameRate = hz }
 }
 
+// PerformanceMonitor shows the performance monitor over the app from
+// launch, as starting with --nsgo-fps does. Targets without a performance
+// monitor (watchOS, mini programs, and TUI) ignore it.
+func PerformanceMonitor() Option {
+	return func(o *options) { o.platform.Monitor = true }
+}
+
 // WindowSize sizes the main window's content, in points: 480 by 640 by
 // default. desktop.OpenWindow's windows take it where they set no size.
 func WindowSize(width, height core.Points) Option {
 	return func(o *options) { o.platform.Width, o.platform.Height = width, height }
 }
 
-// InstanceKey scopes the single-instance lock on Windows and Linux. Runs with the same app ID and key hand their launches to one another; a different key has its own process and handoff channel. An empty key keeps the default one instance for the app ID. macOS and other targets ignore it.
+// InstanceKey scopes the single-instance lock on macOS, Windows and Linux. Runs with the same app ID and key hand their launches to one another; a different key has its own process and handoff channel. An empty key keeps the default one instance for the app ID. Other targets ignore it.
 func InstanceKey(key string) Option {
 	return func(o *options) { o.platform.InstanceKey = key }
 }
 
-// LaunchFiles replaces Run's command-line file scan on Windows and Linux.
-// By default the scan takes existing regular files (including local file
-// URLs) before the first "--" and delivers their absolute paths to
+// LaunchFiles replaces Run's command-line file scan on macOS, Windows and Linux.
+// By default the scan takes existing files and directories (including local
+// file URLs) before the first "--" and delivers their absolute paths to
 // desktop.OnOpenFiles. It does not interpret the app's flags or subcommands.
 //
-// When there are arguments to classify, parse gets a copy of the arguments after the engine removes its flags, excluding the executable name, "--" and everything after it. Local file URLs, as a Linux desktop entry passes them, are already paths; links among the arguments are included on Linux.
+// When there are arguments to classify, parse gets a copy of the arguments after the engine removes its flags, excluding the executable name, "--" and everything after it. Local file URLs, as a Linux desktop entry passes them, are already paths; links among the arguments are included on macOS and Linux.
 //
 // Return the filesystem paths to deliver, not URLs. Relative paths are resolved against the launching process's working directory.
 //
-// A nil parser disables command-line file delivery, including Open With and recent-file choices on Windows and Linux, and a parser returning nil opens no files for that launch. The launching process makes this choice even when it hands the result to a running instance.
+// A nil parser disables command-line file delivery, including Open With and recent-file choices on Windows and Linux (on macOS, Launch Services still delivers files via application:openURLs:), and a parser returning nil opens no files for that launch. The launching process makes this choice even when it hands the result to a running instance.
 //
 // Links are still read on both sides of "--". On Windows, a launch with
 // a link opens no files and never calls parse. Other platforms ignore this
@@ -153,6 +160,14 @@ func WindowTitleBar(style core.TitleBarStyle, height core.Points) Option {
 	return func(o *options) { o.platform.TitleBar, o.platform.TitleBarHeight = style, height }
 }
 
+// WindowNativeInactiveAppearance lets AppKit draw the main window's Liquid
+// Glass and title bar in their native inactive state, as
+// desktop.WindowOptions.NativeInactiveAppearance does for other windows.
+// Only macOS 26 and later use this option.
+func WindowNativeInactiveAppearance() Option {
+	return func(o *options) { o.platform.NativeInactiveAppearance = true }
+}
+
 // WindowConstraints limits the main window's content size and what the
 // user may do to it: desktop.SetWindowConstraints says how, and changes
 // them later. desktop.OpenWindow's windows take their own from
@@ -170,9 +185,10 @@ func HideDock() Option {
 
 // WindowMaterial starts the main window with material behind its content,
 // where the app draws nothing opaque: a system vibrancy material on
-// macOS and a system backdrop on Windows 11 22H2 or later. Other targets
-// ignore it. desktop.SetWindowMaterial changes it later, which on
-// Windows needs a window started with one.
+// macOS, a system backdrop on Windows 11 22H2 or later, and a translucent
+// material (with CSS backdrop blur on GTK 4.22 or later) on composited
+// Linux displays. Other targets ignore it. desktop.SetWindowMaterial
+// changes it later, which on Windows needs a window started with one.
 func WindowMaterial(material core.WindowMaterial) Option {
 	return func(o *options) { o.platform.Material = material }
 }

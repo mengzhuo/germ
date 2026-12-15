@@ -35,6 +35,7 @@ var (
 	iidDWriteTextLayout4  = parseGUID("05a9bf42-223f-4441-b5fb-8263685f55e9")
 	iidDWriteInline       = parseGUID("8339fde3-106f-47ab-8373-1c6295eb10b3")
 	clsidGaussianBlur     = parseGUID("1feb6d69-2fe6-4ac9-8c58-1d7f93e7a6a5")
+	clsidBorder           = parseGUID("2a2d49c0-4acf-43c7-8c6a-7c4a27874d27")
 	clsidShadow           = parseGUID("c67ea361-1863-4e69-89db-695d3e9a5b6b")
 )
 
@@ -96,6 +97,7 @@ const (
 
 	// ID2D1DeviceContext
 	dcCreateBitmap                = 57
+	dcCreateColorContext          = 59
 	dcCreateBitmapFromDxgiSurface = 62
 	dcCreateEffect                = 63
 	dcCreateCommandList           = 67
@@ -184,6 +186,7 @@ const (
 	layoutSetLocaleName       = 41
 	layoutGetLineMetrics      = 59
 	layoutGetMetrics          = 60
+	layoutGetOverhangMetrics  = 61
 	layoutHitTestPoint        = 64
 	layoutHitTestTextPosition = 65
 	layoutHitTestTextRange    = 66
@@ -241,10 +244,7 @@ const (
 	d2dJoinRound               = 2
 	d2dJoinMiterOrBevel        = 3
 
-	d2dErrRecreateTarget = 0x8899000C
-	dxgiErrDeviceRemoved = 0x887A0005
-	dxgiErrDeviceReset   = 0x887A0007
-	dwriteErrNoColor     = 0x8898500C
+	dwriteErrNoColor = 0x8898500C
 
 	dwFactoryShared      = 0
 	dwStretchNormal      = 5

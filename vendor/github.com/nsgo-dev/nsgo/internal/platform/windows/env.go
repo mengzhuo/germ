@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -84,6 +85,8 @@ func (winEnvProbe) ProbeEnv(_ uint32, group driver.EnvLazy, env *driver.Environm
 	}
 	if group&driver.EnvLazyDevice != 0 {
 		env.DeviceName, env.DeviceModel = deviceIdentity()
+		env.HardwareConcurrency = runtime.NumCPU()
+		env.DeviceMemoryGB = physicalMemoryGB()
 		winProbed.Or(uint32(driver.EnvLazyDevice))
 	}
 }
@@ -104,6 +107,7 @@ var (
 	systemParametersInfoW    = user32.NewProc("SystemParametersInfoW")
 	getUserDefaultLocaleName = kernel32.NewProc("GetUserDefaultLocaleName")
 	getLocaleInfoEx          = kernel32.NewProc("GetLocaleInfoEx")
+	globalMemoryStatusEx     = kernel32.NewProc("GlobalMemoryStatusEx")
 	dwmSetWindowAttribute    = dwmapi.NewProc("DwmSetWindowAttribute")
 	enumDisplayMonitors      = user32.NewProc("EnumDisplayMonitors")
 	getDpiForMonitor         = shcore.NewProc("GetDpiForMonitor")
@@ -166,10 +170,14 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 	var lazyMask driver.EnvLazy
 
 	var deviceName, deviceModel string
+	var hardwareConcurrency int
+	var deviceMemoryGB float32
 	if lazy && probed&driver.EnvLazyDevice == 0 {
 		lazyMask |= driver.EnvLazyDevice
 	} else {
 		deviceName, deviceModel = deviceIdentity()
+		hardwareConcurrency = runtime.NumCPU()
+		deviceMemoryGB = physicalMemoryGB()
 	}
 
 	var speechOK, speakOK bool
@@ -220,38 +228,52 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 	}
 
 	return driver.Environment{
-		LaunchedAtLogin:       w.opts.LaunchedAtLogin,
-		DeviceName:            deviceName,
-		DeviceModel:           deviceModel,
-		Dark:                  regDWORD(`Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, "AppsUseLightTheme", 1) == 0,
-		FontScale:             float32(regDWORD(`Software\Microsoft\Accessibility`, "TextScaleFactor", 100)) / 100,
-		ReduceMotion:          !systemFlag(spiGetClientAreaAnimation, true),
-		IncreaseContrast:      highContrastEnabled(),
-		ScreenReader:          systemFlag(spiGetScreenReader, false),
-		ScreenColor:           true,
-		RTL:                   rightToLeft(locale),
-		PixelRatio:            float32(w.scale),
-		Locale:                locale,
-		LocaleSettings:        localeSettings(),
-		KeyCodeNames:          w.keyboardCodeNames(),
-		Displays:              displays,
-		DisplayID:             displayID,
-		OS:                    driver.OSWindows,
-		HasWebView:            true,
+		LaunchedAtLogin:         w.opts.LaunchedAtLogin,
+		DeviceName:              deviceName,
+		DeviceModel:             deviceModel,
+		HardwareConcurrency:     hardwareConcurrency,
+		DeviceMemoryGB:          deviceMemoryGB,
+		Dark:                    windowsThemeDark(w.kind, regDWORD),
+		FontScale:               float32(regDWORD(`Software\Microsoft\Accessibility`, "TextScaleFactor", 100)) / 100,
+		ReduceMotion:            !systemFlag(spiGetClientAreaAnimation, true),
+		IncreaseContrast:        highContrastEnabled(),
+		ScreenReader:            systemFlag(spiGetScreenReader, false),
+		MonoAudio:               regDWORD(`Software\Microsoft\Multimedia\Audio`, "AccessibilityMonoMixState", 0) != 0,
+		ScreenColor:             true,
+		RTL:                     rightToLeft(locale),
+		PixelRatio:              float32(w.scale),
+		Locale:                  locale,
+		LocaleSettings:          localeSettings(),
+		KeyCodeNames:            w.keyboardCodeNames(),
+		Displays:                displays,
+		DisplayID:               displayID,
+		OS:                      driver.OSWindows,
+		HasWebView:              true,
+		HasIsolatedWebDataStore: true,
+		WebViewCapabilities: driver.WebViewCapabilities{
+			IsolatedDataStore:    true,
+			FilterNavigation:     true,
+			RestrictSubresources: true,
+			HandleSchemes:        true,
+			Proxy:                true,
+		},
 		CanSendInput:          true,
 		WebInputFeatures:      driver.WebInputFeaturesAll,
 		CanLockPointer:        true,
 		CanRenderDrawings:     true,
+		WideColor:             displayWideColor(displays, displayID),
 		OSVersion:             osVersion(),
 		Idiom:                 driver.IdiomDesktop,
 		TitleBar:              w.titleBarArea(),
 		WindowMaterial:        w.material,
 		Maximized:             w.zoomed() || w.maximizeFirst && !w.chrome.fullScreen,
 		FullScreen:            w.chrome.fullScreen,
+		CanFullScreen:         w.kind == driver.SurfaceWindow && !w.embedded && !(w.primary && w.opts.Hidden),
 		Minimized:             w.minimized(),
 		WindowFrame:           w.windowFrame(),
 		NativeWindow:          w.nativeWindow(),
 		CanDockPanels:         !w.embedded,
+		WindowCapabilities:    w.windowCapabilities(),
 		Lifecycle:             w.lifecycle(),
 		LowPowerMode:          lowPowerMode(),
 		Battery:               battery(),
@@ -277,7 +299,9 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 		// The foreground window says which app is in front to every app.
 		CanReadFrontmostApp: true,
 		CanReadIdleTime:     true,
+		CanWatchPointer:     true,
 		CustomCursor:        true,
+		HardwareKeyboard:    true,
 
 		// The toast notifier's schedule, with daily and weekly repeats chained while the app runs and rearmed on launch.
 		ScheduledNotifications: true,
@@ -303,6 +327,27 @@ func deviceIdentity() (name, model string) {
 	name, _ = os.Hostname()
 	return name, hardwareModel()
 }
+
+type memoryStatusEx struct {
+	Length               uint32
+	MemoryLoad           uint32
+	TotalPhys            uint64
+	AvailPhys            uint64
+	TotalPageFile        uint64
+	AvailPageFile        uint64
+	TotalVirtual         uint64
+	AvailVirtual         uint64
+	AvailExtendedVirtual uint64
+}
+
+var physicalMemoryGB = sync.OnceValue(func() float32 {
+	var st memoryStatusEx
+	st.Length = uint32(unsafe.Sizeof(st))
+	if r, _, _ := globalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&st))); r == 0 || st.TotalPhys == 0 {
+		return 0
+	}
+	return float32(float64(st.TotalPhys) / (1024 * 1024 * 1024))
+})
 
 // hardwareModel is the firmware's product name, empty when the board maker left a placeholder there. It never changes while the app runs.
 var (
@@ -538,7 +583,7 @@ func (w *window) lifecycle() driver.Lifecycle {
 
 // updateAppSurface reads the environment of the app's own surface again after one of the windows it opened changed or went, as its lifecycle follows theirs.
 func (w *window) updateAppSurface() {
-	if h := w.hostWindow; h != nil && h != w && h.primary && h.opts.Hidden && h.engine != nil && h.hwnd != 0 {
+	if h := w.hostWindow; h != nil && h != w && h.primary && h.opts.Hidden && h.engine != nil && h.hwnd != 0 && !h.destroying && !h.destroyed {
 		h.updateEnvironment()
 	}
 }
@@ -735,6 +780,36 @@ func (w *window) showsOwnWindow() bool {
 	return !w.embedded && !(w.primary && w.opts.Hidden) && w.kind != driver.SurfaceTrayIcon
 }
 
+// windowCapabilities reports what desktop windows and panels the app opens can do on this Windows session, known from startup even in the app's own hidden surface or a tray icon's; zero for a host-embedded view.
+func (w *window) windowCapabilities() driver.WindowCapabilities {
+	if w.embedded {
+		return driver.WindowCapabilities{}
+	}
+	return driver.WindowCapabilities{
+		Place:              true,
+		Level:              true,
+		Transparent:        compositionAvailable(),
+		ExcludeFromCapture: canExcludeFromCapturePlatform(),
+		SkipTaskbar:        true,
+		Workspaces:         false,
+		DockPanels:         true,
+	}
+}
+
+// desktopPointForPixel converts a virtual-desktop physical pixel coordinate
+// through the display that contains it into the point space shared by
+// Env.Displays, WindowFrame and cursorPoint.
+func desktopPointForPixel(x, y int32) (driver.Point, bool) {
+	bounds := rect{Left: x, Right: x + 1, Top: y, Bottom: y + 1}
+	monitor, _, _ := monitorFromRect.Call(uintptr(unsafe.Pointer(&bounds)), monitorDefaultNear)
+	for _, p := range monitorLayout() {
+		if p.monitor == monitor {
+			return p.point(x, y), true
+		}
+	}
+	return driver.Point{}, false
+}
+
 // cursorPoint converts the native cursor pixels through the display that
 // contains them, rather than through the app window's current DPI.
 func cursorPoint() (driver.Point, bool) {
@@ -742,14 +817,7 @@ func cursorPoint() (driver.Point, bool) {
 	if ok, _, _ := getCursorPos.Call(uintptr(unsafe.Pointer(&at))); ok == 0 {
 		return driver.Point{}, false
 	}
-	bounds := rect{Left: at.X, Right: at.X + 1, Top: at.Y, Bottom: at.Y + 1}
-	monitor, _, _ := monitorFromRect.Call(uintptr(unsafe.Pointer(&bounds)), monitorDefaultNear)
-	for _, p := range monitorLayout() {
-		if p.monitor == monitor {
-			return p.point(at.X, at.Y), true
-		}
-	}
-	return driver.Point{}, false
+	return desktopPointForPixel(at.X, at.Y)
 }
 
 // motionReduced uses a test's pinned preference for the renderer too; the system's environment is kept intact for future preference changes.

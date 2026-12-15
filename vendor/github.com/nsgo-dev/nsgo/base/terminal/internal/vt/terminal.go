@@ -429,6 +429,7 @@ const (
 	ModeSyncOutput     Mode = 2026
 	ModeGraphemes      Mode = 2027
 	ModeColorScheme    Mode = 2031
+	ModeInBandResize   Mode = 2048
 )
 
 func (t *Terminal) Mode(m Mode) bool {

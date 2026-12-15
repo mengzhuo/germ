@@ -37,7 +37,19 @@ func (f GamepadFamily) String() string {
 	}
 }
 
+// GamepadMotion is a controller's live rotation rate around the engine's
+// right-handed sensor frame, in radians per second: x right, y up, z toward the
+// player. Present is false when the controller does not report motion.
+type GamepadMotion struct {
+	GyroX   float32
+	GyroY   float32
+	GyroZ   float32
+	Present bool
+}
+
 // GamepadState is one connected game controller's state in the W3C Standard Gamepad layout.
+// Mapped reports whether the controller's buttons and axes are mapped to the
+// standard layout; when false, they contain raw device-order indices.
 type GamepadState struct {
 	ID        int
 	Name      string
@@ -45,6 +57,8 @@ type GamepadState struct {
 	ProductID uint16
 	Family    GamepadFamily
 	CanRumble bool
+	Mapped    bool
+	Motion    GamepadMotion
 	Buttons   [GamepadButtonCount]float32
 	Axes      [GamepadAxisCount]float32
 }
@@ -117,6 +131,7 @@ func ReportGamepadConnectInfo(id int, name string, vendorID, productID uint16, c
 		p.VendorID = vendorID
 		p.ProductID = productID
 		p.CanRumble = canRumble
+		p.Mapped = true
 	} else {
 		platformGamepads.pads[id] = &GamepadState{
 			ID:        id,
@@ -124,6 +139,7 @@ func ReportGamepadConnectInfo(id int, name string, vendorID, productID uint16, c
 			VendorID:  vendorID,
 			ProductID: productID,
 			CanRumble: canRumble,
+			Mapped:    true,
 		}
 	}
 	watchers := snapshotGamepadWatchersLocked()
@@ -229,14 +245,11 @@ func WatchPlatformGamepads(fn func()) func() {
 	id := platformGamepads.nextID
 	platformGamepads.watchers[id] = fn
 	platformGamepads.mu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			platformGamepads.mu.Lock()
-			delete(platformGamepads.watchers, id)
-			platformGamepads.mu.Unlock()
-		})
-	}
+	return sync.OnceFunc(func() {
+		platformGamepads.mu.Lock()
+		delete(platformGamepads.watchers, id)
+		platformGamepads.mu.Unlock()
+	})
 }
 
 func snapshotGamepadWatchersLocked() []func() {

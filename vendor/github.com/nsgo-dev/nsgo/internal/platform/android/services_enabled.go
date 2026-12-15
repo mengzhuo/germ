@@ -3,6 +3,8 @@
 package android
 
 import (
+	"bytes"
+
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 	"github.com/nsgo-dev/nsgo/internal/platform/svgdecode"
@@ -25,6 +27,10 @@ var (
 	andDiskSpaceReplies  driver.Service[func(*surface, *reader)]
 	andNowPlaying        driver.Service[func(*surface, uint32, *driver.NowPlayingUpdate)]
 	andNowPlayingCmd     driver.Service[func(*surface, *reader)]
+	andAgeSignals        driver.Service[func(*surface, uint32, uint32)]
+	andAgeSignalsReply   driver.Service[func(*surface, []byte)]
+	andPurchases         driver.Service[func(*surface, uint32, uint32, *driver.PurchaseRequest)]
+	andPurchasesReply    driver.Service[func(*surface, []byte)]
 	andAudioStage        driver.Service[func(*surface, uint32, *driver.MountBatch)]
 	andAudioLimit        driver.Service[func(*surface, uint32, *driver.MountBatch) *driver.MountBatch]
 	andAudioReport       driver.Service[func(*surface, *reader)]
@@ -91,11 +97,59 @@ func (*surface) EnableNowPlaying() {
 	andNowPlayingCmd.Enable((*surface).nowPlayingCommand)
 }
 
+// EnableAgeRange implements driver.AgeRangeEnabler.
+func (*surface) EnableAgeRange() {
+	andAgeSignals.Enable((*surface).ageSignals)
+	andAgeSignalsReply.Enable((*surface).ageSignalsReply)
+}
+
+// EnablePurchases implements driver.PurchaseEnabler.
+func (s *surface) EnablePurchases() {
+	if s == nil {
+		andPurchases.Enable((*surface).purchase)
+		andPurchasesReply.Enable((*surface).purchaseReply)
+		return
+	}
+	s.purchasePendingMu.Lock()
+	andPurchases.Enable((*surface).purchase)
+	andPurchasesReply.Enable((*surface).purchaseReply)
+	pending := s.purchasePending
+	s.purchasePending = nil
+	s.purchasePendingMu.Unlock()
+	if len(pending) > 0 {
+		go func() {
+			for _, payload := range pending {
+				s.purchaseReply(payload)
+			}
+		}()
+	}
+}
+
+func (s *surface) receivePurchaseReply(payload []byte) {
+	if fn, ok := andPurchasesReply.Get(); ok {
+		fn(s, payload)
+		return
+	}
+	s.purchasePendingMu.Lock()
+	if fn, ok := andPurchasesReply.Get(); ok {
+		s.purchasePendingMu.Unlock()
+		fn(s, payload)
+		return
+	}
+	s.purchasePending = append(s.purchasePending, bytes.Clone(payload))
+	s.purchasePendingMu.Unlock()
+}
+
 // EnableAudio implements driver.AudioEnabler.
 func (s *surface) EnableAudio() {
 	s.enableImageLoad()
 	andAudioStage.Enable((*surface).stageAudio)
 	andAudioLimit.Enable(func(s *surface, surfaceID uint32, b *driver.MountBatch) *driver.MountBatch {
+		for _, it := range b.Items {
+			if it.Kind == driver.ItemAudio && it.Audio() != nil && it.Audio().Command == driver.AudioObserve {
+				s.observeAudio(surfaceID)
+			}
+		}
 		return s.soundVoices.limit(surfaceID, withoutAudioLatencyReads(b, func(ev driver.Event) { s.dispatchTo(surfaceID, ev) }))
 	})
 	andAudioReport.Enable((*surface).audioReport)
@@ -130,6 +184,8 @@ func (*overlay) EnableCamera()         { (*surface)(nil).EnableCamera() }
 func (*overlay) EnableDiscovery()      { (*surface)(nil).EnableDiscovery() }
 func (*overlay) EnableDiskSpace()      { (*surface)(nil).EnableDiskSpace() }
 func (*overlay) EnableNowPlaying()     { (*surface)(nil).EnableNowPlaying() }
+func (*overlay) EnableAgeRange()       { (*surface)(nil).EnableAgeRange() }
+func (o *overlay) EnablePurchases()    { o.s.EnablePurchases() }
 func (o *overlay) EnableAudio()        { o.s.EnableAudio() }
 func (*overlay) EnableSensors()        { (*surface)(nil).EnableSensors() }
 func (*overlay) EnableSpeak()          { (*surface)(nil).EnableSpeak() }

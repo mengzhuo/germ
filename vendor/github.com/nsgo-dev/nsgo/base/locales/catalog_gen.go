@@ -5,15 +5,18 @@ package locales
 import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/i18n"
+	"maps"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Source is the language the messages are written in.
 const Source = "en"
 
-// Catalog holds the messages' languages: en, the source, zh-Hans, and those other packages supply.
-var Catalog = i18n.NewCatalog("en", "zh-Hans")
+// Catalog holds the messages' languages: en, the source, ja, zh-Hans, and those other packages supply.
+var Catalog = i18n.NewCatalog("en", "ja", "zh-Hans")
 
 // Messages say the messages in one language, their times in the hour
 // cycle hc the user set; with mark, the source's with their arguments
@@ -72,7 +75,9 @@ type Translation struct {
 	ListResults         func(n int) string
 }
 
-var supplied = map[string]Translation{}
+var supplyMu sync.Mutex
+
+var supplied atomic.Pointer[map[string]Translation]
 
 // The indexes of the messages without arguments in the tables.
 const (
@@ -199,6 +204,15 @@ var textsEn = i18n.NewTexts("Expand allStageDiscard Changes…Collapse MergeExpa
 		15, 10, 7, 7, 5,
 	})
 
+// textsJa are the messages without arguments in ja.
+var textsJa = i18n.NewTexts("すべて展開ステージ変更を破棄…マージを折りたたむマージを展開色相不透明度彩度と明度16進数カラー画面から色を取得カラー形式色をコピー赤緑青色相（度）彩度（パーセント）明度（パーセント）輝度（パーセント）不透明度（パーセント）前の月次の月クリア見つかりません検索コマンドを検索コマンドを検索…一致するコマンドがありません読み込み中…コマンドその他絵文字ピッカー絵文字を検索絵文字を検索…一致する絵文字がありません絵文字のカテゴリスキントーンデフォルトのスキントーン明るいスキントーンやや明るいスキントーン中間のスキントーンやや濃いスキントーン濃いスキントーン最近使った項目スマイリーと感情人と体動物と自然食べ物と飲み物旅行と場所アクティビティオブジェクト記号旗",
+	[]uint16{
+		15, 12, 18, 27, 18, 6, 12, 15, 17, 24, 15, 15, 3, 3, 3, 15,
+		27, 27, 27, 33, 9, 9, 9, 21, 6, 21, 24, 42, 18, 12, 9, 21,
+		18, 21, 39, 24, 18, 36, 27, 33, 27, 30, 24, 21, 24, 9, 15, 21,
+		15, 21, 18, 6, 3,
+	})
+
 // textsZhHans are the messages without arguments in zh-Hans.
 var textsZhHans = i18n.NewTexts("全部展开暂存还原更改…折叠合并展开合并色相不透明度饱和度和亮度十六进制颜色从屏幕取色颜色格式复制颜色红色绿色蓝色色相角度饱和度百分比亮度百分比明度百分比不透明度百分比上个月下个月清除未找到结果搜索搜索命令搜索命令…没有匹配的命令正在加载…命令更多表情选择器搜索表情搜索表情…没有匹配的表情表情分类肤色默认肤色浅肤色较浅肤色中等肤色较深肤色深肤色最近使用笑脸与情感人物与身体动物与自然食物与饮料旅行与地点活动物品符号旗帜",
 	[]uint16{
@@ -214,6 +228,8 @@ func texts(lang string) *i18n.Texts {
 	switch lang {
 	case "en":
 		return textsEn
+	case "ja":
+		return textsJa
 	case "zh-Hans":
 		return textsZhHans
 	}
@@ -222,7 +238,7 @@ func texts(lang string) *i18n.Texts {
 
 // suppliedTexts are the messages without arguments other packages
 // supply, by language and index.
-var suppliedTexts = map[string]*[numTexts]string{}
+var suppliedTexts atomic.Pointer[map[string]*[numTexts]string]
 
 // text says the message without arguments at i in the language of msgs,
 // else of the languages it falls back to, else of the source.
@@ -232,9 +248,12 @@ func (msgs Messages) text(i int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, textsEn.At(i))
 	}
+	st := suppliedTexts.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if t := suppliedTexts[lang]; t != nil && t[i] != "" {
-			return t[i]
+		if st != nil {
+			if t := (*st)[lang]; t != nil && t[i] != "" {
+				return t[i]
+			}
 		}
 		if lang == "" {
 			return textsEn.At(i)
@@ -259,19 +278,32 @@ func textFor(cx *core.Scope, i int) string {
 // nsgo writes the calls, in the package that supplies them, which runs
 // them as it initializes.
 func Supply(lang string, t Translation) {
+	supplyMu.Lock()
+	defer supplyMu.Unlock()
 	if len(t.Texts) > 0 {
-		st := suppliedTexts[lang]
-		if st == nil {
-			st = new([numTexts]string)
-			suppliedTexts[lang] = st
+		next := map[string]*[numTexts]string{}
+		if old := suppliedTexts.Load(); old != nil {
+			next = make(map[string]*[numTexts]string, len(*old)+1)
+			maps.Copy(next, *old)
+		}
+		var st [numTexts]string
+		if prev := next[lang]; prev != nil {
+			st = *prev
 		}
 		for i, key := range keyOfText {
 			if s, ok := t.Texts[key]; ok {
 				st[i] = s
 			}
 		}
+		next[lang] = &st
+		suppliedTexts.Store(&next)
 	}
-	s := supplied[lang]
+	next := map[string]Translation{}
+	if old := supplied.Load(); old != nil {
+		next = make(map[string]Translation, len(*old)+1)
+		maps.Copy(next, *old)
+	}
+	s := next[lang]
 	if t.SortBy != nil {
 		s.SortBy = t.SortBy
 	}
@@ -302,7 +334,8 @@ func Supply(lang string, t Translation) {
 	if t.ListResults != nil {
 		s.ListResults = t.ListResults
 	}
-	supplied[lang] = s
+	next[lang] = s
+	supplied.Store(&next)
 	Catalog.Add(lang)
 }
 
@@ -326,13 +359,18 @@ func (msgs Messages) SortBy(column string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.SortBy(column))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].SortBy; f != nil {
-			return f(column)
+		if s != nil {
+			if f := (*s)[lang].SortBy; f != nil {
+				return f(column)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return "Sort by " + msgs.arg(column)
+		case "ja":
+			return column + "で並べ替え"
 		case "zh-Hans":
 			return "按" + column + "排序"
 		}
@@ -350,9 +388,12 @@ func (msgs Messages) DiffUnchangedLines(n int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.DiffUnchangedLines(n))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].DiffUnchangedLines; f != nil {
-			return f(n)
+		if s != nil {
+			if f := (*s)[lang].DiffUnchangedLines; f != nil {
+				return f(n)
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -366,6 +407,8 @@ func (msgs Messages) DiffUnchangedLines(n int) string {
 				b.WriteString(" unchanged lines")
 			}
 			return b.String()
+		case "ja":
+			return "未変更の " + i18n.FormatNumber("ja", float64(n)) + " 行"
 		case "zh-Hans":
 			return i18n.FormatNumber("zh-Hans", float64(n)) + " 行未修改"
 		}
@@ -661,13 +704,18 @@ func (msgs Messages) CalendarMonth(d time.Time) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.CalendarMonth(d))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].CalendarMonth; f != nil {
-			return f(msgs.hc, d)
+		if s != nil {
+			if f := (*s)[lang].CalendarMonth; f != nil {
+				return f(msgs.hc, d)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return msgs.arg(i18n.FormatDate(msgs.dated("en"), d, i18n.DateOptions{Skeleton: "yMMMM"}))
+		case "ja":
+			return i18n.FormatDate(msgs.dated("ja"), d, i18n.DateOptions{Skeleton: "yMMMM"})
 		case "zh-Hans":
 			return i18n.FormatDate(msgs.dated("zh-Hans"), d, i18n.DateOptions{Skeleton: "yMMMM"})
 		}
@@ -685,13 +733,18 @@ func (msgs Messages) CalendarMonthName(d time.Time) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.CalendarMonthName(d))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].CalendarMonthName; f != nil {
-			return f(msgs.hc, d)
+		if s != nil {
+			if f := (*s)[lang].CalendarMonthName; f != nil {
+				return f(msgs.hc, d)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return msgs.arg(i18n.FormatDate(msgs.dated("en"), d, i18n.DateOptions{Skeleton: "MMM"}))
+		case "ja":
+			return i18n.FormatDate(msgs.dated("ja"), d, i18n.DateOptions{Skeleton: "MMM"})
 		case "zh-Hans":
 			return i18n.FormatDate(msgs.dated("zh-Hans"), d, i18n.DateOptions{Skeleton: "MMM"})
 		}
@@ -709,13 +762,18 @@ func (msgs Messages) CalendarWeekday(d time.Time) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.CalendarWeekday(d))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].CalendarWeekday; f != nil {
-			return f(msgs.hc, d)
+		if s != nil {
+			if f := (*s)[lang].CalendarWeekday; f != nil {
+				return f(msgs.hc, d)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return msgs.arg(i18n.FormatDate(msgs.dated("en"), d, i18n.DateOptions{Skeleton: "EEEEE"}))
+		case "ja":
+			return i18n.FormatDate(msgs.dated("ja"), d, i18n.DateOptions{Skeleton: "EEEEE"})
 		case "zh-Hans":
 			return i18n.FormatDate(msgs.dated("zh-Hans"), d, i18n.DateOptions{Skeleton: "EEEEE"})
 		}
@@ -733,13 +791,18 @@ func (msgs Messages) CalendarWeekdayName(d time.Time) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.CalendarWeekdayName(d))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].CalendarWeekdayName; f != nil {
-			return f(msgs.hc, d)
+		if s != nil {
+			if f := (*s)[lang].CalendarWeekdayName; f != nil {
+				return f(msgs.hc, d)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return msgs.arg(i18n.FormatDate(msgs.dated("en"), d, i18n.DateOptions{Skeleton: "EEEE"}))
+		case "ja":
+			return i18n.FormatDate(msgs.dated("ja"), d, i18n.DateOptions{Skeleton: "EEEE"})
 		case "zh-Hans":
 			return i18n.FormatDate(msgs.dated("zh-Hans"), d, i18n.DateOptions{Skeleton: "EEEE"})
 		}
@@ -757,13 +820,18 @@ func (msgs Messages) CalendarDay(d time.Time) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.CalendarDay(d))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].CalendarDay; f != nil {
-			return f(msgs.hc, d)
+		if s != nil {
+			if f := (*s)[lang].CalendarDay; f != nil {
+				return f(msgs.hc, d)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return msgs.arg(i18n.FormatDate(msgs.dated("en"), d, i18n.DateOptions{Skeleton: "yMMMMEEEEd"}))
+		case "ja":
+			return i18n.FormatDate(msgs.dated("ja"), d, i18n.DateOptions{Skeleton: "yMMMMEEEEd"})
 		case "zh-Hans":
 			return i18n.FormatDate(msgs.dated("zh-Hans"), d, i18n.DateOptions{Skeleton: "yMMMMEEEEd"})
 		}
@@ -790,9 +858,12 @@ func (msgs Messages) FlowLabel(nodes int, edges int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.FlowLabel(nodes, edges))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].FlowLabel; f != nil {
-			return f(nodes, edges)
+		if s != nil {
+			if f := (*s)[lang].FlowLabel; f != nil {
+				return f(nodes, edges)
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -815,6 +886,8 @@ func (msgs Messages) FlowLabel(nodes int, edges int) string {
 				b.WriteString(" edges")
 			}
 			return b.String()
+		case "ja":
+			return i18n.FormatNumber("ja", float64(nodes)) + " 個のノード、" + i18n.FormatNumber("ja", float64(edges)) + " 本のエッジ"
 		case "zh-Hans":
 			return i18n.FormatNumber("zh-Hans", float64(nodes)) + " 个节点，" + i18n.FormatNumber("zh-Hans", float64(edges)) + " 条边"
 		}
@@ -1036,13 +1109,18 @@ func (msgs Messages) RatingValue(value string, max_ int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.RatingValue(value, max_))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].RatingValue; f != nil {
-			return f(value, max_)
+		if s != nil {
+			if f := (*s)[lang].RatingValue; f != nil {
+				return f(value, max_)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return msgs.arg(value) + " of " + msgs.arg(i18n.FormatNumber("en", float64(max_))) + " stars"
+		case "ja":
+			return i18n.FormatNumber("ja", float64(max_)) + " つ星のうち " + value
 		case "zh-Hans":
 			return value + " 星（满分 " + i18n.FormatNumber("zh-Hans", float64(max_)) + " 星）"
 		}
@@ -1060,9 +1138,12 @@ func (msgs Messages) ListResults(n int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ListResults(n))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ListResults; f != nil {
-			return f(n)
+		if s != nil {
+			if f := (*s)[lang].ListResults; f != nil {
+				return f(n)
+			}
 		}
 		switch lang {
 		case "", "en":
@@ -1078,6 +1159,19 @@ func (msgs Messages) ListResults(n int) string {
 				default:
 					b.WriteString(msgs.arg(i18n.FormatNumber("en", float64(n))))
 					b.WriteString(" results")
+				}
+			}
+			return b.String()
+		case "ja":
+			var b strings.Builder
+			switch {
+			case n == 0:
+				b.WriteString("結果なし")
+			default:
+				switch i18n.Cardinal("ja", float64(n)) {
+				default:
+					b.WriteString(i18n.FormatNumber("ja", float64(n)))
+					b.WriteString(" 件の結果")
 				}
 			}
 			return b.String()

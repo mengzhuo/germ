@@ -95,7 +95,7 @@ func getLinuxPermissionController(appID string) *linuxPermissionController {
 
 // permission carries out an ItemPermission numbered id on Linux.
 func (w *window) permission(id uint32, r driver.PermissionRequest) {
-	if w.closing || w.engine == nil {
+	if w.closing.Load() || w.engine == nil {
 		return
 	}
 	switch r.Command {
@@ -117,16 +117,16 @@ func (w *window) permission(id uint32, r driver.PermissionRequest) {
 	appID := w.appID
 	if r.Command != driver.PermissionAsk {
 		// PermissionCheck and PermissionGuide (Linux has no settings page to guide to).
-		portalQueue() <- func() {
+		portalQueue().enqueue(func() {
 			status := ctrl.check(name)
 			w.dispatchPermission(id, status)
-		}
+		})
 		return
 	}
 
 	// PermissionAsk: run portal prompt off the GTK main thread, subscribing to
 	// Request::Response on the GTK main thread before invoking the portal call.
-	portalQueue() <- func() {
+	portalQueue().enqueue(func() {
 		if name == driver.PermissionMicrophone {
 			if status, skip := ctrl.shouldSkipMicrophonePrompt(); skip {
 				w.dispatchPermission(id, status)
@@ -145,17 +145,17 @@ func (w *window) permission(id uint32, r driver.PermissionRequest) {
 			return
 		}
 		w.post(func() {
-			if w.closing {
+			if w.closing.Load() {
 				return
 			}
 			pending := registerLinuxPermission(w, id, name, ctrl, bus, expected)
 			if pending == nil {
-				portalQueue() <- func() {
+				portalQueue().enqueue(func() {
 					w.dispatchPermission(id, resolvePermissionAskError(ctrl, name, errors.New("could not subscribe to portal response")))
-				}
+				})
 				return
 			}
-			portalQueue() <- func() {
+			portalQueue().enqueue(func() {
 				var (
 					reply uintptr
 					err   error
@@ -179,9 +179,9 @@ func (w *window) permission(id uint32, r driver.PermissionRequest) {
 				if actual != "" && actual != expected {
 					w.post(func() { rebindLinuxPermission(pending.key, actual) })
 				}
-			}
+			})
 		})
-	}
+	})
 }
 
 func resolvePermissionAskError(ctrl *linuxPermissionController, name string, err error) int {
@@ -193,7 +193,7 @@ func resolvePermissionAskError(ctrl *linuxPermissionController, name string, err
 
 func (w *window) dispatchPermission(id uint32, status int) {
 	w.post(func() {
-		if !w.closing && w.engine != nil {
+		if !w.closing.Load() && w.engine != nil {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventPermission, Count: id, Index: status})
 		}
 	})
@@ -216,7 +216,7 @@ func (w *window) closePermissions() {
 		}
 		if req.bus != 0 && req.request != "" {
 			bus, path := req.bus, req.request
-			portalQueue() <- func() { gVariantUnrefNonZero(portalCall(bus, path, portalRequestIface, "Close")) }
+			portalQueue().enqueue(func() { gVariantUnrefNonZero(portalCall(bus, path, portalRequestIface, "Close")) })
 		}
 	}
 }
@@ -253,7 +253,7 @@ func cancelLinuxPermission(key uintptr, closeRemote bool) {
 	}
 	if closeRemote && req.bus != 0 && req.request != "" {
 		bus, path := req.bus, req.request
-		portalQueue() <- func() { gVariantUnrefNonZero(portalCall(bus, path, portalRequestIface, "Close")) }
+		portalQueue().enqueue(func() { gVariantUnrefNonZero(portalCall(bus, path, portalRequestIface, "Close")) })
 	}
 }
 
@@ -261,7 +261,7 @@ func rebindLinuxPermission(key uintptr, actual string) {
 	linuxPermReqMu.Lock()
 	req := linuxPermReqs[key]
 	linuxPermReqMu.Unlock()
-	if req == nil || req.w.closing {
+	if req == nil || req.w.closing.Load() {
 		return
 	}
 	if req.sub != 0 {
@@ -284,14 +284,14 @@ func permissionPortalResponse(conn, sender, path, iface, signal, params, data ui
 		gDBusConnectionSignalUnsubscribe(req.bus, req.sub)
 		req.sub = 0
 	}
-	if req.w.closing || req.w.engine == nil {
+	if req.w.closing.Load() || req.w.engine == nil {
 		return
 	}
 	code := portalResponseOther
 	if params != 0 && gVariantNChildren(params) >= 1 {
 		code = portalTupleUint32(params, 0)
 	}
-	portalQueue() <- func() {
+	portalQueue().enqueue(func() {
 		var status int
 		if req.name == driver.PermissionCamera {
 			status = req.ctrl.resolveCameraAskResponse(code, nil)
@@ -299,7 +299,7 @@ func permissionPortalResponse(conn, sender, path, iface, signal, params, data ui
 			status = req.ctrl.resolveMicrophoneAskResponse(code, nil)
 		}
 		req.w.dispatchPermission(req.id, status)
-	}
+	})
 }
 
 // linuxRealPermissionBackend implements linuxPermissionBackend over GDBus and

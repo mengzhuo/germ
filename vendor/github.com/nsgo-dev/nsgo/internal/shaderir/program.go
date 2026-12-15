@@ -62,6 +62,7 @@ type Program struct {
 	UniformNames []string
 	Uniforms     []Type
 	Privates     []Type
+	Workgroups   []Type
 	TextureCount int
 	Attributes   []Type
 	Varyings     []Type
@@ -209,6 +210,7 @@ const (
 	BuiltinInput
 	StructConstruct
 	PrivateVariable
+	WorkgroupVariable
 )
 
 type Op int
@@ -375,6 +377,13 @@ const (
 	FloatBitsToUint BuiltinFunc = "floatBitsToUint"
 	IntBitsToFloat  BuiltinFunc = "intBitsToFloat"
 	UintBitsToFloat BuiltinFunc = "uintBitsToFloat"
+	// WGSL's coarse and fine derivatives: a coarse one may take one difference for a 2x2 quad, a fine one takes its own row's or column's. Dfdx, Dfdy and Fwidth leave the choice to the device.
+	DfdxCoarse   BuiltinFunc = "dfdxCoarse"
+	DfdyCoarse   BuiltinFunc = "dfdyCoarse"
+	FwidthCoarse BuiltinFunc = "fwidthCoarse"
+	DfdxFine     BuiltinFunc = "dfdxFine"
+	DfdyFine     BuiltinFunc = "dfdyFine"
+	FwidthFine   BuiltinFunc = "fwidthFine"
 	// Added by NSGo for 3D GPU pipelines (docs/architecture/gpu.md).
 	TextureSample             BuiltinFunc = "textureSample"
 	TextureSampleLevel        BuiltinFunc = "textureSampleLevel"
@@ -388,6 +397,17 @@ const (
 	ArrayLength               BuiltinFunc = "arrayLength"
 	WorkgroupBarrier          BuiltinFunc = "workgroupBarrier"
 	StorageBarrier            BuiltinFunc = "storageBarrier"
+	AtomicLoad                BuiltinFunc = "atomicLoad"
+	AtomicStore               BuiltinFunc = "atomicStore"
+	AtomicAdd                 BuiltinFunc = "atomicAdd"
+	AtomicSub                 BuiltinFunc = "atomicSub"
+	AtomicMax                 BuiltinFunc = "atomicMax"
+	AtomicMin                 BuiltinFunc = "atomicMin"
+	AtomicAnd                 BuiltinFunc = "atomicAnd"
+	AtomicOr                  BuiltinFunc = "atomicOr"
+	AtomicXor                 BuiltinFunc = "atomicXor"
+	AtomicExchange            BuiltinFunc = "atomicExchange"
+	AtomicCompareExchangeWeak BuiltinFunc = "atomicCompareExchangeWeak"
 
 	// Added by NSGo for WGSL non-square matrices and determinant.
 	Mat2x3F     BuiltinFunc = "mat2x3"

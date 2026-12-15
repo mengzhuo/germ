@@ -3,8 +3,10 @@
 package android
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"strconv"
 	"sync"
@@ -35,6 +37,7 @@ const (
 type downloads struct {
 	mu      sync.Mutex
 	last    uint32
+	closed  bool
 	waiting map[uint32]*download
 }
 
@@ -45,7 +48,9 @@ type download struct {
 
 // httpGet is imageload.HTTP: a msgFetch, and its answer.
 func (s *surface) httpGet(ctx context.Context, url string, header imageload.Header, progress imageload.Progress) (*imageload.Response, error) {
-	return s.fetch(ctx, fetchStart, url, "", header, progress)
+	reqCtx, cancel := context.WithTimeout(ctx, imageload.HTTPResourceTimeout)
+	defer cancel()
+	return s.fetch(reqCtx, fetchStart, url, "", header, progress)
 }
 
 // httpGetNoRedirect is imageload.HTTPNoRedirect: returns 3xx responses without
@@ -55,7 +60,9 @@ func (s *surface) httpGetNoRedirect(ctx context.Context, url string, header imag
 	if !s.fetchNoRedirect.Load() {
 		return nil, errors.New("android: runtime cannot check image redirects")
 	}
-	return s.fetch(ctx, fetchNoRedirect, url, "", header, progress)
+	reqCtx, cancel := context.WithTimeout(ctx, imageload.HTTPResourceTimeout)
+	defer cancel()
+	return s.fetch(reqCtx, fetchNoRedirect, url, "", header, progress)
 }
 
 // httpGetToFile is imageload.HTTPToFile: streams the response body to dst in the Java runtime so large update packages do not enter the Java heap or pipe. A runtime without capFetchToFile, which would misread the request, sends the whole body, which this writes to dst.
@@ -67,7 +74,7 @@ func (s *surface) httpGetToFile(ctx context.Context, url string, header imageloa
 	if err != nil {
 		return nil, err
 	}
-	if resp.Status == 200 {
+	if resp.Status == 200 || resp.Status == 206 {
 		if err := os.WriteFile(dst, resp.Body, 0o600); err != nil {
 			return nil, err
 		}
@@ -80,6 +87,10 @@ func (s *surface) fetch(ctx context.Context, op byte, url, dst string, header im
 	f := &s.downloads
 	d := &download{progress: progress, done: make(chan *reader, 1)}
 	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return nil, io.ErrClosedPipe
+	}
 	f.last++
 	n := f.last
 	if f.waiting == nil {
@@ -87,7 +98,7 @@ func (s *surface) fetch(ctx context.Context, op byte, url, dst string, header im
 	}
 	f.waiting[n] = d
 	f.mu.Unlock()
-	s.send(msgFetch, func(w *writer) {
+	if err := s.send(msgFetch, func(w *writer) {
 		w.u32(n)
 		w.byte(op)
 		w.str(url)
@@ -105,9 +116,17 @@ func (s *surface) fetch(ctx context.Context, op byte, url, dst string, header im
 				w.str(v)
 			}
 		}
-	})
+	}); err != nil {
+		f.mu.Lock()
+		delete(f.waiting, n)
+		f.mu.Unlock()
+		return nil, err
+	}
 	select {
 	case r := <-d.done:
+		if r == nil {
+			return nil, io.ErrClosedPipe
+		}
 		if msg := r.str(); msg != "" {
 			return nil, errors.New("android: " + msg)
 		}
@@ -134,13 +153,25 @@ func (s *surface) fetch(ctx context.Context, op byte, url, dst string, header im
 	}
 }
 
+// close wakes downloads when the runtime's pipe closes.
+func (f *downloads) close() {
+	f.mu.Lock()
+	f.closed = true
+	waiting := f.waiting
+	f.waiting = nil
+	f.mu.Unlock()
+	for _, d := range waiting {
+		d.done <- nil
+	}
+}
+
 // fetched hands a msgFetched to the download it answers.
 func (s *surface) fetched(r *reader) {
 	f := &s.downloads
 	n, part := r.u32(), r.byte()
 	f.mu.Lock()
 	d := f.waiting[n]
-	if part == fetchedDone {
+	if part != fetchedProgress {
 		delete(f.waiting, n)
 	}
 	f.mu.Unlock()
@@ -152,6 +183,6 @@ func (s *surface) fetched(r *reader) {
 			d.progress(int64(loaded), int64(total))
 		}
 	default:
-		d.done <- &reader{buf: append([]byte(nil), r.buf...)}
+		d.done <- &reader{buf: bytes.Clone(r.buf)}
 	}
 }

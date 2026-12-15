@@ -67,7 +67,7 @@ func (s *surface) paintChange(v *view) {
 	if !reached {
 		return
 	}
-	ctx := v.inner.Call("getContext", "2d")
+	ctx := canvas2d.Context2D(v.inner, canvasContextSpace(v.canvasWide))
 	ctx.Call("save")
 	ctx.Call("setTransform", 1, 0, 0, 1, 0, 0)
 	ctx.Call("beginPath")
@@ -85,6 +85,7 @@ func (s *surface) paintChange(v *view) {
 		ctx.Call("restore")
 	}
 	s.canvasImages.endPass()
+	s.svgImages.endPass()
 	s.requestGlassPaint()
 }
 
@@ -137,6 +138,45 @@ type canvasRect struct {
 	x, y, w, h float64
 }
 
+func canvasContextSpace(wide bool) driver.ImageColorSpace {
+	if wide {
+		return driver.ImageColorSpaceDisplayP3
+	}
+	return driver.ImageColorSpaceSRGB
+}
+
+func drawingNeedsWideColor(d *driver.Drawing) bool {
+	if d == nil {
+		return false
+	}
+	for i := range d.Ops {
+		if d.ImageColorSpace(&d.Ops[i]) == driver.ImageColorSpaceDisplayP3 {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureCanvasColorSpace swaps v.inner to a fresh <canvas> element when
+// switching between sRGB and Display P3, since a browser locks a <canvas>'s
+// 2D context color space on the first getContext("2d") call.
+func (s *surface) ensureCanvasColorSpace(v *view, wantWide bool) {
+	if v.canvasWide == wantWide || !v.inner.Truthy() {
+		return
+	}
+	parent := v.inner.Get("parentNode")
+	if !parent.Truthy() {
+		v.canvasWide = wantWide
+		return
+	}
+	fresh := s.doc.Call("createElement", "canvas")
+	fresh.Set("className", v.inner.Get("className"))
+	fresh.Get("style").Set("cssText", v.inner.Get("style").Get("cssText"))
+	parent.Call("replaceChild", fresh, v.inner)
+	v.inner = fresh
+	v.canvasWide = wantWide
+}
+
 func (r canvasRect) contains(o canvasRect) bool {
 	if o.w <= 0 || o.h <= 0 {
 		return true
@@ -173,11 +213,12 @@ func (s *surface) paint(v *view) {
 		}
 	}
 	pw, ph := int(math.Ceil(tile.w*ratio)), int(math.Ceil(tile.h*ratio))
+	s.ensureCanvasColorSpace(v, drawingNeedsWideColor(v.drawing))
 	// Setting the size clears the canvas and resets its context.
 	v.inner.Set("width", pw)
 	v.inner.Set("height", ph)
 	if pw > 0 && ph > 0 {
-		ctx := v.inner.Call("getContext", "2d")
+		ctx := canvas2d.Context2D(v.inner, canvasContextSpace(v.canvasWide))
 		// Bracket the full play with save/restore so the context returns to its defaults before any subsequent partial replay.
 		ctx.Call("save")
 		ctx.Call("setTransform", ratio, 0, 0, ratio, -tile.x*ratio, -tile.y*ratio)
@@ -194,6 +235,7 @@ func (s *surface) paint(v *view) {
 		v.canvasLast = v.canvasLast[:0]
 	}
 	s.canvasImages.endPass()
+	s.svgImages.endPass()
 	s.setCanvasExact(v)
 	s.requestGlassPaint()
 }
@@ -652,6 +694,18 @@ func (s *surface) setImageCacheLimit(maxBytes int64) {
 	}
 }
 
+func (s *surface) trimImageCaches() {
+	s.canvasImages.trimAllUnkept()
+	for _, v := range s.views {
+		if v != nil && v.gl != nil {
+			v.gl.textures.trimAllUnkept()
+		}
+		if v != nil && v.fx != nil && v.fx.gl != nil {
+			v.fx.gl.textures.trimAllUnkept()
+		}
+	}
+}
+
 // loadImage returns src's image, loading it the first time, and has v
 // draw again once it loads: a canvas plays again, a shader draws.
 func (s *surface) loadImage(src driver.ImageSource, v *view) *canvasImage {
@@ -670,17 +724,48 @@ func (s *surface) loadCanvasImage(src driver.ImageSource, v *view, readable bool
 	if src.Pixels != nil {
 		return s.canvasFrame(src)
 	}
-	if s.canvasImages.onEvict == nil {
-		s.canvasImages.onEvict = func(im *canvasImage) { im.release() }
+	cache := &s.canvasImages
+	if driver.IsSVGSource(src) {
+		cache = &s.svgImages
+		if cache.maxEntries == 0 {
+			cache.maxEntries = maxSVGImages
+			cache.limit = maxSVGImageBytes
+			cache.limitSet = true
+		}
+	}
+	if cache.onEvict == nil {
+		cache.onEvict = func(im *canvasImage) { im.release() }
 	}
 	key := src.Key()
+	if comp, cerr := resolveCompressed(src); comp != nil || cerr != nil {
+		if im, ok := s.canvasImages.get(key); ok {
+			return im
+		}
+		im := &canvasImage{density: float64(src.Density())}
+		var bytes int64
+		if cerr == nil {
+			bytes = comp.ByteSize()
+			if el, rgba, ok := decodeCompressedCanvas(s.doc, comp); ok {
+				im.img = el
+				im.loaded = true
+				im.texture = canvasmesh.RGBA(rgba, src.Size)
+				im.readTexture = true
+			} else {
+				im.failed = true
+			}
+		} else {
+			im.failed = true
+		}
+		s.canvasImages.put(key, im, bytes)
+		return im
+	}
 	// A cross-origin image can draw without CORS. Tinting needs access to its pixels, so the anonymous request has a separate cache entry.
 	cors := readable && len(src.Data) == 0 && (strings.HasPrefix(src.URI, "https:") ||
 		strings.HasPrefix(src.URI, "http:") || strings.HasPrefix(src.URI, "//"))
 	if cors {
 		key = "cors:" + key
 	}
-	im, ok := s.canvasImages.get(key)
+	im, ok := cache.get(key)
 	if !ok {
 		url, object := imageURL(src)
 		im = &canvasImage{
@@ -691,10 +776,10 @@ func (s *surface) loadCanvasImage(src driver.ImageSource, v *view, readable bool
 			waiting: map[*view]bool{},
 		}
 		encodedBytes := int64(len(src.Data))
-		s.canvasImages.addPending(key, im, encodedBytes)
+		cache.addPending(key, im, encodedBytes)
 		finish := func(loaded bool) {
 			im.releaseListeners()
-			cur, ok := s.canvasImages.peek(key)
+			cur, ok := cache.peek(key)
 			if !ok || cur != im {
 				return
 			}
@@ -725,7 +810,7 @@ func (s *surface) loadCanvasImage(src driver.ImageSource, v *view, readable bool
 					bytes = nw * nh * 4
 				}
 			}
-			s.canvasImages.complete(key, bytes)
+			cache.complete(key, bytes)
 		}
 		im.onload = js.FuncOf(func(js.Value, []js.Value) any { finish(true); return nil })
 		im.onerror = js.FuncOf(func(js.Value, []js.Value) any { finish(false); return nil })

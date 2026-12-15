@@ -1,4 +1,4 @@
-//go:build !nsgodev
+//go:build !nsgodev && !nsgodevtools
 
 package core
 
@@ -22,6 +22,7 @@ type (
 
 func (*signalCausal) setDevID(uint64)                                  {}
 func (*runtime) noteNewComputation(*computation)                       {}
+func (*runtime) compSite(*computation) string                          { return "" }
 func (*runtime) beginSignalWrite(*signalCausal) signalWriteToken       { return signalWriteToken{} }
 func (*runtime) endSignalWrite(signalWriteToken)                       {}
 func (*runtime) noteMarked(*computation)                               {}

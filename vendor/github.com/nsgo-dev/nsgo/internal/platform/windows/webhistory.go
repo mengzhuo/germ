@@ -4,6 +4,7 @@ package windows
 
 import (
 	"encoding/json"
+	"maps"
 	"strconv"
 	"unsafe"
 
@@ -21,10 +22,15 @@ type webHistorySnapshot struct {
 
 // devTools calls a CDP method of the page; what says what the call does, in its errors.
 func (wv *webView) devTools(method, params, what string, done func(string, error)) {
+	web := wv.web
+	if web == nil {
+		done("", hresultError("nsgo: the web view could not "+what, eFail))
+		return
+	}
 	var h *comHandler
 	h = newHandler(&iidDevToolsCompleted, func(hr uintptr, result unsafe.Pointer) {
 		defer h.release()
-		if wv.closed {
+		if wv.closed || wv.web != web {
 			return
 		}
 		if failed(hr) {
@@ -33,7 +39,7 @@ func (wv *webView) devTools(method, params, what string, done func(string, error
 		}
 		done(wideString((*uint16)(result)), nil)
 	})
-	if hr := wv.web.call(webCallDevTools, uintptr(unsafe.Pointer(wide(method))), uintptr(unsafe.Pointer(wide(params))), h.ptr()); failed(hr) {
+	if hr := web.call(webCallDevTools, uintptr(unsafe.Pointer(wide(method))), uintptr(unsafe.Pointer(wide(params))), h.ptr()); failed(hr) {
 		h.release()
 		done("", hresultError("nsgo: the web view could not "+what, hr))
 	}
@@ -54,11 +60,9 @@ func (wv *webView) readHistory(done func(*webHistorySnapshot)) {
 		for _, entry := range history.Entries {
 			live[entry.ID] = true
 		}
-		for id := range wv.ownEntries {
-			if !live[id] {
-				delete(wv.ownEntries, id)
-			}
-		}
+		maps.DeleteFunc(wv.ownEntries, func(id int, _ *driver.WebSource) bool {
+			return !live[id]
+		})
 		done(&history)
 	})
 }

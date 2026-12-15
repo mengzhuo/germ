@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -24,10 +23,10 @@ import (
 
 // signFlags are nsgo build's flags that replace nsgo.yaml's sign values.
 type signFlags struct {
-	identity, profile, watchProfile, widgetsProfile, shareProfile, clipProfile, quickLookProfile, quickLookThumbnailProfile, macOSProfile *override[string]
-	installer                                                                                                                             *override[string]
-	keystore, alias, notarize                                                                                                             *override[string]
-	certificate, signCommand, timestamp                                                                                                   *override[string]
+	identity, profile, watchProfile, widgetsProfile, shareProfile, clipProfile, quickLookProfile, quickLookThumbnailProfile, keyboardProfile, macOSProfile *override[string]
+	installer                                                                                                                                              *override[string]
+	keystore, alias, notarize                                                                                                                              *override[string]
+	certificate, signCommand, timestamp                                                                                                                    *override[string]
 }
 
 func (f *signFlags) bind(fs *flag.FlagSet) {
@@ -39,6 +38,7 @@ func (f *signFlags) bind(fs *flag.FlagSet) {
 	f.clipProfile = stringFlag(fs, "clip-profile", "the iOS App Clip's provisioning `profile` (default: nsgo.yaml's sign.clip_profile)")
 	f.quickLookProfile = stringFlag(fs, "quicklook-profile", "the Mac App Store QuickLook extension's provisioning `profile` (default: nsgo.yaml's sign.quicklook_profile)")
 	f.quickLookThumbnailProfile = stringFlag(fs, "quicklook-thumbnail-profile", "the Mac App Store QuickLook thumbnail extension's provisioning `profile` (default: nsgo.yaml's sign.quicklook_thumbnail_profile)")
+	f.keyboardProfile = stringFlag(fs, "keyboard-profile", "the iOS keyboard extension's provisioning `profile` (default: nsgo.yaml's sign.keyboard_profile)")
 	f.macOSProfile = stringFlag(fs, "macos-profile", "the Mac App Store provisioning `profile` (default: nsgo.yaml's sign.macos_profile)")
 	f.installer = stringFlag(fs, "installer", "the Mac Installer Distribution `identity` (default: nsgo.yaml's sign.installer)")
 	f.keystore = stringFlag(fs, "keystore", "the Android `keystore`, PKCS#12 or JKS; NSGO_KEYSTORE_PASSWORD and NSGO_KEY_PASSWORD give its passwords (default: nsgo.yaml's sign.keystore)")
@@ -71,6 +71,9 @@ func (f *signFlags) apply(p *project) {
 	}
 	if f.quickLookThumbnailProfile.set {
 		p.Sign.QuickLookThumbnailProfile = p.resolve(f.quickLookThumbnailProfile.value)
+	}
+	if f.keyboardProfile.set {
+		p.Sign.KeyboardProfile = p.resolve(f.keyboardProfile.value)
 	}
 	if f.macOSProfile.set {
 		p.Sign.MacOSProfile = p.resolve(f.macOSProfile.value)
@@ -117,6 +120,9 @@ func signMacApp(ctx context.Context, p *project, app string) error {
 	if p.Apple.SignInWithApple {
 		warnIn(ctx, "Sign in with Apple is left out: macOS grants it only with a provisioning profile, which only store builds (sign.macos_profile) embed")
 	}
+	if p.Apple.AppAttest != "" {
+		warnIn(ctx, "App Attest is left out: macOS grants it only with a provisioning profile, which only store builds (sign.macos_profile) embed")
+	}
 	if p.cloudEnabled() {
 		warnIn(ctx, "iCloud is left out: macOS grants it only with a provisioning profile, which only store builds (sign.macos_profile) embed")
 	}
@@ -140,6 +146,9 @@ func signMacApp(ctx context.Context, p *project, app string) error {
 		}
 	}
 	if err := signMacQuickLooks(ctx, p, app, p.Sign.Identity); err != nil {
+		return err
+	}
+	if err := signMacKeyboard(ctx, p, app, p.Sign.Identity); err != nil {
 		return err
 	}
 	if err := p.signMacCommands(ctx, app, p.macSignArgs); err != nil {
@@ -199,6 +208,134 @@ func keychainAccessGroups(v any) []any {
 	return groups
 }
 
+// hasAppleTeamPrefix reports whether s starts with a 10-character Apple Team ID
+// followed by a dot, as in "ABCDE12345.dev.example.app".
+func hasAppleTeamPrefix(s string) bool {
+	if len(s) < 12 || s[10] != '.' {
+		return false
+	}
+	for i := range 10 {
+		c := s[i]
+		if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// resolvedKeychainAccessGroups expands declared apple.keychain_access_groups
+// for bundleID using team ("$(AppIdentifierPrefix)" when team is empty, for
+// Xcode's automatic signing). The bundle's own <team>.<bundleID> is placed
+// first unless declared already lists it, so the default group matches Xcode.
+func resolvedKeychainAccessGroups(declared []string, team, bundleID string) []any {
+	prefix := "$(AppIdentifierPrefix)"
+	if team != "" {
+		prefix = team + "."
+	}
+	self := prefix + bundleID
+	var out []any
+	hasSelf := false
+	add := func(g string) {
+		if slices.Contains(out, any(g)) {
+			return
+		}
+		if g == self || (team == "" && hasAppleTeamPrefix(g) && g[11:] == bundleID) {
+			hasSelf = true
+		}
+		out = append(out, g)
+	}
+	for _, raw := range declared {
+		switch {
+		case strings.HasPrefix(raw, "$(AppIdentifierPrefix)"):
+			add(prefix + strings.TrimPrefix(raw, "$(AppIdentifierPrefix)"))
+		case hasAppleTeamPrefix(raw) || (team != "" && strings.HasPrefix(raw, team+".")):
+			add(raw)
+		default:
+			add(prefix + raw)
+		}
+	}
+	if !hasSelf {
+		out = append([]any{self}, out...)
+	}
+	return out
+}
+
+// xcodeKeychainAccessGroups returns the keychain-access-groups entitlement
+// Xcode expands with $(AppIdentifierPrefix) for bundleID.
+func (p *project) xcodeKeychainAccessGroups(bundleID string) []any {
+	return resolvedKeychainAccessGroups(p.Apple.KeychainAccessGroups, "", bundleID)
+}
+
+// simulatorKeychainAccessGroups returns the teamless keychain-access-groups
+// list embedded in a simulator executable when apple.keychain_access_groups is
+// declared.
+func (p *project) simulatorKeychainAccessGroups(bundleID string) []any {
+	out := []any{bundleID}
+	for _, raw := range p.Apple.KeychainAccessGroups {
+		s := strings.TrimPrefix(raw, "$(AppIdentifierPrefix)")
+		if hasAppleTeamPrefix(s) {
+			s = s[11:]
+		}
+		if s == "" || s == "*" || slices.Contains(out, any(s)) {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// keychainGroupAllowed reports whether a provisioning profile's
+// keychain-access-groups entries permit group, honoring trailing '*' wildcards
+// such as "TEAM.*".
+func keychainGroupAllowed(group string, granted []any) bool {
+	for _, item := range granted {
+		allowed, ok := item.(string)
+		if !ok || allowed == "" {
+			continue
+		}
+		if allowed == group {
+			return true
+		}
+		if prefix, wild := strings.CutSuffix(allowed, "*"); wild && strings.HasPrefix(group, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// claimKeychainAccessGroups replaces any profile-copied keychain-access-groups
+// in ents with the explicit list the app declares (defaulting to
+// ["<TEAM>.<bundleID>"], matching Xcode) after checking that granted permits
+// every entry.
+func (p *project) claimKeychainAccessGroups(ents, granted map[string]any, bundleID, profile string) error {
+	team := teamIDFromEntitlements(granted)
+	if team == "" {
+		team = teamIDFromEntitlements(ents)
+	}
+	want := resolvedKeychainAccessGroups(p.Apple.KeychainAccessGroups, team, bundleID)
+	self := team + "." + bundleID
+	if team == "" {
+		if appID, _ := ents["application-identifier"].(string); appID != "" {
+			self = appID
+			want = []any{self}
+		}
+	}
+	allowedRaw, hasAllowed := granted[keychainAccessGroupsEntitlement]
+	allowed, _ := allowedRaw.([]any)
+	for _, item := range want {
+		g := item.(string)
+		if hasAllowed {
+			if !keychainGroupAllowed(g, allowed) {
+				return fmt.Errorf("%s does not grant keychain access group %s", profile, g)
+			}
+		} else if g != self {
+			return fmt.Errorf("%s does not grant keychain access group %s", profile, g)
+		}
+	}
+	ents[keychainAccessGroupsEntitlement] = want
+	return nil
+}
+
 // macSignArgs are codesign's arguments signing path with sign.identity:
 // for notarization with the hardened runtime and a secure timestamp, which
 // the notary service requires of every executable.
@@ -242,6 +379,7 @@ func (p *project) hardenedEntitlements() map[string]any {
 // profile, which it embeds and takes the entitlements from. Without a
 // profile the package stays unsigned, for the developer to sign.
 func signForStore(ctx context.Context, p *project, sys *appleOS, app string) error {
+	p = p.withCachedAppleProfiles(sys.target)
 	if p.Sign.Profile == "" {
 		detailIn(ctx, "unsigned: set sign.profile to install it on devices or upload it")
 		return nil
@@ -282,10 +420,23 @@ func signForStore(ctx context.Context, p *project, sys *appleOS, app string) err
 	if err := p.claimSignInWithApple(entitlements, entitlements); err != nil {
 		return err
 	}
+	if sys == iOS {
+		if err := p.claimDeclaredAgeRange(entitlements, entitlements); err != nil {
+			return err
+		}
+	} else {
+		delete(entitlements, declaredAgeRangeEntitlement)
+	}
+	if err := p.claimAppAttest(entitlements, entitlements); err != nil {
+		return err
+	}
 	if err := p.claimAppLinks(entitlements, entitlements); err != nil {
 		return err
 	}
 	if err := p.claimCloudEntitlements(entitlements, entitlements, teamIDFromEntitlements(entitlements)); err != nil {
+		return err
+	}
+	if err := p.claimKeychainAccessGroups(entitlements, entitlements, p.ID, "the provisioning profile"); err != nil {
 		return err
 	}
 	identity := p.Sign.Identity
@@ -314,6 +465,9 @@ func signForStore(ctx context.Context, p *project, sys *appleOS, app string) err
 		if err := signIOSShare(ctx, p, app, identity); err != nil {
 			return err
 		}
+		if err := signIOSKeyboard(ctx, p, app, identity); err != nil {
+			return err
+		}
 		if err := signIOSClip(ctx, p, app, identity); err != nil {
 			return err
 		}
@@ -340,6 +494,33 @@ func (p *project) claimSignInWithApple(ents, granted map[string]any) error {
 		return fmt.Errorf("the provisioning profile does not grant Sign in with Apple, which apple.sign_in_with_apple needs: add the capability to the App ID %s and download the profile again", p.ID)
 	}
 	ents[signInWithAppleEntitlement] = signInWithApple()
+	return nil
+}
+
+// appAttestEntitlement is the Apple App Attest environment entitlement.
+const appAttestEntitlement = "com.apple.developer.devicecheck.appattest-environment"
+
+// claimAppAttest puts App Attest's environment ("development" or "production")
+// into ents when apple.app_attest asks for it and granted (a provisioning
+// profile's entitlements) allows that environment, and removes it otherwise so
+// a profile granting it claims it only for an app that asks.
+func (p *project) claimAppAttest(ents, granted map[string]any) error {
+	env := p.Apple.AppAttest
+	if env == "" {
+		delete(ents, appAttestEntitlement)
+		return nil
+	}
+	allowed := false
+	switch v := granted[appAttestEntitlement].(type) {
+	case string:
+		allowed = v == env || v == "*"
+	case []any:
+		allowed = slices.Contains(v, any(env)) || slices.Contains(v, any("*"))
+	}
+	if !allowed {
+		return fmt.Errorf("the provisioning profile does not grant App Attest (%s=%s) for %s: enable App Attest on the App ID and download the profile again", appAttestEntitlement, env, p.ID)
+	}
+	ents[appAttestEntitlement] = env
 	return nil
 }
 
@@ -568,11 +749,7 @@ func encodePlist(v any) []byte {
 	write = func(v any, indent string) {
 		switch v := v.(type) {
 		case map[string]any:
-			keys := make([]string, 0, len(v))
-			for k := range v {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
+			keys := slices.Sorted(maps.Keys(v))
 			b.WriteString(indent + "<dict>\n")
 			for _, k := range keys {
 				b.WriteString(indent + "\t<key>" + esc(k) + "</key>\n")

@@ -46,7 +46,17 @@ func validateLinuxDeps(field string, depends, recommends linuxDeps) error {
 // linuxRequirements are the entries of the Debian and Arch packages' dependency fields for arch: NSGo's own, GTK 4 and, recommended as only web views load it, WebKitGTK; then the app's linux.depends and linux.recommends; then those that the packages its build links declare for the target in nsgo-natives.yaml (addPackageNatives), leaving out any entry the field holds already and any recommended one that a depend names, since a package one linked package needs is no longer optional because another only recommends it.
 func (p *project) linuxRequirements(arch string) (depends, recommends linuxDeps) {
 	depends = linuxDeps{Deb: append([]string{"libgtk-4-1"}, p.Linux.Depends.Deb...), Arch: append([]string{"gtk4"}, p.Linux.Depends.Arch...)}
-	recommends = linuxDeps{Deb: append([]string{"libwebkitgtk-6.0-4"}, p.Linux.Recommends.Deb...), Arch: append([]string{"webkitgtk-6.0: web views"}, p.Linux.Recommends.Arch...)}
+	recommends = linuxDeps{}
+	// WebKitGTK is recommended only when the build uses web views; an
+	// unscanned build recommends it, as it cannot know.
+	if p.coreFeatures == nil || p.coreFeatures.webView {
+		recommends = linuxDeps{Deb: []string{"libwebkitgtk-6.0-4"}, Arch: []string{"webkitgtk-6.0: web views"}}
+	}
+	recommends.Deb = append(recommends.Deb, p.Linux.Recommends.Deb...)
+	recommends.Arch = append(recommends.Arch, p.Linux.Recommends.Arch...)
+	if p.Keyboard != nil {
+		addLinuxDeps(&recommends, linuxDeps{Deb: []string{"ibus"}, Arch: []string{"ibus: input method engine"}}, depends)
+	}
 	linked := p.nativeLinuxDeps["linux_"+goArchName(arch)]
 	for _, deps := range linked {
 		addLinuxDeps(&depends, deps.Depends, linuxDeps{})
@@ -72,28 +82,56 @@ func addLinuxDeps(deps *linuxDeps, extra, skip linuxDeps) {
 	}
 }
 
+// Linux package formats, as linux.packages names them.
+const (
+	linuxPackageDeb      = projectcfg.LinuxPackageDeb
+	linuxPackageArch     = projectcfg.LinuxPackageArch
+	linuxPackageAppImage = projectcfg.LinuxPackageAppImage
+)
+
+// linuxPackages are the formats p writes: linux.packages, or all of them.
+func (p *project) linuxPackages() []string {
+	if len(p.Linux.Packages) == 0 {
+		return []string{linuxPackageDeb, linuxPackageArch, linuxPackageAppImage}
+	}
+	return p.Linux.Packages
+}
+
+// writesLinuxPackage reports whether p writes format.
+func (p *project) writesLinuxPackage(format string) bool {
+	return slices.Contains(p.linuxPackages(), format)
+}
+
 // buildLinuxPackages writes the Debian and Arch packages of the Linux
-// package in dir, built for arch, beside it, and returns their paths.
-func buildLinuxPackages(ctx context.Context, p *project, dir, arch string) (string, string, error) {
+// package in dir, built for arch, beside it, as writeDeb and writeArch say,
+// and returns the paths it wrote.
+func buildLinuxPackages(ctx context.Context, p *project, dir, arch string, writeDeb, writeArch bool) (debPath, pkgPath string, err error) {
 	stage(ctx, "writing the Linux packages")
 	files, err := linuxPackageFiles(p, dir)
 	if err != nil {
 		return "", "", err
 	}
-	deb, err := debPackage(p, files, arch)
-	if err != nil {
-		return "", "", err
+	if writeDeb {
+		deb, err := debPackage(p, files, arch)
+		if err != nil {
+			return "", "", err
+		}
+		debPath = filepath.Join(dir, debName(p, arch))
+		if err := os.WriteFile(debPath, deb, 0o644); err != nil {
+			return "", "", err
+		}
 	}
-	debPath := filepath.Join(dir, debName(p, arch))
-	if err := os.WriteFile(debPath, deb, 0o644); err != nil {
-		return "", "", err
+	if writeArch {
+		pkg, err := archPackage(p, files, arch)
+		if err != nil {
+			return "", "", err
+		}
+		pkgPath = filepath.Join(dir, archPackageName(p, arch))
+		if err := os.WriteFile(pkgPath, pkg, 0o644); err != nil {
+			return "", "", err
+		}
 	}
-	pkg, err := archPackage(p, files, arch)
-	if err != nil {
-		return "", "", err
-	}
-	pkgPath := filepath.Join(dir, archPackageName(p, arch))
-	return debPath, pkgPath, os.WriteFile(pkgPath, pkg, 0o644)
+	return debPath, pkgPath, nil
 }
 
 // linuxPackageFiles lists what the packages install from the Linux
@@ -126,7 +164,7 @@ func linuxPackageFiles(p *project, dir string) ([]linuxPackageEntry, error) {
 		rel = filepath.ToSlash(rel)
 		// What the packages put where desktops look for it, and the
 		// packages themselves, stay out of /opt.
-		if !d.IsDir() && !strings.Contains(rel, "/") && (rel == p.ID+".desktop" || rel == p.ID+".png" || rel == p.ID+".mime.xml" || isLinuxPackage(rel)) {
+		if !d.IsDir() && !strings.Contains(rel, "/") && (rel == p.ID+".desktop" || rel == p.ID+".png" || rel == p.ID+".mime.xml" || rel == p.ID+".ibus.xml" || isLinuxPackage(rel)) {
 			return nil
 		}
 		name := opt + "/" + rel
@@ -167,6 +205,10 @@ func linuxPackageFiles(p *project, dir string) ([]linuxPackageEntry, error) {
 		name := filepath.Base(path)
 		files = append(files, linuxPackageEntry{name: "usr/bin/" + name, link: "/" + opt + "/" + name, mode: 0o777})
 	}
+	if p.Keyboard != nil && p.Keyboard.Main != "." {
+		kbBin := linuxKeyboardBinaryName(p)
+		files = append(files, linuxPackageEntry{name: "usr/bin/" + kbBin, link: "/" + opt + "/" + kbBin, mode: 0o777})
+	}
 
 	share, err := p.linuxShareFiles()
 	if err != nil {
@@ -194,6 +236,10 @@ func linuxPackageFiles(p *project, dir string) ([]linuxPackageEntry, error) {
 	add("usr/share/applications/"+p.ID+".desktop", desktop.Bytes(), 0o644)
 	if len(definitions) > 0 {
 		add("usr/share/mime/packages/"+p.ID+".xml", definitions, 0o644)
+	}
+	if p.Keyboard != nil {
+		installedExec := "/" + opt + "/" + linuxKeyboardBinaryName(p)
+		add("usr/share/ibus/component/"+p.ID+".xml", ibusComponentXML(p, installedExec), 0o644)
 	}
 	img, err := p.linuxIconImage()
 	if err != nil {

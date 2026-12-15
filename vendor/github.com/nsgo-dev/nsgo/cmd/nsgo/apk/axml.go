@@ -2,6 +2,7 @@ package apk
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/xml"
 	"errors"
@@ -28,6 +29,8 @@ type Manifest struct {
 	URLSchemes []string
 	// AppLinks are HTTPS hosts registered for Android's verified App Links.
 	AppLinks []string
+	// Shortcuts are static launcher shortcuts written to res/xml/shortcuts.xml.
+	Shortcuts []Shortcut
 	// ShareTypes are the MIME types registered for incoming text and files.
 	ShareTypes []string
 	// Icon is the launcher icon, an IconSize PNG; nil keeps the system's.
@@ -43,11 +46,19 @@ type Manifest struct {
 	Debuggable bool
 	// CrashReportBuild enables Java crash reports with this release build number.
 	CrashReportBuild string
+	// PlayIntegrityProject is the Google Cloud project number written as
+	// dev.oneo.nsgo.play_integrity_project meta-data for package attest.
+	PlayIntegrityProject int64
 	// Permissions are the permissions the app asks for beyond the
 	// runtime's, by their full names.
 	Permissions []string
+	// MinSDK replaces the runtime's minSdkVersion when it is set.
+	MinSDK int
 	// TargetSDK replaces the runtime's targetSdkVersion when it is set.
 	TargetSDK int
+	// InstallChannel records the distribution channel in the APK Signature
+	// Scheme v2 Signing Block (for example, "appgallery" or "taptap").
+	InstallChannel string
 	// Cleartext permits plain HTTP to any host, overriding loopback-only policy.
 	Cleartext bool
 	// LoopbackCleartext permits HTTP only to loopback when Cleartext is false.
@@ -64,6 +75,10 @@ type Manifest struct {
 	MediaPlayback bool
 	// Motion declares the finite shortService for explicit background motion.
 	Motion bool
+	// BackgroundRefresh declares the runtime's BackgroundRefreshService, the JobService core.OnBackgroundRefresh's handler runs in, with RECEIVE_BOOT_COMPLETED, which keeps its job across restarts of the device.
+	BackgroundRefresh bool
+	// BackgroundProcessing declares the runtime's BackgroundRefreshService for long constrained processing jobs (core.OnBackgroundProcessing) with RECEIVE_BOOT_COMPLETED.
+	BackgroundProcessing bool
 	// Location declares the runtime's LocationService, the location foreground service a background location stream runs in (core.LocationOptions.Background), for an app whose Permissions name FOREGROUND_SERVICE_LOCATION; an app without it declares no such service, which Google Play would ask it to justify.
 	Location bool
 	// Libraries are the shared libraries of the device the app uses where it has them, by name, as uses-library elements that do not require them.
@@ -72,6 +87,9 @@ type Manifest struct {
 	Game bool
 	// Gamepad declares an optional gamepad and touchscreen.
 	Gamepad bool
+	// PlayGamesServerClientID writes dev.oneo.nsgo.play_games_server_client_id
+	// into the manifest for gameservices.IdentityProof on Android.
+	PlayGamesServerClientID string
 	// AssetPacks are separately delivered modules of an Android App Bundle.
 	AssetPacks []AssetPack
 }
@@ -146,6 +164,9 @@ var androidAttrs = map[string]attrSpec{
 	"widgetCategory":      {16843716, typeInt, parseInt},
 	"targetCellWidth":     {16844340, typeInt, parseInt},
 	"targetCellHeight":    {16844341, typeInt, parseInt},
+	"configure":           {0x0101025d, typeString, nil},
+	"widgetFeatures":      {0x01010579, typeInt, parseInt},
+	"excludeFromRecents":  {0x01010017, typeBool, parseBool},
 	"versionCode":         {0x0101021b, typeInt, parseInt},
 	"versionName":         {0x0101021c, typeString, nil},
 	"minSdkVersion":       {0x0101020c, typeInt, parseInt},
@@ -158,6 +179,7 @@ var androidAttrs = map[string]attrSpec{
 	"autoVerify":          {0x010104ee, typeBool, parseBool},
 	"label":               {0x01010001, typeString, nil},
 	"exported":            {0x01010010, typeBool, parseBool},
+	"permission":          {0x01010006, typeString, nil},
 	"stateNotNeeded":      {0x01010016, typeBool, parseBool},
 	"authorities":         {0x01010018, typeString, nil},
 	"grantUriPermissions": {0x0101001b, typeBool, parseBool},
@@ -180,6 +202,14 @@ var androidAttrs = map[string]attrSpec{
 	"drawable":                    {0x01010199, typeReference, parseAppResource},
 	"networkSecurityConfig":       {0x01010527, typeReference, parseResourceID},
 	"usesCleartextTraffic":        {0x010104ec, typeBool, parseBool},
+	"enabled":                     {0x0101000e, typeBool, parseBool},
+	"shortcutId":                  {0x01010528, typeString, nil},
+	"shortcutShortLabel":          {0x01010529, typeReference, parseResourceID},
+	"shortcutLongLabel":           {0x0101052a, typeReference, parseResourceID},
+	"action":                      {0x0101002d, typeString, nil},
+	"targetPackage":               {0x01010021, typeString, nil},
+	"targetClass":                 {0x0101002f, typeString, nil},
+	"data":                        {0x0101002e, typeString, nil},
 }
 
 // foregroundServiceTypes are the ServiceInfo.FOREGROUND_SERVICE_TYPE_* names a service lists, as attrs_manifest.xml has them.
@@ -210,7 +240,10 @@ const (
 	LocationService      = "dev.oneo.nsgo.LocationService"
 	MotionService        = "dev.oneo.nsgo.MotionService"
 	SensorRegionReceiver = "dev.oneo.nsgo.SensorRegionReceiver"
-	OverlaySubtype       = "Keeps a window the user opened over other apps showing"
+	// BackgroundRefreshService is the runtime's JobService for background refreshes (Manifest.BackgroundRefresh), and BootCompletedPermission what persists its job.
+	BackgroundRefreshService = "dev.oneo.nsgo.BackgroundRefreshService"
+	BootCompletedPermission  = "android.permission.RECEIVE_BOOT_COMPLETED"
+	OverlaySubtype           = "Keeps a window the user opened over other apps showing"
 )
 
 // styles are the framework styles a manifest may name. A reference needs
@@ -278,7 +311,7 @@ func encodeXML(root *node, icon bool) ([]byte, error) {
 	// It ascends by resource ID, as aapt2 writes it and the system reads
 	// it, so the document may order its attributes freely.
 	names := attrNames(root)
-	sort.Slice(names, func(i, j int) bool { return androidAttrs[names[i]].id < androidAttrs[names[j]].id })
+	slices.SortFunc(names, func(a, b string) int { return cmp.Compare(androidAttrs[a].id, androidAttrs[b].id) })
 	for _, name := range names {
 		e.str(name)
 		e.ids = append(e.ids, androidAttrs[name].id)
@@ -361,6 +394,18 @@ func appManifest(template []byte, m Manifest) (*node, error) {
 		setAttr(meta, androidNS, "value", m.CrashReportBuild)
 		app.kids = append(app.kids, meta)
 	}
+	if m.PlayIntegrityProject > 0 {
+		meta := &node{name: xml.Name{Local: "meta-data"}}
+		setAttr(meta, androidNS, "name", "dev.oneo.nsgo.play_integrity_project")
+		setAttr(meta, androidNS, "value", strconv.FormatInt(m.PlayIntegrityProject, 10))
+		app.kids = append(app.kids, meta)
+	}
+	if m.PlayGamesServerClientID != "" {
+		meta := &node{name: xml.Name{Local: "meta-data"}}
+		setAttr(meta, androidNS, "name", "dev.oneo.nsgo.play_games_server_client_id")
+		setAttr(meta, androidNS, "value", m.PlayGamesServerClientID)
+		app.kids = append(app.kids, meta)
+	}
 	if p := child(app, "provider"); p != nil {
 		// Each app's provider needs an authority of its own.
 		setAttr(p, androidNS, "authorities", m.Package+".nsgo.files")
@@ -394,13 +439,13 @@ func appManifest(template []byte, m Manifest) (*node, error) {
 			root.kids = slices.Insert(root.kids, slices.Index(root.kids, app), use)
 		}
 	}
-	if len(m.URLSchemes) > 0 || len(m.AppLinks) > 0 || len(m.ShareTypes) > 0 {
+	if len(m.URLSchemes) > 0 || len(m.AppLinks) > 0 || len(m.ShareTypes) > 0 || len(m.Shortcuts) > 0 {
 		launcher := xml.Attr{Name: xml.Name{Space: androidNS, Local: "name"}, Value: "dev.oneo.nsgo.NsgoActivity"}
 		activity := child(app, "activity")
 		if activity == nil || !slices.Contains(activity.attrs, launcher) {
-			return nil, errors.New("manifest: no NsgoActivity for URL schemes, App Links or incoming shares")
+			return nil, errors.New("manifest: no NsgoActivity for URL schemes, App Links, shortcuts or incoming shares")
 		}
-		// Reuse the running app's task when a link or share comes from another app.
+		// Reuse the running app's task when a link, shortcut or share comes from another app.
 		setAttr(activity, androidNS, "launchMode", "singleTask")
 		for _, scheme := range m.URLSchemes {
 			activity.kids = append(activity.kids, openLinkFilter(scheme))
@@ -413,6 +458,12 @@ func appManifest(template []byte, m Manifest) (*node, error) {
 		}
 		if len(m.ShareTypes) > 0 {
 			activity.kids = append(activity.kids, shareFilter(m.ShareTypes))
+		}
+		if len(m.Shortcuts) > 0 {
+			meta := &node{name: xml.Name{Local: "meta-data"}}
+			setAttr(meta, androidNS, "name", shortcutsMetaName)
+			setAttr(meta, androidNS, "resource", fmt.Sprintf("@0x%08x", m.shortcutsXMLResourceID()))
+			activity.kids = append(activity.kids, meta)
 		}
 	}
 	perms := m.Permissions
@@ -431,6 +482,9 @@ func appManifest(template []byte, m Manifest) (*node, error) {
 	}
 	if m.MediaPlayback {
 		perms = append(slices.Clip(perms), mediaPlaybackPermissions...)
+	}
+	if m.BackgroundRefresh || m.BackgroundProcessing {
+		perms = append(slices.Clip(perms), BootCompletedPermission)
 	}
 	for _, perm := range perms {
 		if err := validPermission(perm); err != nil {
@@ -462,6 +516,25 @@ func appManifest(template []byte, m Manifest) (*node, error) {
 	if m.Motion {
 		app.kids = append(app.kids, foregroundService(MotionService, "shortService"))
 	}
+	if m.BackgroundRefresh || m.BackgroundProcessing {
+		job := &node{name: xml.Name{Local: "service"}}
+		setAttr(job, androidNS, "name", BackgroundRefreshService)
+		setAttr(job, androidNS, "exported", "false")
+		setAttr(job, androidNS, "permission", "android.permission.BIND_JOB_SERVICE")
+		if m.BackgroundRefresh {
+			meta := &node{name: xml.Name{Local: "meta-data"}}
+			setAttr(meta, androidNS, "name", "dev.oneo.nsgo.background.refresh")
+			setAttr(meta, androidNS, "value", "true")
+			job.kids = append(job.kids, meta)
+		}
+		if m.BackgroundProcessing {
+			meta := &node{name: xml.Name{Local: "meta-data"}}
+			setAttr(meta, androidNS, "name", "dev.oneo.nsgo.background.processing")
+			setAttr(meta, androidNS, "value", "true")
+			job.kids = append(job.kids, meta)
+		}
+		app.kids = append(app.kids, job)
+	}
 	receiver := &node{name: xml.Name{Local: "receiver"}}
 	setAttr(receiver, androidNS, "name", SensorRegionReceiver)
 	setAttr(receiver, androidNS, "exported", "false")
@@ -483,12 +556,17 @@ func appManifest(template []byte, m Manifest) (*node, error) {
 		setAttr(use, androidNS, "required", "false")
 		app.kids = append(app.kids, use)
 	}
-	if m.TargetSDK > 0 {
+	if m.MinSDK > 0 || m.TargetSDK > 0 {
 		sdk := child(root, "uses-sdk")
 		if sdk == nil {
 			return nil, errors.New("manifest: no uses-sdk element")
 		}
-		setAttr(sdk, androidNS, "targetSdkVersion", strconv.Itoa(m.TargetSDK))
+		if m.MinSDK > 0 {
+			setAttr(sdk, androidNS, "minSdkVersion", strconv.Itoa(m.MinSDK))
+		}
+		if m.TargetSDK > 0 {
+			setAttr(sdk, androidNS, "targetSdkVersion", strconv.Itoa(m.TargetSDK))
+		}
 	}
 	return root, nil
 }
@@ -928,7 +1006,7 @@ func parseXML(data []byte) (*node, error) {
 	var stack []*node
 	for {
 		tok, err := d.Token()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {

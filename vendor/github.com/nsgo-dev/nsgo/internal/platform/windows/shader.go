@@ -4,13 +4,13 @@ package windows
 
 import (
 	"image"
-	"log"
 	"math"
 	"slices"
 	"syscall"
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 	"github.com/nsgo-dev/nsgo/internal/shaderir/hlsl"
 )
@@ -189,7 +189,7 @@ func (g *gfx) program(prog *driver.ShaderProgram) *d3dProgram {
 		uintptr(unsafe.Pointer(&p.vs)))) ||
 		failed(g.d3d.call(d3dCreatePixelShader, uintptr(unsafe.Pointer(&ps[0])), uintptr(len(ps)), 0,
 			uintptr(unsafe.Pointer(&p.ps)))) {
-		log.Printf("nsgo: shader: Direct3D cannot make the shaders")
+		logging.Errorf("nsgo: shader: Direct3D cannot make the shaders")
 		return nil
 	}
 	p.offsets, p.size = hlsl.UniformLanes(ir)
@@ -204,30 +204,16 @@ func (g *gfx) program(prog *driver.ShaderProgram) *d3dProgram {
 	return p
 }
 
-// compileHLSL compiles entry of src for target, or logs the compiler's
-// errors.
+// compileHLSL compiles entry of src for target (reusing the process-wide DXBC cache across devices), or logs the compiler's errors.
 func compileHLSL(src, entry, target string) ([]byte, bool) {
-	if err := d3dCompile.Find(); err != nil {
-		log.Printf("nsgo: shader: %v", err)
-		return nil, false
-	}
-	code := []byte(src)
-	name, e, t := append([]byte("nsgo"), 0), append([]byte(entry), 0), append([]byte(target), 0)
-	var blob, errs *comObject
-	hr, _, _ := d3dCompile.Call(uintptr(unsafe.Pointer(&code[0])), uintptr(len(code)), uintptr(unsafe.Pointer(&name[0])),
-		0, 0, uintptr(unsafe.Pointer(&e[0])), uintptr(unsafe.Pointer(&t[0])), 0, 0,
-		uintptr(unsafe.Pointer(&blob)), uintptr(unsafe.Pointer(&errs)))
-	if errs != nil {
-		if failed(hr) {
-			log.Printf("nsgo: shader: HLSL: %s", blobString(errs))
+	bc, diag := compileHLSLDetailed(src, entry, target)
+	if diag != "" || len(bc) == 0 {
+		if diag != "" {
+			logging.Errorf("nsgo: shader: HLSL: %s", diag)
 		}
-		errs.release()
-	}
-	if failed(hr) || blob == nil {
 		return nil, false
 	}
-	defer blob.release()
-	return []byte(blobString(blob)), true
+	return bc, true
 }
 
 func blobString(b *comObject) string {

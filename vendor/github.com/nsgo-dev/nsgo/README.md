@@ -43,12 +43,12 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="website/src/assets/screens/desktop-en-dark.jpg">
-    <img src="website/src/assets/screens/desktop-en-light.jpg" alt="The gallery's Stocks demo on macOS" width="75%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/desktop-en-dark.jpg">
+    <img src="docs/assets/screens/desktop-en-light.jpg" alt="The gallery's Stocks demo on macOS" width="75%">
   </picture>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="website/src/assets/screens/phone-en-dark.jpg">
-    <img src="website/src/assets/screens/phone-en-light.jpg" alt="The gallery's component list on a phone" width="21.6%">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/phone-en-dark.jpg">
+    <img src="docs/assets/screens/phone-en-light.jpg" alt="The gallery's component list on a phone" width="21.6%">
   </picture>
 </p>
 
@@ -84,7 +84,7 @@ Apps also embed in iOS, Android, Go desktop and web apps of their own. [ARCHITEC
 
 ## Getting started
 
-With [Go](https://go.dev/dl/) 1.27.4 or later, and Xcode for iOS, tvOS and watchOS, install `nsgo` ([other ways](docs/public/en/getting-started.md#install-nsgo)), then create an app and run it with hot reload:
+With [Go](https://go.dev/dl/) 1.27.5 or later, and Xcode for iOS, tvOS and watchOS, install `nsgo` ([other ways](docs/public/en/getting-started.md#install-nsgo)), then create an app and run it with hot reload:
 
 ```sh
 brew install nsgo-dev/tap/nsgo
@@ -182,14 +182,12 @@ Questions, ideas and what you build with NSGo are welcome in nsgo-dev-community,
   <a href="https://t.me/nsgo_dev"><img src="docs/assets/telegram-qr.png" alt="The QR code of the Telegram group @nsgo_dev" width="200"></a>
 </p>
 
-## Sponsors
-
-[Hayabuild](https://haya.build/) sponsors NSGo's CI: its build service builds and tests NSGo on Linux, macOS and Windows.
+## Star History
 
 <p align="center">
-  <a href="https://haya.build/"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="website/src/assets/sponsors/hayabuild-dark.svg">
-    <img src="website/src/assets/sponsors/hayabuild-light.svg" alt="Hayabuild" height="40">
+  <a href="https://www.starhistory.link/nsgo-dev/nsgo"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://www.starhistory.link/nsgo-dev/nsgo.svg?style=default&theme=blue">
+    <img src="https://www.starhistory.link/nsgo-dev/nsgo.svg?style=light&theme=blue" alt="Star History Chart" width="100%">
   </picture></a>
 </p>
 

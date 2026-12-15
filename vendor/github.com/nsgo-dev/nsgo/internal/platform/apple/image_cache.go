@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
 
 const decodedCacheMaxEntries = 256
@@ -17,6 +18,7 @@ type decodedCacheKey struct {
 	version  uint64
 	mode     driver.ResizeMode
 	sampling driver.ImageSampling
+	still    bool
 	limit    int
 	viewW    int
 	viewH    int
@@ -60,7 +62,7 @@ func bucketPixels(points, ratio float64) int {
 }
 
 func makeDecodedKey(src driver.ImageSource, r request) (decodedCacheKey, bool) {
-	if src.URI == "" || src.Pixels != nil || src.Offscreen != nil || len(src.Data) > 0 || driver.ImageSourceCheck(src) != nil {
+	if src.URI == "" || src.Compressed != nil || src.Pixels != nil || src.Offscreen != nil || len(src.Data) > 0 || driver.ImageSourceCheck(src) != nil {
 		return decodedCacheKey{}, false
 	}
 	if r.blur > 0 {
@@ -70,6 +72,7 @@ func makeDecodedKey(src driver.ImageSource, r request) (decodedCacheKey, bool) {
 		uri:      src.URI,
 		version:  src.Version,
 		sampling: r.sampling,
+		still:    r.still,
 	}
 	if r.sampling == driver.ImageSamplingNearest {
 		return key, true
@@ -166,4 +169,11 @@ func (c *decodedImageCache) clear() {
 	clear(c.entries)
 	c.order.Init()
 	c.bytes = 0
+}
+
+// TrimImageCache drops unkept entries from imageload's encoded byte cache and
+// clears Apple's decoded CGImage view cache without changing their budgets.
+func TrimImageCache() {
+	imageload.Trim()
+	decodedCache.clear()
 }

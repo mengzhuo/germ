@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"slices"
 	"strings"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/ebitengine/purego"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
 
@@ -39,6 +39,11 @@ type linuxAudio struct {
 	latencyReads []latencyRead
 	// retired holds closed players' pipelines that were seeking: tearing down a flushing seek at once can block or contend with GStreamer's streaming thread, so a seeking pipeline goes once its seek finishes or times out.
 	retired []retiredStream
+	mono    bool
+	// deviceMonitor watches GStreamer's Audio/Sink device provider for route changes.
+	deviceMonitor uintptr
+	monitorBus    uintptr
+	monitorWatch  uint32
 }
 
 type retiredStream struct {
@@ -101,7 +106,7 @@ func (w *window) audioRoot() *window {
 }
 
 func (w *window) audioCommand(id uint32, req *driver.AudioRequest) {
-	if w.closing || req == nil {
+	if w.closing.Load() || req == nil {
 		return
 	}
 	if !loadSound() {
@@ -116,7 +121,7 @@ func (w *window) audioCommand(id uint32, req *driver.AudioRequest) {
 		return
 	}
 	root := w.audioRoot()
-	if root.closing {
+	if root.closing.Load() {
 		return
 	}
 	if root.audio == nil {
@@ -124,11 +129,15 @@ func (w *window) audioCommand(id uint32, req *driver.AudioRequest) {
 	}
 	a := root.audio
 	switch req.Command {
+	case driver.AudioSetMono:
+		a.setMono(req.Mono)
+	case driver.AudioObserve:
+		a.watchRoute()
 	case driver.AudioLoad:
 		a.load(w, id, *req)
 	case driver.AudioPlay:
 		a.play(id, req)
-	case driver.AudioPlaybackSet, driver.AudioPlaybackStop:
+	case driver.AudioPlaybackSet, driver.AudioPlaybackStop, driver.AudioPlaybackPause, driver.AudioPlaybackResume:
 		if a.mixer != nil {
 			a.mixer.control(id, req)
 		}
@@ -251,6 +260,29 @@ func remoteAudio(uri string) bool {
 	return ok && (strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https"))
 }
 
+func (a *linuxAudio) setMono(on bool) {
+	if a.mono == on {
+		return
+	}
+	a.mono = on
+	if a.mixer != nil {
+		a.mixer.setMono(on)
+	}
+	for _, p := range a.players {
+		p.setMono(on)
+	}
+}
+
+func (a *linuxAudio) openMixer() *soundMixer {
+	if a.mixer == nil {
+		a.mixer = newSoundMixer(a.playbackEnded)
+		if a.mixer != nil && a.mono {
+			a.mixer.setMono(true)
+		}
+	}
+	return a.mixer
+}
+
 func (a *linuxAudio) play(id uint32, req *driver.AudioRequest) {
 	sound := a.sounds[id]
 	if sound == nil || len(sound.pcm) == 0 {
@@ -258,11 +290,8 @@ func (a *linuxAudio) play(id uint32, req *driver.AudioRequest) {
 		return
 	}
 	a.checkOutput()
-	if a.mixer == nil {
-		a.mixer = newSoundMixer(a.playbackEnded)
-	}
-	if a.mixer != nil {
-		a.mixer.play(soundPlayback{id: id, playback: req.Playback, pcm: sound.pcm, volume: req.Volume, rate: req.Rate, pan: req.Pan, startAt: req.StartAt, loop: req.Loop,
+	if mixer := a.openMixer(); mixer != nil {
+		mixer.play(soundPlayback{id: id, playback: req.Playback, pcm: sound.pcm, volume: req.Volume, rate: req.Rate, pan: req.Pan, startAt: req.StartAt, loop: req.Loop,
 			limit: req.MaxPlaybacks, restricted: req.Restricted})
 		a.lastPlay = time.Now()
 		a.ensureTick()
@@ -280,10 +309,7 @@ func (a *linuxAudio) playbackEnded(sound, playback uint32) {
 // readLatency answers with the output pipeline's latency once it plays. A read opens the output as a play does, and the idle sweep closes it again.
 func (a *linuxAudio) readLatency(w *window, id uint32) {
 	a.checkOutput()
-	if a.mixer == nil {
-		a.mixer = newSoundMixer(a.playbackEnded)
-	}
-	if a.mixer == nil {
+	if a.openMixer() == nil {
 		w.audioReport(id, driver.AudioEvent{Phase: driver.AudioLatency})
 		return
 	}
@@ -316,7 +342,7 @@ func (a *linuxAudio) answerLatency(now time.Time) {
 func (a *linuxAudio) checkOutput() {
 	if a.mixer != nil {
 		if message := a.mixer.checkOutput(); message != "" {
-			log.Print("nsgo: sound output: ", message)
+			logging.Errorf("nsgo: sound output: %v", message)
 			a.mixer.close()
 			a.mixer = nil
 		}
@@ -336,9 +362,73 @@ func (a *linuxAudio) unload(id uint32) {
 }
 
 var (
-	audioTickOnce sync.Once
-	audioTickCB   uintptr
+	audioTickOnce  sync.Once
+	audioTickCB    uintptr
+	audioRouteOnce sync.Once
+	audioRouteCB   uintptr
 )
+
+func audioRouteCallback() uintptr {
+	audioRouteOnce.Do(func() { audioRouteCB = purego.NewCallback(audioRouteBusMessage) })
+	return audioRouteCB
+}
+
+func audioRouteBusMessage(_, msg, handle uintptr) int32 {
+	root := windowOf(handle)
+	if root == nil || root.closing.Load() || root.audio == nil || msg == 0 {
+		return 0
+	}
+	kind := (*gstMessageHeader)(cPointer(msg)).kind
+	switch kind {
+	case gstMessageDeviceAdded, gstMessageDeviceChanged:
+		root.audioReport(0, driver.AudioEvent{Phase: driver.AudioRouteChanged, RouteChange: driver.AudioRouteNewDevice})
+	case gstMessageDeviceRemoved:
+		root.audioReport(0, driver.AudioEvent{Phase: driver.AudioRouteChanged, RouteChange: driver.AudioRouteDeviceUnavailable})
+	}
+	return 1
+}
+
+func (a *linuxAudio) watchRoute() {
+	if a.deviceMonitor != 0 || gstDeviceMonitorNew == nil {
+		return
+	}
+	mon := gstDeviceMonitorNew()
+	if mon == 0 {
+		return
+	}
+	gstDeviceMonitorAddFilter(mon, cstr("Audio/Sink"), 0)
+	bus := gstDeviceMonitorGetBus(mon)
+	if bus == 0 {
+		gstObjectUnref(mon)
+		return
+	}
+	watch := gstBusAddWatch(bus, audioRouteCallback(), a.root.handle)
+	if gstDeviceMonitorStart(mon) == 0 {
+		if watch != 0 {
+			gSourceRemove(watch)
+		}
+		gstObjectUnref(bus)
+		gstObjectUnref(mon)
+		return
+	}
+	a.deviceMonitor, a.monitorBus, a.monitorWatch = mon, bus, watch
+}
+
+func (a *linuxAudio) stopRouteWatch() {
+	if a.monitorWatch != 0 {
+		gSourceRemove(a.monitorWatch)
+		a.monitorWatch = 0
+	}
+	if a.deviceMonitor != 0 {
+		gstDeviceMonitorStop(a.deviceMonitor)
+		gstObjectUnref(a.deviceMonitor)
+		a.deviceMonitor = 0
+	}
+	if a.monitorBus != 0 {
+		gstObjectUnref(a.monitorBus)
+		a.monitorBus = 0
+	}
+}
 
 func audioTickCallback() uintptr {
 	audioTickOnce.Do(func() { audioTickCB = purego.NewCallback(audioTick) })
@@ -353,7 +443,7 @@ func (a *linuxAudio) ensureTick() {
 
 func audioTick(handle uintptr) int32 {
 	root := windowOf(handle)
-	if root == nil || root.closing || root.audio == nil {
+	if root == nil || root.closing.Load() || root.audio == nil {
 		return 0
 	}
 	a := root.audio
@@ -411,6 +501,7 @@ func (w *window) closeAudio() {
 			freePlayerPipeline(r.stream, r.bus)
 		}
 		a.retired = nil
+		a.stopRouteWatch()
 		if a.timer != 0 {
 			gSourceRemove(a.timer)
 		}

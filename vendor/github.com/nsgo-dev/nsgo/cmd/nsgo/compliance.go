@@ -31,10 +31,18 @@ func (p *project) checkStoreCompliance(targets []string) error {
 		if err := p.checkExportCompliance(); err != nil {
 			return err
 		}
-		remindChecklist(p.Compliance.AppStore.AgeRating, "app_store.age_rating", "complete the age rating questionnaire in App Store Connect")
+		hasAgeRatingDecl, err := p.hasAppStoreAgeRatingDeclaration()
+		if err != nil {
+			return err
+		}
+		if !hasAgeRatingDecl {
+			remindChecklist(p.Compliance.AppStore.AgeRating, "app_store.age_rating", "complete the age rating questionnaire in App Store Connect")
+		}
 	}
 	if channel == channelStore && slices.ContainsFunc(targets, androidTarget) {
-		remindChecklist(p.Compliance.GooglePlay.DataSafety, "google_play.data_safety", "complete the Data safety form in Play Console")
+		if p.Compliance.GooglePlay.DataSafety != nil && !*p.Compliance.GooglePlay.DataSafety && !p.playDataSafetyUploaded() {
+			remindChecklist(p.Compliance.GooglePlay.DataSafety, "google_play.data_safety", "complete the Data safety form in Play Console")
+		}
 	}
 	if channel == channelSteam {
 		remindChecklist(p.Compliance.Steam.ContentSurvey, "steam.content_survey", "complete the Content Survey in Steamworks")

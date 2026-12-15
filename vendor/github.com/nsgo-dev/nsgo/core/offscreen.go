@@ -34,6 +34,7 @@ type OffscreenImage struct {
 	released bool
 	snapshot *driver.OffscreenCanvas
 	frames   map[pixelKey]*image.RGBA
+	fontKeys []string
 }
 
 // NewOffscreenImage creates a retained offscreen image of logical size
@@ -146,10 +147,12 @@ func (o *OffscreenImage) Source() ImageSource {
 
 func (o *OffscreenImage) record() {
 	var text driver.TextEngine
+	var metrics *driver.TextMetricsCache
 	if o.tree != nil {
 		text = o.tree.text
+		metrics = &o.tree.canvasMetrics
 	}
-	d := driver.NewDrawing(text)
+	d := driver.NewDrawingWithMetrics(text, metrics)
 	if o.draw != nil {
 		if o.owner != nil && o.owner.rt != nil {
 			Untracked(o.owner, func() struct{} {
@@ -160,6 +163,7 @@ func (o *OffscreenImage) record() {
 			o.draw(d)
 		}
 	}
+	o.fontKeys = updateFontKeys(o.fontKeys, driver.DrawingFontFamilies(d))
 	if o.tree != nil {
 		o.tree.pickDrawingScales(d)
 		if o.tree.rt.restricted {

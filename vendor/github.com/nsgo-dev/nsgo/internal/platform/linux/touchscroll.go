@@ -22,7 +22,10 @@ import (
 // content for the spinner, or the app's own indicator, while it does.
 // Values bound to the pull follow it.
 
-const gdkSourceTouchscreen = 3
+const (
+	gdkSourcePen         = 1
+	gdkSourceTouchscreen = 3
+)
 
 var (
 	gdkDeviceGetSource func(uintptr) int32
@@ -81,7 +84,7 @@ func (w *window) touchHost() scrollbar.TouchHost[*view] {
 	return scrollbar.TouchHost[*view]{
 		State: func(v *view) scrollbar.TouchView {
 			return scrollbar.TouchView{Config: &v.scroll, Offset: v.offset, Frame: v.frame.Size,
-				Content: v.size, Deleted: v.deleted, Moving: v.glide != nil || v.scrolling != nil, Refreshing: v.refreshing}
+				Content: v.size, Deleted: v.deleted, Moving: v.glide != nil || v.scrolling != nil || v.wheeling != nil, Refreshing: v.refreshing}
 		},
 		Interrupt: w.interruptScroll, Move: w.moveOffset,
 		Blocked: w.panning != nil && w.panning.active || w.blockNative,

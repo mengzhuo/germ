@@ -14,7 +14,6 @@ import (
 	"image"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,12 +48,13 @@ type surface struct {
 	later  []func()
 	bridge js.Value
 	// api is the platform's APIs, with WeChat's names and options.
-	api     js.Value
-	m       *mounter
-	text    *TextEngine
-	engine  *engine.Engine
-	env     driver.Environment
-	started time.Time
+	api         js.Value
+	m           *mounter
+	text        *TextEngine
+	engine      *engine.Engine
+	boundEngine atomic.Pointer[engine.Engine]
+	env         driver.Environment
+	started     time.Time
 	// canvas is the offscreen canvas drawings are drawn on, one at a time, and images what they draw, bounded by count and byte budget.
 	canvas js.Value
 	images canvasImageCache[*canvasImage]
@@ -72,13 +72,15 @@ type surface struct {
 	pixelCount  int
 	// tinted are the tinted copies of pictures the screen painter drew (screen_js.go).
 	tinted map[tintKey]js.Value
-	// files are images of bytes written for <image> to load, by key.
-	files map[string]string
-	// assetPath, when set, is the package path of an asset: path's file; nil reads them all from resources/. A mini game's resources may be in its subpackages too.
+	// files are images and canvas pictures written to USER_DATA_PATH for <image> to load, bounded by count and byte budget.
+	files tempFileCache
+	// assetPath, when set, is the package path of an asset: path's file; nil reads them all from resources/. Both mini programs' and mini games' resources may be in subpackages too.
 	assetPath func(p string) string
+	// assetRoots, when set, returns the package folders (with and without a leading slash) that hold an asset: path's file.
+	assetRoots func(p string) []string
 	// assetReady, when set, reports whether an asset: path can be loaded now, loading nothing: a failed image waits no longer for its backoff once the subpackage holding it has loaded.
 	assetReady func(p string) bool
-	// assetNeed, when set, reports whether an asset: path can be loaded now, and otherwise loads what holds it and calls done once it has, with the error that kept it from loading (a mini game's subpackages, minigame_assets.go).
+	// assetNeed, when set, reports whether an asset: path can be loaded now, and otherwise loads what holds it and calls done once it has, with the error that kept it from loading (minigame_assets.go).
 	assetNeed func(p string, done func(error)) bool
 	// sharedShown is set as the screen painter draws the open data context's shared canvas (package miniprogram's RankingImage), which changes on its own, so a mini game paints its screen again on the next frame.
 	sharedShown bool
@@ -86,6 +88,7 @@ type surface struct {
 	onImageLoad func()
 	// appearance is the one the app forces, AppearanceSystem for none.
 	appearance    driver.Appearance
+	language      string
 	updates       *miniUpdater
 	updateUnsub   js.Value
 	updateChanged js.Func
@@ -118,12 +121,36 @@ func (m measurer) Metrics(font, language string) (ascent, descent, xHeight, capH
 // Prepare implements engine.Platform.
 func (s *surface) Prepare(t *driver.AttributedText) driver.PreparedText { return s.text.Prepare(t) }
 
+func (s *surface) surfaceEngine() *engine.Engine {
+	if eng := s.boundEngine.Load(); eng != nil {
+		return eng
+	}
+	return s.engine
+}
+
+// BindEngine implements engine.EngineBinder.
+func (s *surface) BindEngine(e *engine.Engine) {
+	s.boundEngine.Store(e)
+}
+
+// BarrierCapabilities implements engine.BarrierReporter: Mount applies
+// synchronously via SharedMounter, while page-based mini programs receive no
+// post-present frame acknowledgment from the render layer.
+func (s *surface) BarrierCapabilities() engine.BarrierCapabilities {
+	return engine.BarrierCapabilities{Applied: true, Presented: false}
+}
+
 // MountsAtOnce implements engine.SharedMounter: Mount applies a batch
 // before it returns, as the engine shares the logic layer's one thread.
 func (s *surface) MountsAtOnce() {}
 
 // Mount implements engine.Platform.
 func (s *surface) Mount(b *driver.MountBatch) {
+	s.MountCommit(0, b)
+}
+
+// MountCommit implements engine.SequencedMounter.
+func (s *surface) MountCommit(_ uint64, b *driver.MountBatch) {
 	s.mu.Lock()
 	defer s.unlock()
 	driver.Apply(b, s.m.mount)
@@ -143,8 +170,12 @@ func (s *surface) unlock() {
 }
 
 // RequestFrame implements engine.Platform.
-func (s *surface) RequestFrame()             { s.m.requestFrame() }
-func (s *surface) SubmitGPU(driver.GPUFrame) {}
+func (s *surface) RequestFrame() { s.m.requestFrame() }
+func (s *surface) SubmitGPU(frame driver.GPUFrame) {
+	if frame.OnComplete != nil {
+		frame.OnComplete()
+	}
+}
 
 func (s *surface) submit(ops []byte) { s.bridge.Call("submit", string(ops)) }
 
@@ -220,6 +251,7 @@ func (s *surface) changed() {
 	if !env.Equal(s.env) {
 		s.env = env
 		s.m.reduce = env.ReduceMotion
+		s.m.apple = env.AppleKeyboard
 		s.engine.SetEnvironment(env)
 	}
 	size := s.size()
@@ -288,6 +320,8 @@ func (s *surface) event(args []js.Value) {
 		}
 	case "cvnode":
 		m.canvasNodeReady(id)
+	case "cvload":
+		s.canvasPictureLoaded(id, arg(2).String())
 	case "imgload":
 		m.imageLoaded(id, driver.Points(arg(2).Float()), driver.Points(arg(3).Float()))
 	case "imgerror":
@@ -404,7 +438,15 @@ func (s *surface) paintDrawing(id driver.NodeID, d *driver.Drawing, ops []driver
 	if !smooth && scale < 1 {
 		c = s.stretch(c, int(w*full+0.999), int(h*full+0.999))
 	}
-	return c.Call("toDataURL", "image/png").String()
+	url := c.Call("toDataURL", "image/png").String()
+	if raw, ok := decodeBase64DataURL(url); ok {
+		key := canvasFileKey(id)
+		if path, ok := s.writeTempFileMode(key, "nsgo-canvas-", ".png", raw, true); ok {
+			s.files.pinView(id, key)
+			return path
+		}
+	}
+	return url
 }
 
 // playOffscreen plays ops, of a canvas of w by h points, on the offscreen canvas at ratio pixels per point and returns it, with whether an image they draw loads.
@@ -497,6 +539,13 @@ func (s *surface) canvasImageResolver(id driver.NodeID, waiting *bool) func(driv
 			canvas := s.canvasPixelFrame(src.Pixels)
 			return canvas, 1, canvas.Truthy()
 		}
+		if comp := compressedOf(src); comp != nil {
+			if rgba, err := driver.DecodeCompressedImageToRGBA(comp); err == nil {
+				canvas := s.canvasPixelFrame(rgba)
+				return canvas, float64(src.Density()), canvas.Truthy()
+			}
+			return js.Undefined(), 1, false
+		}
 		if src.Offscreen != nil {
 			// Mini programs draw no offscreen drawings yet.
 			return js.Undefined(), 1, false
@@ -510,11 +559,30 @@ func (s *surface) canvasImageResolver(id driver.NodeID, waiting *bool) func(driv
 	}
 }
 
+func compressedOf(src driver.ImageSource) *driver.CompressedImage {
+	if src.Compressed != nil {
+		return src.Compressed
+	}
+	if driver.IsKTX2(src.Data) {
+		if comp, err := driver.ParseKTX2(src.Data); err == nil {
+			return comp
+		}
+	}
+	return nil
+}
+
 func (s *surface) canvasTextureResolver(id driver.NodeID, waiting *bool) func(driver.ImageSource) canvasmesh.Texture {
 	return func(src driver.ImageSource) canvasmesh.Texture {
 		switch {
 		case src.Pixels != nil:
 			return canvasmesh.RGBA(src.Pixels, src.Size)
+		case src.Compressed != nil || driver.IsKTX2(src.Data):
+			if comp := compressedOf(src); comp != nil {
+				if rgba, err := driver.DecodeCompressedImageToRGBA(comp); err == nil {
+					return canvasmesh.RGBA(rgba, src.Size)
+				}
+			}
+			return canvasmesh.Texture{}
 		case src.Offscreen != nil:
 			return canvasmesh.Texture{}
 		}
@@ -757,8 +825,8 @@ func (s *surface) canvasImage(src driver.ImageSource, id driver.NodeID) *canvasI
 	})
 	im.img.Set("onload", im.onload)
 	im.img.Set("onerror", im.onerror)
-	if path, ok := strings.CutPrefix(src.URI, "asset:"); ok && len(src.Data) == 0 {
-		im.asset = strings.TrimPrefix(path, "/")
+	if path, ok := assetRelPath(src); ok {
+		im.asset = path
 	}
 	if im.asset != "" && s.assetNeed != nil {
 		ready := s.assetNeed(im.asset, func(err error) {
@@ -798,17 +866,162 @@ func (s *surface) retryImage(key string, im *canvasImage) {
 	}
 }
 
-// imageURL is where an <image> loads src: the package's resources for
-// asset: paths, a file written in the user's data for bytes, and URLs as
-// they are.
+// assetRelPath returns the path under resources/ of an asset: source with no inline bytes.
+func assetRelPath(src driver.ImageSource) (string, bool) {
+	if len(src.Data) > 0 {
+		return "", false
+	}
+	p, ok := strings.CutPrefix(src.URI, "asset:")
+	if !ok {
+		return "", false
+	}
+	p = strings.TrimPrefix(p, "/")
+	return p, p != ""
+}
+
+// loadAsset implements host: returns true when src can be loaded now; otherwise loads the subpackage holding src and calls done with s.mu held once it completes.
+func (s *surface) loadAsset(src driver.ImageSource, done func(error)) bool {
+	if s.assetNeed == nil {
+		return true
+	}
+	asset, ok := assetRelPath(src)
+	if !ok {
+		return true
+	}
+	return s.assetNeed(asset, func(err error) {
+		s.mu.Lock()
+		defer s.unlock()
+		done(err)
+	})
+}
+
+func (s *surface) ensureFiles() {
+	if s.files.onUnlink == nil {
+		s.files.onUnlink = s.unlinkTempFile
+	}
+}
+
+func (s *surface) releaseView(id driver.NodeID) {
+	s.ensureFiles()
+	s.files.unpinView(id)
+	s.files.delete(canvasFileKey(id))
+}
+
+func (s *surface) canvasPictureLoaded(id driver.NodeID, loadedSrc string) {
+	s.ensureFiles()
+	s.files.settlePrev(canvasFileKey(id), loadedSrc)
+}
+
+func (s *surface) unlinkTempFile(path string) {
+	if path == "" || !s.api.Truthy() {
+		return
+	}
+	if s.api.Get("getFileSystemManager").Type() != js.TypeFunction {
+		return
+	}
+	fsm := s.api.Call("getFileSystemManager")
+	if !fsm.Truthy() {
+		return
+	}
+	if fsm.Get("unlinkSync").Type() == js.TypeFunction {
+		func() {
+			defer func() { _ = recover() }()
+			fsm.Call("unlinkSync", path)
+		}()
+		return
+	}
+	if fsm.Get("unlink").Type() == js.TypeFunction {
+		func() {
+			defer func() { _ = recover() }()
+			fsm.Call("unlink", map[string]any{"filePath": path})
+		}()
+	}
+}
+
+// writeTempFile writes raw bytes to a unique file under USER_DATA_PATH,
+// enforcing s.files' bounded LRU budget and unlinking evicted or replaced
+// files. It returns ("", false) when the host lacks USER_DATA_PATH or a
+// synchronous filesystem writer.
+func (s *surface) writeTempFile(key, prefix, ext string, raw []byte) (string, bool) {
+	return s.writeTempFileMode(key, prefix, ext, raw, false)
+}
+
+func (s *surface) writeTempFileMode(key, prefix, ext string, raw []byte, keepPrev bool) (string, bool) {
+	if !s.api.Truthy() {
+		return "", false
+	}
+	env := s.api.Get("env")
+	if !env.Truthy() {
+		return "", false
+	}
+	dirVal := env.Get("USER_DATA_PATH")
+	if dirVal.Type() != js.TypeString || dirVal.String() == "" {
+		return "", false
+	}
+	if s.api.Get("getFileSystemManager").Type() != js.TypeFunction {
+		return "", false
+	}
+	fsm := s.api.Call("getFileSystemManager")
+	if !fsm.Truthy() || fsm.Get("writeFileSync").Type() != js.TypeFunction {
+		return "", false
+	}
+	s.ensureFiles()
+	s.files.evictForReplace(key, int64(len(raw)), keepPrev)
+	path := s.files.nextPath(dirVal.String(), prefix, ext)
+	data := js.Global().Get("Uint8Array").New(len(raw))
+	js.CopyBytesToJS(data, raw)
+	wrote := true
+	func() {
+		defer func() {
+			if recover() != nil {
+				wrote = false
+			}
+		}()
+		fsm.Call("writeFileSync", path, data.Get("buffer"))
+	}()
+	if !wrote {
+		return "", false
+	}
+	if keepPrev {
+		s.files.putKeepPrev(key, path, int64(len(raw)))
+	} else {
+		s.files.put(key, path, int64(len(raw)))
+	}
+	return path, true
+}
+
+// viewImageURL resolves src for mounted image view id, pinning any
+// USER_DATA_PATH temp file while id displays it and releasing any previous pin.
+func (s *surface) viewImageURL(id driver.NodeID, src driver.ImageSource) string {
+	s.ensureFiles()
+	if len(src.Data) == 0 {
+		s.files.unpinView(id)
+		return s.imageURL(src)
+	}
+	key := src.Key()
+	if s.files.viewPins[id] != key {
+		s.files.unpinView(id)
+	}
+	url := s.imageURL(src)
+	if _, ok := s.files.peek(key); ok {
+		s.files.pinView(id, key)
+	}
+	return url
+}
+
+// imageURL is where an <image> loads src: the package's resources (or its
+// subpackage's) for asset: paths, a bounded LRU temp file written in the
+// user's data for bytes, and URLs as they are.
 func (s *surface) imageURL(src driver.ImageSource) string {
 	if len(src.Data) > 0 {
+		s.ensureFiles()
 		key := src.Key()
-		if path, ok := s.files[key]; ok {
+		if path, ok := s.files.get(key); ok {
 			return path
 		}
 		ext := ".png"
-		switch driver.SniffImage(src.Data) {
+		mime := driver.SniffImage(src.Data)
+		switch mime {
 		case "image/jpeg":
 			ext = ".jpg"
 		case "image/gif":
@@ -818,12 +1031,13 @@ func (s *surface) imageURL(src driver.ImageSource) string {
 		case "image/svg+xml":
 			ext = ".svg"
 		}
-		path := s.api.Get("env").Get("USER_DATA_PATH").String() + "/nsgo-image-" + strconv.Itoa(len(s.files)) + ext
-		data := js.Global().Get("Uint8Array").New(len(src.Data))
-		js.CopyBytesToJS(data, src.Data)
-		s.api.Call("getFileSystemManager").Call("writeFileSync", path, data.Get("buffer"))
-		s.files[key] = path
-		return path
+		if path, ok := s.writeTempFile(key, "nsgo-image-", ext, src.Data); ok {
+			return path
+		}
+		if mime == "" {
+			mime = "image/png"
+		}
+		return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(src.Data)
 	}
 	if path, ok := strings.CutPrefix(src.URI, "asset:"); ok {
 		path = strings.TrimPrefix(path, "/")
@@ -854,7 +1068,7 @@ func (s *surface) imageMaskURL(src driver.ImageSource) string {
 		if data, ok := s.readResource(p); ok {
 			return dataURI(data)
 		}
-		return "/resources/" + strings.TrimPrefix(p, "/")
+		return s.imageURL(src)
 	}
 	return src.URI
 }

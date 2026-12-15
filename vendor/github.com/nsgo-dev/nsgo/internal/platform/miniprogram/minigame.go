@@ -23,7 +23,9 @@ type game struct {
 	// dirty is set when the screen shows something no longer so.
 	dirty bool
 	// drawn is set while the views' 2D drawing is as the screen last painted it: a game drawing through WebGL then draws its GL items again over the 2D drawing it kept, without walking the views (minigame_gl.go).
-	drawn bool
+	drawn        bool
+	appliedSeq   uint64
+	presentedSeq uint64
 	// kb is the host's keyboard over the text fields (keyboard.go).
 	kb fieldKeyboard
 	// speaker plays the app's sounds, players and PCM outputs (minigame_audio.go).
@@ -35,11 +37,13 @@ type game struct {
 // Run runs app in the mini game. Call it from main; it does not return.
 func Run(app engine.App, opts Options) {
 	bridge := js.Global().Get("nsgoMP")
-	s := &surface{bridge: bridge, api: bridge.Get("api"), started: time.Now(), files: map[string]string{}}
+	s := &surface{bridge: bridge, api: bridge.Get("api"), started: time.Now()}
+	s.ensureFiles()
 	s.images.onEvict = func(im *canvasImage) { im.release() }
 	s.text = NewTextEngine(measurer{s.bridge})
 	gm := &game{surface: s, screen: bridge.Get("screen")}
 	s.m = newMounter(gm)
+	s.m.emitOps = false
 	s.m.frame = func() { s.engine.Frame() }
 	gm.input = newScreenInput(s.m)
 	gm.kb = gm.newKeyboard()
@@ -51,6 +55,7 @@ func Run(app engine.App, opts Options) {
 	s.m.focusChanged = gm.focusChanged
 	assets := gameAssets{bridge: bridge}
 	s.assetPath = assets.path
+	s.assetRoots = assets.roots
 	s.assetNeed = assets.need
 	s.assetReady = assets.ready
 	s.onImageLoad = gm.invalidate
@@ -58,6 +63,7 @@ func Run(app engine.App, opts Options) {
 	s.env = s.environment()
 	s.env.GPU = gm.openGL()
 	s.m.reduce = s.env.ReduceMotion
+	s.m.apple = s.env.AppleKeyboard
 	size := s.size()
 	s.m.viewport = size
 	id := opts.ID
@@ -86,11 +92,36 @@ func Run(app engine.App, opts Options) {
 	select {}
 }
 
+// BarrierCapabilities implements engine.BarrierReporter: mini games paint
+// directly onto the screen canvas on each display frame.
+func (gm *game) BarrierCapabilities() engine.BarrierCapabilities {
+	return engine.BarrierCapabilities{Applied: true, Presented: true}
+}
+
+// MountCommit implements engine.SequencedMounter.
+func (gm *game) MountCommit(seq uint64, b *driver.MountBatch) {
+	gm.mu.Lock()
+	defer gm.unlock()
+	driver.Apply(b, gm.m.mount)
+	gm.appliedSeq = max(gm.appliedSeq, seq)
+	// If the batch made no visual change so paintScreen will not be scheduled,
+	// report presentation immediately.
+	if !gm.dirty && gm.appliedSeq > gm.presentedSeq {
+		gm.presentedSeq = gm.appliedSeq
+		if eng := gm.surfaceEngine(); eng != nil {
+			eng.MarkPresented(eng.SurfaceID(), gm.presentedSeq)
+		}
+	}
+}
+
 // submit takes the mounter's operations, which no render layer draws: the screen paints again.
 func (gm *game) submit([]byte) {
 	gm.syncKeyboard()
 	gm.invalidate()
 }
+
+// loadAsset overrides surface.loadAsset: a mini game paints images directly on the screen canvas through surface.canvasImage, which handles subpackage loading itself, rather than emitting <image> ops.
+func (*game) loadAsset(driver.ImageSource, func(error)) bool { return true }
 
 // paint is a canvas's drawing changing, which the screen paints in place.
 func (gm *game) paint(driver.NodeID, *driver.Drawing, []driver.DrawOp, driver.Size, float64, bool) string {
@@ -140,12 +171,22 @@ func (gm *game) event(args []js.Value) {
 		gm.mu.Lock()
 		defer gm.unlock()
 		gm.keyboard(name, arg(2).String())
+	case "keydown":
+		gm.keyDown(arg(2).String(), arg(3).String(), arg(4).Float())
+	case "keyup":
+		gm.keyUp(arg(2).String(), arg(3).String())
 	default:
 		gm.surface.event(args)
 		if name == "device" || name == "lifecycle" {
 			gm.mu.Lock()
 			if name == "lifecycle" {
-				gm.speaker.lifecycle(arg(2).Truthy())
+				active := arg(2).Truthy()
+				if gm.speaker != nil {
+					gm.speaker.lifecycle(active)
+				}
+				if !active {
+					gm.m.releaseKeys(driver.Modifiers{}, true)
+				}
 			}
 			gm.invalidate()
 			gm.unlock()
@@ -180,6 +221,12 @@ func (gm *game) paintScreen() {
 		gm.painter.paint(gm.m.viewport, background)
 	}
 	gm.images.endPass()
+	if gm.appliedSeq > gm.presentedSeq {
+		gm.presentedSeq = gm.appliedSeq
+		if eng := gm.surfaceEngine(); eng != nil {
+			eng.MarkPresented(eng.SurfaceID(), gm.presentedSeq)
+		}
+	}
 	if gm.painter.animating || gm.sharedShown {
 		gm.invalidate()
 	}

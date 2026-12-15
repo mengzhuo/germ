@@ -35,6 +35,7 @@ func (p *TestPin) Apply(env driver.Environment) driver.Environment {
 // and cache directories of its own, so a test never sees the app's.
 func (o *Options) UseTest(t testhost.Options, pin *TestPin) {
 	o.CheckCommits = t.CheckCommits
+	o.TestCleanup = t.Cleanup
 	o.Updater = driver.UpdaterState{Managed: driver.UpdateManaged(t.Updater.Managed), Store: t.Updater.Store, NativePreferences: t.Updater.NativePreferences,
 		AutomaticChecks: t.Updater.AutomaticChecks, AutomaticDownloads: t.Updater.AutomaticDownloads, Channel: t.Updater.Channel, Available: t.Updater.Available, Notes: t.Updater.Notes,
 		LastCheck: t.Updater.LastCheck, CheckInterval: t.Updater.CheckInterval}
@@ -42,7 +43,7 @@ func (o *Options) UseTest(t testhost.Options, pin *TestPin) {
 		// A geometry measured at the surface's size is not the test's.
 		o.Size, o.Geometry = t.Size, driver.Geometry{}
 	}
-	o.Observe, o.Event = t.Observe, t.Event
+	o.Observe, o.Event, o.FrameRate = t.Observe, t.Event, t.FrameRate
 	o.TakePhoto, o.ScanCode = t.TakePhoto, t.ScanCode
 	o.Answer = t.Answer
 	o.DiskSpace = &t.DiskSpace
@@ -53,6 +54,7 @@ func (o *Options) UseTest(t testhost.Options, pin *TestPin) {
 		o.Clock = t.Clock
 	}
 	o.TransitionEnds = t.TransitionEnds
+	o.StepFrame = t.StepFrame
 	pin.Set(t.Environment)
 	o.Pin = func(env driver.Environment) driver.Environment {
 		env = pin.Apply(env)
@@ -68,8 +70,16 @@ func (o *Options) UseTest(t testhost.Options, pin *TestPin) {
 	o.Host.Channel = t.Host
 	dir, err := os.MkdirTemp("", "nsgo-test-")
 	if err == nil {
+		o.TestTempDir = dir
 		o.DataDir, o.CacheDir, o.LogsDir = dir+"/data", dir+"/cache", dir+"/logs"
+		if t.Cleanup != nil {
+			// Registered before engine.Start adds its own close cleanup so
+			// LIFO cleanup runs removal after the engine exits, and still
+			// cleans up if platform setup fails before engine.Start.
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		}
 	} else {
+		o.TestTempDir = ""
 		o.DataDir, o.CacheDir, o.LogsDir = "", "", ""
 	}
 	// Nor are the user's folders.

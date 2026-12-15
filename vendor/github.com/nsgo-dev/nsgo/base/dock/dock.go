@@ -1,6 +1,7 @@
 package dock
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 	"time"
@@ -366,8 +367,7 @@ func (d Area) Render(cx *core.Scope) core.Node {
 	}
 	if d.Layout != nil {
 		a.app = core.NewMemoFunc(cx, func() *Layout {
-			l := installDock(d.Layout(), &a.next)
-			return &l
+			return new(installDock(d.Layout(), &a.next))
 		}, layoutEqual)
 	} else {
 		a.own = core.NewSignalFunc(cx, installDock(d.DefaultLayout, &a.next), func(x, y Layout) bool { return layoutEqual(&x, &y) })
@@ -401,12 +401,12 @@ func (d Area) Render(cx *core.Scope) core.Node {
 			}
 		},
 		Children: []core.Node{
-			core.Show{When: full, Then: func(cx *core.Scope) core.Node { return a.dock(cx, Left) }},
+			core.Show{When: full, Then: func(*core.Scope) core.Node { return a.dock(Left) }},
 			core.View{StyleFunc: column, Children: []core.Node{
-				a.center(cx),
-				core.Show{When: full, Then: func(cx *core.Scope) core.Node { return a.dock(cx, Bottom) }},
+				a.center(),
+				core.Show{When: full, Then: func(*core.Scope) core.Node { return a.dock(Bottom) }},
 			}},
-			core.Show{When: full, Then: func(cx *core.Scope) core.Node { return a.dock(cx, Right) }},
+			core.Show{When: full, Then: func(*core.Scope) core.Node { return a.dock(Right) }},
 			core.Show{When: a.compact, Then: func(cx *core.Scope) core.Node {
 				return core.Group{a.drawer(cx, Left), a.drawer(cx, Right), a.drawer(cx, Bottom)}
 			}},
@@ -557,12 +557,7 @@ func (a *dockArea) follow() {
 }
 
 func sortedKeys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
+	return slices.Sorted(maps.Keys(m))
 }
 
 func findGroup(l *Layout, id uint64) *Node {
@@ -1343,7 +1338,7 @@ func (a *dockArea) indicator() core.Node {
 }
 
 // center is the center region: its tree, or RenderEmpty without panels.
-func (a *dockArea) center(cx *core.Scope) core.Node {
+func (a *dockArea) center() core.Node {
 	empty := func() bool { l := a.layout(); return len(l.Center.panels()) == 0 }
 	return core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)},
 		Children: []core.Node{core.Show{When: empty,
@@ -1419,7 +1414,7 @@ func (a *dockArea) clampDock(p Placement, size core.Points) core.Points {
 
 // dock is dock p in the full presentation: its frame at its size,
 // clipping, with its chrome, its tree and the handle on its inner edge.
-func (a *dockArea) dock(cx *core.Scope, p Placement) core.Node {
+func (a *dockArea) dock(p Placement) core.Node {
 	exists := func() bool { l := a.layout(); return l.Region(p) != nil }
 	return core.Show{When: exists, Then: func(cx *core.Scope) core.Node {
 		style := func() core.Style {

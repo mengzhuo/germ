@@ -4,6 +4,7 @@ package tui
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	imagecolor "image/color"
@@ -43,7 +44,6 @@ func (h *host) Main(run func() int) {
 	if w := h.surface; w != nil {
 		w.stop()
 		<-h.exited
-		w.engine.Close()
 		w.tree.close()
 		w.screen.Fini()
 	}
@@ -96,11 +96,26 @@ func (t *testSurface) onLoop(fn func()) error {
 }
 
 func (t *testSurface) Press(at driver.Point, hold time.Duration, mods driver.Modifiers) error {
+	return t.press(at, hold, mods, nil)
+}
+
+func (t *testSurface) PressWhile(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error {
+	return t.press(at, hold, mods, during)
+}
+
+func (t *testSurface) press(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error {
 	if err := t.onLoop(func() { t.w.engine.InputModality(driver.ModalityPointer); t.w.tree.mouseDown(at, mods) }); err != nil {
 		return err
 	}
+	downAt := time.Now()
+	if during != nil {
+		t.Sync()
+		during()
+	}
 	if hold > 0 {
-		time.Sleep(hold)
+		if rem := hold - time.Since(downAt); rem > 0 {
+			time.Sleep(rem)
+		}
 	}
 	return t.onLoop(func() { t.w.tree.mouseUp(at, mods) })
 }
@@ -194,7 +209,17 @@ func (t *testSurface) SetEnvironment(pin testhost.EnvironmentPin) error {
 	t.w.engine.Repin()
 	return nil
 }
-func (t *testSurface) Sync() { t.w.engine.Sync(); _ = t.onLoop(func() {}) }
+func (t *testSurface) Sync() { t.w.surfaceEngine().Sync(); _ = t.onLoop(func() {}) }
+
+func (t *testSurface) WaitApplied(ctx context.Context) error {
+	eng := t.w.surfaceEngine()
+	return eng.WaitApplied(ctx, eng.SurfaceID())
+}
+
+func (t *testSurface) WaitPresented(ctx context.Context) error {
+	eng := t.w.surfaceEngine()
+	return eng.WaitPresented(ctx, eng.SurfaceID())
+}
 
 func pixelColor(c driver.Color, fallback imagecolor.RGBA) imagecolor.RGBA {
 	if c&255 == 0 {

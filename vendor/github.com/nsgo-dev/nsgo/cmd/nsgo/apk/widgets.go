@@ -3,6 +3,7 @@ package apk
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"slices"
@@ -16,9 +17,24 @@ type Widget struct {
 	Kind                string
 	Names, Descriptions map[string]string
 	Families            []string
+	// Parameters are what the user picks for each widget of the kind, in the runtime's WidgetConfigure, from the options the app writes.
+	Parameters []WidgetParameter
 }
 
-const widgetComponentPrefix = "dev.oneo.nsgo.widgets.K"
+// WidgetParameter is a parameter of a kind of widgets, with its title by language, "" the default.
+type WidgetParameter struct {
+	Name   string            `json:"name"`
+	Titles map[string]string `json:"title"`
+}
+
+const (
+	widgetComponentPrefix = "dev.oneo.nsgo.widgets.K"
+	// widgetConfigure is the runtime's activity configuring widgets whose kind has parameters.
+	widgetConfigure = "dev.oneo.nsgo.WidgetConfigure"
+)
+
+// widgetActions are the broadcasts each provider hears: the launcher's updates, and what changes its timeline's current entry.
+var widgetActions = []string{"android.appwidget.action.APPWIDGET_UPDATE", "android.intent.action.BOOT_COMPLETED", "android.intent.action.MY_PACKAGE_REPLACED", "android.intent.action.TIME_SET", "android.intent.action.TIMEZONE_CHANGED", "android.intent.action.LOCALE_CHANGED"}
 
 func widgetComponent(kind string) string {
 	sum := sha256.Sum256([]byte(kind))
@@ -38,7 +54,7 @@ func (m Manifest) widgetXMLResources() []xmlResource {
 
 func layoutResourceID(m Manifest) uint32 {
 	id := xmlResourceID(m)
-	if m.networkPolicy() || m.Game || len(m.Widgets) > 0 {
+	if len(m.xmlResources()) > 0 {
 		id += 1 << 16
 	}
 	return id
@@ -46,15 +62,49 @@ func layoutResourceID(m Manifest) uint32 {
 
 func widgetProviderInfo(m Manifest, w Widget, index int) *node {
 	n := &node{name: xml.Name{Local: "appwidget-provider"}}
-	for _, attr := range []struct{ key, value string }{
-		{"minWidth", "158dp"}, {"minHeight", "158dp"}, {"updatePeriodMillis", "1800000"},
-		{"initialLayout", fmt.Sprintf("@0x%08x", layoutResourceID(m))}, {"resizeMode", "3"},
-		{"widgetCategory", "1"}, {"targetCellWidth", "2"}, {"targetCellHeight", "2"},
-		{"description", fmt.Sprintf("@0x%08x", nameResourceID(m.Icon != nil)+uint32(index*2+2))},
-	} {
-		setAttr(n, androidNS, attr.key, attr.value)
+	for _, attr := range widgetProviderAttrs(w, fmt.Sprintf("@0x%08x", layoutResourceID(m)), fmt.Sprintf("@0x%08x", nameResourceID(m.Icon != nil)+uint32(index*2+2)), false) {
+		setAttr(n, androidNS, attr[0], attr[1])
 	}
 	return n
+}
+
+// widgetProviderAttrs is w's provider's metadata, given its layout and description: an APK's compiled values, or the source values aapt2 compiles from a library.
+func widgetProviderAttrs(w Widget, layout, description string, source bool) [][2]string {
+	resize, category, features := "3", "1", "1"
+	if source {
+		resize, category, features = "horizontal|vertical", "home_screen", "reconfigurable"
+	}
+	columns, rows := widgetCells(w.Families)
+	// 70n-30 dp for n cells, in Android's sizing guidance.
+	dp := func(cells int) string { return strconv.Itoa(70*cells-30) + "dp" }
+	attrs := [][2]string{
+		{"minWidth", dp(columns)}, {"minHeight", dp(rows)}, {"updatePeriodMillis", "1800000"},
+		{"initialLayout", layout}, {"resizeMode", resize},
+		{"widgetCategory", category}, {"targetCellWidth", strconv.Itoa(columns)}, {"targetCellHeight", strconv.Itoa(rows)},
+		{"description", description},
+	}
+	if len(w.Parameters) > 0 {
+		// reconfigurable: from Android 12, the launcher opens the activity again for a placed widget.
+		attrs = append(attrs, [2]string{"configure", widgetConfigure}, [2]string{"widgetFeatures", features})
+	}
+	return attrs
+}
+
+// widgetCells is the cells a widget of families takes at least, and as
+// it is placed: those of its smallest home screen family, which the
+// runtime draws from 240dp in width for medium and in both for large
+// (WidgetFamilies.java), so that the launcher offers no size the kind
+// draws no family for. extra_large takes large's, which a phone can fit.
+func widgetCells(families []string) (columns, rows int) {
+	switch {
+	case slices.Contains(families, "small"):
+		return 2, 2
+	case slices.Contains(families, "medium"):
+		return 4, 2
+	case slices.Contains(families, "large"), slices.Contains(families, "extra_large"):
+		return 4, 4
+	}
+	return 2, 2
 }
 
 func (m Manifest) layoutResources() []xmlResource {
@@ -112,21 +162,26 @@ func addWidgets(app *node, m Manifest) error {
 		setAttr(receiver, androidNS, "exported", "false")
 		setAttr(receiver, androidNS, "label", fmt.Sprintf("@0x%08x", nameResourceID(m.Icon != nil)+uint32(i*2+1)))
 		filter := &node{name: xml.Name{Local: "intent-filter"}}
-		for _, action := range []string{"android.appwidget.action.APPWIDGET_UPDATE", "android.intent.action.BOOT_COMPLETED", "android.intent.action.MY_PACKAGE_REPLACED", "android.intent.action.TIME_SET", "android.intent.action.TIMEZONE_CHANGED", "android.intent.action.LOCALE_CHANGED"} {
+		for _, action := range widgetActions {
 			a := &node{name: xml.Name{Local: "action"}}
 			setAttr(a, androidNS, "name", action)
 			filter.kids = append(filter.kids, a)
 		}
 		receiver.kids = append(receiver.kids, filter)
-		for _, meta := range []struct {
-			name, value string
-			resource    bool
-		}{
+		metas := []widgetMeta{
 			{"android.appwidget.provider", fmt.Sprintf("@0x%08x", first+uint32(i)), true},
 			{"dev.oneo.nsgo.widget.kind", w.Kind, false},
 			{"dev.oneo.nsgo.widget.description", fmt.Sprintf("@0x%08x", nameResourceID(m.Icon != nil)+uint32(i*2+2)), true},
 			{"dev.oneo.nsgo.widget.families", strings.Join(w.Families, ","), false},
-		} {
+		}
+		if len(w.Parameters) > 0 {
+			params, err := json.Marshal(w.Parameters)
+			if err != nil {
+				return err
+			}
+			metas = append(metas, widgetMeta{"dev.oneo.nsgo.widget.parameters", string(params), false})
+		}
+		for _, meta := range metas {
 			n := &node{name: xml.Name{Local: "meta-data"}}
 			setAttr(n, androidNS, "name", meta.name)
 			key := "value"
@@ -138,7 +193,25 @@ func addWidgets(app *node, m Manifest) error {
 		}
 		app.kids = append(app.kids, receiver)
 	}
+	if slices.ContainsFunc(m.Widgets, func(w Widget) bool { return len(w.Parameters) > 0 }) {
+		// The launcher starts the configuration activity of another app, so it is exported, and its filter names the launcher's action.
+		activity := &node{name: xml.Name{Local: "activity"}}
+		setAttr(activity, androidNS, "name", widgetConfigure)
+		setAttr(activity, androidNS, "exported", "true")
+		setAttr(activity, androidNS, "excludeFromRecents", "true")
+		filter := &node{name: xml.Name{Local: "intent-filter"}}
+		action := &node{name: xml.Name{Local: "action"}}
+		setAttr(action, androidNS, "name", "android.appwidget.action.APPWIDGET_CONFIGURE")
+		filter.kids = []*node{action}
+		activity.kids = []*node{filter}
+		app.kids = append(app.kids, activity)
+	}
 	return nil
+}
+
+type widgetMeta struct {
+	name, value string
+	resource    bool
 }
 
 type stringResource struct {
@@ -148,14 +221,21 @@ type stringResource struct {
 
 func (m Manifest) stringResources() []stringResource {
 	names := m.Names
-	if len(names) == 0 && len(m.Widgets) > 0 {
+	if len(names) == 0 && (len(m.Widgets) > 0 || len(m.Shortcuts) > 0) {
 		names = map[string]string{"": m.Label}
 	}
 	if len(names) == 0 {
 		return nil
 	}
 	out := []stringResource{{"app_name", names}}
-	for i, w := range m.Widgets {
+	out = append(out, widgetStrings(m.Widgets)...)
+	return append(out, m.shortcutStrings()...)
+}
+
+// widgetStrings are each widget's name, its kind by default, and description, in the order of their resources.
+func widgetStrings(widgets []Widget) []stringResource {
+	var out []stringResource
+	for i, w := range widgets {
 		names, descriptions := w.Names, w.Descriptions
 		if len(names) == 0 {
 			names = map[string]string{"": w.Kind}
@@ -177,10 +257,11 @@ func parseLayoutSize(s string) (uint32, error) {
 // parseDP encodes the integral dp dimensions used by provider metadata as an
 // Android complex value, with radix 23.0 and unit DIP.
 func parseDP(s string) (uint32, error) {
-	if !strings.HasSuffix(s, "dp") {
+	raw, ok := strings.CutSuffix(s, "dp")
+	if !ok {
 		return 0, fmt.Errorf("%q is not an integral dp dimension", s)
 	}
-	n, err := strconv.ParseUint(strings.TrimSuffix(s, "dp"), 10, 23)
+	n, err := strconv.ParseUint(raw, 10, 23)
 	if err != nil {
 		return 0, err
 	}

@@ -13,10 +13,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -40,20 +42,26 @@ var ResourceRoot = func() string {
 
 // ReadResource reads one of the app's resources by its slash-separated
 // path, as "asset:" sources do.
-func ReadResource(path string) ([]byte, error) { return readResource(path) }
+func ReadResource(path string) ([]byte, error) { return readResource(context.Background(), path) }
 
 // ReadAsset reads the app's bundled file from its native resource directory.
 func ReadAsset(ctx context.Context, path string) ([]byte, error) {
-	return driver.ReadAssetFile(ctx, ResourceRoot, path)
+	return readResource(ctx, path)
 }
 
 // readResource reads one of the app's resources by its slash-separated
-// path.
-func readResource(path string) ([]byte, error) {
+// path, confining reads to ResourceRoot (or the APK's assets on Android).
+func readResource(ctx context.Context, path string) ([]byte, error) {
+	if !driver.ValidAssetPath(path) {
+		return nil, fmt.Errorf("imageload: invalid asset path %q", path)
+	}
 	if runtime.GOOS == "android" {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return readAPKAsset(path)
 	}
-	return os.ReadFile(filepath.Join(ResourceRoot, filepath.FromSlash(path)))
+	return driver.ReadAssetFile(ctx, ResourceRoot, path)
 }
 
 // CacheBytes is the default byte budget of the in-memory encoded image cache.
@@ -63,15 +71,24 @@ const CacheBytes = int(driver.DefaultImageCacheLimit)
 type Progress func(loaded, total int64)
 
 var (
-	mu       sync.Mutex
-	inflight = map[string]*call{}
-	cache    = newLRU(driver.DefaultImageCacheLimit)
+	mu              sync.Mutex
+	inflight        = map[string]*call{}
+	checkedInflight = map[string]*checkedCall{}
+	cache           = newLRU(driver.DefaultImageCacheLimit)
 )
 
 // SetCacheLimit sets the maximum number of unkept encoded image bytes kept in memory. Negative values are clamped to zero. Excess unkept entries are evicted immediately in least-recently-used order while kept entries remain pinned until released.
 func SetCacheLimit(maxBytes int64) {
 	mu.Lock()
 	cache.setLimit(maxBytes)
+	mu.Unlock()
+}
+
+// Trim evicts every unkept entry from the in-memory encoded image cache
+// without changing the configured byte budget.
+func Trim() {
+	mu.Lock()
+	cache.trim()
 	mu.Unlock()
 }
 
@@ -187,14 +204,90 @@ func Load(ctx context.Context, src driver.ImageSource, progress Progress) ([]byt
 	}
 }
 
-const maxCheckedRedirects = 10
+type checkedWaiter struct {
+	check    func(string) error
+	progress Progress
+}
+
+type checkedCall struct {
+	done         chan struct{}
+	data         []byte
+	hops         []string
+	badLocation  string
+	policyDenied bool
+	err          error
+	waiters      []*checkedWaiter
+	cancel       context.CancelFunc
+}
+
+func (c *checkedCall) removeWaiter(w *checkedWaiter) {
+	for i, cur := range c.waiters {
+		if cur == w {
+			c.waiters = slices.Delete(c.waiters, i, i+1)
+			return
+		}
+	}
+}
+
+func (c *checkedCall) checkHop(next string) error {
+	mu.Lock()
+	checks := make([]func(string) error, len(c.waiters))
+	for i, w := range c.waiters {
+		checks[i] = w.check
+	}
+	mu.Unlock()
+	var firstErr error
+	for _, fn := range checks {
+		if err := fn(next); err == nil {
+			return nil
+		} else if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return context.Canceled
+}
+
+func (c *checkedCall) report(loaded, total int64) {
+	mu.Lock()
+	var ps []Progress
+	for _, w := range c.waiters {
+		if w.progress != nil {
+			ps = append(ps, w.progress)
+		}
+	}
+	mu.Unlock()
+	for _, p := range ps {
+		p(loaded, total)
+	}
+}
+
+func (c *checkedCall) fetch(ctx context.Context, canon string) {
+	data, hops, badLoc, policyDenied, err := fetchCheckedHTTP(ctx, canon, c.checkHop, c.report)
+	mu.Lock()
+	if checkedInflight[canon] == c {
+		delete(checkedInflight, canon)
+	}
+	if err == nil && ctx.Err() == nil {
+		cache.put(canon, data, hops, true)
+	}
+	c.data, c.hops, c.badLocation, c.policyDenied, c.err = data, hops, badLoc, policyDenied, err
+	mu.Unlock()
+	close(c.done)
+}
 
 func loadChecked(ctx context.Context, uri string, check func(string) error, progress Progress) ([]byte, error) {
 	switch {
 	case strings.HasPrefix(uri, "data:"):
 		return decodeDataURI(uri)
-	case strings.HasPrefix(uri, "asset:"):
-		return readResource(strings.TrimLeft(uri[len("asset:"):], "/"))
+	case driver.HasSchemePrefix(uri, "asset"):
+		rel, err := driver.ParseAssetURI(uri)
+		if err != nil {
+			return nil, err
+		}
+		return readResource(ctx, rel)
 	case driver.HasSchemePrefix(uri, "http"), driver.HasSchemePrefix(uri, "https"):
 		canon, err := driver.CanonicalHTTPURL(uri)
 		if err != nil {
@@ -203,28 +296,68 @@ func loadChecked(ctx context.Context, uri string, check func(string) error, prog
 		if err := check(canon); err != nil {
 			return nil, err
 		}
-		mu.Lock()
-		ent, ok := cache.get(canon)
-		mu.Unlock()
-		if ok && ent.hopsVerified {
-			for _, hop := range ent.hops {
-				if err := check(hop); err != nil {
-					return nil, err
+		for attempt := 0; ; attempt++ {
+			mu.Lock()
+			if ent, ok := cache.get(canon); ok && ent.hopsVerified {
+				mu.Unlock()
+				for _, hop := range ent.hops {
+					if err := check(hop); err != nil {
+						return nil, err
+					}
+				}
+				return ent.data, nil
+			}
+			var c *checkedCall
+			w := &checkedWaiter{check: check, progress: progress}
+			if attempt == 0 {
+				if existing := checkedInflight[canon]; existing != nil && len(existing.waiters) > 0 {
+					c = existing
+					c.waiters = append(c.waiters, w)
 				}
 			}
-			return ent.data, nil
+			if c == nil {
+				fetchCtx, cancel := context.WithCancel(context.Background())
+				c = &checkedCall{done: make(chan struct{}), cancel: cancel, waiters: []*checkedWaiter{w}}
+				if attempt == 0 || checkedInflight[canon] == nil {
+					checkedInflight[canon] = c
+				}
+				go c.fetch(fetchCtx, canon)
+			}
+			mu.Unlock()
+
+			select {
+			case <-c.done:
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				for _, hop := range c.hops {
+					if err := check(hop); err != nil {
+						return nil, err
+					}
+				}
+				if c.badLocation != "" {
+					if checkErr := check(c.badLocation); checkErr != nil {
+						return nil, checkErr
+					}
+					return nil, c.err
+				}
+				if c.err == nil {
+					return c.data, nil
+				}
+				if c.policyDenied && attempt == 0 {
+					continue
+				}
+				return nil, c.err
+			case <-ctx.Done():
+				mu.Lock()
+				c.removeWaiter(w)
+				if len(c.waiters) == 0 {
+					c.cancel()
+				}
+				mu.Unlock()
+				return nil, ctx.Err()
+			}
 		}
-		data, hops, err := fetchCheckedHTTP(ctx, canon, check, progress)
-		if err != nil {
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		mu.Lock()
-		cache.put(canon, data, hops, true)
-		mu.Unlock()
-		return data, nil
 	default:
 		// Local file (file: URL or bare path): re-resolve symlinks and verify
 		// against fs.read right before reading to prevent symlink-swap TOCTOU.
@@ -241,65 +374,51 @@ func loadChecked(ctx context.Context, uri string, check func(string) error, prog
 	}
 }
 
-func fetchCheckedHTTP(ctx context.Context, startURL string, check func(string) error, progress Progress) ([]byte, []string, error) {
+func fetchCheckedHTTP(ctx context.Context, startURL string, check func(string) error, progress Progress) ([]byte, []string, string, bool, error) {
 	cur := startURL
 	hops := []string{cur}
-	for range maxCheckedRedirects + 1 {
+	for range MaxRedirects + 1 {
 		resp, err := getNoRedirect(ctx, cur, Header{}, progress)
 		if err != nil {
-			return nil, nil, err
+			return nil, hops, "", false, err
 		}
-		switch resp.Status {
-		case 200, 203:
-			return resp.Body, hops, nil
-		case 301, 302, 303, 307, 308:
-			if len(hops) > maxCheckedRedirects {
-				return nil, nil, fmt.Errorf("imageload: %s: too many redirects", startURL)
+		if resp.Status == 200 || resp.Status == 203 {
+			return resp.Body, hops, "", false, nil
+		}
+		if IsRedirectStatus(resp.Status) {
+			if len(hops) > MaxRedirects {
+				return nil, hops, "", false, fmt.Errorf("imageload: %s: too many redirects", startURL)
 			}
 			loc := resp.Header.Get("Location")
-			if loc == "" {
-				return nil, nil, fmt.Errorf("imageload: %s: redirect without Location", cur)
+			if strings.TrimSpace(loc) == "" {
+				return nil, hops, "", false, fmt.Errorf("imageload: %s: redirect without Location", cur)
 			}
 			next, err := resolveCheckedRedirect(cur, loc)
 			if err != nil {
-				if checkErr := check(loc); checkErr != nil {
-					return nil, nil, checkErr
-				}
-				return nil, nil, err
+				return nil, hops, loc, false, err
 			}
 			if err := check(next); err != nil {
-				return nil, nil, err
+				return nil, append(hops, next), "", true, err
 			}
 			hops = append(hops, next)
 			cur = next
-		default:
-			return nil, nil, fmt.Errorf("imageload: %s: status %d", cur, resp.Status)
+			continue
 		}
+		return nil, hops, "", false, fmt.Errorf("imageload: %s: status %d", cur, resp.Status)
 	}
-	return nil, nil, fmt.Errorf("imageload: %s: too many redirects", startURL)
+	return nil, hops, "", false, fmt.Errorf("imageload: %s: too many redirects", startURL)
 }
 
 func resolveCheckedRedirect(baseRaw, loc string) (string, error) {
-	if strings.ContainsAny(loc, "\r\n\x00") {
-		return "", errors.New("imageload: redirect Location contains control characters")
-	}
-	beforeQuery := loc
-	if i := strings.IndexAny(beforeQuery, "?#"); i >= 0 {
-		beforeQuery = beforeQuery[:i]
-	}
-	if strings.ContainsRune(beforeQuery, '\\') {
-		return "", errors.New("imageload: redirect Location contains backslash")
-	}
 	base, err := url.Parse(baseRaw)
 	if err != nil {
 		return "", err
 	}
-	ref, err := url.Parse(loc)
+	next, err := resolveRedirectLocation(base, loc)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("imageload: %w", err)
 	}
-	resolved := base.ResolveReference(ref)
-	return driver.CanonicalHTTPURL(resolved.String())
+	return next, nil
 }
 
 // Info answers an ItemImageInfo: it loads the item's source, which keeps
@@ -349,8 +468,12 @@ func fetch(ctx context.Context, uri string, progress Progress) ([]byte, error) {
 	switch {
 	case strings.HasPrefix(uri, "data:"):
 		return decodeDataURI(uri)
-	case strings.HasPrefix(uri, "asset:"):
-		return readResource(strings.TrimLeft(uri[len("asset:"):], "/"))
+	case driver.HasSchemePrefix(uri, "asset"):
+		rel, err := driver.ParseAssetURI(uri)
+		if err != nil {
+			return nil, err
+		}
+		return readResource(ctx, rel)
 	case strings.HasPrefix(uri, "file:"):
 		u, err := url.Parse(uri)
 		if err != nil {
@@ -427,7 +550,7 @@ func readContext(ctx context.Context, r io.Reader, total int64, progress Progres
 		if n > 0 && progress != nil {
 			progress(int64(len(buf)), max(total, 0))
 		}
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			if cerr := ctx.Err(); cerr != nil {
 				return nil, cerr
 			}
@@ -442,16 +565,63 @@ func readContext(ctx context.Context, r io.Reader, total int64, progress Progres
 	}
 }
 
+const (
+	readAllMinInitCap = 32 << 10
+	readAllMaxInitCap = 4 << 20
+)
+
+func readAllInitCap(total, limit int64) int {
+	c := min(max(total, int64(readAllMinInitCap)), int64(readAllMaxInitCap))
+	if limit > 0 && limit < c {
+		// +1 lets the read detect a body exceeding limit in one step.
+		if limit < math.MaxInt64 {
+			c = limit + 1
+		} else {
+			c = limit
+		}
+	}
+	return int(c)
+}
+
 // ReadAll reads r to its end, total bytes long or 0 when unknown,
 // calling progress as it goes: what an HTTP client reads a body with.
+// It caps initial slice preallocation and enforces DownloadLimit.
 func ReadAll(r io.Reader, total int64, progress Progress) ([]byte, error) {
-	buf := make([]byte, 0, max(total, 32<<10))
+	return ReadAllLimit(r, total, DownloadLimit(), progress)
+}
+
+// ReadAllLimit reads r to its end up to limit bytes (defaulting to
+// DownloadLimit when limit <= 0), capping initial slice preallocation against
+// untrusted Content-Length headers and returning ErrResponseTooLarge when the
+// stream exceeds limit.
+func ReadAllLimit(r io.Reader, total, limit int64, progress Progress) ([]byte, error) {
+	if limit <= 0 {
+		limit = DownloadLimit()
+	}
+	maxRead := limit
+	if maxRead < math.MaxInt64 {
+		maxRead = limit + 1
+	}
+	buf := make([]byte, 0, readAllInitCap(total, limit))
 	for {
-		if len(buf) == cap(buf) {
-			buf = append(buf, 0)[:len(buf)]
+		if int64(len(buf)) > limit {
+			return nil, fmt.Errorf("%w (limit %d bytes)", ErrResponseTooLarge, limit)
 		}
-		n, err := r.Read(buf[len(buf):cap(buf)])
+		if len(buf) == cap(buf) {
+			nextCap := min(max(int64(cap(buf))*2, int64(readAllMinInitCap)), maxRead)
+			if nextCap <= int64(len(buf)) {
+				return nil, fmt.Errorf("%w (limit %d bytes)", ErrResponseTooLarge, limit)
+			}
+			grown := make([]byte, len(buf), int(nextCap))
+			copy(grown, buf)
+			buf = grown
+		}
+		end := min(int64(cap(buf)), maxRead)
+		n, err := r.Read(buf[len(buf):int(end)])
 		buf = buf[:len(buf)+n]
+		if int64(len(buf)) > limit {
+			return nil, fmt.Errorf("%w (limit %d bytes)", ErrResponseTooLarge, limit)
+		}
 		if n > 0 && progress != nil {
 			progress(int64(len(buf)), max(total, 0))
 		}
@@ -524,13 +694,7 @@ func newLRU(limit int64) *lru {
 	if limit < 0 {
 		limit = 0
 	}
-	return &lru{
-		limit:       limit,
-		order:       list.New(),
-		items:       map[string]*list.Element{},
-		kept:        map[string]int{},
-		keptByOwner: map[any]map[string]int{},
-	}
+	return &lru{limit: limit}
 }
 
 func (c *lru) get(key string) (*entry, bool) {
@@ -557,6 +721,10 @@ func (c *lru) put(key string, data []byte, hops []string, hopsVerified bool) {
 		c.evict()
 		return
 	}
+	if c.order == nil {
+		c.order = list.New()
+		c.items = map[string]*list.Element{}
+	}
 	c.items[key] = c.order.PushFront(&entry{key: key, data: data, hops: hops, hopsVerified: hopsVerified})
 	c.totalBytes += n
 	if !isKept {
@@ -574,9 +742,15 @@ func (c *lru) setLimit(maxBytes int64) {
 }
 
 func (c *lru) keep(owner any, key string) {
+	if c.kept == nil {
+		c.kept = map[string]int{}
+	}
 	wasKept := c.kept[key] > 0
 	c.kept[key]++
 	if owner != nil {
+		if c.keptByOwner == nil {
+			c.keptByOwner = map[any]map[string]int{}
+		}
 		m := c.keptByOwner[owner]
 		if m == nil {
 			m = map[string]int{}
@@ -637,7 +811,28 @@ func (c *lru) releaseOwner(owner any) {
 }
 
 func (c *lru) evict() {
+	if c.order == nil {
+		return
+	}
 	for e := c.order.Back(); e != nil && (c.unkeptBytes > c.limit || c.limit == 0); {
+		prev := e.Prev()
+		ent := e.Value.(*entry)
+		if c.kept[ent.key] == 0 {
+			n := int64(len(ent.data))
+			c.order.Remove(e)
+			delete(c.items, ent.key)
+			c.totalBytes -= n
+			c.unkeptBytes -= n
+		}
+		e = prev
+	}
+}
+
+func (c *lru) trim() {
+	if c.order == nil {
+		return
+	}
+	for e := c.order.Back(); e != nil; {
 		prev := e.Prev()
 		ent := e.Value.(*entry)
 		if c.kept[ent.key] == 0 {

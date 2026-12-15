@@ -3,6 +3,7 @@
 package windows
 
 import (
+	"context"
 	"math"
 	"slices"
 	"strconv"
@@ -51,10 +52,10 @@ const (
 	contextFromKey = ^uintptr(0) // lParam -1: Shift+F10 or the menu key
 )
 
-// setClipboard puts text on the clipboard.
-func (w *window) setClipboard(text string) {
+// setClipboard puts text on the clipboard and reports whether it did; it does not while another app holds the clipboard open.
+func (w *window) setClipboard(text string) (ok bool) {
 	if r, _, _ := openClipboard.Call(w.hwnd); r == 0 {
-		return
+		return false
 	}
 	defer closeClipboard.Call()
 	emptyClipboard.Call()
@@ -62,18 +63,20 @@ func (w *window) setClipboard(text string) {
 	size := uintptr(len(units) * 2)
 	h, _, _ := globalAlloc.Call(gmemMoveable, size)
 	if h == 0 {
-		return
+		return false
 	}
 	p, _, _ := globalLock.Call(h)
 	if p == 0 {
 		globalFree.Call(h)
-		return
+		return false
 	}
 	rtlMoveMemory.Call(p, uintptr(unsafe.Pointer(&units[0])), size)
 	globalUnlock.Call(h)
 	if r, _, _ := setClipboardData.Call(cfUnicodeText, h); r == 0 {
 		globalFree.Call(h) // the clipboard owns it only on success
+		return false
 	}
+	return true
 }
 
 // clipboard returns the clipboard's text, "" when it holds none.
@@ -342,8 +345,13 @@ func (w *window) keyDown(vk, lParam uintptr) bool {
 		}
 		return false
 	}
-	consumed := w.engine.DispatchKeyDown(ev)
-	if consumed && !modifier {
+	if w.destroying || w.destroyed {
+		return false
+	}
+	consumed, status := dispatchKeyDownBounded(w.closed, windowsKeyDownWait, func(ctx context.Context) (bool, error) {
+		return w.engine.DispatchKeyDownContext(ctx, ev)
+	})
+	if status == winWaitCompleted && consumed && !modifier {
 		w.keyMatcher.Reset()
 		return true
 	}
@@ -502,7 +510,9 @@ func (v *view) PointerChildren(local driver.Point) (driver.Point, []*view) {
 	return v.contentPoint(local), v.children
 }
 
-func (v *view) PointerModal() bool { return v.kind == driver.KindModal }
+func (v *view) PointerModal() bool {
+	return v.kind == driver.KindModal || v.props.BeyondWindow || v.events.Has(driver.EventPressOutside)
+}
 
 func (v *view) ScrollbarContains(local driver.Point) bool {
 	if in := v.field; v.kind == driver.KindInput && in != nil && in.multiline() {
@@ -533,15 +543,20 @@ func (v *view) reach(p driver.Point) (self, children bool) {
 	return self, children
 }
 
-// press reports a click at p, with the modifiers and count of the
-// button's press: on text with links, with the offset of the character
-// under it; elsewhere the engine finds the view.
-func (w *window) press(at driver.Point) {
+// pressTarget is the view a click at at goes to.
+func (w *window) pressTarget(at driver.Point) *view {
 	root := w.view(w.root)
 	if root == nil {
-		return
+		return nil
 	}
-	v := hit(root, at, func(v *view) bool { return v.events.Has(driver.EventPress) || v.kind == driver.KindInput })
+	return hit(root, at, func(v *view) bool { return v.events.Has(driver.EventPress) || v.kind == driver.KindInput })
+}
+
+// pressOn reports a click at at on v, its press target, with the
+// modifiers and count of the button's press: on text with links, with
+// the offset of the character under it; elsewhere the engine finds the
+// view.
+func (w *window) pressOn(v *view, at driver.Point) {
 	if v == nil {
 		return
 	}

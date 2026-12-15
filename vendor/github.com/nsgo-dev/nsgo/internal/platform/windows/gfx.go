@@ -36,6 +36,13 @@ type gfx struct {
 	brush      *comObject
 	brushColor driver.Color
 	brushSet   bool
+	// emojiAtlas caches rasterized Windows 11 COLRv1 color emoji tiles in GPU
+	// bitmaps, created lazily on first emoji draw.
+	emojiAtlas *emojiAtlas
+	// canvasShade holds per-device Direct3D canvas shader state, set and
+	// released lazily by canvasshade.go so apps without canvas shaders link none of it.
+	canvasShade        any
+	releaseCanvasShade func()
 }
 
 var (
@@ -65,6 +72,19 @@ func deviceLost() {
 		g.release()
 		mainGfx = nil
 	}
+	gfxGeneration++
+}
+
+// releaseMainGfx releases the main thread's shared graphics devices once no
+// windows remain, advancing gfxGeneration so package-level device caches
+// rebuild cleanly if another Run starts in the same process.
+func releaseMainGfx() {
+	if mainGfx == nil {
+		return
+	}
+	g := mainGfx
+	mainGfx = nil
+	g.release()
 	gfxGeneration++
 }
 
@@ -116,6 +136,15 @@ func newGfx() (*gfx, error) {
 }
 
 func (g *gfx) release() {
+	if g.emojiAtlas != nil {
+		g.emojiAtlas.release()
+		g.emojiAtlas = nil
+	}
+	if g.releaseCanvasShade != nil {
+		g.releaseCanvasShade()
+		g.releaseCanvasShade = nil
+		g.canvasShade = nil
+	}
 	releaseAll(&g.brush, &g.record, &g.bake, &g.dc, &g.device, &g.factory, &g.d3d)
 	g.brushSet = false
 }
@@ -179,8 +208,10 @@ type swapChain struct {
 	width, height uint32
 	generation    uint64
 	composed      bool
-	// drawn is set once a frame was presented.
-	drawn bool
+	// drawn is set once a frame was presented; usedPresent1 reports whether
+	// the last present succeeded with Present1 dirty rects.
+	drawn        bool
+	usedPresent1 bool
 	// edge is the background color last set, where a resize uncovers
 	// the window past the last frame.
 	edge driver.Color
@@ -196,6 +227,10 @@ func newSwapChain(g *gfx, hwnd uintptr, width, height uint32, composed bool) (*s
 		swap, err := compositionSwapChain(g, width, height)
 		if err != nil {
 			return nil, err
+		}
+		if d1 := g.d3d.query(&iidDXGIDevice1); d1 != nil {
+			d1.call(dxgiDeviceSetMaxFrameLatency, 1)
+			d1.release()
 		}
 		return &swapChain{swap: swap, width: width, height: height, generation: gfxGeneration, composed: true}, nil
 	}
@@ -268,6 +303,7 @@ func (s *swapChain) resize(width, height uint32) error {
 		return hresultError("the swap chain could not resize", hr)
 	}
 	s.width, s.height = width, height
+	s.drawn = false
 	return nil
 }
 
@@ -317,14 +353,24 @@ type presentParameters struct {
 // compositor's next frame for a composition swap chain; changed are the
 // areas that differ from the last frame unless all did.
 func (s *swapChain) present(changed []rect, all bool) uintptr {
+	sync := uintptr(1)
 	if s.composed {
-		return s.swap.call(swapPresent, 0, 0)
+		sync = 0
 	}
-	if all || len(changed) == 0 {
-		hr := s.swap.call(swapPresent, 1, 0)
-		s.drawn = s.drawn || !failed(hr)
+	if all || len(changed) == 0 || !s.drawn {
+		s.usedPresent1 = false
+		hr := s.swap.call(swapPresent, sync, 0)
+		s.drawn = s.drawn || presentedOK(hr)
 		return hr
 	}
 	params := presentParameters{dirtyRects: uint32(len(changed)), rects: &changed[0]}
-	return s.swap.call(swapPresent1, 1, 0, uintptr(unsafe.Pointer(&params)))
+	hr := s.swap.call(swapPresent1, sync, 0, uintptr(unsafe.Pointer(&params)))
+	if failed(hr) && !isDeviceLostHR(hr) {
+		s.usedPresent1 = false
+		hr = s.swap.call(swapPresent, sync, 0)
+		s.drawn = s.drawn || presentedOK(hr)
+		return hr
+	}
+	s.usedPresent1 = presentedOK(hr)
+	return hr
 }

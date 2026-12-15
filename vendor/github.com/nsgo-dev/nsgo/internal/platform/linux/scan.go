@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"bytes"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -274,7 +275,7 @@ func (w *window) openCamera(sc *codeScanner) {
 // accessCamera asks the desktop portal for access to the camera for sc, whose Response (scanPortalResponse) opens its stream.
 func (w *window) accessCamera(sc *codeScanner) {
 	appID := w.appID
-	portalQueue() <- func() {
+	portalQueue().enqueue(func() {
 		bus := portalBus(appID)
 		if bus == 0 {
 			w.post(func() { w.finishScanner(sc, nil, "the desktop camera portal is unavailable") })
@@ -297,16 +298,16 @@ func (w *window) accessCamera(sc *codeScanner) {
 				w.finishScanner(sc, nil, "the desktop camera portal is unavailable")
 				return
 			}
-			portalQueue() <- func() {
+			portalQueue().enqueue(func() {
 				reply := portalCall(bus, globalShortcutPath, cameraPortalIface, "AccessCamera", portalOptions(token))
 				if reply == 0 {
 					w.post(func() { w.finishScanner(sc, nil, "the desktop camera portal is unavailable") })
 					return
 				}
 				gVariantUnref(reply)
-			}
+			})
 		})
-	}
+	})
 }
 
 // scanPortalResponse handles org.freedesktop.portal.Request.Response for AccessCamera.
@@ -329,20 +330,22 @@ func scanPortalResponse(conn, sender, path, iface, signal, params, data uintptr)
 		return
 	}
 	bus := sc.bus
-	portalQueue() <- func() {
+	portalQueue().enqueue(func() {
 		fd := openPipeWireRemote(bus)
 		if fd < 0 {
 			w.post(func() { w.finishScanner(sc, nil, "failed to open camera stream") })
 			return
 		}
-		w.post(func() {
+		if !w.post(func() {
 			if sc.done.Load() || w.scanner != sc {
 				syscall.Close(int(fd))
 				return
 			}
 			sc.startPipelineAndDialog(fd)
-		})
-	}
+		}) {
+			syscall.Close(int(fd))
+		}
+	})
 }
 
 // openPipeWireRemote calls org.freedesktop.portal.Camera.OpenPipeWireRemote and returns the PipeWire fd, or -1 on error.
@@ -480,7 +483,9 @@ func (sc *codeScanner) pullFrames(pipeline, sink, bus uintptr, fd int32) {
 		if bus != 0 {
 			if msg := gstBusPopFiltered(bus, gstMessageError|gstMessageEOS); msg != 0 {
 				var gerr uintptr
-				gstMessageParseError(msg, &gerr, 0)
+				if (*gstMessageHeader)(cPointer(msg)).kind == gstMessageError {
+					gstMessageParseError(msg, &gerr, 0)
+				}
 				gstMiniObjectUnref(msg)
 				errText := "the camera stream ended"
 				if gerr != 0 {
@@ -493,6 +498,7 @@ func (sc *codeScanner) pullFrames(pipeline, sink, bus uintptr, fd int32) {
 		sample := gstAppSinkTryPullSample(sink, scanPullTimeoutNS)
 		if sample == 0 {
 			if gstAppSinkIsEOS(sink) != 0 {
+				sc.w.post(func() { sc.w.finishScanner(sc, nil, "the camera stream ended") })
 				return
 			}
 			continue
@@ -542,7 +548,7 @@ func (sc *codeScanner) pullFrames(pipeline, sink, bus uintptr, fd int32) {
 			continue
 		}
 		sc.lastScan.Store(now)
-		decodePix := append([]byte(nil), pix...)
+		decodePix := bytes.Clone(pix)
 		go func() {
 			defer sc.reading.Store(false)
 			code := codescan.DecodeBGRA(decodePix, width, height, width*4, sc.req)

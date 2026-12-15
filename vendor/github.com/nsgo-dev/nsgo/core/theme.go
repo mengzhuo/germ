@@ -5,6 +5,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/nsgo-dev/nsgo/core/internal/parse"
 )
 
 // Palette is a theme's colors in one appearance. Its roles are NSGo's;
@@ -146,6 +148,14 @@ type Theme struct {
 	// Tailwind is the Tailwind theme the subtree's classes resolve
 	// against; nil is Tailwind's default.
 	Tailwind *Tailwind
+	// Dynamic shows the theme in the system's dynamic colors where the
+	// device has them (Env.DynamicColors), following a new wallpaper in
+	// place: the accent is the scheme's primary, the page, cards, text
+	// and edges its surfaces, texts on them and outlines, and the roles
+	// package ui, shadcn/ui's tokens and the system's tab bar and switch
+	// name follow them. The semantic colors, radius and fonts stay the
+	// theme's, and so do its colors where the device has none.
+	Dynamic bool
 }
 
 // Clone returns a copy of t that shares nothing with it.
@@ -259,7 +269,7 @@ func defaultShadcnDark() map[string]Color {
 // Tokens, radius and font-sans and font-mono setting Radius, Sans and
 // Mono too.
 func ParseTheme(data []byte) (*Theme, error) {
-	raw, err := parseYAML(data)
+	raw, err := parse.YAML(data)
 	if err != nil {
 		return nil, fmt.Errorf("core: theme: %w", err)
 	}
@@ -300,7 +310,7 @@ func ParseTheme(data []byte) (*Theme, error) {
 		p    *Palette
 		name string
 	}{{&t.Light, "light"}, {&t.Dark, "dark"}} {
-		colors, err := yamlStringMap(root[m.name], m.name)
+		colors, err := parse.StringMap(root[m.name], m.name)
 		if err != nil {
 			return nil, fmt.Errorf("core: theme: %w", err)
 		}
@@ -317,15 +327,15 @@ func ParseTheme(data []byte) (*Theme, error) {
 		if !ok {
 			return nil, fmt.Errorf("core: theme: cssVars must be a map")
 		}
-		themeVars, err := yamlStringMap(vars["theme"], "cssVars.theme")
+		themeVars, err := parse.StringMap(vars["theme"], "cssVars.theme")
 		if err != nil {
 			return nil, fmt.Errorf("core: theme: %w", err)
 		}
-		lightVars, err := yamlStringMap(vars["light"], "cssVars.light")
+		lightVars, err := parse.StringMap(vars["light"], "cssVars.light")
 		if err != nil {
 			return nil, fmt.Errorf("core: theme: %w", err)
 		}
-		darkVars, err := yamlStringMap(vars["dark"], "cssVars.dark")
+		darkVars, err := parse.StringMap(vars["dark"], "cssVars.dark")
 		if err != nil {
 			return nil, fmt.Errorf("core: theme: %w", err)
 		}
@@ -495,6 +505,9 @@ func (cx *Scope) SetTheme(t *Theme) {
 		o.values = map[any]any{}
 	}
 	o.values[scopeTheme{}] = NewSignal(o, t)
+	if o.parent != nil {
+		o.rt.subtreeTheme = true
+	}
 }
 
 // SetSubtreeAppearance shows cx and everything it builds from now on
@@ -522,11 +535,37 @@ func (cx *Scope) Theme() *Theme {
 	for s := cx.current(); s != nil; s = s.parent {
 		if sig, ok := s.values[scopeTheme{}].(*Signal[*Theme]); ok {
 			if t := sig.Get(); t != nil {
-				return t
+				return cx.dynamicTheme(t)
 			}
 		}
 	}
 	return cx.rt.defaultTheme()
+}
+
+// dynamicTheme is t in the system's dynamic colors if it asks for them
+// (Theme.Dynamic) and the device has them, made once for each scheme.
+func (cx *Scope) dynamicTheme(t *Theme) *Theme {
+	if !t.Dynamic {
+		return t
+	}
+	colors, ok := cx.Env().DynamicColors()
+	if !ok {
+		return t
+	}
+	rt := cx.rt
+	// A new scheme, or more themes than an app sets, starts again.
+	if rt.dynamicColors != colors || len(rt.dynamicThemes) >= 16 {
+		rt.dynamicColors, rt.dynamicThemes = colors, nil
+	}
+	if d := rt.dynamicThemes[t]; d != nil {
+		return d
+	}
+	d := t.withDynamicColors(colors)
+	if rt.dynamicThemes == nil {
+		rt.dynamicThemes = map[*Theme]*Theme{}
+	}
+	rt.dynamicThemes[t] = d
+	return d
 }
 
 // Dark reports whether cx's subtree shows dark: as the nearest
@@ -578,14 +617,34 @@ func (cx *Scope) palettePtr() *Palette {
 	return p
 }
 
-// textColorBinding shares one palette subscription among an owner's views. Only views that use default ink need resolving when that ink changes.
+// paletteScope returns the nearest scope owning a theme or subtree appearance override for owner within t, or t.root when none does.
+func (t *Tree) paletteScope(owner *Scope) *Scope {
+	if !t.rt.subtreeTheme && !t.rt.subtreeAppearance {
+		return t.root
+	}
+	for s := owner; s != nil && s != t.root; s = s.parent {
+		if s.values != nil {
+			if _, ok := s.values[scopeTheme{}]; ok {
+				return s
+			}
+			if _, ok := s.values[scopeAppearance{}]; ok {
+				return s
+			}
+		}
+	}
+	return t.root
+}
+
+// textColorBinding shares one palette subscription among a palette scope's views. Only views that start a palette scope need resolving when that ink changes; their descendants inherit it during resolve.
 type textColorBinding struct {
 	color Color
 	nodes map[*node]struct{}
 }
 
-func (t *Tree) paletteText(n *node) Color {
-	owner := n.owner
+func (t *Tree) paletteText(n *node, owner *Scope) Color {
+	if owner == nil {
+		owner = n.owner
+	}
 	b := t.textColors[owner]
 	if b == nil {
 		if t.textColors == nil {
@@ -612,6 +671,9 @@ func (t *Tree) paletteText(n *node) Color {
 				}
 			})
 		})
+	}
+	if n.ink != nil && n.ink != b {
+		delete(n.ink.nodes, n)
 	}
 	b.nodes[n] = struct{}{}
 	n.ink = b

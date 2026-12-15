@@ -14,6 +14,8 @@
 //		}},
 //	})
 //
+// A kind whose parameters nsgo.yaml lists lets the user pick, as they add or edit a widget, one of the options the app sets with SetOptions for each, and shows the timeline UpdateConfigured gives that configuration.
+//
 // Apple extensions draw the views with SwiftUI and Android providers with the Java runtime, running none of the app's Go code: a widget shows what the app wrote last, until it writes again, and a tap outside its Buttons opens the app. Update can be called from any goroutine, before nsgo.Run too. Elsewhere than macOS, iOS and Android, and in an app not built with its widgets, it reports why it cannot show them. Like microphone, the package reaches the system directly and stands apart from the engine.
 //
 // The same extension draws the app's Live Activities on the Lock Screen
@@ -75,22 +77,23 @@ var ErrNoWidgets = errors.New("widget: the app has no widgets: list them in nsgo
 
 var kindPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
+func checkKind(kind string) error {
+	if !kindPattern.MatchString(kind) {
+		return fmt.Errorf("widget: %q is not a kind of widget: letters, digits, '.', '_' and '-', up to 64", kind)
+	}
+	return nil
+}
+
 // Update makes the widgets of a kind show a timeline of entries, from the
 // one whose date passed last, and asks the system to show it at once. The
 // kind is one of nsgo.yaml's widgets. Without entries, the widgets show
 // their placeholder: the kind's name and description.
 //
-// On Apple platforms a foreground app can update as often as it likes,
-// and a background app a few dozen times a day. Android publishes file
-// changes at once and may defer future entries through its inexact alarms.
+// On Apple platforms a foreground app can update as often as it likes, and a background app a few dozen times a day. Android publishes file changes at once and may defer future entries through its inexact alarms. A HarmonyOS card draws only the text of the entry current when Update runs and does not advance to later ones, and it takes any kind, as its host does not know nsgo.yaml's.
+//
+// A kind with parameters shows this timeline in the widgets whose configuration has none of its own: see UpdateConfigured.
 func Update(kind string, entries ...Entry) error {
-	if !kindPattern.MatchString(kind) {
-		return fmt.Errorf("widget: %q is not a kind of widget: letters, digits, '.', '_' and '-', up to 64", kind)
-	}
-	if host := testHost(); host != nil && host.Update != nil {
-		return host.Update(kind, entries)
-	}
-	return publish(kind, entries, time.Now())
+	return UpdateConfigured(kind, nil, entries...)
 }
 
 // Available reports whether the app has widgets that Update can update:
@@ -102,8 +105,8 @@ func Available() bool {
 	return available()
 }
 
-type widgetTest = driver.WidgetTest[Entry, *Activity, ActivityContent, ActivityOptions, Dismissal]
+type widgetTest = driver.WidgetTest[Entry, Option, *Activity, ActivityContent, ActivityOptions, Dismissal]
 
 func testHost() *widgetTest {
-	return driver.CurrentWidgetTest[Entry, *Activity, ActivityContent, ActivityOptions, Dismissal]()
+	return driver.CurrentWidgetTest[Entry, Option, *Activity, ActivityContent, ActivityOptions, Dismissal]()
 }

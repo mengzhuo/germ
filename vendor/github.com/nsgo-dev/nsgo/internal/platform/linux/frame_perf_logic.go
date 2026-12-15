@@ -32,7 +32,7 @@ func classifyStyleInvalidation(old, next *driver.ViewStyle, hadTransition, hasTr
 		return invalidateNone, false
 	}
 	// Visibility or active transitions/keyframes may alter both placement and paint.
-	if old.Hidden != next.Hidden || hadTransition || hasTransition || old.Animation != next.Animation {
+	if old.Hidden != next.Hidden || hadTransition || hasTransition || !old.Animation.Equal(next.Animation) {
 		return invalidateBoth, allocSelf
 	}
 	transformChanged := old.Transform != next.Transform || old.Origin != next.Origin || old.OriginZ != next.OriginZ
@@ -117,7 +117,7 @@ func classifyFrameInvalidation(oldFrame, newFrame driver.Bounds) viewInvalidatio
 // styleHasTransform reports whether style applies any non-identity transform
 // beyond its frame origin.
 func styleHasTransform(s *driver.ViewStyle) bool {
-	return s.Transform != (driver.Transform{}) || s.Animation.Keyframes != 0
+	return s.Transform != (driver.Transform{}) || s.Animation.Active()
 }
 
 // pathCacheKey identifies a rounded rectangle GskPath so GSK can reuse its

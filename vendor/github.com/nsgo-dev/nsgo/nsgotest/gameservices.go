@@ -23,9 +23,11 @@ type GameServicesScoreQuery struct {
 type fakeGameServices struct {
 	mu                sync.Mutex
 	player            core.GamePlayer
+	identityProof     core.GameIdentityProof
 	friends           map[string]bool
 	opErr             error
 	authErr           error
+	identityProofErr  error
 	achievements      map[string]core.GameAchievement
 	submittedScores   []core.GameScoreEntry
 	leaderboards      map[string][]core.GameScoreEntry
@@ -65,6 +67,32 @@ func (f *fakeGameServices) Authenticate(done func(driver.GamePlayer, error)) {
 	done(player, err)
 }
 
+func cloneIdentityProof(p core.GameIdentityProof) core.GameIdentityProof {
+	p.Signature = slices.Clone(p.Signature)
+	p.Salt = slices.Clone(p.Salt)
+	return p
+}
+
+func (f *fakeGameServices) IdentityProof(done func(driver.GameIdentityProof, error)) {
+	f.mu.Lock()
+	var (
+		proof core.GameIdentityProof
+		err   error
+	)
+	switch {
+	case f.identityProofErr != nil:
+		err = f.identityProofErr
+	case f.opErr != nil:
+		err = f.opErr
+	case !f.player.Authenticated:
+		err = driver.ErrGameServicesUnauthenticated
+	default:
+		proof = cloneIdentityProof(f.identityProof)
+	}
+	f.mu.Unlock()
+	done(proof, err)
+}
+
 func (f *fakeGameServices) ReportAchievement(id string, percent float64, done func(error)) {
 	if math.IsNaN(percent) || percent < 0 {
 		percent = 0
@@ -80,9 +108,7 @@ func (f *fakeGameServices) ReportAchievement(id string, percent float64, done fu
 		err = driver.ErrGameServicesUnauthenticated
 	default:
 		prev := f.achievements[id]
-		if percent < prev.PercentComplete {
-			percent = prev.PercentComplete
-		}
+		percent = max(percent, prev.PercentComplete)
 		f.achievements[id] = core.GameAchievement{
 			ID:              id,
 			PercentComplete: percent,
@@ -111,9 +137,7 @@ func (f *fakeGameServices) SubmitScore(leaderboardID string, score int64, done f
 		f.submittedScores = append(f.submittedScores, entry)
 		entries := f.leaderboards[leaderboardID]
 		if idx := slices.IndexFunc(entries, func(e core.GameScoreEntry) bool { return e.PlayerID == f.player.ID }); idx >= 0 {
-			if score > entries[idx].Score {
-				entries[idx].Score = score
-			}
+			entries[idx].Score = max(entries[idx].Score, score)
 			if f.player.DisplayName != "" {
 				entries[idx].DisplayName = f.player.DisplayName
 			}
@@ -219,6 +243,24 @@ func (a *App) SetGameServicesError(err error) {
 func (a *App) SetGameServicesAuthError(err error) {
 	a.gameServices.mu.Lock()
 	a.gameServices.authErr = err
+	a.gameServices.mu.Unlock()
+}
+
+// SetGameServicesIdentityProof sets the proof returned by subsequent
+// gameservices.IdentityProof calls on this app once the local player is
+// authenticated.
+func (a *App) SetGameServicesIdentityProof(p core.GameIdentityProof) {
+	a.gameServices.mu.Lock()
+	a.gameServices.identityProof = cloneIdentityProof(p)
+	a.gameServices.mu.Unlock()
+}
+
+// SetGameServicesIdentityProofError configures an error returned by subsequent
+// gameservices.IdentityProof calls on this app (such as
+// gameservices.ErrUnavailable). Pass nil to clear the error.
+func (a *App) SetGameServicesIdentityProofError(err error) {
+	a.gameServices.mu.Lock()
+	a.gameServices.identityProofErr = err
 	a.gameServices.mu.Unlock()
 }
 

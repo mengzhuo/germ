@@ -15,13 +15,16 @@ package harmonyos
 import (
 	"encoding/base64"
 	"encoding/json"
-	"log"
 	"path/filepath"
+	"sync/atomic"
 	"syscall/js"
 	"time"
 
+	_ "github.com/nsgo-dev/nsgo/desktop/locales"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
+	"github.com/nsgo-dev/nsgo/internal/logging"
+	"github.com/nsgo-dev/nsgo/internal/platform/webstorage"
 )
 
 // Options configure the app.
@@ -36,13 +39,14 @@ type Options struct {
 
 // surface is the app's surface: the engine's platform.
 type surface struct {
-	bridge js.Value
-	m      *mounter
-	text   *textEngine
-	engine *engine.Engine
-	env    driver.Environment
-	size0  driver.Size
-	anim   *driver.Animator
+	bridge      js.Value
+	m           *mounter
+	text        *textEngine
+	engine      *engine.Engine
+	boundEngine atomic.Pointer[engine.Engine]
+	env         driver.Environment
+	size0       driver.Size
+	anim        *driver.Animator
 	// clock times the frames the display shows; perf measures them when
 	// --nsgo-fps asks, and lastPerf times its readings. dirty records that
 	// a batch was applied since the last frame: only a frame that changed
@@ -53,8 +57,10 @@ type surface struct {
 	display  driver.DisplayClock
 	lastPerf time.Time
 	dirty    bool
-	// dispatchFn overrides engine.Dispatch in unit tests that exercise surface without a running engine.
+	// dispatchFn and submitFn override engine.Dispatch and bridge.submit in
+	// unit tests that exercise surface without a running engine or ArkTS host.
 	dispatchFn func(driver.Event)
+	submitFn   func([]byte)
 }
 
 // Run runs app in ArkWeb. Call it from main; it does not return.
@@ -64,11 +70,7 @@ func Run(app engine.App, opts Options) {
 		ReadAsset: readAsset, NetworkWatcher: networkWatcher{},
 		Size: s.size0, Environment: s.env, Appearance: opts.Appearance, Perf: s.perf,
 	}
-	if paths := js.Global().Get("nsgoSandboxPaths"); paths.Type() == js.TypeObject {
-		engineOpts.DataDir = paths.Get("data").String()
-		engineOpts.CacheDir = paths.Get("cache").String()
-		engineOpts.LogsDir = filepath.Join(engineOpts.DataDir, "logs")
-	}
+	configureStorage(&engineOpts, opts.ID, js.Global())
 	s.engine = engine.Start(s, app, engineOpts)
 	s.install()
 	s.bridge.Call("ready")
@@ -78,6 +80,34 @@ func Run(app engine.App, opts Options) {
 		s.bridge.Call("tick")
 	}
 	select {}
+}
+
+// configureStorage attaches the app's sandbox directories and file-backed
+// storage when the host's boot page exposed nsgoSandboxPaths. Older hosts
+// without the sandbox bridge still enable ArkWeb DOM storage, so it falls back
+// to localStorage keyed by Options.ID.
+func configureStorage(engineOpts *engine.Options, id string, global js.Value) {
+	var data, cache string
+	if paths := global.Get("nsgoSandboxPaths"); paths.Type() == js.TypeObject {
+		data = jsString(paths, "data")
+		cache = jsString(paths, "cache")
+	}
+	if data != "" {
+		engineOpts.SetDirs(data, cache, filepath.Join(data, "logs"))
+		return
+	}
+	if cache != "" {
+		engineOpts.CacheDir = cache
+	}
+	engineOpts.Storage = engine.NewStorage(webstorage.NewLocal(id))
+}
+
+func jsString(obj js.Value, key string) string {
+	v := obj.Get(key)
+	if v.Type() != js.TypeString {
+		return ""
+	}
+	return v.String()
 }
 
 // newSurface makes the surface an app runs on, before its engine starts.
@@ -126,6 +156,15 @@ func (s *surface) install() {
 		s.changed()
 		return nil
 	}))
+	// nsgoMemoryPressure forwards EntryAbility's onMemoryLevel to the engine.
+	g.Set("nsgoMemoryPressure", js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) > 0 && args[0].Type() == js.TypeNumber {
+			if level, ok := memoryPressureLevel(args[0].Int()); ok {
+				s.dispatch(driver.Event{Kind: driver.EventMemoryPressure, Index: int(level)})
+			}
+		}
+		return nil
+	}))
 }
 
 // touches reads what the page reported about the fingers on the surface: the phase, the time in milliseconds and each finger's id, position and whether the event is about it, then snapshots the current presentation targets and local coordinates before dispatching to the engine.
@@ -140,7 +179,7 @@ func (s *surface) touches(args []js.Value) {
 		Changed bool    `json:"c"`
 	}
 	if err := json.Unmarshal([]byte(args[2].String()), &fingers); err != nil {
-		log.Printf("nsgo harmony: touches: %v", err)
+		logging.Errorf("nsgo harmony: touches: %v", err)
 		return
 	}
 	ev := driver.Event{Kind: driver.EventTouch, Phase: driver.GesturePhase(args[0].Int()),
@@ -156,20 +195,48 @@ func (s *surface) touches(args []js.Value) {
 // Prepare implements engine.Platform.
 func (s *surface) Prepare(t *driver.AttributedText) driver.PreparedText { return s.text.prepare(t) }
 
+func (s *surface) surfaceEngine() *engine.Engine {
+	if eng := s.boundEngine.Load(); eng != nil {
+		return eng
+	}
+	return s.engine
+}
+
+// BindEngine implements engine.EngineBinder.
+func (s *surface) BindEngine(e *engine.Engine) {
+	s.boundEngine.Store(e)
+}
+
+// BarrierCapabilities implements engine.BarrierReporter: Mount applies
+// synchronously via SharedMounter, while ArkTS does not yet report post-present
+// frame completion back to Go.
+func (s *surface) BarrierCapabilities() engine.BarrierCapabilities {
+	return engine.BarrierCapabilities{Applied: true, Presented: false}
+}
+
 // MountsAtOnce implements engine.SharedMounter: the batch is applied before
 // Mount returns, as the engine and the host share one thread.
 func (s *surface) MountsAtOnce() {}
 
 // Mount implements engine.Platform.
 func (s *surface) Mount(b *driver.MountBatch) {
+	s.MountCommit(0, b)
+}
+
+// MountCommit implements engine.SequencedMounter.
+func (s *surface) MountCommit(_ uint64, b *driver.MountBatch) {
 	s.dirty = true
 	s.m.mount(b)
 }
 
 // RequestFrame implements engine.Platform: the host keeps a display frame
 // clock running, which calls nsgoFrame until the animator stops.
-func (s *surface) RequestFrame()             { s.bridge.Call("tick") }
-func (s *surface) SubmitGPU(driver.GPUFrame) {}
+func (s *surface) RequestFrame() { s.bridge.Call("tick") }
+func (s *surface) SubmitGPU(frame driver.GPUFrame) {
+	if frame.OnComplete != nil {
+		frame.OnComplete()
+	}
+}
 
 // frame runs one display frame, which shows at at, or the zero time where the host gave none: the animator moves its values, the views that changed are written again, and the engine commits. The host's clock stops when nothing animates.
 func (s *surface) frame(at time.Time) {
@@ -195,7 +262,15 @@ func (s *surface) frame(at time.Time) {
 }
 
 // submit hands a batch's operations to the render layer.
-func (s *surface) submit(ops []byte) { s.bridge.Call("submit", string(ops)) }
+func (s *surface) submit(ops []byte) {
+	if s.submitFn != nil {
+		s.submitFn(ops)
+		return
+	}
+	if s.hasBridge("submit") {
+		s.bridge.Call("submit", string(ops))
+	}
+}
 
 // dispatch hands an event to the engine.
 func (s *surface) dispatch(ev driver.Event) {
@@ -369,6 +444,8 @@ func (s *surface) event(args []js.Value) {
 		s.m.press(id, driver.EventPressUp, pt, driver.Modifiers{})
 	case "input":
 		s.m.edited(id, str(4))
+	case "paste":
+		s.m.pasted(id, str(4))
 	case "confirm":
 		s.dispatch(driver.Event{Kind: driver.EventSubmitEditing, ID: id, Text: str(4)})
 	case "focus":
@@ -422,6 +499,9 @@ func (s *surface) event(args []js.Value) {
 		s.dispatch(driver.Event{Kind: driver.EventNavigationStateChange, ID: id, Navigation: &navCopy})
 	case "webload":
 		nav := decodeWebNavigation(str(4), str(5), int(num(2)), false)
+		if v := s.m.views[id]; v != nil {
+			v.recovery.Loaded()
+		}
 		s.dispatch(driver.Event{Kind: driver.EventLoad, ID: id, Navigation: nav})
 		navCopy := *nav
 		s.dispatch(driver.Event{Kind: driver.EventNavigationStateChange, ID: id, Navigation: &navCopy})
@@ -444,6 +524,14 @@ func (s *surface) event(args []js.Value) {
 			ev.Data = driver.WebFailure{Domain: domain, Code: code}
 		}
 		s.dispatch(ev)
+	case "webgone":
+		s.dispatch(webProcessGone(id, str(4), int(num(2))))
+		// ArkWeb starts a new render process for the reload, as Apple advises for WebKit's content process.
+		if v := s.m.views[id]; v != nil && v.recovery.Gone() {
+			var o ops
+			o.op("wcmd", id).num(float64(driver.WebReload)).str("")
+			s.submit(o.bytes())
+		}
 	case "webmessage":
 		pageURL := str(5)
 		s.dispatch(driver.Event{

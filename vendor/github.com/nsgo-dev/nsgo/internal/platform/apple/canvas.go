@@ -5,7 +5,6 @@ package apple
 import (
 	"context"
 	"image"
-	"log"
 	"math"
 	"slices"
 	"structs"
@@ -16,6 +15,7 @@ import (
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
 
@@ -58,6 +58,7 @@ var (
 	cgContextGetPathBoundingBox  func(ctx uintptr) CGRect
 	cgContextEndTransparency     func(ctx uintptr)
 	cgContextDrawImage           func(ctx uintptr, r CGRect, image uintptr)
+	cgContextGetClipBoundingBox  func(ctx uintptr) CGRect
 	cgContextClipToMask          func(ctx uintptr, r CGRect, mask uintptr)
 	cgGradientCreate             func(space uintptr, components, locations *float64, count uintptr) uintptr
 	cgImageCreateWithImageInRect func(image uintptr, r CGRect) uintptr
@@ -122,6 +123,7 @@ func loadSharedCG(cg uintptr) {
 	reg(&cgContextClearRect, cg, "CGContextClearRect")
 	reg(&cgContextFillRect, cg, "CGContextFillRect")
 	reg(&cgContextDrawImage, cg, "CGContextDrawImage")
+	reg(&cgContextGetClipBoundingBox, cg, "CGContextGetClipBoundingBox")
 	reg(&cgContextSetInterpolationQuality, cg, "CGContextSetInterpolationQuality")
 	reg(&cgContextClipToMask, cg, "CGContextClipToMask")
 	reg(&cgImageCreateWithImageInRect, cg, "CGImageCreateWithImageInRect")
@@ -913,28 +915,38 @@ func (p *player) image(op *driver.DrawOp) {
 	if imgSrc == nil {
 		return
 	}
+	effSrc := *imgSrc
+	effSrc.ColorSpace = p.drawing.ImageColorSpace(op)
 	var cgImg uintptr
 	var imgWidth float64
 	var points driver.Size
 	var loaded *loadedImage
 	if p.host.image != nil {
-		img := p.host.image(*imgSrc, p.host.Ratio)
-		if img == nil || img.image == 0 {
+		img := p.host.image(effSrc, p.host.Ratio)
+		if !img.ready() {
+			return
+		}
+		if img.image == 0 && img.metal != 0 {
+			p.drawCompressedMetal(op, img)
 			return
 		}
 		cgImg, imgWidth, points, loaded = img.image, img.width, img.points, img
-	} else if imgSrc.Offscreen != nil {
+	} else if effSrc.Offscreen != nil {
 		var waited bool
-		cgImg, imgWidth, _, points, waited = offscreenImage(*imgSrc, p.host)
+		cgImg, imgWidth, _, points, waited = offscreenImage(effSrc, p.host)
 		p.waited = p.waited || waited
 		if cgImg == 0 {
 			return
 		}
 		defer Release(cgImg)
 	} else {
-		img := canvasImage(*imgSrc, p.host)
-		if img == nil || img.image == 0 {
+		img := canvasImage(effSrc, p.host)
+		if !img.ready() {
 			p.waited = p.waited || img == nil || !img.failed
+			return
+		}
+		if img.image == 0 && img.metal != 0 {
+			p.drawCompressedMetal(op, img)
 			return
 		}
 		cgImg, imgWidth, points, loaded = img.image, img.width, img.points, img
@@ -1021,10 +1033,16 @@ type loadedImage struct {
 	waiting       map[any]func()
 	crops         map[cropKey]uintptr // parts of the image drawn by DrawImageFrom and DrawAtlas
 	cropPixels    int
-	// metal is the image's Metal texture, made once a shaded op reads it.
-	metal  objc.ID
-	used   uint64
-	cancel context.CancelFunc
+	// metal is the image's Metal texture, made once a shaded op reads it or directly uploaded for a compressed image.
+	metal            objc.ID
+	compressedFormat driver.GPUTextureFormat
+	premultiplied    bool
+	used             uint64
+	cancel           context.CancelFunc
+}
+
+func (im *loadedImage) ready() bool {
+	return im != nil && (im.image != 0 || im.metal != 0)
 }
 
 type imageTint struct {
@@ -1061,12 +1079,20 @@ func (img *loadedImage) tinted(tint driver.Color) uintptr {
 	return tinted
 }
 
-// tintedImage returns a new premultiplied sRGB copy of image with its channels multiplied by tint, or 0; the caller releases it.
+// tintedImage returns a new premultiplied copy of image in image's color space (falling back to sRGB) with its channels multiplied by tint, or 0; the caller releases it.
 func tintedImage(image uintptr, tint driver.Color) uintptr {
 	w, h := cgImageGetWidth(image), cgImageGetHeight(image)
 	bitmapsLoaded.Do(loadBitmaps)
 	const premultipliedLast = 1
-	ctx := cgBitmapContextCreate(0, uintptr(w), uintptr(h), 8, uintptr(w*4), srgb, premultipliedLast)
+	space := cgImageGetColorSpace(image)
+	if space == 0 {
+		space = srgb
+	}
+	ctx := cgBitmapContextCreate(0, uintptr(w), uintptr(h), 8, uintptr(w*4), space, premultipliedLast)
+	if ctx == 0 && space != srgb {
+		space = srgb
+		ctx = cgBitmapContextCreate(0, uintptr(w), uintptr(h), 8, uintptr(w*4), space, premultipliedLast)
+	}
 	if ctx == 0 {
 		return 0
 	}
@@ -1075,7 +1101,7 @@ func tintedImage(image uintptr, tint driver.Color) uintptr {
 	data := cgBitmapContextGetData(ctx)
 	pix := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&data))), w*h*4)
 	driver.TintImagePixels(pix, pix, tint, false, true)
-	return rgbaImage(pix, w, h)
+	return rgbaImageWithSpace(pix, w, h, space)
 }
 
 // canvasImageUse counts the images drawn; canvasPass is its value when the last pass of drawing ended, so images used since are the current pass's, which eviction keeps, and canvasLastPass its value when the pass before ended; canvasPassPosted says an endCanvasPass is posted.
@@ -1119,6 +1145,18 @@ func SetImageCacheLimit(maxBytes int64) {
 	canvasImageBytesLimit = maxBytes
 	canvasPass = canvasImageUse
 	evictCanvasImages(0)
+}
+
+// TrimCanvasImages drops every unkept, non-in-flight entry from Apple's canvas
+// image cache without changing the configured byte budget; main thread only.
+func TrimCanvasImages() {
+	canvasPass = canvasImageUse
+	for k, im := range canvasImages {
+		if canvasKept[k] == 0 && im.cancel == nil {
+			im.release()
+			delete(canvasImages, k)
+		}
+	}
 }
 
 // endCanvasPass ends the pass of drawing that used the images so far: they may be evicted from now on.
@@ -1255,7 +1293,7 @@ func canvasImage(src driver.ImageSource, host CanvasHost) *loadedImage {
 	useCanvasImage()
 	if im := canvasImages[key]; im != nil {
 		im.used = canvasImageUse
-		if im.image == 0 && !im.failed && host.Redraw != nil {
+		if !im.ready() && !im.failed && host.Redraw != nil {
 			im.waiting[host.Owner] = host.Redraw
 		}
 		return im
@@ -1265,6 +1303,18 @@ func canvasImage(src driver.ImageSource, host CanvasHost) *loadedImage {
 		reserve = 1
 	}
 	evictCanvasImages(reserve)
+	if src.Compressed != nil {
+		im := &loadedImage{used: canvasImageUse}
+		if err := loadCompressedCanvas(im, src.Compressed, 1, src.Size); err != nil {
+			im.failed = true
+			logging.Errorf("nsgo: canvas: compressed image %s: %v", key, err)
+		}
+		canvasImages[key] = im
+		if _, unkeptBytes := unkeptCanvasStats(); unkeptBytes > canvasImageBytesLimit {
+			evictCanvasImages(0)
+		}
+		return im
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	im := &loadedImage{used: canvasImageUse, waiting: map[any]func(){}, cancel: cancel}
 	if host.Redraw != nil {
@@ -1274,20 +1324,49 @@ func canvasImage(src driver.ImageSource, host CanvasHost) *loadedImage {
 	go func() {
 		data, err := imageload.Load(ctx, src, nil)
 		var d decoded
-		if err == nil {
+		var comp *driver.CompressedImage
+		if err == nil && driver.IsKTX2(data) {
+			comp, err = driver.ParseKTX2(data)
+		}
+		var compLoaded *loadedImage
+		if err == nil && comp != nil {
+			compLoaded = &loadedImage{}
+			err = loadCompressedCanvas(compLoaded, comp, uriScale(src.URI), src.Size)
+		} else if err == nil {
 			d, err = decode(ctx, data, request{mode: driver.Stretch, ratio: max(host.Ratio, 1), scale: uriScale(src.URI)})
+			if err == nil && d.image != 0 && src.ColorSpace != driver.ImageColorSpaceSRGB {
+				d.image = retagColorSpace(d.image, src.ColorSpace)
+			}
 		}
 		OnMain(func() {
 			cancel()
 			if canvasImages[key] != im {
 				d.release()
+				if compLoaded != nil {
+					compLoaded.release()
+				}
 				return
 			}
 			im.cancel = nil
-			if err != nil || d.image == 0 {
+			if compLoaded != nil {
+				if err != nil || !compLoaded.ready() {
+					compLoaded.release()
+					im.failed = true
+					logging.Errorf("nsgo: canvas: image %s: %v", key, err)
+				} else {
+					im.image = compLoaded.image
+					im.metal = compLoaded.metal
+					im.width = compLoaded.width
+					im.height = compLoaded.height
+					im.points = compLoaded.points
+					im.bytes = int64(len(data))
+					im.compressedFormat = compLoaded.compressedFormat
+					im.premultiplied = compLoaded.premultiplied
+				}
+			} else if err != nil || d.image == 0 {
 				d.release()
 				im.failed = true
-				log.Printf("nsgo: canvas: image %s: %v", key, err)
+				logging.Errorf("nsgo: canvas: image %s: %v", key, err)
 			} else {
 				im.image, im.width, im.height, im.points, im.bytes = d.image, d.width, d.height, d.points, int64(len(data))
 				for _, f := range d.frames[min(len(d.frames), 1):] {
@@ -1311,8 +1390,9 @@ func canvasImage(src driver.ImageSource, host CanvasHost) *loadedImage {
 var canvasFrames []pixelFrame
 
 type pixelFrame struct {
-	pixels *image.RGBA
-	image  *loadedImage
+	pixels     *image.RGBA
+	colorSpace driver.ImageColorSpace
+	image      *loadedImage
 	// used is canvasImageUse as it was last drawn.
 	used uint64
 }
@@ -1332,7 +1412,7 @@ func pixelCount(p *image.RGBA) int { return p.Rect.Dx() * p.Rect.Dy() }
 func canvasFrame(src driver.ImageSource) *loadedImage {
 	useCanvasImage()
 	for i, f := range canvasFrames {
-		if f.pixels == src.Pixels {
+		if f.pixels == src.Pixels && f.colorSpace == src.ColorSpace {
 			f.used = canvasImageUse
 			copy(canvasFrames[i:], canvasFrames[i+1:])
 			canvasFrames[len(canvasFrames)-1] = f
@@ -1346,7 +1426,7 @@ func canvasFrame(src driver.ImageSource) *loadedImage {
 	}
 	trimCanvasFrames(1, pixelCount(src.Pixels))
 	canvasFramePixels += pixelCount(src.Pixels)
-	canvasFrames = append(canvasFrames, pixelFrame{src.Pixels, im, canvasImageUse})
+	canvasFrames = append(canvasFrames, pixelFrame{src.Pixels, src.ColorSpace, im, canvasImageUse})
 	return im
 }
 

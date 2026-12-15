@@ -16,10 +16,11 @@ func sameWebConfig(a, b driver.WebConfig) bool {
 	return a.Source == b.Source && a.InjectedJavaScript == b.InjectedJavaScript &&
 		a.InjectedJavaScriptBeforeContent == b.InjectedJavaScriptBeforeContent &&
 		a.UserAgent == b.UserAgent && a.UserAgentSuffix == b.UserAgentSuffix && maps.Equal(a.Headers, b.Headers) && a.Incognito == b.Incognito &&
+		a.DataStore == b.DataStore && a.Proxy.Equal(b.Proxy) &&
 		a.NoScroll == b.NoScroll && a.NoJavaScript == b.NoJavaScript && a.PinchZoom == b.PinchZoom &&
 		a.BackForwardGestures == b.BackForwardGestures && a.Mobile == b.Mobile && a.DownloadDir == b.DownloadDir &&
 		a.Restricted == b.Restricted && a.Hosts == b.Hosts && a.Schemes == b.Schemes && a.Media == b.Media && a.Muted == b.Muted &&
-		a.Subresources.Equal(b.Subresources)
+		a.Subresources.Equal(b.Subresources) && a.PreserveState == b.PreserveState
 }
 
 // maxRounds bounds the commits OnLayout handlers may cause in one batch.
@@ -64,6 +65,7 @@ func (t *Tree) commit(shared bool) *driver.MountBatch {
 	t.layoutRuns = 0
 	t.commits++
 	t.commitStart = t.rt.clock.Now()
+	t.appDeleted = false
 	if devtools.Available && t.devSource == nil {
 		if devtools.Enabled && t.devDrawn == nil {
 			t.ensureDevDrawn()
@@ -91,16 +93,18 @@ func (t *Tree) commit(shared bool) *driver.MountBatch {
 		t.updateRelationStyles()
 		t.commitRound()
 		if t.remounting {
-			if n := t.focus; n != nil && n.input != nil && !n.deleted && n.hidden {
-				// Remount dropped ItemFocus for this hidden editor, so the new
+			if n := t.focus; n != nil && (n.input != nil || !n.created) && !n.deleted && n.hidden {
+				// Remount dropped ItemFocus for this hidden view, so the new
 				// native tree will never focus or report a blur for it.
 				t.setState(n, stateFocused, false)
-				if s := n.input.suggest; s != nil && n.owner != nil && !n.owner.Disposed() {
-					n.owner.Post(func() {
-						if !n.deleted {
-							s.focus(false)
-						}
-					})
+				if n.input != nil {
+					if s := n.input.suggest; s != nil && n.owner != nil && !n.owner.Disposed() {
+						n.owner.Post(func() {
+							if !n.deleted {
+								s.focus(false)
+							}
+						})
+					}
 				}
 				t.blurRemoved(n, false)
 				t.focus, t.blurredHidden, t.focusMoved = nil, nil, true
@@ -131,7 +135,7 @@ func (t *Tree) commit(shared bool) *driver.MountBatch {
 		// applies the rest.
 		starts := make([]driver.MountItem, 0, len(t.shaderStarts))
 		for _, id := range t.shaderStarts {
-			if n := t.nodes[id]; n != nil && !n.deleted {
+			if n := t.nodes[id]; n != nil && !n.deleted && n.created {
 				starts = append(starts, driver.MountItem{Kind: driver.ItemShaderTransition, ID: id})
 			}
 		}
@@ -157,8 +161,10 @@ func (t *Tree) commit(shared bool) *driver.MountBatch {
 	if devtools.Available && t.syncDevDrawnFn != nil {
 		t.syncDevDrawnFn(t.commitStart)
 	}
+	devOnly := false
 	if devtools.Available && t.highlights != nil {
 		t.noteChanges(t.items)
+		devOnly = t.onlyDevItems(t.items)
 	}
 	if devtools.Available {
 		t.noteGeometryVersion(t.items)
@@ -173,16 +179,22 @@ func (t *Tree) commit(shared bool) *driver.MountBatch {
 	}
 	var b *driver.MountBatch
 	if shared {
-		t.sharedBatch = driver.MountBatch{Root: t.view.id, Items: items, LayoutAnimation: t.layoutAnim, Causes: causes}
+		t.sharedBatch = driver.MountBatch{Root: t.view.id, Items: items, LayoutAnimation: t.layoutAnim, Causes: causes, DevOnly: devOnly}
 		b = &t.sharedBatch
 	} else {
-		b = &driver.MountBatch{Root: t.view.id, Items: items, LayoutAnimation: t.layoutAnim, Causes: causes}
+		b = &driver.MountBatch{Root: t.view.id, Items: items, LayoutAnimation: t.layoutAnim, Causes: causes, DevOnly: devOnly}
+	}
+	if devtools.Available && devtools.HasCommitListeners() {
+		devtools.RecordCommit(int(t.id), b, t.rt.clock.Now().Sub(t.commitStart))
 	}
 	if devtools.Available && t.devNative != nil && t.devNative.requested {
 		b.GeometryVersion = uint64(t.commits)
 		t.devNative.pending = false
 	}
 	t.layoutAnim = nil
+	if t.rt.checkCommits {
+		validateCommitBatch(b)
+	}
 	if devtools.Available {
 		if f := t.follower; f != nil {
 			f.Batch(b)
@@ -322,8 +334,7 @@ func (t *Tree) commitRound() {
 	t.changed = false
 	t.fullRound, t.full = t.full, false
 	env := t.root.Env()
-	// Text is drawn at the user's size on the platform's body size: the components' 13 points read as an iPhone's 17.
-	if scale := env.fontScale.GetUntracked() * env.typeScale.GetUntracked(); scale != t.fontScale {
+	if scale := env.fontScale.GetUntracked(); scale != t.fontScale {
 		t.fontScale = scale
 		t.fullRound = true
 	}
@@ -351,9 +362,11 @@ func (t *Tree) commitRound() {
 		len(t.deleted) == 0 && len(t.commands) == 0 && len(t.classParents) == 0 &&
 		len(t.peerParents) == 0 && len(t.anchoredScrolls) == 0 &&
 		len(t.scrollAnchors) == 0 && len(t.labels) == 0 && len(t.tooltips) == 0 &&
+		len(t.scrollTargets) == 0 &&
 		len(t.view.hosted) == 0 && len(t.frames) == 0 && !t.keysChanged &&
 		!t.topBgDirty && !t.hasAttachments && !t.hasGroups && t.updateListsFn == nil &&
-		t.nav == nil &&
+		t.nav == nil && len(t.backs) == 0 && !t.historyAgain &&
+		(t.rt.address == nil || t.rt.address.pending == nil) &&
 		t.syncDevDrawnFn == nil && t.bumpAudit == nil && len(t.reports) == 0 &&
 		len(t.ending) == 0 && len(t.matchGone) == 0 && len(t.matchNew) == 0 &&
 		t.commitFastTexts() {
@@ -377,6 +390,7 @@ func (t *Tree) commitRound() {
 	t.updateClassKids()
 	t.resolve(t.view, textFields{Language: lang}, false)
 	if t.updateLabels() {
+		t.tooltipsDirty = true
 		t.resolve(t.view, textFields{Language: lang}, false)
 	}
 	if len(t.anchoredScrolls) > 0 {
@@ -392,6 +406,7 @@ func (t *Tree) commitRound() {
 		t.updateClassKids()
 		t.resolve(t.view, textFields{Language: lang}, false)
 		if t.updateLabels() {
+			t.tooltipsDirty = true
 			t.resolve(t.view, textFields{Language: lang}, false)
 		}
 		t.timeLayout()
@@ -404,6 +419,7 @@ func (t *Tree) commitRound() {
 		}
 		t.timeLayout()
 	}
+	t.updateScrollTargets()
 	t.markHeaderScrolls()
 	t.markEdgeScrolls()
 	t.revealViews()
@@ -532,7 +548,8 @@ func (t *Tree) commitFastTexts() bool {
 		ts.RTL = n.textRTL(inherited, tn.content)
 		ts.Align = sidedAlign(ts.Align, ts.RTL)
 		shadow := inherited.textShadow()
-		if tn.stale || tn.prepared == nil || tn.fonts != t.fonts || !ts.Equal(tn.text.Style) || shadow != tn.text.Shadow {
+		fontChanged := tn.fonts != t.fonts || tn.fontStale
+		if tn.stale || tn.prepared == nil || fontChanged || !ts.Equal(tn.text.Style) || shadow != tn.text.Shadow {
 			lines, ellipsize := n.textLimits()
 			at := driver.AttributedText{Text: inherited.TextTransform.Apply(tn.content), Style: ts, MaxLines: lines,
 				Ellipsize: ellipsize, Shadow: shadow}
@@ -541,16 +558,17 @@ func (t *Tree) commitFastTexts() bool {
 			}
 			driver.UprightEmoji(&at)
 			tn.stale = false
-			if tn.prepared == nil || !at.Equal(&tn.text) || tn.fonts != t.fonts {
+			if tn.prepared == nil || !at.Equal(&tn.text) || fontChanged {
 				tn.dropTextLayout()
 				if tn.prepared != nil {
 					tn.prepared.Release()
 				}
 				tn.text = at
-				h := t.measures.hash(&tn.text)
-				same := tn.prepared != nil && h == tn.hash && tn.fonts == t.fonts
-				tn.hash, tn.fonts = h, t.fonts
+				h := t.measures.Hash(&tn.text)
+				same := tn.prepared != nil && h == tn.hash && !fontChanged
+				tn.hash, tn.fonts, tn.fontStale = h, t.fonts, false
 				tn.prepared = t.text.Prepare(&tn.text)
+				t.setTextFontDeps(n)
 				tn.minWidth = -1
 				tn.resent = true
 				if !same && !layout.MeasuresAsBefore(n) {
@@ -582,6 +600,13 @@ func (t *Tree) commitFastTexts() bool {
 			t.emitText(n)
 		}
 	}
+	t.emitStatusBar()
+	t.emitPageHead()
+	if len(t.commands) > 0 {
+		t.items = append(t.items, t.commands...)
+		clear(t.commands)
+		t.commands = t.commands[:0]
+	}
 	clear(t.fastTexts)
 	t.fastTexts = t.fastTexts[:0]
 	t.fastTextsOverflow = false
@@ -592,6 +617,10 @@ func (t *Tree) commitFastTexts() bool {
 // changed text: in the nodes marked for it, and in every node inside one
 // whose inherited fields changed, or everywhere when force is set.
 func (t *Tree) resolve(n *node, inherited textFields, force bool) {
+	t.resolveNode(n, inherited, nil, force)
+}
+
+func (t *Tree) resolveNode(n *node, inherited textFields, inheritedPS *Scope, force bool) {
 	if end := n.owner.BeginWork(); end != nil {
 		defer end()
 	}
@@ -604,9 +633,13 @@ func (t *Tree) resolve(n *node, inherited textFields, force bool) {
 	n.unresolved, n.resolveKids = false, false
 	if !self && n.kind != 0 && n.passed != nil {
 		pass := *n.passed
+		var passPS *Scope
+		if pass.paletteColor {
+			passPS = t.paletteScope(n.owner)
+		}
 		for _, c := range n.children {
 			if c.unresolved || c.resolveKids {
-				t.resolve(c, pass, false)
+				t.resolveNode(c, pass, passPS, false)
 			}
 		}
 		return
@@ -616,8 +649,15 @@ func (t *Tree) resolve(n *node, inherited textFields, force bool) {
 	kids := force || self && n.kind == 0
 	if n.kind != 0 {
 		if inherited.Color == 0 || inherited.paletteColor {
-			inherited.Color = t.paletteText(n)
-			inherited.paletteColor = true
+			ps := t.paletteScope(n.owner)
+			if inherited.Color == 0 || inheritedPS != ps {
+				inherited.Color = t.paletteText(n, ps)
+				inherited.paletteColor = true
+				inheritedPS = ps
+			} else if n.ink != nil {
+				delete(n.ink.nodes, n)
+				n.ink = nil
+			}
 		} else if n.ink != nil {
 			delete(n.ink.nodes, n)
 			n.ink = nil
@@ -625,6 +665,7 @@ func (t *Tree) resolve(n *node, inherited textFields, force bool) {
 		inherited = n.style.inherit(inherited)
 		if n.style.Color != 0 {
 			inherited.paletteColor = false
+			inheritedPS = nil
 		}
 		if self && (n.passed == nil || inherited != *n.passed) {
 			n.passed = t.rt.internTextFields(inherited)
@@ -634,7 +675,7 @@ func (t *Tree) resolve(n *node, inherited textFields, force bool) {
 	if !self {
 		for _, c := range n.children {
 			if kids || c.unresolved || c.resolveKids {
-				t.resolve(c, inherited, kids)
+				t.resolveNode(c, inherited, inheritedPS, kids)
 			}
 		}
 		return
@@ -741,7 +782,8 @@ func (t *Tree) resolve(n *node, inherited textFields, force bool) {
 		ts.Align = sidedAlign(ts.Align, ts.RTL)
 		sized := tn.attachments > 0 && t.sizeAttachments(n, inherited, scale, kids)
 		shadow := inherited.textShadow()
-		if tn.stale || sized || tn.prepared == nil || tn.fonts != t.fonts || !ts.Equal(tn.text.Style) || shadow != tn.text.Shadow {
+		fontChanged := tn.fonts != t.fonts || tn.fontStale
+		if tn.stale || sized || tn.prepared == nil || fontChanged || !ts.Equal(tn.text.Style) || shadow != tn.text.Shadow {
 			lines, ellipsize := n.textLimits()
 			at := driver.AttributedText{Text: inherited.TextTransform.Apply(tn.content), Style: ts, MaxLines: lines,
 				Ellipsize: ellipsize, Shadow: shadow}
@@ -750,7 +792,7 @@ func (t *Tree) resolve(n *node, inherited textFields, force bool) {
 			}
 			if len(tn.spans) > 0 {
 				var b strings.Builder
-				for _, sp := range tn.spans {
+				for k, sp := range tn.spans {
 					start := b.Len()
 					if w := sp.attach; w != nil {
 						b.WriteRune(driver.AttachmentRune)
@@ -768,6 +810,9 @@ func (t *Tree) resolve(n *node, inherited textFields, force bool) {
 						}
 						at.Spans = append(at.Spans, driver.TextSpan{Start: start, End: b.Len(), Style: ts, Cursor: sp.style.Cursor, Copy: sp.content, CopyItem: copyItem})
 						continue
+					}
+					if sp.style.Hover != nil && tn.mouse != nil && k == tn.mouse.hovered-1 {
+						sp.style = sp.style.Merge(*sp.style.Hover)
 					}
 					own := sp.style.inherit(inherited)
 					b.WriteString(own.TextTransform.Apply(sp.content))
@@ -792,7 +837,7 @@ func (t *Tree) resolve(n *node, inherited textFields, force bool) {
 			}
 			driver.UprightEmoji(&at)
 			tn.stale = false
-			if tn.prepared == nil || !at.Equal(&tn.text) || tn.fonts != t.fonts {
+			if tn.prepared == nil || !at.Equal(&tn.text) || fontChanged {
 				tn.dropTextLayout()
 				if tn.prepared != nil {
 					tn.prepared.Release()
@@ -802,10 +847,11 @@ func (t *Tree) resolve(n *node, inherited textFields, force bool) {
 				// lines change. Attachments are placed by them.
 				// Prepared from tn.text, at stays on the stack.
 				tn.text = at
-				h := t.measures.hash(&tn.text)
-				same := tn.prepared != nil && h == tn.hash && tn.fonts == t.fonts
-				tn.hash, tn.fonts = h, t.fonts
+				h := t.measures.Hash(&tn.text)
+				same := tn.prepared != nil && h == tn.hash && !fontChanged
+				tn.hash, tn.fonts, tn.fontStale = h, t.fonts, false
 				tn.prepared = t.text.Prepare(&tn.text)
+				t.setTextFontDeps(n)
 				tn.minWidth = -1
 				tn.resent = true
 				if tn.attachments > 0 || !same && !layout.MeasuresAsBefore(n) {
@@ -835,17 +881,25 @@ func (t *Tree) resolve(n *node, inherited textFields, force bool) {
 			p := t.text.Prepare(&driver.AttributedText{Text: "Ag", Style: ts})
 			in.lineH = p.Measure(Auto).Height
 			p.Release()
+			t.setInputFontDeps(n)
 			t.markLayout(n)
 		}
 		in.ratio = t.ratio
 		t.prepareInput(n)
 	}
 	if n.text != nil {
-		return // its children are attachments, which it resolved
+		// Its attachments it resolved; the host of its spans' tooltip
+		// resolves as a view's children do.
+		for _, c := range n.children {
+			if c.attach == nil && (kids || c.unresolved || c.resolveKids) {
+				t.resolveNode(c, inherited, inheritedPS, kids)
+			}
+		}
+		return
 	}
 	for _, c := range n.children {
 		if kids || c.unresolved || c.resolveKids {
-			t.resolve(c, inherited, kids)
+			t.resolveNode(c, inherited, inheritedPS, kids)
 		}
 	}
 }
@@ -893,12 +947,16 @@ const attachmentSpace = 1 << 20
 func (t *Tree) sizeAttachments(n *node, inherited textFields, scale float32, force bool) bool {
 	changed := false
 	inherited.attachScale = scale
+	var inheritedPS *Scope
+	if inherited.paletteColor {
+		inheritedPS = t.paletteScope(n.owner)
+	}
 	for _, sp := range n.text.spans {
 		w := sp.attach
 		if w == nil {
 			continue
 		}
-		t.resolve(w, inherited, force)
+		t.resolveNode(w, inherited, inheritedPS, force)
 		if w.layoutDirty {
 			if n.text.fitState != nil {
 				n.text.fitState.fitStale = true
@@ -1122,8 +1180,12 @@ func (t *Tree) emit(n *node) bool {
 			continue
 		}
 		if c.dirty || c.dirtyKids || t.fullRound {
+			wasCreated := c.created
 			if t.emit(c) {
 				kidsMoved = true
+			}
+			if !wasCreated && c.created {
+				n.childrenDirty = true
 			}
 		}
 	}
@@ -1134,6 +1196,7 @@ func (t *Tree) emit(n *node) bool {
 			t.syncChildren(n, kids)
 		}
 		n.childrenDirty = false
+		n.flags &^= flagChildrenQueued
 		kidsMoved = true
 	}
 	// The root view's overflow is its overlays shown past the window, where
@@ -1291,6 +1354,11 @@ func (t *Tree) emitParts(n *node) bool {
 			in.shown = in.value
 			add(driver.MountItem{Kind: driver.ItemInputValue, ID: n.id, Value: in.value, Count: in.count})
 		}
+		if first && in.deferredSelection != nil {
+			sel := *in.deferredSelection
+			in.deferredSelection = nil
+			t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemSelection, ID: n.id, Selection: sel})
+		}
 		if first && !t.remounting && in.autoFocus && !n.hidden && t.mayMoveFocus(n.owner) {
 			t.command(driver.ItemFocus, n)
 		}
@@ -1348,7 +1416,21 @@ func (t *Tree) emitParts(n *node) bool {
 			t.restrictWeb(n, &c)
 		}
 		c.Source = driver.ResolveWebSource(c.Source)
+		blocked := t.enforceWebCapabilities(n, &c)
+		if first && blocked {
+			wn.sent = c
+			break
+		}
 		if first || !sameWebConfig(c, wn.sent) {
+			if !first {
+				if c.NoJavaScript && !wn.sent.NoJavaScript {
+					t.endEvalsDeferred(n, errWebNoJS)
+				} else if c.Source != wn.sent.Source || c.InjectedJavaScript != wn.sent.InjectedJavaScript ||
+					c.InjectedJavaScriptBeforeContent != wn.sent.InjectedJavaScriptBeforeContent ||
+					c.Mobile != wn.sent.Mobile || !maps.Equal(c.Headers, wn.sent.Headers) {
+					t.endEvalsDeferred(n, ErrWebPageLeft)
+				}
+			}
 			wn.sent = c
 			add(driver.MountItem{Kind: driver.ItemWeb, ID: n.id, Payload: &c})
 		}
@@ -1398,9 +1480,26 @@ func (t *Tree) emitParts(n *node) bool {
 			add(driver.MountItem{Kind: driver.ItemScrollContent, ID: n.id, Size: fitted})
 		}
 		t.emitScrollBy(n, false)
+		if first {
+			if sc.deferredZoom != nil {
+				z := sc.deferredZoom
+				anim := sc.deferredZoomAnim
+				sc.deferredZoom, sc.deferredZoomAnim = nil, false
+				t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemZoomTo, ID: n.id, Payload: z, Animated: anim})
+			}
+			if sc.deferredScroll {
+				anim := sc.deferredScrollAnim
+				p := sc.deferredOffset
+				sc.deferredScroll, sc.deferredScrollAnim = false, false
+				if sc.to == nil {
+					sc.Issue(true, anim, p)
+					t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemScrollTo, ID: n.id, Point: p, Animated: anim})
+				}
+			}
+		}
 		t.emitScrollTo(n)
 	}
-	if sc := n.screen; sc != nil && sc.native && t.nav != nil {
+	if sc := n.screen; sc != nil && (sc.native || sc.searchActive) && t.nav != nil {
 		t.nav.emitScreen(t, n)
 	}
 	t.emitFx(n)
@@ -1537,7 +1636,10 @@ func (n *node) viewStyle() driver.ViewStyle {
 	vs := n.style.viewStyle(n.frame.Size, n.color, n.rtl)
 	// A confined owner's frame clips what it shows (Scope.Confine).
 	vs.Clip = vs.Clip || n.confines
-	vs.Material, vs.Elevation = n.material, n.elevation
+	if vs.Material == 0 {
+		vs.Material = n.material
+	}
+	vs.Elevation = n.elevation
 	if n.canvas != nil && n.canvas.drawing != nil && n.canvas.drawing.HasBackground() {
 		// Its drawing fills its shapes with the background.
 		vs.Background = 0
@@ -1555,6 +1657,11 @@ func (n *node) viewStyle() driver.ViewStyle {
 	// comparison finds nothing to send.
 	if vs.Effects != nil && vs.Effects.Equal(n.sent.viewStyle.Effects) {
 		vs.Effects = n.sent.viewStyle.Effects
+	}
+	// Custom keyframes equal to what was sent keep the same pointer so
+	// unrelated style updates do not restart the running animation.
+	if vs.Animation.Equal(n.sent.viewStyle.Animation) {
+		vs.Animation = n.sent.viewStyle.Animation
 	}
 	// Custom cursors copy any Pixels once per version (so the app may reuse
 	// its buffer after commit) and keep the sent pointer while unchanged.
@@ -1666,14 +1773,9 @@ func (t *Tree) syncChildren(p *node, want []*node) {
 			return
 		}
 		t.items = slices.Grow(t.items, len(want))
-		var moving []bool
-		for i := len(want) - 1; i >= 0; i-- {
-			c := want[i]
+		var nextAnchor NodeID
+		for i, c := range slices.Backward(want) {
 			if from := c.sent.parent; from != nil && from != p || c.sent.removed {
-				if moving == nil {
-					moving = make([]bool, len(want))
-				}
-				moving[i] = true
 				m := move{view: c, parent: p}
 				if i+1 < len(want) {
 					m.before = want[i+1]
@@ -1682,15 +1784,9 @@ func (t *Tree) syncChildren(p *node, want []*node) {
 				c.sent.parent, c.sent.removed = p, false
 				continue
 			}
-			var before NodeID
-			for j := i + 1; j < len(want); j++ {
-				if moving == nil || !moving[j] {
-					before = want[j].id
-					break
-				}
-			}
 			c.sent.parent = p
-			t.items = append(t.items, driver.MountItem{Kind: driver.ItemInsert, ID: c.id, Parent: p.id, Before: before})
+			t.items = append(t.items, driver.MountItem{Kind: driver.ItemInsert, ID: c.id, Parent: p.id, Before: nextAnchor})
+			nextAnchor = c.id
 		}
 		p.sent.children = append(p.sent.children[:0], want...)
 		return
@@ -1706,57 +1802,113 @@ func (t *Tree) syncChildren(p *node, want []*node) {
 		p.sent.children = old[:0]
 		return
 	}
-	if len(old) == len(want) {
-		same := true
-		for i, c := range want {
-			if old[i] != c || c.deleted || c.sent.parent != p {
-				same = false
-				break
+
+	// Trim matching prefix and suffix so appends, prepends and localized edits skip map construction and LIS completely.
+	start := 0
+	for start < len(old) && start < len(want) {
+		c := want[start]
+		if old[start] != c || c.deleted || c.sent.parent != p {
+			break
+		}
+		start++
+	}
+	if start == len(old) && start == len(want) {
+		return
+	}
+	oldEnd, wantEnd := len(old), len(want)
+	for oldEnd > start && wantEnd > start {
+		c := want[wantEnd-1]
+		if old[oldEnd-1] != c || c.deleted || c.sent.parent != p {
+			break
+		}
+		oldEnd--
+		wantEnd--
+	}
+
+	if start == oldEnd {
+		t.items = slices.Grow(t.items, wantEnd-start)
+		var nextAnchor NodeID
+		if wantEnd < len(want) {
+			nextAnchor = want[wantEnd].id
+		}
+		for i := wantEnd - 1; i >= start; i-- {
+			c := want[i]
+			if from := c.sent.parent; from != nil && from != p || c.sent.removed {
+				m := move{view: c, parent: p}
+				if i+1 < len(want) {
+					m.before = want[i+1]
+				}
+				t.moves = append(t.moves, m)
+				c.sent.parent, c.sent.removed = p, false
+				continue
+			}
+			c.sent.parent = p
+			t.items = append(t.items, driver.MountItem{Kind: driver.ItemInsert, ID: c.id, Parent: p.id, Before: nextAnchor})
+			nextAnchor = c.id
+		}
+		p.sent.children = append(p.sent.children[:0], want...)
+		return
+	}
+	if start == wantEnd {
+		for _, c := range old[start:oldEnd] {
+			if !c.deleted && c.sent.parent == p && !t.insertedElsewhere(c, p) {
+				c.sent.parent, c.sent.removed = nil, true
+				t.items = append(t.items, driver.MountItem{Kind: driver.ItemRemove, ID: c.id})
 			}
 		}
-		if same {
-			return
+		p.sent.children = append(p.sent.children[:0], want...)
+		if len(want) < len(old) {
+			clear(old[len(want):]) // still in the array, which would keep the views dropped
 		}
+		return
 	}
-	pos := make(map[*node]int, len(old))
-	for i, c := range old {
+
+	midOld := old[start:oldEnd]
+	midWant := want[start:wantEnd]
+	pos := make(map[*node]int, len(midOld))
+	for i, c := range midOld {
 		if !c.deleted && c.sent.parent == p {
 			pos[c] = i
 		}
 	}
-	keep := make(map[*node]bool, len(want))
-	for _, c := range want {
+	keep := make(map[*node]bool, len(midWant))
+	for _, c := range midWant {
 		keep[c] = true
 	}
-	for _, c := range old {
+	for _, c := range midOld {
 		if !c.deleted && !keep[c] && c.sent.parent == p && !t.insertedElsewhere(c, p) {
 			c.sent.parent, c.sent.removed = nil, true
 			t.items = append(t.items, driver.MountItem{Kind: driver.ItemRemove, ID: c.id})
 		}
 	}
-	seq := make([]int, len(want))
-	for i, c := range want {
+	if cap(t.syncSeq) < len(midWant) {
+		t.syncSeq = make([]int, len(midWant))
+	} else {
+		t.syncSeq = t.syncSeq[:len(midWant)]
+	}
+	seq := t.syncSeq
+	for i, c := range midWant {
 		if j, ok := pos[c]; ok {
 			seq[i] = j
 		} else {
 			seq[i] = -1
 		}
 	}
-	stay := increasingRun(seq)
-	var moving []bool
-	for i := len(want) - 1; i >= 0; i-- {
+	stay := t.increasingRun(seq)
+	var nextAnchor NodeID
+	if wantEnd < len(want) {
+		nextAnchor = want[wantEnd].id
+	}
+	for i := wantEnd - 1; i >= start; i-- {
 		c := want[i]
-		if stay[i] {
+		if stay[i-start] {
+			nextAnchor = c.id
 			continue
 		}
 		if from := c.sent.parent; from != nil && from != p || c.sent.removed {
 			// Moved out of a view that still holds it, or put back: inserted
 			// after the round's other inserts, once its new parent is in
 			// place too.
-			if moving == nil {
-				moving = make([]bool, len(want))
-			}
-			moving[i] = true
 			m := move{view: c, parent: p}
 			if i+1 < len(want) {
 				m.before = want[i+1]
@@ -1765,15 +1917,9 @@ func (t *Tree) syncChildren(p *node, want []*node) {
 			c.sent.parent, c.sent.removed = p, false
 			continue
 		}
-		var before NodeID
-		for j := i + 1; j < len(want); j++ {
-			if moving == nil || !moving[j] {
-				before = want[j].id
-				break
-			}
-		}
 		c.sent.parent = p
-		t.items = append(t.items, driver.MountItem{Kind: driver.ItemInsert, ID: c.id, Parent: p.id, Before: before})
+		t.items = append(t.items, driver.MountItem{Kind: driver.ItemInsert, ID: c.id, Parent: p.id, Before: nextAnchor})
+		nextAnchor = c.id
 	}
 	p.sent.children = append(p.sent.children[:0], want...)
 	if len(want) < len(old) {
@@ -1811,6 +1957,9 @@ func (t *Tree) insertedElsewhere(c, p *node) bool {
 		return false
 	}
 	for n != nil && !n.deleted {
+		if t.deferHidden(n) {
+			return false
+		}
 		switch {
 		case n == t.view || n.accessory != nil || n.pip != nil || n.headerView:
 			return true
@@ -1823,12 +1972,27 @@ func (t *Tree) insertedElsewhere(c, p *node) bool {
 	return false
 }
 
-// increasingRun marks a longest strictly increasing subsequence of seq,
-// ignoring negative entries.
 func increasingRun(seq []int) []bool {
-	stay := make([]bool, len(seq))
-	tails := []int{} // index into seq of the smallest tail of each length
-	prev := make([]int, len(seq))
+	var t Tree
+	return t.increasingRun(seq)
+}
+
+// increasingRun marks a longest strictly increasing subsequence of seq, ignoring negative entries, reusing t's scratch buffers.
+func (t *Tree) increasingRun(seq []int) []bool {
+	if cap(t.syncStay) < len(seq) {
+		t.syncStay = make([]bool, len(seq))
+	} else {
+		t.syncStay = t.syncStay[:len(seq)]
+		clear(t.syncStay)
+	}
+	if cap(t.syncPrev) < len(seq) {
+		t.syncPrev = make([]int, len(seq))
+	} else {
+		t.syncPrev = t.syncPrev[:len(seq)]
+	}
+	stay := t.syncStay
+	tails := t.syncTails[:0] // index into seq of the smallest tail of each length
+	prev := t.syncPrev
 	for i, v := range seq {
 		if v < 0 {
 			continue
@@ -1853,6 +2017,7 @@ func increasingRun(seq []int) []bool {
 			tails[lo] = i
 		}
 	}
+	t.syncTails = tails[:0]
 	if len(tails) > 0 {
 		for i := tails[len(tails)-1]; i >= 0; i = prev[i] {
 			stay[i] = true

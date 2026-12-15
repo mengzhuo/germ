@@ -452,7 +452,7 @@ func (m *KeyMatcher) Match(names []string, focus KeyUse, repeat bool, now time.T
 	return 0, false
 }
 
-// MenuShortcut finds the enabled item of entries or of their enabled submenus that takes a shortcut of names where the focus is, a role's own where it has none, as the platforms read them: on a Mac every item's, elsewhere all but the editing roles', whose keys the focused field handles itself, and on Windows and Linux none whose role their menus leave out (MenuRoleUnsupported, with speak saying whether the platform can speak). On a Mac the first such item in menu order takes the key, as AppKit's menu does; Windows and Linux try the press's names in order and take the first item registered for that spelling. A disabled item takes nothing, and on a Mac it keeps the key from the items after it too, as AppKit stops at the first key equivalent that matches. While editing (a text input or web view has the focus), a NotInText item takes nothing and keeps its key from the items after it, since each desktop stops at it: macOS disables it during the key press, and Windows and Linux keep the first item of each shortcut. Linux offers no key pressed without Control, Alt or a logo key to the menu while editing.
+// MenuShortcut finds the enabled item of entries or of their enabled submenus that takes a shortcut of names where the focus is, a role's own where it has none, as the platforms read them: on a Mac every item's, elsewhere all but editing roles without OnSelect (ID == 0), whose keys the focused field handles itself, and on Windows and Linux none whose role their menus leave out (MenuRoleUnsupported, with speak saying whether the platform can speak). On a Mac the first such item in menu order takes the key, as AppKit's menu does; Windows and Linux try the press's names in order and take the first item registered for that spelling. A disabled item takes nothing, and on a Mac it keeps the key from the items after it too, as AppKit stops at the first key equivalent that matches. While editing (a text input or web view has the focus), a NotInText item takes nothing and keeps its key from the items after it, since each desktop stops at it: macOS disables it during the key press, and Windows and Linux keep the first item of each shortcut. Linux offers no key pressed without Control, Alt or a logo key to the menu while editing.
 func MenuShortcut(entries []MenuEntry, names []string, os OS, editing, speak bool) (MenuEntry, bool) {
 	if os == OSLinux && editing && !slices.ContainsFunc(names, commandKey) {
 		return MenuEntry{}, false
@@ -475,7 +475,7 @@ func menuShortcutByName(entries []MenuEntry, names []string, os OS, editing, spe
 			case e.Separator, e.Disabled, MenuRoleUnsupported(e.Role, os, speak):
 			case len(e.Items) > 0:
 				visit(e.Items)
-			case e.Role.EditsText():
+			case e.Role.EditsText() && e.ID == 0:
 			default:
 				shortcut := MenuShortcutKey(e, false)
 				if shortcut == "" || kept[shortcut] {
@@ -544,4 +544,30 @@ func menuShortcut(entries []MenuEntry, names []string, editing bool) (found Menu
 		}
 	}
 	return MenuEntry{}, false, false
+}
+
+// ShortcutNames returns the normalized shortcut spellings for a press of name
+// with mods, listing the "mod" spelling ahead of the literal modifier when
+// Command (on Apple keyboards) or Control (elsewhere) is held.
+func ShortcutNames(name string, mods Modifiers, apple bool) []string {
+	join := func(mod, ctrl, alt, shift, meta bool) string {
+		var b strings.Builder
+		for _, m := range []struct {
+			on   bool
+			name string
+		}{{mod, "mod"}, {ctrl, "ctrl"}, {alt, "alt"}, {shift, "shift"}, {meta, "meta"}} {
+			if m.on {
+				b.WriteString(m.name + "+")
+			}
+		}
+		return b.String() + name
+	}
+	names := []string{join(false, mods.Control, mods.Alt, mods.Shift, mods.Platform)}
+	switch {
+	case apple && mods.Platform:
+		names = append([]string{join(true, mods.Control, mods.Alt, mods.Shift, false)}, names...)
+	case !apple && mods.Control:
+		names = append([]string{join(true, false, mods.Alt, mods.Shift, mods.Platform)}, names...)
+	}
+	return names
 }

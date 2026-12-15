@@ -12,7 +12,6 @@ package windows
 
 import (
 	"errors"
-	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +19,8 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
+
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 var (
@@ -80,6 +81,8 @@ var (
 	iidDevToolsCompleted              = parseGUID("5c4889f0-5ef6-4c5a-952c-d8f1b92d0574")
 	iidExecuteScriptCompleted         = parseGUID("49511172-cc67-4bca-9923-137112f4c4cc")
 	iidAddScriptCompleted             = parseGUID("b99369f3-9b11-47b5-bc6f-8e7895fcea17")
+	iidProcessFailed                  = parseGUID("79e0aea4-990b-42d9-aa1d-0fcc2e5bc7f1")
+	iidProcessFailedArgs2             = parseGUID("4dab9422-46fa-4c3e-a5d2-41d2071d3680")
 )
 
 // Vtable indexes.
@@ -135,6 +138,7 @@ const (
 	webAddHistoryChanged             = 13
 	webAddNavigationCompleted        = 15
 	webAddPermissionRequested        = 23
+	webAddProcessFailed              = 25
 	webAddScriptOnDocumentCreated    = 27
 	webRemoveScriptOnDocumentCreated = 28
 	webExecuteScript                 = 29
@@ -196,6 +200,12 @@ const (
 	navigationGetIsSuccess      = 3
 	navigationGetWebErrorStatus = 4
 	navigationGetNavigationId   = 5
+
+	// ICoreWebView2ProcessFailedEventArgs, then 2
+	processFailedGetKind        = 3
+	processFailedGetReason      = 4
+	processFailedGetExitCode    = 5
+	processFailedGetDescription = 6
 
 	// ICoreWebView2PermissionRequestedEventArgs, then 3 (after 2)
 	permissionGetKind           = 4
@@ -544,6 +554,7 @@ type webEnvironment struct {
 	started    bool
 	w          *window
 	folder     string
+	args       string   // AdditionalBrowserArguments (such as --proxy-server)
 	schemes    []string // asked for until it starts
 	registered []string
 }
@@ -565,15 +576,17 @@ type webEnvironmentKey struct {
 
 var getCurrentThreadID = kernel32.NewProc("GetCurrentThreadId")
 
-// withWebEnvironment calls fn on the calling UI thread once its environment of profile folder is made, or cannot be; w posts the failure to start. schemes are the app schemes the web view serves.
-func withWebEnvironment(w *window, folder string, schemes []string, fn func(*comObject, error)) {
+// withWebEnvironment calls fn on the calling UI thread once its environment of profile folder is made, or cannot be; w posts the failure to start. schemes are the app schemes the web view serves and args are optional AdditionalBrowserArguments.
+func withWebEnvironment(w *window, folder string, schemes []string, args string, fn func(*comObject, error)) {
 	thread, _, _ := getCurrentThreadID.Call()
 	key := webEnvironmentKey{thread, folder}
 	webEnvironmentsMu.Lock()
 	e := webEnvironments[key]
 	if e == nil {
-		e = &webEnvironment{w: w, folder: folder}
+		e = &webEnvironment{w: w, folder: folder, args: args}
 		webEnvironments[key] = e
+	} else if !e.started && e.args == "" && args != "" {
+		e.args = args
 	}
 	webEnvironmentsMu.Unlock()
 	if !e.started {
@@ -590,6 +603,48 @@ func withWebEnvironment(w *window, folder string, schemes []string, fn func(*com
 		return
 	}
 	e.waiting = append(e.waiting, fn)
+}
+
+// hasWebEnvironment reports whether the calling UI thread has a cached environment for folder.
+func hasWebEnvironment(folder string) bool {
+	thread, _, _ := getCurrentThreadID.Call()
+	webEnvironmentsMu.Lock()
+	_, ok := webEnvironments[webEnvironmentKey{thread, folder}]
+	webEnvironmentsMu.Unlock()
+	return ok
+}
+
+// forgetWebEnvironment evicts the calling UI thread's cached environment for folder when it is env, whose browser process exited, so the next web view of folder starts a new one; a web view that got there first may have started it already.
+func forgetWebEnvironment(folder string, env *comObject) {
+	thread, _, _ := getCurrentThreadID.Call()
+	key := webEnvironmentKey{thread, folder}
+	webEnvironmentsMu.Lock()
+	e := webEnvironments[key]
+	if e == nil || !e.done || e.env != env {
+		webEnvironmentsMu.Unlock()
+		return
+	}
+	delete(webEnvironments, key)
+	webEnvironmentsMu.Unlock()
+	if e.env != nil {
+		e.env.release()
+		e.env = nil
+	}
+}
+
+// releaseWebEnvironment evicts and releases the calling UI thread's cached environment for folder.
+func releaseWebEnvironment(folder string) {
+	thread, _, _ := getCurrentThreadID.Call()
+	key := webEnvironmentKey{thread, folder}
+	webEnvironmentsMu.Lock()
+	e := webEnvironments[key]
+	delete(webEnvironments, key)
+	delete(webFolderSchemes, folder)
+	webEnvironmentsMu.Unlock()
+	if e != nil && e.env != nil {
+		e.env.release()
+		e.env = nil
+	}
 }
 
 // startWebEnvironments starts the calling UI thread's environments that wait to, once a batch made their web views.
@@ -613,7 +668,7 @@ func startWebEnvironments() {
 	for _, e := range start {
 		e.unregistered(e.schemes)
 		e.schemes = nil
-		if err := startWebEnvironment(e, e.folder, e.registered); err != nil {
+		if err := startWebEnvironment(e, e.folder, e.registered, e.args); err != nil {
 			// Reported from a message of its own, as the environment's callbacks come.
 			e.w.post(func() { e.finish(nil, err) })
 		}
@@ -627,7 +682,7 @@ func (e *webEnvironment) unregistered(schemes []string) {
 	for _, name := range schemes {
 		if !slices.Contains(e.registered, name) && !webSchemesLogged[name] {
 			webSchemesLogged[name] = true
-			log.Printf("nsgo: WebView2 cannot load the %q scheme: it registers app schemes only as it starts, and it started before this scheme was served", name)
+			logging.Warnf("nsgo: WebView2 cannot load the %q scheme: it registers app schemes only as it starts, and it started before this scheme was served", name)
 		}
 	}
 }
@@ -651,8 +706,8 @@ func initCOM() error {
 	return nil
 }
 
-// startWebEnvironment starts making the environment of profile folder, registering app schemes.
-func startWebEnvironment(e *webEnvironment, folder string, schemes []string) error {
+// startWebEnvironment starts making the environment of profile folder, registering app schemes and optional browser arguments.
+func startWebEnvironment(e *webEnvironment, folder string, schemes []string, args string) error {
 	if err := initCOM(); err != nil {
 		return err
 	}
@@ -670,8 +725,8 @@ func startWebEnvironment(e *webEnvironment, folder string, schemes []string) err
 	}
 	var options *webEnvironmentOptions
 	var optionsPtr uintptr
-	if len(schemes) > 0 {
-		options = newWebEnvironmentOptions(schemes)
+	if len(schemes) > 0 || args != "" {
+		options = newWebEnvironmentOptions(schemes, args)
 		optionsPtr = options.ptr()
 	}
 	var h *comHandler

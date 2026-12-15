@@ -3,7 +3,6 @@ package base
 import (
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/nsgo-dev/nsgo/base/internal/parts"
 	"github.com/nsgo-dev/nsgo/core"
@@ -116,7 +115,8 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 	searching := func() bool { return true }
 	lb := newListbox(cx, c.Items, searching, listQuery{controlled: c.Query, def: func() string { return c.DefaultQuery }})
 	lb.announce = true
-	anchor, field := new(core.Ref), new(core.Ref)
+	anchor, field, panel := new(core.Ref), new(core.Ref), new(core.Ref)
+	st.focusBack(cx, field, panel)
 	// typed: something was typed since the list opened, so the input shows
 	// the query, else one value's title. pending is what was typed while
 	// closed, and replaced the chosen title the first characters followed.
@@ -124,15 +124,13 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 	var pending, replaced *string
 	width := core.NewSignal[core.Points](cx, -1)
 	focused := core.NewSignal(cx, false)
-	how, closedBy := openedByPress, Reason(0)
+	how := openedByPress
 	disabled := func() bool { return is(c.Disabled) }
 	change := func(next bool, r Reason) {
 		if next && core.Untracked(cx, disabled) || core.Untracked(cx, st.open) == next {
 			return
 		}
-		if !next {
-			closedBy = r
-		}
+		st.asked = r
 		if c.OnOpenChange != nil {
 			c.OnOpenChange(next, r)
 		}
@@ -239,10 +237,6 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 			if c.OnClose != nil {
 				c.OnClose()
 			}
-			if core.Untracked(cx, cx.Env().Desktop) && closedBy != ReasonPressOutside {
-				field.Focus()
-			}
-			closedBy = 0
 		}}
 	list := listParts{
 		frame: dropdownFrame{presentation: c.Presentation, placement: c.Placement, align: cmpAlign(c.Align), offset: c.Offset, margin: c.Margin,
@@ -276,16 +270,16 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 		AccessibilityValue: func() core.AccessibilityValue { return selectedTitles(c.Items(), current.Get()) },
 		OnFocus: func() {
 			focused.Set(true)
-			// A tap on the input opens the list on a touch screen; with a
-			// keyboard typing or the arrow keys do.
-			if !core.Untracked(cx, cx.Env().Desktop) && !core.Untracked(cx, st.open) && !core.Untracked(cx, disabled) {
+			// Without a hardware keyboard, focusing the input opens the list
+			// so a tap reveals choices; with one, typing or the arrow keys do.
+			if !core.Untracked(cx, cx.Env().HardwareKeyboard) && !core.Untracked(cx, st.open) && !core.Untracked(cx, disabled) {
 				how = openedByPress
 				change(true, ReasonTriggerPress)
 			}
 			// The chosen title, selected: typing replaces it.
 			if !c.Multiple && !typed.GetUntracked() {
 				if title := core.Untracked(cx, chosenTitle); title != "" {
-					field.SetSelection(0, utf8.RuneCountInString(title))
+					field.SetSelection(0, utf16Len(title))
 				}
 			}
 		},
@@ -343,7 +337,7 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 			OnPress: func(core.PressEvent) {
 				how = openedByPress
 				change(!core.Untracked(cx, st.open), ReasonTriggerPress)
-				if core.Untracked(cx, cx.Env().Desktop) {
+				if core.Untracked(cx, cx.Env().HardwareKeyboard) {
 					field.Focus()
 				}
 			},
@@ -352,7 +346,7 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 	if c.Suffix != nil {
 		children = append(children, c.Suffix)
 	}
-	children = append(children, lb.keys(st.open, pick), closedKeys, confirmKey, lb.present(cx, anchor, width, false, list, hooks))
+	children = append(children, lb.keys(st.open, pick), closedKeys, confirmKey, lb.present(cx, anchor, panel, width, false, false, list, hooks))
 	return core.View{Ref: anchor, Class: c.Class, Style: core.Style{Direction: core.Row}.Merge(c.Style), StyleFunc: c.StyleFunc,
 		TestID: c.TestID, Tooltip: c.Tooltip, Invalid: c.Invalid,
 		OnLayout: func(b core.Bounds) {

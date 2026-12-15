@@ -3,7 +3,6 @@ package textview
 import (
 	"cmp"
 	"fmt"
-	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -15,7 +14,7 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 )
 
-// TextView shows a document: Markdown or HTML, parsed once per change, else the app's own Document. Its blocks are rows keyed by position and kind, so a document that grows at its end (a reply streaming in) changes only its last block, whose texts follow their content in place while its frame stays: paragraphs, headings and code, in quotes, lists and custom containers, keep their views, the inline images, formulas and caret in them included.
+// TextView shows a document: Markdown or HTML, parsed once per change, else the app's own Document. Its blocks are rows keyed by position and kind, so a document that grows at its end (a reply streaming in) changes only its last block, whose texts follow their content in place while its frame stays: paragraphs, headings, tables, code and live custom blocks, in quotes, lists and custom containers, keep their views, the inline images, formulas and caret in them included.
 type TextView struct {
 	// Markdown is the document, read by Parse with Extensions.
 	Markdown     string
@@ -69,10 +68,15 @@ type TextView struct {
 	// "#<anchor>", a footnote reference "#footnote-<label>". Nothing opens
 	// a URL unless OpenLinks; the app decides.
 	OnLinkPress func(LinkPressEvent)
-	// OpenLinks also opens a pressed link to another site or app (a URL
-	// with a scheme: https:, mailto:) outside the app with Scope.OpenURL,
-	// after OnLinkPress; anchors are only reported.
+	// OpenLinks also opens a pressed link outside the app with Scope.OpenURL,
+	// after OnLinkPress, when its URL passes core.CheckLinkURL: http, https,
+	// mailto, tel, the app's nsgo.yaml url_schemes, and any LinkSchemes.
+	// Relative links, anchors, and other schemes are only reported to
+	// OnLinkPress.
 	OpenLinks bool
+	// LinkSchemes are additional URL schemes OpenLinks opens beyond http,
+	// https, mailto, tel, and the app's url_schemes.
+	LinkSchemes []string
 	// OnImagePress receives an image pressed that is in no link, for the
 	// app to show it larger.
 	OnImagePress func(image Image)
@@ -80,6 +84,14 @@ type TextView struct {
 	// attachment in its text unless CustomSpan shows it. Without either, a
 	// node shows its content.
 	RenderCustom func(cx *core.Scope, node Custom) core.Node
+	// RenderCustomLive shows a custom block that follows its own changes in
+	// place as the document streams: name is the node's Name, and live gives
+	// the current Custom node without remounting the returned tree. Any
+	// matching plugin's Render runs first; when all return nil,
+	// RenderCustomLive is tried, and returning nil falls back to
+	// RenderCustom (which remounts when the node changes) or the default
+	// rendering.
+	RenderCustomLive func(cx *core.Scope, name string, live func() Custom) core.Node
 	// CustomSpan shows a custom node in text as a span.
 	CustomSpan func(node Custom) core.Span
 	// RenderCodeBlock shows a code block in place of the default: the code
@@ -124,6 +136,14 @@ type row struct {
 	block Block
 }
 
+// sharedRow is a top-level block with its position, sharing the immutable
+// *sharedBlock allocation across streaming updates so settled rows compare
+// in O(1) by pointer.
+type sharedRow struct {
+	index int
+	block *sharedBlock
+}
+
 type rowKey struct {
 	index int
 	kind  string
@@ -131,9 +151,9 @@ type rowKey struct {
 
 // Plugin extends text views: syntax they read and what shows it. A
 // package that draws what a document holds, such as
-// github.com/nsgo-dev/nsgo-formula or github.com/nsgo-dev/nsgo-diagram,
-// gives one for TextView.Plugins or Provide. A view asks its own plugins
-// first, then those Provide gives, outermost first.
+// github.com/nsgo-dev/nsgo-rich (or its formula and diagram subpackages),
+// gives plugins for TextView.Plugins or Provide. A view asks its own
+// plugins first, then those Provide gives, outermost first.
 type Plugin struct {
 	// Extension is syntax the plugin reads into Custom nodes named its
 	// Name, which Render shows before the view's RenderCustom; a node
@@ -200,17 +220,14 @@ func (tv TextView) Render(cx *core.Scope) core.Node {
 	if tv.HTMLFunc != nil {
 		tv.HTMLFunc = core.NewMemo(cx, tv.HTMLFunc).Get
 	}
-	doc := core.NewMemoFunc(cx, tv.document, nil)
-	rows := func() []row {
-		blocks := doc.Get().Blocks
-		out := make([]row, len(blocks))
-		for i, b := range blocks {
-			out[i] = row{i, b}
-		}
-		return out
+	var inc incrementalParser
+	doc := core.NewMemoFunc(cx, func() parsedDoc { return tv.parsed(&inc) }, nil)
+	var caret func() bool
+	if r.caret != nil {
+		caret = func() bool { return true }
 	}
-	count := core.NewMemo(cx, func() int { return len(doc.Get().Blocks) })
-	notes := core.NewMemoFunc(cx, func() []Footnote { return doc.Get().Footnotes }, equal[[]Footnote])
+	notes := core.NewMemoFunc(cx, func() []Footnote { return doc.Get().footnotes }, equal[[]Footnote])
+	blocks := r.liveSharedBlocks(cx, func() []*sharedBlock { return doc.Get().blocks }, 0, caret, TextRef{Footnote: -1})
 	return core.View{
 		Class:           r.class(PartRoot),
 		StyleFunc:       func() core.Style { return r.style(PartRoot) },
@@ -218,41 +235,24 @@ func (tv TextView) Render(cx *core.Scope) core.Node {
 		OnTextSelection: tv.OnTextSelection,
 		Ref:             root,
 		TestID:          tv.TestID, OnLayout: tv.OnLayout, Tooltip: tv.Tooltip,
-		Children: []core.Node{
-			core.Each(rows, func(r row) rowKey { return rowKey{r.index, r.block.Kind()} },
-				func(cx *core.Scope, item func() row, index func() int) core.Node {
-					block := core.NewMemoFunc(cx, func() Block { return item().block }, equal[Block])
-					// The row is made again as its frame changes; while it stays, its texts follow the block.
-					frame := core.NewMemoFunc(cx, func() Block { return r.frame(block.Get()) }, equal[Block])
-					// The last row holds the caret, so a row made last
-					// once is made again when another follows it.
-					last := core.NewMemo(cx, func() bool { return tv.StreamingCaret != nil && index() == count.Get()-1 })
-					return core.Dynamic(func(cx *core.Scope) core.Node {
-						frame.Get()
-						return r.blockAt(cx, block.GetUntracked(), block.Get, index() == 0, 0, last.Get(), TextRef{Footnote: -1, Path: []int{index()}})
-					})
-				}),
-			core.Show{When: func() bool { return tv.StreamingCaret != nil && count.Get() == 0 },
-				Then: func(*core.Scope) core.Node { return r.caret }},
-			core.Dynamic(func(cx *core.Scope) core.Node { return r.footnotes(cx, notes.Get()) }),
-		},
+		Children: append(blocks, core.Dynamic(func(cx *core.Scope) core.Node { return r.footnotes(cx, notes.Get()) })),
 	}
 }
 
-func (tv TextView) document() Document {
+func (tv TextView) parsed(inc *incrementalParser) parsedDoc {
 	switch {
 	case tv.MarkdownFunc != nil:
-		return ParseWith(tv.MarkdownFunc(), tv.Options, tv.Extensions...)
+		return inc.parse(tv.MarkdownFunc(), tv.Options, tv.Extensions)
 	case tv.Markdown != "":
-		return ParseWith(tv.Markdown, tv.Options, tv.Extensions...)
+		return inc.parse(tv.Markdown, tv.Options, tv.Extensions)
 	case tv.HTMLFunc != nil:
-		return ParseHTML(tv.HTMLFunc(), tv.Extensions...)
+		return parsedFromDocument(ParseHTML(tv.HTMLFunc(), tv.Extensions...))
 	case tv.HTML != "":
-		return ParseHTML(tv.HTML, tv.Extensions...)
+		return parsedFromDocument(ParseHTML(tv.HTML, tv.Extensions...))
 	case tv.DocumentFunc != nil:
-		return tv.DocumentFunc()
+		return parsedFromDocument(tv.DocumentFunc())
 	}
-	return tv.Document
+	return parsedFromDocument(tv.Document)
 }
 
 // CopyAction is the ID of the code block action that copies the code.
@@ -336,32 +336,91 @@ func joinClasses(a, b string) string {
 }
 
 func (r *renderer) blocks(cx *core.Scope, blocks []Block, depth int, in TextRef) []core.Node {
-	return r.blocksAt(cx, blocks, nil, depth, false, in)
-}
-
-// blocksAt builds blocks, the caret in the last when caret, each placed in in; live, when set, gives them as they grow.
-func (r *renderer) blocksAt(cx *core.Scope, blocks []Block, live func() []Block, depth int, caret bool, in TextRef) []core.Node {
 	out := make([]core.Node, len(blocks))
 	for i, b := range blocks {
-		var child func() Block
-		if live != nil {
-			child = func() Block {
-				if bs := live(); i < len(bs) {
-					return bs[i]
-				}
-				return b
-			}
-		}
-		out[i] = r.blockAt(cx, b, child, i == 0, depth, caret && i == len(blocks)-1, in.child(i))
-	}
-	if caret && len(blocks) == 0 {
-		out = append(out, r.caret)
+		out[i] = r.block(cx, b, i == 0, depth, in.child(i))
 	}
 	return out
 }
 
+func (r *renderer) blocksAt(cx *core.Scope, blocks []Block, live func() []Block, depth int, caret func() bool, in TextRef) []core.Node {
+	if live == nil {
+		return r.blocks(cx, blocks, depth, in)
+	}
+	return r.liveBlocks(cx, live, depth, caret, in)
+}
+
+// liveSharedBlocks is liveBlocks for top-level blocks backed by *sharedBlock,
+// comparing settled blocks by pointer before falling back to reflect.DeepEqual.
+func (r *renderer) liveSharedBlocks(cx *core.Scope, live func() []*sharedBlock, depth int, caret func() bool, in TextRef) []core.Node {
+	rows := func() []sharedRow {
+		blocks := live()
+		out := make([]sharedRow, len(blocks))
+		for i, b := range blocks {
+			out[i] = sharedRow{i, b}
+		}
+		return out
+	}
+	count := core.NewMemo(cx, func() int { return len(live()) })
+	blocks := []core.Node{core.Each(rows, func(r sharedRow) rowKey { return rowKey{r.index, r.block.block.Kind()} },
+		func(cx *core.Scope, item func() sharedRow, index func() int) core.Node {
+			shared := core.NewMemoFunc(cx, func() *sharedBlock { return item().block }, func(a, b *sharedBlock) bool { return a.equal(b) })
+			block := func() Block { return shared.Get().block }
+			frame := core.NewMemoFunc(cx, func() Block { return r.frame(block()) }, equal[Block])
+			last := tailCaret(cx, caret, index, count.Get)
+			return core.Dynamic(func(cx *core.Scope) core.Node {
+				frame.Get()
+				return r.blockAt(cx, shared.GetUntracked().block, block, index() == 0, depth, last, in.child(index()))
+			})
+		})}
+	if caret != nil {
+		blocks = append(blocks, core.Show{When: func() bool { return count.Get() == 0 && caret() },
+			Then: func(*core.Scope) core.Node { return r.caret }})
+	}
+	return blocks
+}
+
+// liveBlocks gives each block its own frame, so a change of shape only makes that block again.
+func (r *renderer) liveBlocks(cx *core.Scope, live func() []Block, depth int, caret func() bool, in TextRef) []core.Node {
+	rows := func() []row {
+		blocks := live()
+		out := make([]row, len(blocks))
+		for i, b := range blocks {
+			out[i] = row{i, b}
+		}
+		return out
+	}
+	count := core.NewMemo(cx, func() int { return len(live()) })
+	blocks := []core.Node{core.Each(rows, func(r row) rowKey { return rowKey{r.index, r.block.Kind()} },
+		func(cx *core.Scope, item func() row, index func() int) core.Node {
+			block := core.NewMemoFunc(cx, func() Block { return item().block }, equal[Block])
+			frame := core.NewMemoFunc(cx, func() Block { return r.frame(block.Get()) }, equal[Block])
+			last := tailCaret(cx, caret, index, count.Get)
+			return core.Dynamic(func(cx *core.Scope) core.Node {
+				frame.Get()
+				return r.blockAt(cx, block.GetUntracked(), block.Get, index() == 0, depth, last, in.child(index()))
+			})
+		})}
+	if caret != nil {
+		blocks = append(blocks, core.Show{When: func() bool { return count.Get() == 0 && caret() },
+			Then: func(*core.Scope) core.Node { return r.caret }})
+	}
+	return blocks
+}
+
+func tailCaret(cx *core.Scope, caret func() bool, index, count func() int) func() bool {
+	if caret == nil {
+		return nil
+	}
+	return core.NewMemo(cx, func() bool { return index() == count()-1 && caret() }).Get
+}
+
+func hasCaret(caret func() bool) bool {
+	return caret != nil && caret()
+}
+
 func (r *renderer) block(cx *core.Scope, b Block, first bool, depth int, at TextRef) core.Node {
-	return r.blockAt(cx, b, nil, first, depth, false, at)
+	return r.blockAt(cx, b, nil, first, depth, nil, at)
 }
 
 // caretSpans appends the streaming caret to spans, inline, when caret.
@@ -372,7 +431,7 @@ func (r *renderer) caretSpans(spans []core.Span, caret bool) []core.Span {
 	return append(spans, core.Span{Attachment: r.caret})
 }
 
-// frame is b without what its texts follow in place: the content of paragraphs' and headings' texts and code blocks' code, also in quotes, lists and custom containers. A row keeps its views while its block's frame stays.
+// frame is b without the content its mounted views follow in place. Lists, tables and live custom blocks follow their own content.
 func (r *renderer) frame(b Block) Block {
 	switch b := b.(type) {
 	case Paragraph:
@@ -384,18 +443,18 @@ func (r *renderer) frame(b Block) Block {
 	case Blockquote:
 		return Blockquote{Alert: b.Alert, Children: r.frames(b.Children)}
 	case List:
-		items := make([]ListItem, len(b.Items))
-		for i, it := range b.Items {
-			items[i] = ListItem{Task: it.Task, Done: it.Done, Children: r.frames(it.Children)}
-		}
-		b.Items = items
-		return b
+		return List{Ordered: b.Ordered, Start: b.Start}
 	case CodeBlock:
 		if r.tv.RenderCodeBlock == nil && r.drawCode(b) == nil {
 			b.Code = ""
 		}
 		return b
+	case Table:
+		return Table{}
 	case Custom:
+		if r.tv.RenderCustomLive != nil {
+			return Custom{Name: b.Name}
+		}
 		if r.tv.RenderCustom == nil && !r.renders(b.Name) && len(b.Children) > 0 {
 			b.Children = r.frames(b.Children)
 		}
@@ -421,36 +480,39 @@ func grown[T Block](live func() Block, b T) T {
 }
 
 // inlineText is t at at showing content, the caret after it when caret. With live, which gives the content as it grows, t follows it in place, and its attachments keep their views while they stay. blk describes the text's semantic block for Markdown/HTML selection serialization.
-func (r *renderer) inlineText(cx *core.Scope, at TextRef, content []Inline, live func() []Inline, caret bool, blk core.SelectionBlock, t core.Text) core.Text {
-	if live == nil {
-		t.Spans = r.caretSpans(r.spans(nil, content, inlineContext{style: noStyle}, nil), caret)
+func (r *renderer) inlineText(cx *core.Scope, at TextRef, content []Inline, live func() []Inline, caret func() bool, blk core.SelectionBlock, t core.Text) core.Text {
+	if live == nil && caret == nil {
+		t.Spans = r.spans(nil, content, inlineContext{style: noStyle}, nil)
 		b := blk
-		b.Inlines = r.selectionInlines(content, caret)
+		b.Inlines = r.selectionInlines(content, false)
 		t.SelectionBlock = &b
 		return r.searched(cx, at, t)
+	}
+	if live == nil {
+		live = func() []Inline { return content }
 	}
 	keep := new(keeper)
 	t.SpansFunc = func() []core.Span {
 		keep.run()
-		return r.caretSpans(r.spans(nil, live(), inlineContext{style: noStyle}, keep), caret)
+		return r.caretSpans(r.spans(nil, live(), inlineContext{style: noStyle}, keep), hasCaret(caret))
 	}
 	t.SelectionBlockFunc = func() *core.SelectionBlock {
 		b := blk
-		b.Inlines = r.selectionInlines(live(), caret)
+		b.Inlines = r.selectionInlines(live(), hasCaret(caret))
 		return &b
 	}
 	return r.searched(cx, at, t)
 }
 
 // blockAt builds b. live, when set, gives b as it grows, which the texts whose content its frame leaves out follow; first drops a heading's top margin; depth is how many lists b is in; caret puts the streaming caret at its end; at is its place, which a search names its texts by.
-func (r *renderer) blockAt(cx *core.Scope, b Block, live func() Block, first bool, depth int, caret bool, at TextRef) core.Node {
+func (r *renderer) blockAt(cx *core.Scope, b Block, live func() Block, first bool, depth int, caret func() bool, at TextRef) core.Node {
 	// Blocks with no text of their own to end take the caret on a line
 	// after them.
 	after := func(n core.Node) core.Node {
-		if !caret {
+		if caret == nil {
 			return n
 		}
-		return core.Group{n, r.caret}
+		return core.Group{n, core.Show{When: caret, Then: func(*core.Scope) core.Node { return r.caret }}}
 	}
 	switch b := b.(type) {
 	case Paragraph:
@@ -504,13 +566,13 @@ func (r *renderer) blockAt(cx *core.Scope, b Block, live func() Block, first boo
 				core.View{Class: r.class(PartAlertContent), StyleFunc: func() core.Style { return r.style(PartAlertContent) }, Children: children},
 			}}
 	case List:
-		var items func() []ListItem
+		var liveList func() List
 		if live != nil {
-			items = func() []ListItem { return grown(live, b).Items }
+			liveList = func() List { return grown(live, b) }
 		}
-		return r.list(cx, b, items, depth, caret, at)
+		return r.list(cx, b, liveList, depth, caret, at)
 	case CodeBlock:
-		if draw := r.drawCode(b); draw != nil && !caret {
+		if draw := r.drawCode(b); draw != nil && !hasCaret(caret) {
 			return after(r.drawing(core.SelectionBlock{Kind: core.SelectionBlockCode, Language: b.Language, Meta: b.Meta,
 				Inlines: []core.SelectionInline{{Kind: core.SelectionInlineText, Text: b.Code, UTF16Len: 1}}},
 				"```"+b.Language+"\n"+b.Code+"\n```", func(cx *core.Scope) core.Node { return draw(cx, b) }))
@@ -524,7 +586,11 @@ func (r *renderer) blockAt(cx *core.Scope, b Block, live func() Block, first boo
 		}
 		return r.code(cx, b, code, caret, at)
 	case Table:
-		return r.table(cx, b, caret, at)
+		var table func() Table
+		if live != nil {
+			table = func() Table { return grown(live, b) }
+		}
+		return r.table(cx, b, table, caret, at)
 	case Rule:
 		return after(core.View{Class: r.class(PartRule), StyleFunc: func() core.Style { return r.style(PartRule) },
 			SelectionBlock: &core.SelectionBlock{Kind: core.SelectionBlockRule}})
@@ -538,7 +604,7 @@ func (r *renderer) blockAt(cx *core.Scope, b Block, live func() Block, first boo
 				"$$\n"+b.TeX+"\n$$", func(cx *core.Scope) core.Node { return render(cx, b) }))
 		}
 		mathInlines := []core.SelectionInline{{Kind: core.SelectionInlineMath, Text: b.TeX}}
-		if caret {
+		if hasCaret(caret) {
 			mathInlines = append(mathInlines, core.SelectionInline{Kind: core.SelectionInlineSkip, UTF16Len: 1})
 			return r.searched(cx, at, core.Text{Spans: r.caretSpans([]core.Span{{Content: b.TeX}}, true), Class: r.class(PartMathBlock), StyleFunc: func() core.Style { return r.style(PartMathBlock) },
 				SelectionBlock: &core.SelectionBlock{Kind: core.SelectionBlockMath, TeX: b.TeX, Inlines: mathInlines}})
@@ -546,30 +612,105 @@ func (r *renderer) blockAt(cx *core.Scope, b Block, live func() Block, first boo
 		return r.searched(cx, at, core.Text{Content: b.TeX, Class: r.class(PartMathBlock), StyleFunc: func() core.Style { return r.style(PartMathBlock) },
 			SelectionBlock: &core.SelectionBlock{Kind: core.SelectionBlockMath, TeX: b.TeX, Inlines: mathInlines}})
 	case Custom:
-		if n := r.custom(cx, b); n != nil {
-			return after(n)
-		}
-		switch {
-		case len(b.Children) > 0:
-			var children func() []Block
+		if r.tv.RenderCustomLive != nil {
+			liveCustom := func() Custom { return b }
 			if live != nil {
-				children = func() []Block { return grown(live, b).Children }
+				liveCustom = func() Custom {
+					if g, ok := live().(Custom); ok && g.Name == b.Name {
+						return g
+					}
+					return b
+				}
 			}
-			return core.View{Class: r.class(PartCustom), StyleFunc: func() core.Style { return r.style(PartCustom) }, Children: r.blocksAt(cx, b.Children, children, depth, caret, at)}
-		case len(b.Content) > 0:
-			return r.inlineText(cx, at, b.Content, nil, caret, core.SelectionBlock{Kind: core.SelectionBlockParagraph},
-				core.Text{Class: r.class(PartCustom), StyleFunc: func() core.Style { return r.style(PartCustom) }})
+			if r.renders(b.Name) {
+				if live == nil {
+					if n := r.pluginCustom(cx, b); n != nil {
+						return after(n)
+					}
+					if n := core.Untracked(cx, func() core.Node { return r.tv.RenderCustomLive(cx, b.Name, liveCustom) }); n != nil {
+						return after(n)
+					}
+					return r.staticCustom(cx, b, nil, depth, caret, at, after, false)
+				}
+				pluginActive := core.NewSignal(cx, false)
+				pluginSlot := core.Dynamic(func(cx *core.Scope) core.Node {
+					cur := liveCustom()
+					n := r.pluginCustom(cx, cur)
+					pluginActive.Set(n != nil)
+					if n != nil {
+						return after(n)
+					}
+					return nil
+				})
+				fallbackSlot := core.Show{
+					When: func() bool { return !pluginActive.Get() },
+					Then: func(cx *core.Scope) core.Node {
+						cur := core.Untracked(cx, liveCustom)
+						if n := core.Untracked(cx, func() core.Node { return r.tv.RenderCustomLive(cx, cur.Name, liveCustom) }); n != nil {
+							return after(n)
+						}
+						return r.liveStaticCustom(cx, liveCustom, live, depth, caret, at, after)
+					},
+				}
+				return core.Group{pluginSlot, fallbackSlot}
+			}
+			if n := core.Untracked(cx, func() core.Node { return r.tv.RenderCustomLive(cx, b.Name, liveCustom) }); n != nil {
+				return after(n)
+			}
+			if live != nil {
+				return r.liveStaticCustom(cx, liveCustom, live, depth, caret, at, after)
+			}
+			return r.staticCustom(cx, b, nil, depth, caret, at, after, false)
 		}
-		customInlines := []core.SelectionInline{{Kind: core.SelectionInlineText, Text: b.Text}}
-		if caret {
-			customInlines = append(customInlines, core.SelectionInline{Kind: core.SelectionInlineSkip, UTF16Len: 1})
-			return r.searched(cx, at, core.Text{Spans: r.caretSpans([]core.Span{{Content: b.Text}}, true), Class: r.class(PartCustom), StyleFunc: func() core.Style { return r.style(PartCustom) },
-				SelectionBlock: &core.SelectionBlock{Kind: core.SelectionBlockParagraph, Inlines: customInlines}})
-		}
-		return r.searched(cx, at, core.Text{Content: b.Text, Class: r.class(PartCustom), StyleFunc: func() core.Style { return r.style(PartCustom) },
-			SelectionBlock: &core.SelectionBlock{Kind: core.SelectionBlockParagraph, Inlines: customInlines}})
+		return r.staticCustom(cx, b, live, depth, caret, at, after, true)
 	}
 	return nil
+}
+
+func (r *renderer) liveStaticCustom(cx *core.Scope, liveCustom func() Custom, live func() Block, depth int, caret func() bool, at TextRef, after func(core.Node) core.Node) core.Node {
+	staticFrame := core.NewMemoFunc(cx, func() Custom {
+		cur := liveCustom()
+		if r.tv.RenderCustom == nil && !r.renders(cur.Name) && len(cur.Children) > 0 {
+			cur.Children = r.frames(cur.Children)
+		}
+		return cur
+	}, equal[Custom])
+	return core.Dynamic(func(cx *core.Scope) core.Node {
+		staticFrame.Get()
+		return r.staticCustom(cx, core.Untracked(cx, liveCustom), live, depth, caret, at, after, false)
+	})
+}
+
+func (r *renderer) staticCustom(cx *core.Scope, b Custom, live func() Block, depth int, caret func() bool, at TextRef, after func(core.Node) core.Node, tryPlugins bool) core.Node {
+	if tryPlugins {
+		if n := r.pluginCustom(cx, b); n != nil {
+			return after(n)
+		}
+	}
+	if r.tv.RenderCustom != nil {
+		if n := r.tv.RenderCustom(cx, b); n != nil {
+			return after(n)
+		}
+	}
+	switch {
+	case len(b.Children) > 0:
+		var children func() []Block
+		if live != nil {
+			children = func() []Block { return grown(live, b).Children }
+		}
+		return core.View{Class: r.class(PartCustom), StyleFunc: func() core.Style { return r.style(PartCustom) }, Children: r.blocksAt(cx, b.Children, children, depth, caret, at)}
+	case len(b.Content) > 0:
+		return r.inlineText(cx, at, b.Content, nil, caret, core.SelectionBlock{Kind: core.SelectionBlockParagraph},
+			core.Text{Class: r.class(PartCustom), StyleFunc: func() core.Style { return r.style(PartCustom) }})
+	}
+	customInlines := []core.SelectionInline{{Kind: core.SelectionInlineText, Text: b.Text}}
+	if hasCaret(caret) {
+		customInlines = append(customInlines, core.SelectionInline{Kind: core.SelectionInlineSkip, UTF16Len: 1})
+		return r.searched(cx, at, core.Text{Spans: r.caretSpans([]core.Span{{Content: b.Text}}, true), Class: r.class(PartCustom), StyleFunc: func() core.Style { return r.style(PartCustom) },
+			SelectionBlock: &core.SelectionBlock{Kind: core.SelectionBlockParagraph, Inlines: customInlines}})
+	}
+	return r.searched(cx, at, core.Text{Content: b.Text, Class: r.class(PartCustom), StyleFunc: func() core.Style { return r.style(PartCustom) },
+		SelectionBlock: &core.SelectionBlock{Kind: core.SelectionBlockParagraph, Inlines: customInlines}})
 }
 
 // drawCode is the plugins' first RenderCode for b's language, nil when none draws it.
@@ -602,15 +743,23 @@ func (r *renderer) renders(name string) bool {
 	return false
 }
 
-// custom shows a custom node through the plugins' renderers, then
-// RenderCustom; nil when neither shows it.
-func (r *renderer) custom(cx *core.Scope, b Custom) core.Node {
+// pluginCustom shows a custom node through the plugins' renderers; nil when none shows it.
+func (r *renderer) pluginCustom(cx *core.Scope, b Custom) core.Node {
 	for _, p := range r.plugins {
 		if p.Render != nil && p.Extension.Name == b.Name {
 			if n := p.Render(cx, b); n != nil {
 				return n
 			}
 		}
+	}
+	return nil
+}
+
+// custom shows a custom node through the plugins' renderers, then
+// RenderCustom; nil when neither shows it.
+func (r *renderer) custom(cx *core.Scope, b Custom) core.Node {
+	if n := r.pluginCustom(cx, b); n != nil {
+		return n
 	}
 	if r.tv.RenderCustom != nil {
 		return r.tv.RenderCustom(cx, b)
@@ -632,7 +781,7 @@ func (r *renderer) details(cx *core.Scope, d Details, depth int, at TextRef) cor
 						}
 						return "▸"
 					}, Class: r.class(PartSummaryMarker), StyleFunc: func() core.Style { return r.style(PartSummaryMarker) }, SelectionBlock: selectionIgnore}),
-					r.inlineText(cx, at.child(-1), d.Summary, nil, false, core.SelectionBlock{Kind: core.SelectionBlockSummary}, core.Text{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}}),
+					r.inlineText(cx, at.child(-1), d.Summary, nil, nil, core.SelectionBlock{Kind: core.SelectionBlockSummary}, core.Text{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}}),
 				}},
 			core.Show{When: open.Get, Then: func(cx *core.Scope) core.Node {
 				return core.Group(r.blocks(cx, d.Children, depth, at))
@@ -642,63 +791,114 @@ func (r *renderer) details(cx *core.Scope, d Details, depth int, at TextRef) cor
 
 var bullets = [...]string{"•", "◦", "▪"}
 
-// list builds l; live, when set, gives its items as they grow.
-func (r *renderer) list(cx *core.Scope, l List, live func() []ListItem, depth int, caret bool, at TextRef) core.Node {
+// list builds l; live, when set, gives the list as its items and looseness grow.
+func (r *renderer) list(cx *core.Scope, l List, live func() List, depth int, caret func() bool, at TextRef) core.Node {
 	kind := PartUnorderedList
 	if l.Ordered {
 		kind = PartOrderedList
 	}
-	items := make([]core.Node, len(l.Items))
-	for i, it := range l.Items {
-		var marker core.Node
-		switch {
-		case it.Task:
+	var items []core.Node
+	loose := func() bool { return l.Loose }
+	if live == nil {
+		items = make([]core.Node, len(l.Items))
+		for i, item := range l.Items {
+			items[i] = r.listItem(cx, l, item, nil, i, depth, nil, at.child(i))
+		}
+	} else {
+		loose = core.NewMemo(cx, func() bool { return live().Loose }).Get
+		type itemRow struct {
+			index int
+			item  ListItem
+		}
+		rows := func() []itemRow {
+			source := live().Items
+			out := make([]itemRow, len(source))
+			for i, item := range source {
+				out[i] = itemRow{i, item}
+			}
+			return out
+		}
+		count := core.NewMemo(cx, func() int { return len(live().Items) })
+		items = []core.Node{core.Each(rows, func(row itemRow) int { return row.index },
+			func(cx *core.Scope, row func() itemRow, index func() int) core.Node {
+				item := core.NewMemoFunc(cx, func() ListItem { return row().item }, equal[ListItem])
+				i := index()
+				return r.listItem(cx, l, item.Get(), item.Get, i, depth, tailCaret(cx, caret, index, count.Get), at.child(i))
+			})}
+	}
+	view := core.View{Class: r.class(PartList, kind), StyleFunc: func() core.Style { return r.style(PartList, kind) },
+		Children: items}
+	if live == nil {
+		view.SelectionBlock = &core.SelectionBlock{Kind: core.SelectionBlockList, Ordered: l.Ordered, Start: l.Start, Loose: l.Loose}
+	} else {
+		view.SelectionBlockFunc = func() *core.SelectionBlock {
+			return &core.SelectionBlock{Kind: core.SelectionBlockList, Ordered: l.Ordered, Start: l.Start, Loose: loose()}
+		}
+	}
+	return view
+}
+
+func (r *renderer) listItem(cx *core.Scope, l List, item ListItem, live func() ListItem, index, depth int, caret func() bool, at TextRef) core.Node {
+	type taskState struct{ task, done bool }
+	state := func() taskState { return taskState{item.Task, item.Done} }
+	var children func() []Block
+	if live != nil {
+		state = core.NewMemo(cx, func() taskState {
+			item := live()
+			return taskState{item.Task, item.Done}
+		}).Get
+		children = func() []Block { return live().Children }
+	}
+	makeMarker := func(*core.Scope) core.Node {
+		task := state()
+		if task.task {
 			parts := []Part{PartTaskMarker}
 			check := ""
-			if it.Done {
+			if task.done {
 				parts = append(parts, PartTaskMarkerChecked)
 				check = "✓"
 			}
-			done := it.Done
-			marker = core.View{Class: r.class(parts...), StyleFunc: func() core.Style { return r.style(parts...) }, Role: core.RoleCheckbox, Checked: func() bool { return done },
-				SelectionBlock: selectionIgnore,
-				Children:       []core.Node{r.selectable(core.Text{Content: check, SelectionBlock: selectionIgnore})}}
-		case l.Ordered:
-			marker = r.selectable(core.Text{Content: strconv.Itoa(l.Start+i) + ".", Class: r.class(PartListMarker), StyleFunc: func() core.Style { return r.style(PartListMarker) }, SelectionBlock: selectionIgnore})
-		default:
-			marker = r.selectable(core.Text{Content: bullets[depth%len(bullets)], Class: r.class(PartListMarker), StyleFunc: func() core.Style { return r.style(PartListMarker) }, SelectionBlock: selectionIgnore})
+			return core.View{Class: r.class(parts...), StyleFunc: func() core.Style { return r.style(parts...) },
+				Role: core.RoleCheckbox, Checked: func() bool { return task.done }, SelectionBlock: selectionIgnore,
+				Children: []core.Node{r.selectable(core.Text{Content: check, SelectionBlock: selectionIgnore})}}
 		}
-		content := []Part{PartListItemContent}
-		if it.Task && it.Done {
-			content = append(content, PartTaskDone)
+		marker := bullets[depth%len(bullets)]
+		if l.Ordered {
+			marker = strconv.Itoa(l.Start+index) + "."
 		}
-		var children func() []Block
-		if live != nil {
-			children = func() []Block {
-				if items := live(); i < len(items) {
-					return items[i].Children
-				}
-				return it.Children
-			}
-		}
-		items[i] = core.View{Class: r.class(PartListItem), StyleFunc: func() core.Style { return r.style(PartListItem) },
-			SelectionBlock: &core.SelectionBlock{Kind: core.SelectionBlockListItem, Index: i, Task: it.Task, Done: it.Done},
-			Children: []core.Node{
-				marker,
-				core.View{Class: r.class(content...), StyleFunc: func() core.Style { return r.style(content...) }, Children: r.blocksAt(cx, it.Children, children, depth+1, caret && i == len(l.Items)-1, at.child(i))},
-			}}
+		return r.selectable(core.Text{Content: marker, Class: r.class(PartListMarker),
+			StyleFunc: func() core.Style { return r.style(PartListMarker) }, SelectionBlock: selectionIgnore})
 	}
-	return core.View{Class: r.class(PartList, kind), StyleFunc: func() core.Style { return r.style(PartList, kind) },
-		SelectionBlock: &core.SelectionBlock{Kind: core.SelectionBlockList, Ordered: l.Ordered, Start: l.Start, Loose: l.Loose},
-		Children:       items}
+	var marker core.Node = core.Dynamic(makeMarker)
+	if live == nil {
+		marker = makeMarker(cx)
+	}
+	contentParts := func() []Part {
+		if task := state(); task.task && task.done {
+			return []Part{PartListItemContent, PartTaskDone}
+		}
+		return []Part{PartListItemContent}
+	}
+	return core.View{Class: r.class(PartListItem), StyleFunc: func() core.Style { return r.style(PartListItem) },
+		SelectionBlockFunc: func() *core.SelectionBlock {
+			task := state()
+			return &core.SelectionBlock{Kind: core.SelectionBlockListItem, Index: index, Task: task.task, Done: task.done}
+		},
+		Children: []core.Node{
+			marker,
+			core.View{ClassFunc: func() string { return r.class(contentParts()...) },
+				StyleFunc: func() core.Style { return r.style(contentParts()...) },
+				Children:  r.blocksAt(cx, item.Children, children, depth+1, caret, at)},
+		}}
 }
 
 // code builds c; live, when set, gives it as it grows.
-func (r *renderer) code(cx *core.Scope, c CodeBlock, live func() CodeBlock, caret bool, at TextRef) core.Node {
+func (r *renderer) code(cx *core.Scope, c CodeBlock, live func() CodeBlock, caret func() bool, at TextRef) core.Node {
 	current := func() CodeBlock { return c }
 	if live != nil {
 		current = live
 	}
+	var parts codeParts
 	// The code recolors in place as the highlighter's colors change (the appearance, a lexer done) and grows in place as it streams in, the caret, made once, kept at its end. A search's parts go over the highlighter's colors.
 	spans := func() []core.Span {
 		c := current()
@@ -706,7 +906,7 @@ func (r *renderer) code(cx *core.Scope, c CodeBlock, live func() CodeBlock, care
 		if r.tv.Highlighter != nil {
 			highlights = r.tv.Highlighter(c)
 		}
-		return r.caretSpans(codeSpans(c.Code, highlights), caret)
+		return r.caretSpans(parts.spans(c.Code, highlights), hasCaret(caret))
 	}
 	code := r.searched(cx, at, core.Text{SpansFunc: spans, Class: r.class(PartCodeBlockCode), StyleFunc: func() core.Style { return r.style(PartCodeBlockCode) },
 		SelectionBlockFunc: func() *core.SelectionBlock {
@@ -715,7 +915,7 @@ func (r *renderer) code(cx *core.Scope, c CodeBlock, live func() CodeBlock, care
 			if cur.Code != "" {
 				inlines = append(inlines, core.SelectionInline{Kind: core.SelectionInlineText, Text: cur.Code})
 			}
-			if caret {
+			if hasCaret(caret) {
 				inlines = append(inlines, core.SelectionInline{Kind: core.SelectionInlineSkip, UTF16Len: 1})
 			}
 			return &core.SelectionBlock{Kind: core.SelectionBlockCode, Language: cur.Language, Meta: cur.Meta, Inlines: inlines}
@@ -723,42 +923,38 @@ func (r *renderer) code(cx *core.Scope, c CodeBlock, live func() CodeBlock, care
 	children := []core.Node{core.Scroll{Horizontal: true, HideIndicator: r.tv.NoCodeBlockScrollbar,
 		Class: r.class(PartCodeBlockScroll), StyleFunc: func() core.Style { return r.style(PartCodeBlockScroll) }, Children: []core.Node{code}}}
 	if len(r.tv.CodeBlockActions) > 0 {
-		// The actions take the code they act on, so they are made again as it grows.
-		header := func(cx *core.Scope) core.Node {
-			c := current()
-			actions := make([]core.Node, len(r.tv.CodeBlockActions))
-			for i, a := range r.tv.CodeBlockActions {
-				actions[i] = r.codeAction(cx, a, c)
-			}
-			return core.View{
-				Style: core.Style{Position: core.Absolute, Top: core.Pt(0), Right: core.Pt(0), Direction: core.Row},
-				Class: r.class(PartCodeBlockHeader), StyleFunc: func() core.Style { return r.style(PartCodeBlockHeader) },
-				SelectionBlock: selectionIgnore,
-				Children:       actions,
-			}
+		// Build the actions once and read the latest code on press so a
+		// streaming code block keeps its action buttons (and copy feedback)
+		// mounted across updates.
+		latest := func() CodeBlock { return core.Untracked(cx, current) }
+		actions := make([]core.Node, len(r.tv.CodeBlockActions))
+		for i, a := range r.tv.CodeBlockActions {
+			actions[i] = r.codeAction(cx, a, latest)
 		}
-		if live != nil {
-			children = append(children, core.Dynamic(header))
-		} else {
-			children = append(children, header(cx))
-		}
+		children = append(children, core.View{
+			Style: core.Style{Position: core.Absolute, Top: core.Pt(0), Right: core.Pt(0), Direction: core.Row},
+			Class: r.class(PartCodeBlockHeader), StyleFunc: func() core.Style { return r.style(PartCodeBlockHeader) },
+			SelectionBlock: selectionIgnore,
+			Children:       actions,
+		})
 	}
 	return core.View{Class: r.class(PartCodeBlock), StyleFunc: func() core.Style { return r.style(PartCodeBlock) }, Children: children}
 }
 
 // codeAction is a code block's action button.
-func (r *renderer) codeAction(cx *core.Scope, action CodeAction, c CodeBlock) core.Node {
+func (r *renderer) codeAction(cx *core.Scope, action CodeAction, latest func() CodeBlock) core.Node {
 	done := core.NewSignal(cx, false)
 	var stop func() bool
 	name := action.ID
 	label := cmp.Or(action.Label, name)
-	a := CodeBlockAction{ID: name, Label: action.Label, Code: c, Done: done.Get}
+	a := CodeBlockAction{ID: name, Label: action.Label, Code: latest(), Done: done.Get}
 	var content core.Node = r.selectable(core.Text{Content: label})
 	if r.tv.RenderCodeBlockAction != nil {
 		content = r.tv.RenderCodeBlockAction(cx, a)
 	}
 	return core.View{Class: r.class(PartCodeBlockAction), StyleFunc: func() core.Style { return r.style(PartCodeBlockAction) }, Role: core.RoleButton, Label: label,
 		OnPress: func(core.PressEvent) {
+			c := latest()
 			if name == CopyAction {
 				cx.SetClipboard(c.Code)
 				if stop != nil {
@@ -774,39 +970,199 @@ func (r *renderer) codeAction(cx *core.Scope, action CodeAction, c CodeBlock) co
 		Children: []core.Node{content}}
 }
 
-// codeSpans splits code into spans at the highlights that are in order,
-// apart and on character boundaries.
-func codeSpans(code string, highlights []Highlight) []core.Span {
-	var out []core.Span
+// codePartLines are the line multiples at which a streaming code block splits
+// its spans into settled chunks: whole 256-line runs, whole 16-line runs, and
+// the active tail.
+var codePartLines = [2]int{256, 16}
+
+type codePart struct {
+	start, end int
+	text       string
+	highlights []Highlight
+	spans      []core.Span
+}
+
+// codeParts caches highlighted spans for settled line chunks of a growing code
+// block so streaming tokens rebuild only the active tail's spans.
+type codeParts struct {
+	lastCode  string
+	lastLines int
+	lastEnds  [2]int
+	parts     [3]codePart
+}
+
+func (cp *codeParts) ends(code string) [2]int {
 	at := 0
-	boundary := func(i int) bool { return i == len(code) || utf8.RuneStart(code[i]) }
-	for _, h := range highlights {
-		if h.Start < at || h.End <= h.Start || h.End > len(code) || !boundary(h.Start) || !boundary(h.End) {
+	line := 0
+	var ends [2]int
+	if cp.lastCode != "" && strings.HasPrefix(code, cp.lastCode) {
+		at = len(cp.lastCode)
+		line = cp.lastLines
+		ends = cp.lastEnds
+	}
+	for at < len(code) {
+		nl := strings.IndexByte(code[at:], '\n')
+		if nl < 0 {
+			break
+		}
+		at += nl + 1
+		line++
+		if line%codePartLines[0] == 0 {
+			ends[0] = at
+		}
+		if line%codePartLines[1] == 0 {
+			ends[1] = at
+		}
+	}
+	cp.lastCode = code
+	cp.lastLines = line
+	cp.lastEnds = ends
+	return ends
+}
+
+func (cp *codeParts) spans(code string, highlights []Highlight) []core.Span {
+	if code == "" {
+		cp.lastCode = ""
+		cp.lastLines = 0
+		cp.lastEnds = [2]int{}
+		cp.parts = [3]codePart{}
+		return []core.Span{{Content: ""}}
+	}
+	ends := cp.ends(code)
+	if ends[1] == 0 {
+		// Short block (< 16 lines): single part.
+		cp.parts[0] = codePart{}
+		cp.parts[1] = codePart{}
+		if cp.parts[2].start == 0 && cp.parts[2].end == len(code) && cp.parts[2].text == code && sameHighlights(cp.parts[2].highlights, highlights) {
+			return cp.parts[2].spans
+		}
+		sp := slices.Clip(codeSpans(code, highlights))
+		cp.parts[2] = codePart{start: 0, end: len(code), text: code, highlights: highlights, spans: sp}
+		return sp
+	}
+	ranges := [3][2]int{{0, ends[0]}, {ends[0], ends[1]}, {ends[1], len(code)}}
+	total := 0
+	for i, rg := range ranges {
+		start, end := rg[0], rg[1]
+		if start == end {
+			cp.parts[i] = codePart{}
 			continue
 		}
-		if h.Start > at {
-			out = append(out, core.Span{Content: code[at:h.Start]})
+		sub := highlightsInRange(highlights, start, end)
+		partText := code[start:end]
+		if cp.parts[i].start == start && cp.parts[i].end == end && cp.parts[i].text == partText && sameHighlights(cp.parts[i].highlights, sub) {
+			total += len(cp.parts[i].spans)
+			continue
 		}
-		out = append(out, core.Span{Content: code[h.Start:h.End], Class: h.Class, Style: h.Style})
-		at = h.End
+		sp := codeRangeSpans(code, start, end, sub)
+		cp.parts[i] = codePart{start: start, end: end, text: partText, highlights: sub, spans: sp}
+		total += len(sp)
 	}
-	if at < len(code) || len(out) == 0 {
-		out = append(out, core.Span{Content: code[at:]})
+	out := make([]core.Span, 0, total)
+	for i := range cp.parts {
+		out = append(out, cp.parts[i].spans...)
+	}
+	if len(out) == 0 {
+		return []core.Span{{Content: ""}}
 	}
 	return out
 }
 
-// table lays the cells out as one grid, so columns line up across rows:
-// each column fits its content when there is room and shrinks, its cells
-// wrapping, down to a floor estimated from its text; below the floors the
-// grid scrolls.
-func (r *renderer) table(cx *core.Scope, t Table, caret bool, at TextRef) core.Node {
-	cols := t.Columns()
-	// The floors are estimates, made with the font size at hand.
-	em := core.Untracked(cx, func() core.Points { return r.style(PartTableCell).FontSize })
-	if em == 0 {
-		em = core.DefaultFontSize
+func highlightsInRange(highlights []Highlight, start, end int) []Highlight {
+	if len(highlights) == 0 {
+		return nil
 	}
+	from := 0
+	// Binary search for the first highlight with End > start.
+	lo, hi := 0, len(highlights)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if highlights[mid].End <= start {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	from = lo
+	to := from
+	for to < len(highlights) && highlights[to].Start < end {
+		to++
+	}
+	if from >= to {
+		return nil
+	}
+	return highlights[from:to]
+}
+
+func sameHighlights(a, b []Highlight) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 || &a[0] == &b[0] {
+		return true
+	}
+	for i := range a {
+		if a[i].Start != b[i].Start ||
+			a[i].End != b[i].End ||
+			a[i].Class != b[i].Class ||
+			!sameHighlightStyle(&a[i].Style, &b[i].Style) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameHighlightStyle(a, b *core.Style) bool {
+	return a.Color == b.Color &&
+		a.Background == b.Background &&
+		a.FontWeight == b.FontWeight &&
+		a.FontStyle == b.FontStyle &&
+		a.TextDecoration == b.TextDecoration &&
+		a.TextDecorationColor == b.TextDecorationColor &&
+		a.Opacity == b.Opacity &&
+		a.CornerRadius == b.CornerRadius &&
+		a.FontSize == b.FontSize &&
+		a.FontFamily == b.FontFamily
+}
+
+func codeRangeSpans(code string, start, end int, highlights []Highlight) []core.Span {
+	var out []core.Span
+	at := start
+	boundary := func(i int) bool { return i == len(code) || utf8.RuneStart(code[i]) }
+	for _, h := range highlights {
+		hs, he := max(h.Start, start), min(h.End, end)
+		if hs < at || he <= hs || he > end || !boundary(hs) || !boundary(he) {
+			continue
+		}
+		if hs > at {
+			out = append(out, core.Span{Content: code[at:hs]})
+		}
+		out = append(out, core.Span{Content: code[hs:he], Class: h.Class, Style: h.Style})
+		at = he
+	}
+	if at < end {
+		out = append(out, core.Span{Content: code[at:end]})
+	}
+	return out
+}
+
+// codeSpans splits code into spans at the highlights that are in order,
+// apart and on character boundaries.
+func codeSpans(code string, highlights []Highlight) []core.Span {
+	out := codeRangeSpans(code, 0, len(code), highlights)
+	if len(out) == 0 {
+		return []core.Span{{Content: ""}}
+	}
+	return out
+}
+
+type tableTracks struct {
+	tracks string
+	total  core.Points
+}
+
+func tableGridTracks(t Table, em core.Points) tableTracks {
+	cols := t.Columns()
 	floors := make([]float64, cols)
 	rows := append([][]TableCell{t.Head}, t.Rows...)
 	for _, row := range rows {
@@ -828,6 +1184,163 @@ func (r *renderer) table(cx *core.Scope, t Table, caret bool, at TextRef) core.N
 		}
 		fmt.Fprintf(&tracks, "minmax(%gpx, auto)", f)
 	}
+	return tableTracks{tracks: tracks.String(), total: core.Points(total)}
+}
+
+// table lays the cells out as one grid, so columns line up across rows:
+// each column fits its content when there is room and shrinks, its cells
+// wrapping, down to a floor estimated from its text; below the floors the
+// grid scrolls. live, when set, updates rows and cells in place as it grows.
+func (r *renderer) table(cx *core.Scope, t Table, live func() Table, caret func() bool, at TextRef) core.Node {
+	// The floors are estimates, made with the font size at hand.
+	cellEm := func() core.Points {
+		if em := r.style(PartTableCell).FontSize; em != 0 {
+			return em
+		}
+		return core.DefaultFontSize
+	}
+	if live == nil {
+		return r.staticTable(cx, t, core.Untracked(cx, cellEm), caret, at)
+	}
+	tracks := core.NewMemo(cx, func() tableTracks { return tableGridTracks(live(), cellEm()) })
+	cols := core.NewMemo(cx, func() int { return live().Columns() })
+	align := core.NewMemoFunc(cx, func() []ColumnAlign { return live().Align }, slices.Equal)
+	rowCount := core.NewMemo(cx, func() int { return 1 + len(live().Rows) })
+	rowIndices := func() []int {
+		n := rowCount.Get()
+		out := make([]int, n)
+		for i := range n {
+			out[i] = i
+		}
+		return out
+	}
+	type cellEntry struct {
+		col  int
+		cell TableCell
+	}
+	type cellPos struct {
+		col, span int
+	}
+	children := []core.Node{core.Each(rowIndices, func(i int) int { return i },
+		func(cx *core.Scope, rowIdx func() int, _ func() int) core.Node {
+			i := rowIdx()
+			line := core.GridLines{Start: core.GridLine(i + 1)}
+			rowParts, cellParts := []Part{PartTableRow}, []Part{PartTableCell}
+			if i == 0 {
+				rowParts, cellParts = append(rowParts, PartTableHead), append(cellParts, PartTableHeaderCell)
+			}
+			rowBg := core.View{Class: r.class(rowParts...), StyleFunc: func() core.Style {
+				return r.style(rowParts...).Merge(core.Style{GridRow: line, GridColumn: core.GridLines{Start: core.GridLine(1), End: core.GridLine(-1)}})
+			}}
+			rowCells := core.NewMemoFunc(cx, func() []TableCell {
+				cur := live()
+				if i == 0 {
+					return cur.Head
+				}
+				if i-1 < len(cur.Rows) {
+					return cur.Rows[i-1]
+				}
+				return nil
+			}, equal[[]TableCell])
+			cellCount := core.NewMemo(cx, func() int { return len(rowCells.Get()) })
+			cellIndices := func() []int {
+				n := cellCount.Get()
+				out := make([]int, n)
+				for k := range n {
+					out[k] = k
+				}
+				return out
+			}
+			cells := core.Each(cellIndices, func(k int) int { return k },
+				func(cx *core.Scope, colIdx func() int, _ func() int) core.Node {
+					k := colIdx()
+					place := at.child(i, k)
+					entry := core.NewMemoFunc(cx, func() cellEntry {
+						row := rowCells.Get()
+						if k >= len(row) {
+							return cellEntry{}
+						}
+						col := 0
+						for j := range k {
+							col += row[j].span()
+						}
+						return cellEntry{col: col, cell: row[k]}
+					}, equal[cellEntry])
+					pos := core.NewMemo(cx, func() cellPos {
+						e := entry.Get()
+						return cellPos{col: e.col, span: e.cell.span()}
+					})
+					s := func() core.Style {
+						s := r.style(cellParts...)
+						p := pos.Get()
+						al := align.Get()
+						if p.col < len(al) {
+							s.TextAlign = [...]core.TextAlign{AlignNone: s.TextAlign, AlignLeft: core.TextAlignStart,
+								AlignCenter: core.TextAlignCenter, AlignRight: core.TextAlignEnd}[al[p.col]]
+						}
+						s.GridRow = line
+						s.GridColumn = core.GridLines{Start: core.GridLine(p.col + 1), End: core.GridSpan(p.span)}
+						return s
+					}
+					var lastCell func() bool
+					if caret != nil {
+						lastCell = core.NewMemo(cx, func() bool {
+							p := pos.Get()
+							return caret() && i == rowCount.Get()-1 && p.col+p.span >= cols.Get()
+						}).Get
+					}
+					initEntry := entry.GetUntracked()
+					initPos := pos.GetUntracked()
+					content := func() []Inline { return entry.Get().cell.Content }
+					txt := r.inlineText(cx, place, initEntry.cell.Content, content, lastCell,
+						core.SelectionBlock{Kind: core.SelectionBlockTableCell, Header: i == 0, Row: i, Col: initPos.col, ColSpan: initPos.span},
+						core.Text{Class: r.class(cellParts...), StyleFunc: s})
+					if prevSel := txt.SelectionBlockFunc; prevSel != nil {
+						txt.SelectionBlockFunc = func() *core.SelectionBlock {
+							b := prevSel()
+							p := pos.Get()
+							b.Col, b.ColSpan = p.col, p.span
+							return b
+						}
+					}
+					return txt
+				})
+			return core.Group{rowBg, cells}
+		})}
+	gridStyle := func() core.Style {
+		tr := tracks.Get()
+		s := core.Style{Display: core.DisplayGrid, GridTemplateColumns: core.GridTracks(tr.tracks), Width: core.Pct(100)}
+		if !r.tv.NoTableScroll {
+			s.MinWidth = core.Pt(tr.total)
+		}
+		return s
+	}
+	var body core.Node
+	if r.tv.NoTableScroll {
+		body = core.View{StyleFunc: gridStyle, Children: children}
+	} else {
+		body = core.Scroll{Horizontal: true, HideIndicator: r.tv.NoTableScrollbar, Class: r.class(PartTableScroll), StyleFunc: func() core.Style { return r.style(PartTableScroll) },
+			Children: []core.Node{core.View{StyleFunc: gridStyle, Children: children}}}
+	}
+	nodes := []core.Node{body}
+	if r.tv.RenderTableActions != nil {
+		nodes = []core.Node{
+			core.View{Class: r.class(PartTableActions), StyleFunc: func() core.Style { return r.style(PartTableActions) }, SelectionBlock: selectionIgnore,
+				Children: []core.Node{core.Dynamic(func(cx *core.Scope) core.Node { return r.tv.RenderTableActions(cx, live()) })}},
+			body,
+		}
+	}
+	return core.View{Class: r.class(PartTable), StyleFunc: func() core.Style { return r.style(PartTable) },
+		SelectionBlockFunc: func() *core.SelectionBlock {
+			return &core.SelectionBlock{Kind: core.SelectionBlockTable, Align: selectionAligns(align.Get())}
+		},
+		Children: nodes}
+}
+
+func (r *renderer) staticTable(cx *core.Scope, t Table, em core.Points, caret func() bool, at TextRef) core.Node {
+	cols := t.Columns()
+	tr := tableGridTracks(t, em)
+	rows := append([][]TableCell{t.Head}, t.Rows...)
 	var children []core.Node
 	for i, row := range rows {
 		line := core.GridLines{Start: core.GridLine(i + 1)}
@@ -852,19 +1365,22 @@ func (r *renderer) table(cx *core.Scope, t Table, caret bool, at TextRef) core.N
 				s.GridColumn = core.GridLines{Start: core.GridLine(at + 1), End: core.GridSpan(span)}
 				return s
 			}
-			lastCell := caret && i == len(rows)-1 && col+c.span() >= cols
+			var lastCell func() bool
+			if i == len(rows)-1 && col+c.span() >= cols {
+				lastCell = caret
+			}
 			children = append(children, r.inlineText(cx, place, c.Content, nil, lastCell,
 				core.SelectionBlock{Kind: core.SelectionBlockTableCell, Header: i == 0, Row: i, Col: at, ColSpan: span},
 				core.Text{Class: r.class(cellParts...), StyleFunc: s}))
 			col += c.span()
 		}
 	}
-	grid := core.Style{Display: core.DisplayGrid, GridTemplateColumns: core.GridTracks(tracks.String()), Width: core.Pct(100)}
+	grid := core.Style{Display: core.DisplayGrid, GridTemplateColumns: core.GridTracks(tr.tracks), Width: core.Pct(100)}
 	var body core.Node
 	if r.tv.NoTableScroll {
 		body = core.View{Style: grid, Children: children}
 	} else {
-		grid.MinWidth = core.Pt(core.Points(total))
+		grid.MinWidth = core.Pt(tr.total)
 		body = core.Scroll{Horizontal: true, HideIndicator: r.tv.NoTableScrollbar, Class: r.class(PartTableScroll), StyleFunc: func() core.Style { return r.style(PartTableScroll) },
 			Children: []core.Node{core.View{Style: grid, Children: children}}}
 	}
@@ -1059,9 +1575,9 @@ func (r *renderer) spans(out []core.Span, content []Inline, c inlineContext, kee
 }
 
 // press returns what a press on a link to url does, if anything: report
-// it, then with OpenLinks open a URL that leaves the document.
+// it, then with OpenLinks open a URL allowed by core.CheckLinkURL.
 func (r *renderer) press(link string) func(core.PressEvent) {
-	open := r.tv.OpenLinks && leaves(link)
+	open := r.tv.OpenLinks && core.CheckLinkURL(link, r.tv.LinkSchemes...) == nil
 	if r.tv.OnLinkPress == nil && !open {
 		return nil
 	}
@@ -1073,13 +1589,6 @@ func (r *renderer) press(link string) func(core.PressEvent) {
 			r.cx.OpenURL(link, nil)
 		}
 	}
-}
-
-// leaves reports whether link names another site or app: it has a
-// scheme.
-func leaves(link string) bool {
-	u, err := url.Parse(link)
-	return err == nil && u.Scheme != ""
 }
 
 // imagePress returns what a press on an image in no link does: report it

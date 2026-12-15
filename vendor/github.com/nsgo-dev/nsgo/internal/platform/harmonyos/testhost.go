@@ -3,6 +3,7 @@
 package harmonyos
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -55,13 +56,18 @@ func (host) Open(app func(cx *core.Scope) core.Node, o testhost.Options) (testho
 	engineOpts := engine.Options{
 		ReadAsset:    readAsset,
 		CheckCommits: o.CheckCommits,
+		TestCleanup:  o.Cleanup,
 		Size:         s.size0, Environment: s.env, Pin: t.pin.Apply, Clock: o.Clock, Storage: o.Storage,
-		Observe: o.Observe, Event: o.Event, TransitionEnds: o.TransitionEnds,
+		Observe: o.Observe, Event: o.Event, FrameRate: o.FrameRate, TransitionEnds: o.TransitionEnds, StepFrame: o.StepFrame,
 	}
 	if dir, err := os.MkdirTemp("", "nsgo-test-"); err == nil {
+		engineOpts.TestTempDir = dir
 		engineOpts.DataDir = filepath.Join(dir, "data")
 		engineOpts.CacheDir = filepath.Join(dir, "cache")
 		engineOpts.LogsDir = filepath.Join(dir, "logs")
+		if o.Cleanup != nil {
+			o.Cleanup(func() { _ = os.RemoveAll(dir) })
+		}
 	}
 	s.engine = engine.Start(s, app, engineOpts)
 	s.install()
@@ -86,6 +92,14 @@ func (t *testSurface) touch(phase driver.GesturePhase, at driver.Point, mods dri
 }
 
 func (t *testSurface) Press(at driver.Point, hold time.Duration, mods driver.Modifiers) error {
+	return t.press(at, hold, mods, nil)
+}
+
+func (t *testSurface) PressWhile(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error {
+	return t.press(at, hold, mods, during)
+}
+
+func (t *testSurface) press(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error {
 	// A press goes where the page's own does: to the view under the point,
 	// which a page learns from ArkUI and a test from the frames.
 	if id := t.s.m.pressTarget(at); id != 0 {
@@ -98,14 +112,25 @@ func (t *testSurface) Press(at driver.Point, hold time.Duration, mods driver.Mod
 			t.s.m.o.op("fo", id)
 			t.s.m.flush()
 		}
+		if during != nil {
+			t.Sync()
+			during()
+		}
 		return nil
 	}
 	t.touch(driver.GestureBegan, at, mods)
+	downAt := time.Now()
+	if during != nil {
+		t.Sync()
+		during()
+	}
 	// A tap keeps the finger down for a moment, as one does.
 	if hold <= 0 {
 		hold = 30 * time.Millisecond
 	}
-	time.Sleep(hold)
+	if rem := hold - time.Since(downAt); rem > 0 {
+		time.Sleep(rem)
+	}
 	t.touch(driver.GestureEnded, at, mods)
 	return nil
 }
@@ -496,5 +521,18 @@ func (t *testSurface) Sync() {
 	for t.s.m.keyRunning {
 		time.Sleep(time.Millisecond)
 	}
-	t.s.engine.Sync()
+	t.s.surfaceEngine().Sync()
+}
+
+func (t *testSurface) WaitApplied(ctx context.Context) error {
+	for t.s.m.keyRunning {
+		time.Sleep(time.Millisecond)
+	}
+	eng := t.s.surfaceEngine()
+	return eng.WaitApplied(ctx, eng.SurfaceID())
+}
+
+func (t *testSurface) WaitPresented(ctx context.Context) error {
+	eng := t.s.surfaceEngine()
+	return eng.WaitPresented(ctx, eng.SurfaceID())
 }

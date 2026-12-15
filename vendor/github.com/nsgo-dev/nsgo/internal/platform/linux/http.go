@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -37,6 +38,9 @@ func enableHTTP() {
 		if imageload.HTTPToFile == nil {
 			imageload.HTTPToFile = httpGetToFile
 		}
+		if imageload.HTTPToFileNoRedirect == nil {
+			imageload.HTTPToFileNoRedirect = httpGetToFileNoRedirect
+		}
 		if linuxCacheDir != "" {
 			imageload.UseDiskCache(linuxCacheDir)
 		}
@@ -50,6 +54,7 @@ var soup struct {
 	err  error
 
 	sessionNew           func() uintptr
+	sessionSetTimeout    func(session uintptr, timeout uint32)
 	messageNew           func(method, uri *byte) uintptr
 	messageSetFlags      func(msg uintptr, flags uint32)
 	requestHeaders       func(msg uintptr) uintptr
@@ -86,6 +91,7 @@ func loadSoup() error {
 			return
 		}
 		purego.RegisterLibFunc(&soup.sessionNew, lib, "soup_session_new")
+		purego.RegisterLibFunc(&soup.sessionSetTimeout, lib, "soup_session_set_timeout")
 		purego.RegisterLibFunc(&soup.messageNew, lib, "soup_message_new")
 		purego.RegisterLibFunc(&soup.messageSetFlags, lib, "soup_message_set_flags")
 		purego.RegisterLibFunc(&soup.requestHeaders, lib, "soup_message_get_request_headers")
@@ -130,6 +136,7 @@ func httpDo(ctx context.Context, url string, header imageload.Header, noRedirect
 	}
 	session := soup.sessionNew()
 	defer soup.objectUnref(session)
+	soup.sessionSetTimeout(session, uint32(imageload.HTTPReadTimeout/time.Second))
 	// The cancellable outlives a cancel running as the request ends.
 	cancellable := soup.cancellableNew()
 	var mu sync.Mutex
@@ -172,9 +179,12 @@ func httpDo(ctx context.Context, url string, header imageload.Header, noRedirect
 	return resp, nil
 }
 
-// httpGet is imageload.HTTP: reads the full body into memory.
+// httpGet is imageload.HTTP: reads the full body into memory up to
+// imageload.DownloadLimit.
 func httpGet(ctx context.Context, url string, header imageload.Header, progress imageload.Progress) (*imageload.Response, error) {
-	return httpDo(ctx, url, header, false, func(resp *imageload.Response, body io.Reader, length int64) error {
+	reqCtx, cancel := context.WithTimeout(ctx, imageload.HTTPResourceTimeout)
+	defer cancel()
+	return httpDo(reqCtx, url, header, false, func(resp *imageload.Response, body io.Reader, length int64) error {
 		var err error
 		resp.Body, err = imageload.ReadAll(body, length, progress)
 		return err
@@ -182,9 +192,14 @@ func httpGet(ctx context.Context, url string, header imageload.Header, progress 
 }
 
 // httpGetNoRedirect is imageload.HTTPNoRedirect: returns 3xx responses without
-// following redirects.
+// following redirects or buffering redirect bodies.
 func httpGetNoRedirect(ctx context.Context, url string, header imageload.Header, progress imageload.Progress) (*imageload.Response, error) {
-	return httpDo(ctx, url, header, true, func(resp *imageload.Response, body io.Reader, length int64) error {
+	reqCtx, cancel := context.WithTimeout(ctx, imageload.HTTPResourceTimeout)
+	defer cancel()
+	return httpDo(reqCtx, url, header, true, func(resp *imageload.Response, body io.Reader, length int64) error {
+		if imageload.IsRedirectStatus(resp.Status) {
+			return nil
+		}
 		var err error
 		resp.Body, err = imageload.ReadAll(body, length, progress)
 		return err
@@ -193,10 +208,23 @@ func httpGetNoRedirect(ctx context.Context, url string, header imageload.Header,
 
 // httpGetToFile is imageload.HTTPToFile: streams a 200 response directly to dst.
 func httpGetToFile(ctx context.Context, url string, header imageload.Header, dst string, progress imageload.Progress) (*imageload.Response, error) {
-	return httpDo(ctx, url, header, false, func(resp *imageload.Response, body io.Reader, length int64) error {
-		if resp.Status != 200 {
+	return httpDoToFile(ctx, url, header, dst, false, progress)
+}
+
+// httpGetToFileNoRedirect is imageload.HTTPToFileNoRedirect: streams a 200
+// response directly to dst and returns 3xx responses without following
+// redirects so callers can validate every redirect target.
+func httpGetToFileNoRedirect(ctx context.Context, url string, header imageload.Header, dst string, progress imageload.Progress) (*imageload.Response, error) {
+	return httpDoToFile(ctx, url, header, dst, true, progress)
+}
+
+func httpDoToFile(ctx context.Context, url string, header imageload.Header, dst string, noRedirect bool, progress imageload.Progress) (*imageload.Response, error) {
+	var partial *imageload.Response
+	resp, err := httpDo(ctx, url, header, noRedirect, func(resp *imageload.Response, body io.Reader, length int64) error {
+		if resp.Status != 200 && resp.Status != 206 {
 			return nil
 		}
+		partial = resp
 		f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
 			return err
@@ -208,6 +236,10 @@ func httpGetToFile(ctx context.Context, url string, header imageload.Header, dst
 		}
 		return closeErr
 	})
+	if err != nil && partial != nil {
+		return partial, err
+	}
+	return resp, err
 }
 
 // soupBody reads a response's stream.

@@ -4,6 +4,7 @@ package linux
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -103,6 +104,14 @@ func (t *testSurface) focusAt(at driver.Point) {
 }
 
 func (t *testSurface) Press(at driver.Point, hold time.Duration, mods driver.Modifiers) error {
+	return t.press(at, hold, mods, nil)
+}
+
+func (t *testSurface) PressWhile(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error {
+	return t.press(at, hold, mods, during)
+}
+
+func (t *testSurface) press(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error {
 	var state uint32
 	if mods.Control {
 		state |= gdkControl
@@ -130,8 +139,15 @@ func (t *testSurface) Press(at driver.Point, hold time.Duration, mods driver.Mod
 		}
 		t.w.pointerDown(at, 1, 0, state, t.clicks.Press(at, target, time.Now(), interval))
 	})
+	downAt := time.Now()
+	if during != nil {
+		t.Sync()
+		during()
+	}
 	if hold > 0 {
-		time.Sleep(hold + 50*time.Millisecond)
+		if rem := hold + 50*time.Millisecond - time.Since(downAt); rem > 0 {
+			time.Sleep(rem)
+		}
 	}
 	t.scripted(func() { t.w.pointerUp(at) })
 	return nil
@@ -610,7 +626,7 @@ func (t *testSurface) keyAt(name string, keyval, identity, state uint32, press, 
 	closing := false
 	t.scripted(func() {
 		// After the release, wait for the display server to have sent the events the key caused, which the loop's next turn handles before the turn below.
-		defer func() { gdkDisplaySync(gdkDisplayGetDefault()); closing = t.w.closing }()
+		defer func() { gdkDisplaySync(gdkDisplayGetDefault()); closing = t.w.closing.Load() }()
 		if release {
 			defer keyReleasedCallback(0, keyval, identity, state, t.w.handle)
 		}
@@ -761,34 +777,51 @@ func (t *testSurface) answer(id uint32, index int) (done bool, err error) {
 func (t *testSurface) Screenshot() ([]byte, error) {
 	var img *image.RGBA
 	var closed bool
-	t.onLoop(func() {
-		w := t.w
-		if closed = w.surface == 0; closed {
-			return
-		}
-		width, height := int(gtkWidgetGetWidth(w.surface)), int(gtkWidgetGetHeight(w.surface))
-		if width <= 0 || height <= 0 {
-			return
-		}
-		surface := cairoImageSurfaceCreate(0, int32(width), int32(height))
-		cr := cairoCreate(surface)
-		w.paint(cr)
-		cairoSurfaceFlush(surface)
-		stride := int(cairoImageSurfaceGetStride(surface))
-		data := unsafe.Slice((*byte)(cPointer(cairoImageSurfaceGetData(surface))), stride*height)
-		img = image.NewRGBA(image.Rect(0, 0, width, height))
-		for y := range height {
-			for x := range width {
-				// Cairo's ARGB32 is premultiplied BGRA in memory, as image.RGBA is premultiplied RGBA.
-				s, d := data[y*stride+4*x:], img.Pix[y*img.Stride+4*x:]
-				d[0], d[1], d[2], d[3] = s[2], s[1], s[0], s[3]
+	start := time.Now()
+	for {
+		var retry bool
+		t.onLoop(func() {
+			w := t.w
+			if closed = w.surface == 0; closed {
+				return
 			}
+			width, height := int(gtkWidgetGetWidth(w.surface)), int(gtkWidgetGetHeight(w.surface))
+			if width <= 0 || height <= 0 {
+				return
+			}
+			surface := cairoImageSurfaceCreate(0, int32(width), int32(height))
+			cr := cairoCreate(surface)
+			painted := w.paint(cr)
+			limit := 2 * time.Second
+			transparent := w.transparent && w.material == driver.WindowMaterialNone && displayComposites()
+			if transparent {
+				limit = 200 * time.Millisecond
+			}
+			if painted || time.Since(start) >= limit || (transparent && w.root == 0) {
+				cairoSurfaceFlush(surface)
+				stride := int(cairoImageSurfaceGetStride(surface))
+				data := unsafe.Slice((*byte)(cPointer(cairoImageSurfaceGetData(surface))), stride*height)
+				img = image.NewRGBA(image.Rect(0, 0, width, height))
+				for y := range height {
+					for x := range width {
+						// Cairo's ARGB32 is premultiplied BGRA in memory, as image.RGBA is premultiplied RGBA.
+						s, d := data[y*stride+4*x:], img.Pix[y*img.Stride+4*x:]
+						d[0], d[1], d[2], d[3] = s[2], s[1], s[0], s[3]
+					}
+				}
+			} else {
+				retry = true
+			}
+			cairoDestroy(cr)
+			cairoSurfaceDestroy(surface)
+		})
+		if closed {
+			return nil, testhost.ErrSurfaceClosed
 		}
-		cairoDestroy(cr)
-		cairoSurfaceDestroy(surface)
-	})
-	if closed {
-		return nil, testhost.ErrSurfaceClosed
+		if !retry {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if img == nil {
 		return nil, errors.New("the window has no size")
@@ -808,7 +841,17 @@ func (t *testSurface) PointerDelta(dx, dy float64) {
 	})
 }
 
-func (t *testSurface) Sync() { t.w.engine.Sync() }
+func (t *testSurface) Sync() { t.w.surfaceEngine().Sync() }
+
+func (t *testSurface) WaitApplied(ctx context.Context) error {
+	eng := t.w.surfaceEngine()
+	return eng.WaitApplied(ctx, eng.SurfaceID())
+}
+
+func (t *testSurface) WaitPresented(ctx context.Context) error {
+	eng := t.w.surfaceEngine()
+	return eng.WaitPresented(ctx, eng.SurfaceID())
+}
 
 // Animating counts transitions, layout animations and animated values that end; endless images do not count.
 func (t *testSurface) Animating() bool {
@@ -876,12 +919,68 @@ func (t *testSurface) ChooseDockMenu(id uint32) error {
 	return err
 }
 
+var _ testhost.TraySurface = (*testSurface)(nil)
+
+// ClickTray implements testhost.TraySurface through the StatusNotifierItem
+// activation path on the GTK loop.
+func (t *testSurface) ClickTray(id uint32, button driver.MouseButton) error {
+	var index int
+	switch button {
+	case driver.MouseButtonLeft:
+		index = 0
+	case driver.MouseButtonRight:
+		index = 1
+	default:
+		return fmt.Errorf("unsupported tray click button %s", button)
+	}
+	var err error
+	t.onLoop(func() {
+		root := t.w.launcherRoot()
+		tr := root.trays[id]
+		if tr == nil {
+			trayBind()
+			if sessionBus() == 0 {
+				err = testhost.ErrNoTray
+				return
+			}
+			err = fmt.Errorf("no tray icon %d", id)
+			return
+		}
+		root.clickTray(tr, index)
+	})
+	return err
+}
+
 // ChoosePopup implements testhost.Surface: the context menu's item's action is activated and the popover pops down, as a click on the item does.
 func (t *testSurface) ChoosePopup(id uint32) error {
-	var err error
+	var (
+		err        error
+		poppedDown bool
+	)
 	t.onLoop(func() {
 		w := t.w
 		if w.popover == 0 {
+			w.applyBatches()
+		}
+		if w.popover == 0 {
+			root := w.launcherRoot()
+			for _, tr := range root.trays {
+				if tr.popupID == 0 {
+					continue
+				}
+				if id == 0 {
+					root.trayMenuEvent(tr, 0, "closed")
+					return
+				}
+				for nativeID, item := range tr.menu.items {
+					if item.entry.ID == id {
+						root.trayMenuEvent(tr, nativeID, "clicked")
+						return
+					}
+				}
+				err = fmt.Errorf("the tray menu has no item %d", id)
+				return
+			}
 			if id != 0 {
 				err = fmt.Errorf("no context menu shows")
 			}
@@ -895,6 +994,36 @@ func (t *testSurface) ChoosePopup(id uint32) error {
 			}
 		}
 		gtkPopoverPopdown(w.popover)
+		poppedDown = true
 	})
+	if poppedDown {
+		// Wait for GTK's "closed" signal so popoverClosedCallback clears w.popover
+		// and enqueues its deferred EventMenuClosed task onto w.tasks.
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			var open bool
+			t.onLoop(func() {
+				open = t.w.popover != 0 && !t.w.closing.Load()
+			})
+			if !open || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if poppedDown || (id == 0 && err == nil) {
+		// popoverClosedCallback posts unparent + EventMenuClosed via w.post (w.tasks,
+		// drained by GLib's cbRun idle callback, not loopCalls). Queue a FIFO barrier
+		// on w.post and sync the engine before returning so test cleanup does not mark
+		// the window closing and drop EventMenuClosed.
+		done := make(chan struct{})
+		if t.w.post(func() { close(done) }) {
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+			}
+		}
+		t.Sync()
+	}
 	return err
 }

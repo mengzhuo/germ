@@ -24,6 +24,7 @@ var (
 	selSetBorderWidth     = sel("setBorderWidth:")
 	selSetBorderColor     = sel("setBorderColor:")
 	selSetOpacity         = sel("setOpacity:")
+	selSetOpaque          = sel("setOpaque:")
 	selSetMasksToBounds   = sel("setMasksToBounds:")
 	selSetShadowColor     = sel("setShadowColor:")
 	selSetShadowOffset    = sel("setShadowOffset:")
@@ -47,7 +48,53 @@ var (
 	selSetPreferredFrameRateRange = sel("setPreferredFrameRateRange:")
 	selMaximumFramesPerSecond     = sel("maximumFramesPerSecond")
 	selWindow                     = sel("window")
+	selSetContentsFormat          = sel("setContentsFormat:")
+	selZPosition                  = sel("zPosition")
+	selSublayers                  = sel("sublayers")
 )
+
+// SetContentsFormatRGBA8 pins layer's backing store to 8-bit sRGB RGBA (4 Bpp)
+// so text layers do not promote to 16-bit half-float on wide-gamut/XDR displays.
+func SetContentsFormatRGBA8(layer objc.ID) {
+	if layer != 0 && contentsFormatRGBA8 != 0 {
+		Msg(layer, selSetContentsFormat, contentsFormatRGBA8)
+	}
+}
+
+// InsertSublayerOrdered attaches layer to host in zPosition order so both Core
+// Animation compositing and CALayer.renderInContext: (which ignores zPosition
+// and paints sublayers strictly in array order) agree on stacking order.
+func InsertSublayerOrdered(host, layer objc.ID) {
+	if host == 0 || layer == 0 {
+		return
+	}
+	z := MsgFloat64(layer, selZPosition)
+	subs := objc.ID(Msg(host, selSublayers))
+	var n uint
+	if subs != 0 {
+		n = uint(Msg(subs, selCount))
+	}
+	var buf [16]float64
+	zs := buf[:0]
+	if int(n) > len(buf) {
+		zs = make([]float64, 0, n)
+	}
+	skipIdx := -1
+	for i := range n {
+		sub := objc.ID(Msg(subs, selObjectAtIndex, uintptr(i)))
+		if sub == layer {
+			skipIdx = int(i)
+			zs = append(zs, 0)
+			continue
+		}
+		zs = append(zs, MsgFloat64(sub, selZPosition))
+	}
+	idx := SublayerInsertIndex(zs, skipIdx, z)
+	if skipIdx >= 0 && uint32(skipIdx) == idx {
+		return
+	}
+	host.Send(selInsertSublayer, layer, idx)
+}
 
 // StyleLayer draws vs with a view's CALayer. An NSView whose layer it
 // is takes the layer's shadow, as AppKit copies a view's shadow onto its
@@ -87,16 +134,36 @@ func styleLayerBound(layer objc.ID, was, vs *driver.ViewStyle, view objc.ID, bou
 			}
 		}()
 	}
-	setLayerColor(layer, selSetBackgroundColor, vs.Background)
-	MsgSetFloat64(layer, selSetCornerRadius, float64(vs.CornerRadius))
-	MsgSetFloat64(layer, selSetBorderWidth, float64(vs.BorderWidth))
-	setLayerColor(layer, selSetBorderColor, vs.BorderColor)
-	MsgSetFloat32(layer, selSetOpacity, vs.Opacity)
-	var clip uintptr
-	if vs.Clip {
-		clip = 1
+	if was == nil || vs.Background != was.Background {
+		setLayerColor(layer, selSetBackgroundColor, vs.Background)
 	}
-	Msg(layer, selSetMasksToBounds, clip)
+	if was == nil || vs.CornerRadius != was.CornerRadius {
+		MsgSetFloat64(layer, selSetCornerRadius, float64(vs.CornerRadius))
+	}
+	if was == nil || vs.BorderWidth != was.BorderWidth {
+		MsgSetFloat64(layer, selSetBorderWidth, float64(vs.BorderWidth))
+	}
+	if was == nil || vs.BorderColor != was.BorderColor {
+		setLayerColor(layer, selSetBorderColor, vs.BorderColor)
+	}
+	if was == nil || vs.Opacity != was.Opacity {
+		MsgSetFloat32(layer, selSetOpacity, vs.Opacity)
+	}
+	if was == nil || vs.Clip != was.Clip {
+		var clip uintptr
+		if vs.Clip {
+			clip = 1
+		}
+		Msg(layer, selSetMasksToBounds, clip)
+	}
+	opaque := isLayerOpaque(vs)
+	if (was == nil && opaque) || (was != nil && opaque != isLayerOpaque(was)) {
+		var op uintptr
+		if opaque {
+			op = 1
+		}
+		Msg(layer, selSetOpaque, op)
+	}
 	sh := layerShadow(vs)
 	switch {
 	case view != 0:
@@ -150,6 +217,15 @@ func styleLayerBound(layer objc.ID, was, vs *driver.ViewStyle, view objc.ID, bou
 		}
 		layer.Send(selAddAnimation, anim, NSString("nsgo."+k))
 	}
+}
+
+// isLayerOpaque reports whether layer's own solid background covers its entire
+// rectangular bounds without transparency, rounding, blending or effects.
+func isLayerOpaque(vs *driver.ViewStyle) bool {
+	return vs.Background&0xff == 0xff && vs.Opacity >= 1 &&
+		vs.CornerRadius == 0 && vs.Corners == (driver.Corners{}) &&
+		vs.Material == 0 && vs.Glass == 0 &&
+		vs.BlendMode == 0 && vs.Effects == nil
 }
 
 // ClearBoundAnimations removes active style transitions on layer (and its border or cover sublayers) for properties named in bound, leaving transitions on unbound properties running.
@@ -228,12 +304,17 @@ func RestyleLayerGeometry(layer objc.ID, shown, vs *driver.ViewStyle, view objc.
 	return false
 }
 
-// onlyMoves reports whether b differs from a in its opacity and transform alone (ignoring Transition, which RestyleLayer checks before calling it). An opacity under filters is drawn with them on iOS (layoutFilters).
+// onlyMoves reports whether b differs from a in its opacity and transform alone (ignoring Transition, which RestyleLayer checks before calling it). An opacity under filters is drawn with them on iOS (layoutFilters), and an active keyframe animation scales its additive opacity deltas by base opacity.
 func onlyMoves(a, b *driver.ViewStyle) bool {
 	x, y := *a, *b
 	x.Transition, y.Transition = driver.Transition{}, driver.Transition{}
 	x.Transform, y.Transform = driver.Transform{}, driver.Transform{}
-	if x.Effects != nil && len(x.Effects.Filters) > 0 {
+	if !x.Animation.Equal(y.Animation) {
+		return false
+	}
+	animating := x.Animation.Active()
+	x.Animation, y.Animation = driver.KeyframeAnimation{}, driver.KeyframeAnimation{}
+	if (x.Effects != nil && len(x.Effects.Filters) > 0) || animating {
 		return x == y
 	}
 	x.Opacity, y.Opacity = 0, 0
@@ -725,7 +806,16 @@ func ForgetTransform(layer objc.ID) {
 // scroll view shows an offset its bounds do not have yet.
 func SetSublayerTranslation(layer objc.ID, dx, dy float64) {
 	bindTransforms()
-	msgSendSetSublayerTransform(layer, selSetSublayerTransform, transform3D{M11: 1, M22: 1, M33: 1, M44: 1, M41: dx, M42: dy})
+	m := transform3D{M11: 1, M22: 1, M33: 1, M44: 1, M41: dx, M42: dy}
+	if runtime.GOARCH == "arm64" {
+		transformArg = m
+		transformCall[0] = uintptr(layer)
+		transformCall[1] = uintptr(selSetSublayerTransform)
+		transformCall[2] = uintptr(unsafe.Pointer(&transformArg))
+		purego.SyscallN(msgSend, transformCall[:]...)
+		return
+	}
+	msgSendSetSublayerTransform(layer, selSetSublayerTransform, m)
 }
 
 // RotateLayer turns layer by radians around its anchor point.

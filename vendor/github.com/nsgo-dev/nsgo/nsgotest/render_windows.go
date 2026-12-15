@@ -4,10 +4,14 @@ package nsgotest
 
 import (
 	"image"
+	"runtime"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/platform/windows"
 )
+
+// Keep Go's startup goroutine on the main thread, as internal/backend does, since package windows locks none.
+func init() { runtime.LockOSThread() }
 
 // PlatformTextEngine returns the host's native text engine (DirectWrite on
 // Windows), or nil where no windowless engine is available. Pass it to
@@ -25,6 +29,8 @@ func RegisterFont(data []byte) error { return windows.RegisterFont(data) }
 // The drawing must have resolved its view paints and animation slots.
 // macOS, Windows and Linux are supported; other targets return ErrNoPlayer.
 func Render(d *core.Drawing, size core.Size, scale float64) (*image.RGBA, error) {
+	// Render bypasses core, which enables canvas shading before an ItemRenderDrawing of a drawing that shades, so it enables it itself: until then the player draws shaded ops plain.
+	windows.EnableCanvasShaders()
 	return windows.RenderDrawing(d, size, scale)
 }
 

@@ -18,6 +18,10 @@ type Environment struct {
 	DeviceName string
 	// DeviceModel is the device's hardware model, empty where it names none (core.Env.DeviceModel).
 	DeviceModel string
+	// HardwareConcurrency is the number of logical CPU cores available to the device: runtime.NumCPU on native targets and navigator.hardwareConcurrency on the web, 0 when unavailable (core.Env.HardwareConcurrency).
+	HardwareConcurrency int
+	// DeviceMemoryGB is the device's approximate physical memory in gigabytes: physical RAM in GiB on native targets and navigator.deviceMemory on the web, 0 when unavailable (core.Env.DeviceMemoryGB).
+	DeviceMemoryGB float32
 	// Displays are the displays the platform reports, in screen coordinates.
 	Displays []DisplayInfo
 	// DisplayID names the surface's current display in Displays.
@@ -39,6 +43,8 @@ type Environment struct {
 	Maximized bool
 	// FullScreen is whether the window fills its screen in full screen.
 	FullScreen bool
+	// CanFullScreen says WindowSetFullScreen and WindowToggleFullScreen can put the surface in full screen: true for an own desktop window on macOS, Windows and Linux, and on the web where the browser allows full screen (document.fullscreenEnabled).
+	CanFullScreen bool
 	// Minimized is whether the surface's window is minimized, an embedded surface's host window; false without desktop windows and where the compositor reports no minimized state.
 	Minimized bool
 	// WindowFrame is where the window is and how large, as WindowSetFrame
@@ -47,20 +53,32 @@ type Environment struct {
 	WindowFrame WindowFrame
 	// NativeWindow is the surface's own window's handle on its platform (core.Window.NativeHandle); none for a surface in no window of its own, as an embedded view's, a tray icon's and the app's own surface where that is hidden or no window, but the handle of the main window the platform opens for a root view on Windows and Linux (their Options.PlatformMain), which is the app's own surface there.
 	NativeWindow NativeHandle
+	// PortalParent is the surface's own window's XDG desktop portal parent_window identifier (core.Window.PortalParent): "x11:<xid>" on X11, or "wayland:<handle>" on Wayland once the compositor has exported the mapped toplevel through xdg-foreign; "" elsewhere or for a surface in no window of its own.
+	PortalParent string
 	// KeyboardHeight is how much of the bottom the software keyboard
 	// covers; KeyboardDuration is how long it takes to move.
 	KeyboardHeight   Points
 	KeyboardDuration time.Duration
 	Dark             bool
+	// DynamicColors is the system's color scheme taken from the wallpaper, nil where the device has none (core.Env.DynamicColors).
+	DynamicColors *DynamicColors
 	// FontScale multiplies text sizes, as the user's text size setting
 	// asks; 0 means 1.
-	FontScale float32
-	// TypeScale is how much larger the platform sets its body text than the 13-point body the components are drawn in: 17/13 on an iPhone, whose body text is 17 points. Text is drawn at TypeScale times FontScale; 0 means 1.
-	TypeScale    float32
+	FontScale    float32
 	ReduceMotion bool
 	// IncreaseContrast says the user asked the system for stronger contrast.
 	IncreaseContrast bool
 	ScreenReader     bool
+	// Captions says the user enabled closed captions or subtitles system-wide.
+	Captions bool
+	// MonoAudio says the user asked to combine stereo audio channels into mono.
+	MonoAudio bool
+	// DifferentiateWithoutColor says the user asked not to rely on color alone to convey information.
+	DifferentiateWithoutColor bool
+	// DimFlashingLights says the user asked to dim or reduce flashing and strobing content.
+	DimFlashingLights bool
+	// SwitchControl says a switch control or switch access assistive service is active.
+	SwitchControl bool
 	// ScreenColor says ItemPickScreenColor works here.
 	ScreenColor bool
 	// Speech says ItemSpeech recognizes speech here, Speak that ItemSpeak speaks text, Audio that ItemAudio plays sounds and players, Gamepads that package gamepad reads game controllers, GPU that KindGPU views can create a GPU device here.
@@ -73,6 +91,10 @@ type Environment struct {
 	AudioSchedule bool
 	// AudioPlaybackControls says sound playbacks can be addressed and report when they end.
 	AudioPlaybackControls bool
+	// AudioRequiresGesture says the platform (the web) blocks audio output until a trusted user gesture.
+	AudioRequiresGesture bool
+	// OtherAudioPlaying says another app is playing audio the system advises silencing secondary music for (iOS secondaryAudioShouldBeSilencedHint, Android AudioManager.isMusicActive).
+	OtherAudioPlaying bool
 	// HapticPatterns reports support for playing timed haptic events.
 	HapticPatterns bool
 	// ClipboardItems says the clipboard supports native representations and a change count.
@@ -101,13 +123,24 @@ type Environment struct {
 	CanQuickLook bool
 	// CanDockPanels says the backend can attach panels to a display's usable edge.
 	CanDockPanels bool
-	// CanSetWindowLevel says WindowSetLevel reaches the window's stacking, and CanPlaceWindows that WindowSetFrame's position moves it; false without a desktop window of the surface's own (an embedded view, the app's own hidden surface, a tray icon), the first for an Android overlay, which has no level, and the second on Linux, whose window manager or compositor places windows.
+	// WindowCapabilities describes what desktop windows and panels the app opens can do on this platform and session, known from startup even in the app's own hidden surface or a tray icon's.
+	WindowCapabilities WindowCapabilities
+	// CanSetWindowLevel says WindowSetLevel reaches the surface's window's stacking, and CanPlaceWindows that WindowSetFrame's position moves it: on macOS, Windows and Linux on X11 (CanPlaceWindows also for an Android overlay, which has no level). Both are false without a window of the surface's own (an embedded view, the app's own hidden surface, a tray icon) and on Wayland; CanSetWindowLevel is also false for an unmanaged X11 panel, and CanPlaceWindows for a docked panel.
 	CanSetWindowLevel bool
 	CanPlaceWindows   bool
 	// CanSetWindowWorkspaces says WindowSetWorkspaces reaches the window's workspaces: on macOS, and on X11 where the window manager lists _NET_WM_DESKTOP in _NET_SUPPORTED; false without a desktop window of the surface's own (an embedded view, the app's own hidden surface, a tray icon, an unmanaged X11 panel), on Windows, which has no public API for it, on Wayland, phones and the web.
 	CanSetWindowWorkspaces bool
 	// HasWebView says this target provides a web view host.
 	HasWebView bool
+	// HasIsolatedWebDataStore says named WebView.DataStore profiles and
+	// named-store website data operations isolate data per name rather than
+	// sharing the app's default store. Kept in sync with
+	// WebViewCapabilities.IsolatedDataStore.
+	HasIsolatedWebDataStore bool
+	// WebViewCapabilities describes what WebView storage, navigation,
+	// subresource, custom-scheme and proxy boundaries this platform host
+	// enforces. Zero where HasWebView is false.
+	WebViewCapabilities WebViewCapabilities
 	// SignInWithApple says ItemSignInWithApple and ItemAppleCredentialState reach Sign in with Apple here.
 	SignInWithApple bool
 	// MiniProgramSignIn says ItemMiniProgramSignIn reaches the host login API.
@@ -116,6 +149,8 @@ type Environment struct {
 	MiniProgramAPIs MiniProgramAPI
 	// Purchases says ItemPurchase reaches the platform's store here.
 	Purchases bool
+	// AgeRange says ItemAgeRange reaches the platform's age-signals API here (Apple Declared Age Range on iOS 26+ when bundled, or Google Play Age Signals on Android when packaged).
+	AgeRange bool
 	// CanRequestReview says ItemRequestReview can ask the platform's store to show an in-app rating prompt.
 	CanRequestReview bool
 	// CloudStorage says package cloud has a cloud storage backend available here: an Apple device signed into iCloud, Android with Google Play Games saved games, or a test app whose in-memory cloud store is enabled.
@@ -136,6 +171,8 @@ type Environment struct {
 	CanExcludeFromCapture bool
 	// VerticalBarEdge is the edge the system chose for a vertical bar where it may place one, as iOS 27.1 does; Unspecified elsewhere. It is not geometry: Tree.Resize reports that.
 	VerticalBarEdge VerticalBarEdge
+	// InterfaceOrientation is the current interface orientation, one bit of Orientation (matching UIKit's UIInterfaceOrientation), or 0 where there is none, as on desktops.
+	InterfaceOrientation Orientation
 	// RTL lays the app out right to left.
 	RTL bool
 	// PixelRatio is device pixels per point; 0 means 1.
@@ -150,13 +187,20 @@ type Environment struct {
 	// platforms, Windows and Linux (the kernel's), Android's API level
 	// as Major, and zero on the web.
 	OSVersion OSVersion
-	Idiom     Idiom
+	// DisplayServer is the Linux display server GDK draws on: "x11" (Xwayland included) or "wayland", and "" off Linux or before a display is open.
+	DisplayServer string
+	Idiom         Idiom
 	// Pointer is the precision of the primary pointing device when the platform reports it directly (such as CSS's pointer media query on the web); zero derives it from Idiom.
 	Pointer Pointer
 	// Simulated is whether OS and Idiom are ones the platform imitates rather than runs on, as a web build does for --nsgo-os, or whose native parts it lacks, as a mini program on its device's OS: the app's own views take that OS's paths, while its native components, system header, menus and window functions are absent.
 	Simulated bool
 	// AppleKeyboard says a browser or a mini program runs on an Apple platform, where "mod" is Command as on macOS and iOS.
 	AppleKeyboard bool
+	// HardwareKeyboard says a physical keyboard is connected: true on desktop
+	// platforms, following hardware keyboard attachment on iOS, iPadOS, tvOS and
+	// Android, and on the web where navigator.keyboard is available or after a
+	// non-virtual keydown has been seen.
+	HardwareKeyboard bool
 	// KeyCodeNames maps physical positions to unmodified key names on the current keyboard layout, where the platform provides the map.
 	KeyCodeNames map[string]string
 	// HeaderHeight and LargeHeaderHeight are the heights of the system
@@ -174,6 +218,8 @@ type Environment struct {
 	// AppClip says the app runs as an iOS App Clip, and OpenedURL is the link that last invoked the iOS or Android app, or the current address of a whole-page web app; "" when none was supplied.
 	AppClip   bool
 	OpenedURL string
+	// InstallChannel is the Android distribution channel stamped into the APK (for example, "appgallery" or "taptap"); "" when unstamped or on other platforms.
+	InstallChannel string
 	// PageURL and PageBaseURL initialize the application address when the surface owns its browser history. Empty on other surfaces and targets.
 	PageURL, PageBaseURL string
 	// LaunchedAtLogin says the system started this run as a login item. It stays the same throughout the run, including subsequent reopens.
@@ -183,10 +229,15 @@ type Environment struct {
 	CanReadFrontmostApp bool
 	// CanReadIdleTime says ItemIdleTime can answer the time since the user's last input in any app: on macOS, Windows, and Linux sessions under GNOME, under X11 with the XScreenSaver extension, or serving org.freedesktop.ScreenSaver's GetSessionIdleTime, as KDE Plasma does.
 	CanReadIdleTime bool
+	// CanWatchPointer says ItemWatchPointer can observe pointer events outside the app's windows: on macOS, Windows, and Linux under X11 (false on Wayland and Xwayland, where the protocol does not allow it).
+	CanWatchPointer bool
 	// CustomCursor says the platform shows image-based custom cursors (Style.CursorImage): true on macOS, Windows, Linux and the web; false on touch platforms.
 	CustomCursor bool
 	// CanRenderDrawings says ItemRenderDrawing plays a drawing into pixels off the screen here.
 	CanRenderDrawings bool
+	// WideColor says the surface can show colors outside sRGB (such as Display P3).
+	// False on Linux (Cairo is sRGB-only) and on sRGB-only displays or contexts.
+	WideColor bool
 	// WeakRandom says crypto/rand reads bytes from weak entropy here (core.Env.HasSecureRandom): set by the mini-program backend, mini games included, on a host without a secure random source (Alipay, Douyin's sandbox, a Douyin base library before 2.87.0, Douyin mini games, whose API documents none), whose runtime seeds its generator from the time and Math.random rather than refuse to start; false on every other backend, whose crypto/rand is secure.
 	WeakRandom bool
 	// Lazy marks capability groups left deferred from this snapshot so the
@@ -205,14 +256,14 @@ const (
 	EnvLazyAudio                             // Audio, AudioSchedule, AudioPlaybackControls
 	EnvLazySpeech                            // Speech, Speak
 	EnvLazyMedia                             // NowPlaying, HapticPatterns
-	EnvLazyStore                             // Purchases, CanRequestReview, CanUseGameServices
+	EnvLazyStore                             // Purchases, AgeRange, CanRequestReview, CanUseGameServices
 	EnvLazyCloud                             // CloudStorage
 	EnvLazyNotifications                     // ScheduledNotifications, NotificationActions, NotificationReply, NotificationSound
 	EnvLazyQuickLook                         // CanQuickLook
 	EnvLazyScreenColor                       // ScreenColor
 	EnvLazyDiscovery                         // DiscoverServices
 	EnvLazyBattery                           // Battery
-	EnvLazyDevice                            // DeviceName, DeviceModel
+	EnvLazyDevice                            // DeviceName, DeviceModel, HardwareConcurrency, DeviceMemoryGB
 	EnvLazyFrontmost                         // FrontmostApp
 )
 
@@ -240,6 +291,7 @@ func (e *Environment) MergeLazy(group EnvLazy, src Environment) {
 		e.Audio = src.Audio
 		e.AudioSchedule = src.AudioSchedule
 		e.AudioPlaybackControls = src.AudioPlaybackControls
+		e.OtherAudioPlaying = src.OtherAudioPlaying
 	}
 	if group&EnvLazySpeech != 0 {
 		e.Speech = src.Speech
@@ -251,6 +303,7 @@ func (e *Environment) MergeLazy(group EnvLazy, src Environment) {
 	}
 	if group&EnvLazyStore != 0 {
 		e.Purchases = src.Purchases
+		e.AgeRange = src.AgeRange
 		e.CanRequestReview = src.CanRequestReview
 		e.CanUseGameServices = src.CanUseGameServices
 	}
@@ -278,6 +331,8 @@ func (e *Environment) MergeLazy(group EnvLazy, src Environment) {
 	if group&EnvLazyDevice != 0 {
 		e.DeviceName = src.DeviceName
 		e.DeviceModel = src.DeviceModel
+		e.HardwareConcurrency = src.HardwareConcurrency
+		e.DeviceMemoryGB = src.DeviceMemoryGB
 	}
 	if group&EnvLazyFrontmost != 0 {
 		e.FrontmostApp = src.FrontmostApp
@@ -304,6 +359,29 @@ const (
 	LowPowerOff
 	LowPowerOn
 )
+
+// MemoryPressure is the severity of a system memory pressure event
+// (EventMemoryPressure, core.Scope.OnMemoryPressure).
+type MemoryPressure uint8
+
+const (
+	// MemoryPressureWarning asks the app to shed optional caches before memory grows tight.
+	MemoryPressureWarning MemoryPressure = iota + 1
+	// MemoryPressureCritical asks the app to shed everything it can rebuild right away to avoid termination.
+	MemoryPressureCritical
+)
+
+// String returns the level's name: warning, critical, or unknown.
+func (m MemoryPressure) String() string {
+	switch m {
+	case MemoryPressureWarning:
+		return "warning"
+	case MemoryPressureCritical:
+		return "critical"
+	default:
+		return "unknown"
+	}
+}
 
 // Battery is the device's battery as the system reports it.
 type Battery struct {
@@ -344,6 +422,65 @@ type NetworkWatcher interface {
 	WatchNetwork(changed func(Network)) (initial Network, stop func())
 }
 
+// WebViewCapabilities describes what WebView storage, navigation, subresource,
+// custom-scheme and proxy boundaries the active platform host can enforce.
+// Zero where Environment.HasWebView is false.
+type WebViewCapabilities struct {
+	// IsolatedDataStore reports whether WebView.DataStore and named-store
+	// website data operations (SetWebCookiesIn, WebCookies with DataStore,
+	// ClearWebsiteDataIn, DeleteWebsiteDataStore) isolate storage per name:
+	// true on macOS 14+, iOS 17+, Windows and Linux; false on Android,
+	// HarmonyOS, the web and earlier Apple OS versions.
+	IsolatedDataStore bool
+	// FilterNavigation reports whether the host enforces restricted top-level
+	// navigation allowlists (Access.WebHosts) and page-scheme policies
+	// (AccessWebSchemes) across all navigations, including subsequent
+	// navigations inside external URL pages and history traversals: true on
+	// macOS, iOS, Windows, Linux, Android and HarmonyOS; false on the web,
+	// where browser same-origin policy hides cross-origin in-frame navigations
+	// and native iframe history from the host page.
+	FilterNavigation bool
+	// RestrictSubresources reports whether the host enforces
+	// WebView.Subresources on external URL sources in addition to HTML
+	// sources: true on macOS, iOS, Windows, Linux and Android (when the
+	// runtime supports subresource interception); false on the web (where CSP
+	// meta tags apply only to srcdoc HTML) and HarmonyOS.
+	RestrictSubresources bool
+	// HandleSchemes reports whether Scope.ServeScheme and
+	// Scope.ServeSchemeRequest serve app-owned URL schemes to WebView pages:
+	// true on macOS, iOS, Windows and Linux; false on Android, HarmonyOS and
+	// the web.
+	HandleSchemes bool
+	// Proxy reports whether WebView.Proxy routes a view's traffic through a
+	// per-view proxy: true on macOS 14+, iOS 17+, Windows and Linux; false on
+	// Android, HarmonyOS, the web and earlier Apple OS versions.
+	Proxy bool
+}
+
+// WindowCapabilities describes what desktop windows and panels the app opens
+// can do on this platform and session, known from startup even in the app's own
+// scope or a tray icon's before any window opens; zero for an embedded view, a
+// simulated web build, and targets without desktop windows. Unlike the
+// per-surface CanPlaceWindows, CanSetWindowLevel, CanMakeWindowsTransparent,
+// CanSkipTaskbar, CanExcludeFromCapture and CanSetWindowWorkspaces fields,
+// these describe the session rather than a particular surface.
+type WindowCapabilities struct {
+	// Place reports whether a window or undocked panel opened by this app can be positioned at screen coordinates (WindowOptions.Frame, SetWindowFrame, Window.ShowAt): on macOS, Windows and Linux on X11; false on Wayland.
+	Place bool
+	// Level reports whether a window or managed panel opened by this app can change its stacking level (SetWindowLevel): on macOS, Windows and Linux on X11; false on Wayland.
+	Level bool
+	// Transparent reports whether a window or panel opened with Transparent shows what is behind it wherever the app draws nothing: on macOS, on Windows where DirectComposition is available, and on Linux where the display composites with an RGBA visual (Wayland, or X11 with a compositing manager).
+	Transparent bool
+	// ExcludeFromCapture reports whether a window or panel opened by this app can be kept out of screenshots, screen recordings and screen sharing (ExcludeFromCapture, SetWindowExcludedFromCapture): on macOS, and on Windows 10 version 2004 and later; false on earlier Windows and Linux.
+	ExcludeFromCapture bool
+	// SkipTaskbar reports whether a window opened by this app can be kept off the taskbar, task list or Window menu (WindowOptions.SkipTaskbar, SetSkipTaskbar): on macOS, Windows and Linux on X11; false on Wayland.
+	SkipTaskbar bool
+	// Workspaces reports whether a window opened by this app can be shown on every workspace (WindowOptions.Workspaces, SetWindowWorkspaces): on macOS, and on Linux on X11 where the window manager supports _NET_WM_DESKTOP; false on Windows and Wayland.
+	Workspaces bool
+	// DockPanels reports whether PanelOptions.Dock can attach a panel to a display's usable edge: on macOS, Windows, Linux on X11, and Wayland with gtk4-layer-shell and a compositor implementing layer-shell.
+	DockPanels bool
+}
+
 // FrontmostAppInfo is the application in front on the desktop.
 type FrontmostAppInfo struct {
 	// ID is the macOS bundle identifier, else the executable's path; a packaged Windows app's AUMID, else its executable's path; on X11 the GTK application ID, else WM_CLASS; or the Wayland application ID. "" where the platform will not say, as Windows for a process it refuses to open.
@@ -363,6 +500,8 @@ func (e Environment) Equal(other Environment) bool {
 		sameNetwork(e.Network, other.Network) &&
 		e.DeviceName == other.DeviceName &&
 		e.DeviceModel == other.DeviceModel &&
+		e.HardwareConcurrency == other.HardwareConcurrency &&
+		e.DeviceMemoryGB == other.DeviceMemoryGB &&
 		slices.Equal(e.Displays, other.Displays) &&
 		e.DisplayID == other.DisplayID &&
 		e.SafeArea == other.SafeArea &&
@@ -372,16 +511,24 @@ func (e Environment) Equal(other Environment) bool {
 		e.WindowTransparent == other.WindowTransparent &&
 		e.Maximized == other.Maximized &&
 		e.FullScreen == other.FullScreen &&
+		e.CanFullScreen == other.CanFullScreen &&
 		e.Minimized == other.Minimized &&
 		e.WindowFrame == other.WindowFrame &&
 		e.NativeWindow == other.NativeWindow &&
+		e.PortalParent == other.PortalParent &&
 		e.KeyboardHeight == other.KeyboardHeight &&
 		e.KeyboardDuration == other.KeyboardDuration &&
 		e.Dark == other.Dark &&
-		e.FontScale == other.FontScale && e.TypeScale == other.TypeScale &&
+		sameDynamicColors(e.DynamicColors, other.DynamicColors) &&
+		e.FontScale == other.FontScale &&
 		e.ReduceMotion == other.ReduceMotion &&
 		e.IncreaseContrast == other.IncreaseContrast &&
 		e.ScreenReader == other.ScreenReader &&
+		e.Captions == other.Captions &&
+		e.MonoAudio == other.MonoAudio &&
+		e.DifferentiateWithoutColor == other.DifferentiateWithoutColor &&
+		e.DimFlashingLights == other.DimFlashingLights &&
+		e.SwitchControl == other.SwitchControl &&
 		e.ScreenColor == other.ScreenColor &&
 		e.Speech == other.Speech &&
 		e.Speak == other.Speak &&
@@ -390,6 +537,8 @@ func (e Environment) Equal(other Environment) bool {
 		e.GPU == other.GPU &&
 		e.AudioSchedule == other.AudioSchedule &&
 		e.AudioPlaybackControls == other.AudioPlaybackControls &&
+		e.AudioRequiresGesture == other.AudioRequiresGesture &&
+		e.OtherAudioPlaying == other.OtherAudioPlaying &&
 		e.HapticPatterns == other.HapticPatterns &&
 		e.ClipboardItems == other.ClipboardItems &&
 		e.ClipboardFiles == other.ClipboardFiles &&
@@ -405,14 +554,18 @@ func (e Environment) Equal(other Environment) bool {
 		e.CanLookUp == other.CanLookUp &&
 		e.CanQuickLook == other.CanQuickLook &&
 		e.CanDockPanels == other.CanDockPanels &&
+		e.WindowCapabilities == other.WindowCapabilities &&
 		e.CanSetWindowLevel == other.CanSetWindowLevel &&
 		e.CanPlaceWindows == other.CanPlaceWindows &&
 		e.CanSetWindowWorkspaces == other.CanSetWindowWorkspaces &&
 		e.HasWebView == other.HasWebView &&
+		e.HasIsolatedWebDataStore == other.HasIsolatedWebDataStore &&
+		e.WebViewCapabilities == other.WebViewCapabilities &&
 		e.SignInWithApple == other.SignInWithApple &&
 		e.MiniProgramSignIn == other.MiniProgramSignIn &&
 		e.MiniProgramAPIs == other.MiniProgramAPIs &&
 		e.Purchases == other.Purchases &&
+		e.AgeRange == other.AgeRange &&
 		e.CanRequestReview == other.CanRequestReview &&
 		e.CloudStorage == other.CloudStorage &&
 		e.CanUseGameServices == other.CanUseGameServices &&
@@ -424,16 +577,19 @@ func (e Environment) Equal(other Environment) bool {
 		e.CanSkipTaskbar == other.CanSkipTaskbar &&
 		e.CanExcludeFromCapture == other.CanExcludeFromCapture &&
 		e.VerticalBarEdge == other.VerticalBarEdge &&
+		e.InterfaceOrientation == other.InterfaceOrientation &&
 		e.RTL == other.RTL &&
 		e.PixelRatio == other.PixelRatio &&
 		e.Locale == other.Locale &&
 		e.LocaleSettings == other.LocaleSettings &&
 		e.OS == other.OS &&
 		e.OSVersion == other.OSVersion &&
+		e.DisplayServer == other.DisplayServer &&
 		e.Idiom == other.Idiom &&
 		e.Pointer == other.Pointer &&
 		e.Simulated == other.Simulated &&
 		e.AppleKeyboard == other.AppleKeyboard &&
+		e.HardwareKeyboard == other.HardwareKeyboard &&
 		maps.Equal(e.KeyCodeNames, other.KeyCodeNames) &&
 		e.HeaderHeight == other.HeaderHeight &&
 		e.LargeHeaderHeight == other.LargeHeaderHeight &&
@@ -443,16 +599,29 @@ func (e Environment) Equal(other Environment) bool {
 		e.Battery == other.Battery &&
 		e.AppClip == other.AppClip &&
 		e.OpenedURL == other.OpenedURL &&
+		e.InstallChannel == other.InstallChannel &&
 		e.PageURL == other.PageURL &&
 		e.PageBaseURL == other.PageBaseURL &&
 		e.LaunchedAtLogin == other.LaunchedAtLogin &&
 		e.FrontmostApp == other.FrontmostApp &&
 		e.CanReadFrontmostApp == other.CanReadFrontmostApp &&
 		e.CanReadIdleTime == other.CanReadIdleTime &&
+		e.CanWatchPointer == other.CanWatchPointer &&
 		e.CustomCursor == other.CustomCursor &&
 		e.CanRenderDrawings == other.CanRenderDrawings &&
+		e.WideColor == other.WideColor &&
 		e.WeakRandom == other.WeakRandom &&
 		e.Lazy == other.Lazy
+}
+
+func sameDynamicColors(a, b *DynamicColors) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
 }
 
 func sameNetwork(a, b *Network) bool {

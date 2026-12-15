@@ -3,6 +3,7 @@
 package web
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -98,6 +99,26 @@ func (t *testSurface) do(op map[string]any) error {
 
 func (t *testSurface) Press(at driver.Point, hold time.Duration, mods driver.Modifiers) error {
 	return t.do(with(t.page(at), "op", "press", "hold", hold.Milliseconds(), "modifiers", mods))
+}
+
+func (t *testSurface) PressWhile(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error {
+	if err := t.Hover(at); err != nil {
+		return err
+	}
+	if err := t.MouseDown(at, driver.MouseButtonLeft, mods); err != nil {
+		return err
+	}
+	downAt := time.Now()
+	if during != nil {
+		t.Sync()
+		during()
+	}
+	if hold > 0 {
+		if rem := hold + 50*time.Millisecond - time.Since(downAt); rem > 0 {
+			time.Sleep(rem)
+		}
+	}
+	return t.MouseUp(at, driver.MouseButtonLeft, mods)
 }
 
 func (t *testSurface) RightClick(at driver.Point) error {
@@ -221,11 +242,21 @@ func (t *testSurface) Screenshot() ([]byte, error) {
 
 func (t *testSurface) PointerDelta(dx, dy float64) { t.s.pointerMotion(dx, dy) }
 
-func (t *testSurface) Sync() { t.s.engine.Sync() }
+func (t *testSurface) Sync() { t.s.surfaceEngine().Sync() }
+
+func (t *testSurface) WaitApplied(ctx context.Context) error {
+	eng := t.s.surfaceEngine()
+	return eng.WaitApplied(ctx, eng.SurfaceID())
+}
+
+func (t *testSurface) WaitPresented(ctx context.Context) error {
+	eng := t.s.surfaceEngine()
+	return eng.WaitPresented(ctx, eng.SurfaceID())
+}
 
 // Animating counts the page's own finite animations too: transitions and a screen sliding in.
 func (t *testSurface) Animating() bool {
-	if t.s.animator.Ending() || len(t.s.transitions) > 0 {
+	if t.s.animator.Ending() || len(t.s.transitions) > 0 || t.s.svgImages.hasPending() {
 		return true
 	}
 	running := js.Global().Get("document").Call("getAnimations")

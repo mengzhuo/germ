@@ -4,8 +4,59 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+const (
+	// MaxDownloadBytes is the default maximum response body size buffered in
+	// memory by HTTP fetches and ReadAll (64 MiB). Streaming downloads via
+	// HTTPToFile are not subject to this cap.
+	MaxDownloadBytes int64 = 64 << 20
+
+	// HTTPConnectTimeout bounds DNS resolution and TCP/TLS connection setup.
+	HTTPConnectTimeout = 30 * time.Second
+	// HTTPReadTimeout bounds idle stalls while reading HTTP responses.
+	HTTPReadTimeout = 30 * time.Second
+	// HTTPResourceTimeout bounds the total duration of a buffered HTTP fetch.
+	HTTPResourceTimeout = 2 * time.Minute
+)
+
+// ErrResponseTooLarge is returned when a buffered HTTP response body exceeds
+// DownloadLimit.
+var ErrResponseTooLarge = errors.New("imageload: response body too large")
+
+var downloadLimit atomic.Int64 // 0 means MaxDownloadBytes
+
+// DownloadLimit returns the active maximum response body size in bytes for
+// buffered HTTP fetches and ReadAll.
+func DownloadLimit() int64 {
+	if n := downloadLimit.Load(); n > 0 {
+		return n
+	}
+	return MaxDownloadBytes
+}
+
+// SetDownloadLimit overrides the maximum response body size in bytes for
+// buffered HTTP fetches and ReadAll. Passing <= 0 restores MaxDownloadBytes.
+func SetDownloadLimit(maxBytes int64) {
+	if maxBytes <= 0 {
+		downloadLimit.Store(0)
+		return
+	}
+	downloadLimit.Store(maxBytes)
+}
+
+// IsRedirectStatus reports whether status is one of the HTTP redirect status
+// codes (301, 302, 303, 307, 308).
+func IsRedirectStatus(status int) bool {
+	switch status {
+	case 301, 302, 303, 307, 308:
+		return true
+	default:
+		return false
+	}
+}
 
 // HTTP downloads http(s) sources: it gets url with header, calling
 // progress as the body comes in, and returns the response whatever its
@@ -27,6 +78,12 @@ var HTTPNoRedirect func(ctx context.Context, url string, header Header, progress
 // with Body empty. Backends that install update packages set it alongside HTTP
 // so large downloads do not buffer whole files in memory.
 var HTTPToFile func(ctx context.Context, url string, header Header, dst string, progress Progress) (*Response, error)
+
+// HTTPToFileNoRedirect streams one http(s) hop directly to dst on disk without
+// following 3xx redirects, returning the 3xx response and its Location header
+// so update downloaders can validate every redirect target (for example,
+// rejecting HTTPS-to-HTTP downgrades) before following it.
+var HTTPToFileNoRedirect func(ctx context.Context, url string, header Header, dst string, progress Progress) (*Response, error)
 
 // Response is what HTTP returns: the status, the headers and the whole
 // body.

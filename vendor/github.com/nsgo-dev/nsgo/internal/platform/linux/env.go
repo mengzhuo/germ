@@ -5,13 +5,11 @@ package linux
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unsafe"
-
-	"github.com/ebitengine/purego"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/speechd"
@@ -38,6 +36,8 @@ type linuxEnvProbe struct {
 func (p linuxEnvProbe) ProbeEnv(_ uint32, group driver.EnvLazy, env *driver.Environment) {
 	if group&driver.EnvLazyDevice != 0 {
 		env.DeviceName, env.DeviceModel = deviceIdentity()
+		env.HardwareConcurrency = runtime.NumCPU()
+		env.DeviceMemoryGB = physicalMemoryGB()
 		linuxProbed.Or(uint32(driver.EnvLazyDevice))
 	}
 	if group&driver.EnvLazyScreenColor != 0 {
@@ -108,6 +108,9 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 	if strings.Contains(strings.ToLower(theme), "dark") || strings.Contains(strings.ToLower(os.Getenv("GTK_THEME")), "dark") {
 		dark = true
 	}
+	if w.kind == driver.SurfaceTrayIcon {
+		dark = trayBarDark(dark)
+	}
 	// GTK 4.20 and later have the session's contrast as a setting. Before it, GNOME's High Contrast is read where its schema is installed, and other desktops say it with a high-contrast theme.
 	contrast = contrast || gnomeHighContrast()
 	for _, name := range []string{theme, os.Getenv("GTK_THEME")} {
@@ -117,8 +120,12 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 		}
 	}
 	scale := 1.0
-	if surface := gtkNativeGetSurface(gtkWidgetGetNative(w.surface)); surface != 0 {
-		scale = gdkSurfaceGetScale(surface)
+	var gdkSurf uintptr
+	if native := gtkWidgetGetNative(w.surface); native != 0 {
+		gdkSurf = gtkNativeGetSurface(native)
+	}
+	if gdkSurf != 0 {
+		scale = gdkSurfaceGetScale(gdkSurf)
 	} else if f := gtkWidgetGetScaleFactor(w.surface); f > 0 {
 		scale = float64(f)
 	}
@@ -134,10 +141,14 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 	var lazyMask driver.EnvLazy
 
 	var deviceName, deviceModel string
+	var hardwareConcurrency int
+	var deviceMemoryGB float32
 	if lazy && probed&driver.EnvLazyDevice == 0 {
 		lazyMask |= driver.EnvLazyDevice
 	} else {
 		deviceName, deviceModel = deviceIdentity()
+		hardwareConcurrency = runtime.NumCPU()
+		deviceMemoryGB = physicalMemoryGB()
 	}
 
 	var screenColorOK bool
@@ -187,7 +198,11 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 	var frame driver.WindowFrame
 	if w.win != 0 {
 		var width, height int32
-		gtkWindowGetDefaultSize(w.win, &width, &height)
+		if w.kind == driver.SurfacePanel {
+			width, height = w.panelSize()
+		} else {
+			gtkWindowGetDefaultSize(w.win, &width, &height)
+		}
 		frame.Width, frame.Height = driver.Points(width), driver.Points(height)
 		if position, ok := w.framePosition(); ok {
 			frame.X, frame.Y, frame.Move = position.X, position.Y, true
@@ -195,54 +210,72 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 	}
 	minimized := false
 	if w.surface != 0 {
-		if top := gtkNativeGetSurface(gtkWidgetGetNative(w.surface)); top != 0 {
-			minimized = gdkToplevelGetState(top)&toplevelMinimized != 0
+		if native := gtkWidgetGetNative(w.surface); native != 0 {
+			if top := gtkNativeGetSurface(native); top != 0 {
+				minimized = gdkToplevelGetState(top)&toplevelMinimized != 0
+			}
 		}
 	}
 	front, followed := frontmostApp()
+	native := w.nativeWindow()
+	caps := w.windowCapabilities()
 	return driver.Environment{
-		LaunchedAtLogin:   w.opts.LaunchedAtLogin,
-		DeviceName:        deviceName,
-		DeviceModel:       deviceModel,
-		Dark:              dark,
-		FontScale:         fontScale,
-		ReduceMotion:      reduce,
-		IncreaseContrast:  contrast,
-		ScreenColor:       screenColorOK,
-		RTL:               systemDirection() == gtkTextDirRTL || rightToLeft(locale),
-		PixelRatio:        float32(scale),
-		Locale:            locale,
-		KeyCodeNames:      w.keyboardCodeNames(),
-		LocaleSettings:    localeSettings(),
-		Displays:          displays(),
-		DisplayID:         w.currentDisplayID(),
-		OS:                driver.OSLinux,
-		CanLockPointer:    w.canLockPointer(),
-		CanRenderDrawings: true,
-		HasWebView:        true,
-		CanSendInput:      w.canSendWebInput(),
-		WebInputFeatures:  driver.WebInputFeaturesAll,
-		OSVersion:         osVersion(),
-		Idiom:             driver.IdiomDesktop,
-		TitleBar:          w.titleBarArea(),
-		Maximized:         w.win != 0 && gtkWindowIsMaximized(w.win) != 0,
-		FullScreen:        w.chrome.fullScreen,
-		Minimized:         minimized,
-		WindowFrame:       frame,
-		NativeWindow:      w.nativeWindow(),
-		CanDockPanels:     w.canDockPanels(),
-		Lifecycle:         w.lifecycle(),
-		LowPowerMode:      lowPowerMode(),
-		Battery:           battery(),
-		Speak:             speakOK,
-		ScanCode:          camOK,
-		Camera:            camOK,
-		Gamepads:          true,
-		ClipboardFiles:    true,
-		Audio:             soundOK,
-		DiscoverServices:  true,
-		AudioSchedule:     soundOK,
-		GPU:               gpuOK,
+		LaunchedAtLogin:         w.opts.LaunchedAtLogin,
+		DeviceName:              deviceName,
+		DeviceModel:             deviceModel,
+		HardwareConcurrency:     hardwareConcurrency,
+		DeviceMemoryGB:          deviceMemoryGB,
+		Dark:                    dark,
+		FontScale:               fontScale,
+		ReduceMotion:            reduce,
+		IncreaseContrast:        contrast,
+		ScreenColor:             screenColorOK,
+		RTL:                     systemDirection() == gtkTextDirRTL || rightToLeft(locale),
+		PixelRatio:              float32(scale),
+		Locale:                  locale,
+		KeyCodeNames:            w.keyboardCodeNames(),
+		LocaleSettings:          localeSettings(),
+		Displays:                displays(),
+		DisplayID:               w.currentDisplayID(),
+		OS:                      driver.OSLinux,
+		DisplayServer:           displayServer(),
+		CanLockPointer:          w.canLockPointer(),
+		CanRenderDrawings:       true,
+		HasWebView:              true,
+		HasIsolatedWebDataStore: true,
+		WebViewCapabilities: driver.WebViewCapabilities{
+			IsolatedDataStore:    true,
+			FilterNavigation:     true,
+			RestrictSubresources: true,
+			HandleSchemes:        true,
+			Proxy:                true,
+		},
+		CanSendInput:       w.canSendWebInput(),
+		WebInputFeatures:   driver.WebInputFeaturesAll,
+		OSVersion:          osVersion(),
+		Idiom:              driver.IdiomDesktop,
+		TitleBar:           w.titleBarArea(),
+		Maximized:          w.win != 0 && gtkWindowIsMaximized(w.win) != 0,
+		FullScreen:         w.chrome.fullScreen,
+		CanFullScreen:      w.ownWindow(),
+		Minimized:          minimized,
+		WindowFrame:        frame,
+		NativeWindow:       native,
+		PortalParent:       w.portalParent(native),
+		CanDockPanels:      caps.DockPanels,
+		WindowCapabilities: caps,
+		Lifecycle:          w.lifecycle(),
+		LowPowerMode:       lowPowerMode(),
+		Battery:            battery(),
+		Speak:              speakOK,
+		ScanCode:           camOK,
+		Camera:             camOK,
+		Gamepads:           true,
+		ClipboardFiles:     true,
+		Audio:              soundOK,
+		DiscoverServices:   true,
+		AudioSchedule:      soundOK,
+		GPU:                gpuOK,
 
 		AudioPlaybackControls: soundOK,
 		CanQuickLook:          w.canQuickLook(),
@@ -263,14 +296,59 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 		CanSkipTaskbar:            w.ownWindow() && skipTaskbarHint(),
 		FrontmostApp:              front,
 
-		// Only an X11 session says which window is in front.
+		// Frontmost app tracking requires EWMH _NET_ACTIVE_WINDOW on native X11 or zwlr_foreign_toplevel_manager_v1 v2+ on Wayland.
 		CanReadFrontmostApp: followed,
 		CanReadIdleTime:     canReadIdleTime(),
+		CanWatchPointer:     canWatchPointer(),
 		CustomCursor:        true,
+		HardwareKeyboard:    true,
 
-		// A window or panel cleared of its background shows through only while the display composites (look.go).
+		// A window or panel cleared of its background shows through only while the display composites (look.go), and a window material only on a composited own window (material.go).
 		WindowTransparent: w.transparent && displayComposites(),
+		WindowMaterial:    w.material,
 		Lazy:              lazyMask,
+	}
+}
+
+// displayServer reports which display server GDK draws on: "x11" (Xwayland included), "wayland", or "" when no display is open or GDK uses another backend.
+func displayServer() string {
+	if gdkDisplayGetDefault == nil || gTypeIsA == nil {
+		return ""
+	}
+	return displayServerFor(gdkDisplayGetDefault(), gTypeIsA, gdkX11DisplayType, gdkWaylandDisplayType)
+}
+
+func displayServerFor(display uintptr, isA func(uintptr, uintptr) int32, x11Type, waylandType func() uintptr) string {
+	if display == 0 || isA == nil {
+		return ""
+	}
+	if x11Type != nil {
+		if t := x11Type(); t != 0 && isA(display, t) != 0 {
+			return "x11"
+		}
+	}
+	if waylandType != nil {
+		if t := waylandType(); t != 0 && isA(display, t) != 0 {
+			return "wayland"
+		}
+	}
+	return ""
+}
+
+// windowCapabilities reports what desktop windows and panels the app opens can do on this Linux session (X11 vs Wayland, compositing and layer-shell), known from startup even in the app's own hidden surface or a tray icon's; zero for a host-embedded view.
+func (w *window) windowCapabilities() driver.WindowCapabilities {
+	if w.embedded || gdkDisplayGetDefault() == 0 {
+		return driver.WindowCapabilities{}
+	}
+	x11 := drawsOnX11()
+	return driver.WindowCapabilities{
+		Place:              x11 && bindX11Frames(),
+		Level:              x11,
+		Transparent:        displayComposites(),
+		ExcludeFromCapture: false,
+		SkipTaskbar:        skipTaskbarHint(),
+		Workspaces:         desktopScreen() != 0,
+		DockPanels:         w.canDockPanels(),
 	}
 }
 
@@ -284,6 +362,14 @@ func deviceIdentity() (name, model string) {
 	}
 	return name, hardwareModel()
 }
+
+var physicalMemoryGB = sync.OnceValue(func() float32 {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	return parseMemInfoGB(string(data))
+})
 
 // prettyHostname reads PRETTY_HOSTNAME from machine-info, an environment-like file whose values may be quoted as a shell quotes them.
 func prettyHostname(machineInfo string) string {
@@ -407,7 +493,7 @@ func monitorDisplayID(monitor uintptr) string {
 
 func (w *window) currentDisplayID() string {
 	var surface uintptr
-	if !w.closing && w.surface != 0 && !(w.primary && w.opts.Hidden) && w.kind != driver.SurfaceTrayIcon {
+	if !w.closing.Load() && w.surface != 0 && !(w.primary && w.opts.Hidden) && w.kind != driver.SurfaceTrayIcon {
 		if native := gtkWidgetGetNative(w.surface); native != 0 {
 			surface = gtkNativeGetSurface(native)
 		}
@@ -447,7 +533,7 @@ func (w *window) watchMonitorSurface(surface uintptr) {
 }
 
 func currentDisplayChangedCallback(_, _, data uintptr) {
-	if w := windowOf(data); w != nil && !w.closing {
+	if w := windowOf(data); w != nil && !w.closing.Load() {
 		w.updateEnvironment()
 	}
 }
@@ -476,7 +562,7 @@ func watchMonitor(monitor uintptr) {
 
 func displaysChangedCallback(_, _, _, _ uintptr) {
 	windowHandles.Range(func(_, value any) bool {
-		if w := value.(*window); !w.closing {
+		if w := value.(*window); !w.closing.Load() {
 			w.updateEnvironment()
 		}
 		return true
@@ -497,13 +583,15 @@ func (w *window) lifecycle() driver.Lifecycle {
 	if w.surface == 0 || gtkWidgetGetMapped(w.surface) == 0 {
 		return driver.LifecycleBackground
 	}
-	if top := gtkNativeGetSurface(gtkWidgetGetNative(w.surface)); top != 0 &&
-		gdkToplevelGetState(top)&(toplevelMinimized|toplevelSuspended) != 0 {
-		return driver.LifecycleBackground
+	if native := gtkWidgetGetNative(w.surface); native != 0 {
+		if top := gtkNativeGetSurface(native); top != 0 &&
+			gdkToplevelGetState(top)&(toplevelMinimized|toplevelSuspended) != 0 {
+			return driver.LifecycleBackground
+		}
 	}
 	active := false
 	windowHandles.Range(func(_, v any) bool {
-		if other := v.(*window); !other.closing && windowActive(other.rootWindow()) {
+		if other := v.(*window); !other.closing.Load() && windowActive(other.rootWindow()) {
 			active = true
 		}
 		return !active
@@ -519,7 +607,7 @@ func appLifecycle() driver.Lifecycle {
 	l := driver.LifecycleBackground
 	windowHandles.Range(func(_, v any) bool {
 		w := v.(*window)
-		if w.closing || w.primary && w.opts.Hidden {
+		if w.closing.Load() || w.primary && w.opts.Hidden {
 			return true
 		}
 		switch w.lifecycle() {
@@ -537,7 +625,7 @@ func appLifecycle() driver.Lifecycle {
 // updateAppSurface reads the environment of the app's own surface again as one of its windows shows, hides or goes.
 func updateAppSurface() {
 	windowHandles.Range(func(_, v any) bool {
-		if w := v.(*window); w.primary && w.opts.Hidden && !w.closing {
+		if w := v.(*window); w.primary && w.opts.Hidden && !w.closing.Load() {
 			w.updateEnvironment()
 		}
 		return true
@@ -566,18 +654,25 @@ func (w *window) rootWindow() uintptr {
 // it is in a window.
 func mappedCallback(widget, data uintptr) {
 	w := windowOf(data)
-	if w == nil || w.closing {
+	if w == nil || w.closing.Load() {
 		return
 	}
-	if gtkWidgetGetMapped(w.surface) != 0 && w.watchedRoot == 0 {
+	if gtkWidgetGetMapped(w.surface) == 0 {
+		w.clearWaylandParent()
+	} else if w.watchedRoot == 0 {
 		if root := w.rootWindow(); root != 0 {
 			w.watchedRoot = root
 			// The host's window may outlive this surface. GTK disconnects these broadcasts when either endpoint goes.
 			gSignalConnectObj(root, cstr("notify::is-active"), cbActivity, w.surface, 0)
-			if top := gtkNativeGetSurface(gtkWidgetGetNative(w.surface)); top != 0 {
-				gSignalConnectObj(top, cstr("notify::state"), cbActivity, w.surface, 0)
+			if native := gtkWidgetGetNative(w.surface); native != 0 {
+				if top := gtkNativeGetSurface(native); top != 0 {
+					gSignalConnectObj(top, cstr("notify::state"), cbActivity, w.surface, 0)
+				}
 			}
 		}
+	}
+	if gtkWidgetGetMapped(w.surface) != 0 && len(w.backdrops) > 0 && w.backdropClockHandler == 0 {
+		w.attachBackdropClock()
 	}
 	if !w.canHoldPointer() {
 		if rel, ok := linuxPointerRelease.Get(); ok {
@@ -595,7 +690,7 @@ func mappedCallback(widget, data uintptr) {
 // or toplevel state changes, the app being active while any is.
 func activityCallback(object, pspec, data uintptr) {
 	windowHandles.Range(func(_, v any) bool {
-		if w := v.(*window); !w.closing {
+		if w := v.(*window); !w.closing.Load() {
 			if lockedPointer.owner == w && !w.canHoldPointer() {
 				if rel, ok := linuxPointerRelease.Get(); ok {
 					rel(w, true)
@@ -661,14 +756,18 @@ func (w *window) reportFrameWindow(env driver.Environment) {
 // settingBool reads a gboolean property of settings.
 func settingBool(settings uintptr, name string) bool {
 	var v int32
-	gObjectGet(settings, uintptr(unsafe.Pointer(cstr(name))), uintptr(unsafe.Pointer(&v)), 0)
+	key := cstr(name)
+	gObjectGet(settings, key, &v, uintptr(0))
+	runtime.KeepAlive(key)
 	return v != 0
 }
 
 // settingInt reads an int property of settings.
 func settingInt(settings uintptr, name string) int32 {
 	var v int32
-	gObjectGet(settings, uintptr(unsafe.Pointer(cstr(name))), uintptr(unsafe.Pointer(&v)), 0)
+	key := cstr(name)
+	gObjectGet(settings, key, &v, uintptr(0))
+	runtime.KeepAlive(key)
 	return v
 }
 
@@ -676,7 +775,9 @@ func settingInt(settings uintptr, name string) int32 {
 // is freed.
 func settingString(settings uintptr, name string) string {
 	var p uintptr
-	gObjectGet(settings, uintptr(unsafe.Pointer(cstr(name))), uintptr(unsafe.Pointer(&p)), 0)
+	key := cstr(name)
+	gObjectGet(settings, key, &p, uintptr(0))
+	runtime.KeepAlive(key)
 	s := goString(p)
 	if p != 0 {
 		gFree(p)
@@ -689,8 +790,9 @@ func settingsChangedCallback(settings, pspec, data uintptr) {
 	if readUIFont() {
 		uiFontChanged()
 	}
-	if w := windowOf(data); w != nil && !w.closing {
+	if w := windowOf(data); w != nil && !w.closing.Load() {
 		w.updateEnvironment()
+		w.refreshMaterial()
 	}
 }
 
@@ -698,7 +800,7 @@ func settingsChangedCallback(settings, pspec, data uintptr) {
 func uiFontChanged() {
 	windowHandles.Range(func(_, v any) bool {
 		w := v.(*window)
-		if w.closing {
+		if w.closing.Load() {
 			return true
 		}
 		if w.engine != nil {
@@ -725,7 +827,7 @@ func uiFontChanged() {
 // manager.
 func windowStateCallback(window, pspec, data uintptr) {
 	w := windowOf(data)
-	if w == nil || w.closing {
+	if w == nil || w.closing.Load() {
 		return
 	}
 	if fullScreen := gtkWindowIsFullscreen(w.win) != 0; fullScreen != w.chrome.fullScreen {
@@ -790,36 +892,95 @@ func localeSettings() driver.LocaleSettings {
 	return s
 }
 
+var (
+	gSettingsMu                     sync.Mutex
+	gSettingsSchemaSourceGetDefault func() uintptr
+	gSettingsSchemaSourceLookup     func(uintptr, *byte, int32) uintptr
+	gSettingsSchemaUnref            func(uintptr)
+	gSettingsNew                    func(*byte) uintptr
+	gSettingsGetString              func(uintptr, *byte) uintptr
+	gSettingsGetBoolean             func(uintptr, *byte) int32
+	gnomeSettingsReady              bool
+	gnomeSettings                   uintptr
+	gnomeA11yReady                  bool
+	gnomeA11ySettings               uintptr
+	gnomeWMLayoutReady              bool
+	gnomeWMLayoutSettings           uintptr
+)
+
+// bindGSettings resolves GLib's optional GSettings functions once GIO is open.
+func bindGSettings() {
+	gSettingsMu.Lock()
+	defer gSettingsMu.Unlock()
+	if gioLib == 0 || gSettingsSchemaSourceGetDefault != nil {
+		return
+	}
+	tryBindSyscall(&gSettingsSchemaSourceGetDefault, gioLib, "g_settings_schema_source_get_default")
+	tryBindSyscall(&gSettingsSchemaSourceLookup, gioLib, "g_settings_schema_source_lookup")
+	tryBindSyscall(&gSettingsSchemaUnref, gioLib, "g_settings_schema_unref")
+	tryBindSyscall(&gSettingsNew, gioLib, "g_settings_new")
+	tryBindSyscall(&gSettingsGetString, gioLib, "g_settings_get_string")
+	tryBindSyscall(&gSettingsGetBoolean, gioLib, "g_settings_get_boolean")
+}
+
+// hasGSettingsSchema reports whether schema is installed in GLib's default schema source.
+func hasGSettingsSchema(schema string) bool {
+	bindGSettings()
+	gSettingsMu.Lock()
+	defer gSettingsMu.Unlock()
+	if gSettingsSchemaSourceGetDefault == nil || gSettingsSchemaSourceLookup == nil {
+		return false
+	}
+	src := gSettingsSchemaSourceGetDefault()
+	if src == 0 {
+		return false
+	}
+	found := gSettingsSchemaSourceLookup(src, cstr(schema), 1)
+	if found == 0 {
+		return false
+	}
+	if gSettingsSchemaUnref != nil {
+		gSettingsSchemaUnref(found)
+	}
+	return true
+}
+
+// openGSettingsLocked opens schema when installed in GLib's default schema
+// source, releasing the looked-up GSettingsSchema reference. Caller holds gSettingsMu.
+func openGSettingsLocked(schema string) uintptr {
+	if gSettingsSchemaSourceGetDefault == nil || gSettingsSchemaSourceLookup == nil || gSettingsNew == nil {
+		return 0
+	}
+	src := gSettingsSchemaSourceGetDefault()
+	if src == 0 {
+		return 0
+	}
+	found := gSettingsSchemaSourceLookup(src, cstr(schema), 1)
+	if found == 0 {
+		return 0
+	}
+	if gSettingsSchemaUnref != nil {
+		gSettingsSchemaUnref(found)
+	}
+	return gSettingsNew(cstr(schema))
+}
+
 // gnomeClockFormat is GNOME's clock-format setting, "" where its schema
 // is not installed.
 func gnomeClockFormat() string {
-	const schema = "org.gnome.desktop.interface"
-	gnomeSettingsOnce.Do(func() {
-		var lookup, source, settingsNew uintptr
-		var err error
-		if source, err = purego.Dlsym(gioLib, "g_settings_schema_source_get_default"); err != nil {
-			return
-		}
-		if lookup, err = purego.Dlsym(gioLib, "g_settings_schema_source_lookup"); err != nil {
-			return
-		}
-		if settingsNew, err = purego.Dlsym(gioLib, "g_settings_new"); err != nil {
-			return
-		}
-		src, _, _ := purego.SyscallN(source)
-		if src == 0 {
-			return
-		}
-		if found, _, _ := purego.SyscallN(lookup, src, uintptr(unsafe.Pointer(cstr(schema))), 1); found == 0 {
-			return
-		}
-		gnomeSettings, _, _ = purego.SyscallN(settingsNew, uintptr(unsafe.Pointer(cstr(schema))))
-		gnomeGetString, _ = purego.Dlsym(gioLib, "g_settings_get_string")
-	})
-	if gnomeSettings == 0 || gnomeGetString == 0 {
+	bindGSettings()
+	gSettingsMu.Lock()
+	if !gnomeSettingsReady && gSettingsSchemaSourceGetDefault != nil {
+		gnomeSettingsReady = true
+		gnomeSettings = openGSettingsLocked("org.gnome.desktop.interface")
+	}
+	settings := gnomeSettings
+	getString := gSettingsGetString
+	gSettingsMu.Unlock()
+	if settings == 0 || getString == nil {
 		return ""
 	}
-	p, _, _ := purego.SyscallN(gnomeGetString, gnomeSettings, uintptr(unsafe.Pointer(cstr("clock-format"))))
+	p := getString(settings, cstr("clock-format"))
 	s := goString(p)
 	if p != 0 {
 		gFree(p)
@@ -827,50 +988,60 @@ func gnomeClockFormat() string {
 	return s
 }
 
-var (
-	gnomeSettingsOnce             sync.Once
-	gnomeSettings, gnomeGetString uintptr
-)
-
-var (
-	gnomeA11yOnce                      sync.Once
-	gnomeA11ySettings, gnomeGetBoolean uintptr
-)
-
 // gnomeHighContrast reads GNOME's optional accessibility setting without linking to GSettings at build time. Other GTK desktops use their theme name, handled by environment.
 func gnomeHighContrast() bool {
-	gnomeA11yOnce.Do(func() {
-		var lookup, source, settingsNew uintptr
-		var err error
-		if source, err = purego.Dlsym(gioLib, "g_settings_schema_source_get_default"); err != nil {
-			return
-		}
-		if lookup, err = purego.Dlsym(gioLib, "g_settings_schema_source_lookup"); err != nil {
-			return
-		}
-		if settingsNew, err = purego.Dlsym(gioLib, "g_settings_new"); err != nil {
-			return
-		}
-		src, _, _ := purego.SyscallN(source)
-		if src == 0 {
-			return
-		}
-		if found, _, _ := purego.SyscallN(lookup, src, uintptr(unsafe.Pointer(cstr("org.gnome.desktop.a11y.interface"))), 1); found == 0 {
-			return
-		}
-		gnomeA11ySettings, _, _ = purego.SyscallN(settingsNew, uintptr(unsafe.Pointer(cstr("org.gnome.desktop.a11y.interface"))))
-		gnomeGetBoolean, _ = purego.Dlsym(gioLib, "g_settings_get_boolean")
-	})
-	if gnomeA11ySettings == 0 || gnomeGetBoolean == 0 {
+	bindGSettings()
+	gSettingsMu.Lock()
+	if !gnomeA11yReady && gSettingsSchemaSourceGetDefault != nil {
+		gnomeA11yReady = true
+		gnomeA11ySettings = openGSettingsLocked("org.gnome.desktop.a11y.interface")
+	}
+	settings := gnomeA11ySettings
+	getBool := gSettingsGetBoolean
+	gSettingsMu.Unlock()
+	if settings == 0 || getBool == nil {
 		return false
 	}
-	v, _, _ := purego.SyscallN(gnomeGetBoolean, gnomeA11ySettings, uintptr(unsafe.Pointer(cstr("high-contrast"))))
-	return v != 0
+	return getBool(settings, cstr("high-contrast")) != 0
 }
 
 func gnomeA11ySettingsForWatch() uintptr {
 	gnomeHighContrast()
-	return gnomeA11ySettings
+	gSettingsMu.Lock()
+	settings := gnomeA11ySettings
+	gSettingsMu.Unlock()
+	return settings
+}
+
+// gnomeButtonLayout reads GNOME's org.gnome.desktop.wm.preferences button-layout
+// setting as a fallback when GtkSettings:gtk-decoration-layout is empty.
+func gnomeButtonLayout() string {
+	bindGSettings()
+	gSettingsMu.Lock()
+	if !gnomeWMLayoutReady && gSettingsSchemaSourceGetDefault != nil {
+		gnomeWMLayoutReady = true
+		gnomeWMLayoutSettings = openGSettingsLocked("org.gnome.desktop.wm.preferences")
+	}
+	settings := gnomeWMLayoutSettings
+	getString := gSettingsGetString
+	gSettingsMu.Unlock()
+	if settings == 0 || getString == nil {
+		return ""
+	}
+	p := getString(settings, cstr("button-layout"))
+	s := goString(p)
+	if p != 0 {
+		gFree(p)
+	}
+	return s
+}
+
+func gnomeWMLayoutSettingsForWatch() uintptr {
+	gnomeButtonLayout()
+	gSettingsMu.Lock()
+	settings := gnomeWMLayoutSettings
+	gSettingsMu.Unlock()
+	return settings
 }
 
 // rightToLeft reports whether locale's language reads right to left.

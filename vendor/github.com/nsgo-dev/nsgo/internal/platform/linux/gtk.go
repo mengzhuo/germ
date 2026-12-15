@@ -122,6 +122,7 @@ var (
 	gGetMonotonicTime     func() int64
 	gSourceRemove         func(uint32)
 	gIdleAdd              func(uintptr, uintptr) uint32
+	gIdleAddFull          func(int32, uintptr, uintptr, uintptr) uint32
 	gFree                 func(uintptr)
 	gErrorFree            func(uintptr)
 	gSetPrgname           func(*byte)
@@ -183,6 +184,7 @@ var (
 	gtkWidgetGetWidth                      func(uintptr) int32
 	gtkWidgetGetHeight                     func(uintptr) int32
 	gtkWidgetGetNative                     func(uintptr) uintptr
+	gtkWidgetGetDisplay                    func(uintptr) uintptr
 	gtkWidgetGetScaleFactor                func(uintptr) int32
 	gtkWidgetGetStyleContext               func(uintptr) uintptr
 	gtkWidgetGetParent                     func(uintptr) uintptr
@@ -274,8 +276,10 @@ var (
 
 	gdkDisplayGetMonitorAtSurface func(uintptr, uintptr) uintptr
 	gdkMonitorGetRefreshRate      func(uintptr) int32
-	// Optional GDK functions, nil where GTK lacks them: the fractional monitor scale (GTK 4.14), and the work area GTK 4 has only for X11 monitors, where GTK was built with X11.
+	// Optional GDK functions, nil where GTK lacks them: the fractional monitor scale (GTK 4.14), the X11 and Wayland display types, and the work area GTK 4 has only for X11 monitors, where GTK was built with X11.
 	gdkMonitorGetScale       func(uintptr) float64
+	gdkX11DisplayType        func() uintptr
+	gdkWaylandDisplayType    func() uintptr
 	gdkX11MonitorGetType     func() uintptr
 	gdkX11MonitorGetWorkarea func(uintptr, *gdkMonitorRectangle)
 
@@ -307,90 +311,91 @@ var (
 	gActionMapRemoveAction     func(uintptr, *byte)
 
 	// Pango.
-	pangoCairoFontMapNew              func() uintptr
-	pangoFontMapCreateContext         func(uintptr) uintptr
-	pangoFontMapLoadFont              func(uintptr, uintptr, uintptr) uintptr
-	pangoFontMapUnref                 func(uintptr)
-	pangoFontDescribeWithAbsoluteSize func(uintptr) uintptr
-	pangoFontDescriptionToString      func(uintptr) uintptr
-	pangoGlyphStringNew               func() uintptr
-	pangoGlyphStringSetSize           func(uintptr, int32)
-	pangoGlyphStringFree              func(uintptr)
-	pangoLayoutNew                    func(uintptr) uintptr
-	pangoLayoutSetAutoDir             func(uintptr, bool)
-	pangoLayoutGetContext             func(uintptr) uintptr
-	pangoContextSetBaseDir            func(uintptr, int32)
-	pangoLayoutSetText                func(uintptr, *byte, int32)
-	pangoLayoutGetText                func(uintptr) uintptr
-	pangoLayoutSetWidth               func(uintptr, int32)
-	pangoLayoutSetHeight              func(uintptr, int32)
-	pangoLayoutSetWrap                func(uintptr, int32)
-	pangoLayoutSetEllipsize           func(uintptr, int32)
-	pangoLayoutSetAlignment           func(uintptr, int32)
-	pangoLayoutSetJustify             func(uintptr, bool)
-	pangoLayoutSetSpacing             func(uintptr, int32)
-	pangoLayoutSetFontDescription     func(uintptr, uintptr)
-	pangoLayoutSetAttributes          func(uintptr, uintptr)
-	pangoLayoutContextChanged         func(uintptr)
-	pangoLayoutGetSize                func(uintptr, *int32, *int32)
-	pangoLayoutGetLineCount           func(uintptr) int32
-	pangoLayoutGetBaseline            func(uintptr) int32
-	pangoLayoutXyToIndex              func(uintptr, int32, int32, *int32, *int32) int32
-	pangoLayoutIndexToPos             func(uintptr, int32, *pangoRectangle)
-	pangoLayoutIterNextCluster        func(uintptr) int32
-	pangoLayoutIterGetIndex           func(uintptr) int32
-	pangoLayoutIterGetClusterExt      func(uintptr, *pangoRectangle, *pangoRectangle)
-	pangoFontDescriptionFromString    func(*byte) uintptr
-	pangoFontDescriptionNew           func() uintptr
-	pangoFontDescriptionFree          func(uintptr)
-	pangoFontDescriptionSetFamily     func(uintptr, *byte)
-	pangoFontDescriptionGetFamily     func(uintptr) uintptr
-	pangoFontDescriptionSetWeight     func(uintptr, int32)
-	pangoFontDescriptionSetStyle      func(uintptr, int32)
-	pangoFontDescriptionSetVariations func(uintptr, *byte)
-	pangoAttrListNew                  func() uintptr
-	pangoAttrListInsert               func(uintptr, uintptr)
-	pangoAttrListUnref                func(uintptr)
-	pangoAttrFontDescNew              func(uintptr) uintptr
-	pangoAttrFamilyNew                func(*byte) uintptr
-	pangoLanguageFromString           func(*byte) uintptr
-	pangoAttrLanguageNew              func(uintptr) uintptr
-	pangoAttrAllowBreaksNew           func(int32) uintptr
-	pangoAttrWeightNew                func(int32) uintptr
-	pangoAttrStyleNew                 func(int32) uintptr
-	pangoAttrForegroundNew            func(uint16, uint16, uint16) uintptr
-	pangoAttrForegroundAlphaNew       func(uint16) uintptr
-	pangoAttrLetterSpacingNew         func(int32) uintptr
-	pangoAttrLineHeightNew            func(int32) uintptr
-	pangoAttrLineHeightAbsoluteNew    func(int32) uintptr
-	pangoAttrUnderlineNew             func(int32) uintptr
-	pangoAttrStrikethroughNew         func(int32) uintptr
-	pangoAttrUnderlineColorNew        func(uint16, uint16, uint16) uintptr
-	pangoAttrStrikethroughColorNew    func(uint16, uint16, uint16) uintptr
-	pangoAttrShapeNew                 func(*pangoRectangle, *pangoRectangle) uintptr
-	pangoAttrFontFeaturesNew          func(*byte) uintptr
-	pangoContextGetMetrics            func(context, desc, language uintptr) uintptr
-	pangoFontMetricsUnref             func(uintptr)
-	pangoFontMetricsUnderlinePos      func(uintptr) int32
-	pangoFontMetricsUnderlineThick    func(uintptr) int32
-	pangoFontMetricsStrikePos         func(uintptr) int32
-	pangoFontMetricsStrikeThick       func(uintptr) int32
-	pangoLayoutGetExtents             func(uintptr, *pangoRectangle, *pangoRectangle)
-	pangoLayoutGetIter                func(uintptr) uintptr
-	pangoLayoutIterFree               func(uintptr)
-	pangoLayoutIterNextLine           func(uintptr) int32
-	pangoLayoutIterNextRun            func(uintptr) int32
-	pangoLayoutIterGetLine            func(uintptr) uintptr
-	pangoLayoutIterGetRun             func(uintptr) uintptr
-	pangoLayoutIterGetBaseline        func(uintptr) int32
-	pangoLayoutIterGetRunExtents      func(uintptr, *pangoRectangle, *pangoRectangle)
-	pangoLayoutIterGetLineExtents     func(uintptr, *pangoRectangle, *pangoRectangle)
-	pangoLayoutLineGetXRanges         func(uintptr, int32, int32, *uintptr, *int32)
-	pangoCairoCreateLayout            func(uintptr) uintptr
-	pangoCairoShowLayout              func(uintptr, uintptr)
-	pangoCairoShowGlyphItem           func(uintptr, uintptr, uintptr)
-	pangoCairoUpdateLayout            func(uintptr, uintptr)
-	pangoCairoUpdateContext           func(uintptr, uintptr)
+	pangoCairoFontMapNew               func() uintptr
+	pangoFontMapCreateContext          func(uintptr) uintptr
+	pangoFontMapLoadFont               func(uintptr, uintptr, uintptr) uintptr
+	pangoFontMapUnref                  func(uintptr)
+	pangoFontDescribeWithAbsoluteSize  func(uintptr) uintptr
+	pangoFontDescriptionToString       func(uintptr) uintptr
+	pangoGlyphStringNew                func() uintptr
+	pangoGlyphStringSetSize            func(uintptr, int32)
+	pangoGlyphStringFree               func(uintptr)
+	pangoLayoutNew                     func(uintptr) uintptr
+	pangoLayoutSetAutoDir              func(uintptr, bool)
+	pangoLayoutGetContext              func(uintptr) uintptr
+	pangoContextSetBaseDir             func(uintptr, int32)
+	pangoContextSetRoundGlyphPositions func(uintptr, bool)
+	pangoLayoutSetText                 func(uintptr, *byte, int32)
+	pangoLayoutGetText                 func(uintptr) uintptr
+	pangoLayoutSetWidth                func(uintptr, int32)
+	pangoLayoutSetHeight               func(uintptr, int32)
+	pangoLayoutSetWrap                 func(uintptr, int32)
+	pangoLayoutSetEllipsize            func(uintptr, int32)
+	pangoLayoutSetAlignment            func(uintptr, int32)
+	pangoLayoutSetJustify              func(uintptr, bool)
+	pangoLayoutSetSpacing              func(uintptr, int32)
+	pangoLayoutSetFontDescription      func(uintptr, uintptr)
+	pangoLayoutSetAttributes           func(uintptr, uintptr)
+	pangoLayoutContextChanged          func(uintptr)
+	pangoLayoutGetSize                 func(uintptr, *int32, *int32)
+	pangoLayoutGetLineCount            func(uintptr) int32
+	pangoLayoutGetBaseline             func(uintptr) int32
+	pangoLayoutXyToIndex               func(uintptr, int32, int32, *int32, *int32) int32
+	pangoLayoutIndexToPos              func(uintptr, int32, *pangoRectangle)
+	pangoLayoutIterNextCluster         func(uintptr) int32
+	pangoLayoutIterGetIndex            func(uintptr) int32
+	pangoLayoutIterGetClusterExt       func(uintptr, *pangoRectangle, *pangoRectangle)
+	pangoFontDescriptionFromString     func(*byte) uintptr
+	pangoFontDescriptionNew            func() uintptr
+	pangoFontDescriptionFree           func(uintptr)
+	pangoFontDescriptionSetFamily      func(uintptr, *byte)
+	pangoFontDescriptionGetFamily      func(uintptr) uintptr
+	pangoFontDescriptionSetWeight      func(uintptr, int32)
+	pangoFontDescriptionSetStyle       func(uintptr, int32)
+	pangoFontDescriptionSetVariations  func(uintptr, *byte)
+	pangoAttrListNew                   func() uintptr
+	pangoAttrListInsert                func(uintptr, uintptr)
+	pangoAttrListUnref                 func(uintptr)
+	pangoAttrFontDescNew               func(uintptr) uintptr
+	pangoAttrFamilyNew                 func(*byte) uintptr
+	pangoLanguageFromString            func(*byte) uintptr
+	pangoAttrLanguageNew               func(uintptr) uintptr
+	pangoAttrAllowBreaksNew            func(int32) uintptr
+	pangoAttrWeightNew                 func(int32) uintptr
+	pangoAttrStyleNew                  func(int32) uintptr
+	pangoAttrForegroundNew             func(uint16, uint16, uint16) uintptr
+	pangoAttrForegroundAlphaNew        func(uint16) uintptr
+	pangoAttrLetterSpacingNew          func(int32) uintptr
+	pangoAttrLineHeightNew             func(int32) uintptr
+	pangoAttrLineHeightAbsoluteNew     func(int32) uintptr
+	pangoAttrUnderlineNew              func(int32) uintptr
+	pangoAttrStrikethroughNew          func(int32) uintptr
+	pangoAttrUnderlineColorNew         func(uint16, uint16, uint16) uintptr
+	pangoAttrStrikethroughColorNew     func(uint16, uint16, uint16) uintptr
+	pangoAttrShapeNew                  func(*pangoRectangle, *pangoRectangle) uintptr
+	pangoAttrFontFeaturesNew           func(*byte) uintptr
+	pangoContextGetMetrics             func(context, desc, language uintptr) uintptr
+	pangoFontMetricsUnref              func(uintptr)
+	pangoFontMetricsUnderlinePos       func(uintptr) int32
+	pangoFontMetricsUnderlineThick     func(uintptr) int32
+	pangoFontMetricsStrikePos          func(uintptr) int32
+	pangoFontMetricsStrikeThick        func(uintptr) int32
+	pangoLayoutGetExtents              func(uintptr, *pangoRectangle, *pangoRectangle)
+	pangoLayoutGetIter                 func(uintptr) uintptr
+	pangoLayoutIterFree                func(uintptr)
+	pangoLayoutIterNextLine            func(uintptr) int32
+	pangoLayoutIterNextRun             func(uintptr) int32
+	pangoLayoutIterGetLine             func(uintptr) uintptr
+	pangoLayoutIterGetRun              func(uintptr) uintptr
+	pangoLayoutIterGetBaseline         func(uintptr) int32
+	pangoLayoutIterGetRunExtents       func(uintptr, *pangoRectangle, *pangoRectangle)
+	pangoLayoutIterGetLineExtents      func(uintptr, *pangoRectangle, *pangoRectangle)
+	pangoLayoutLineGetXRanges          func(uintptr, int32, int32, *uintptr, *int32)
+	pangoCairoCreateLayout             func(uintptr) uintptr
+	pangoCairoShowLayout               func(uintptr, uintptr)
+	pangoCairoShowGlyphItem            func(uintptr, uintptr, uintptr)
+	pangoCairoUpdateLayout             func(uintptr, uintptr)
+	pangoCairoUpdateContext            func(uintptr, uintptr)
 
 	// Cairo.
 	cairoImageSurfaceCreate    func(int32, int32, int32) uintptr
@@ -534,6 +539,7 @@ func bind() {
 	bindSyscall(&gGetMonotonicTime, glibLib, "g_get_monotonic_time")
 	purego.RegisterLibFunc(&gSourceRemove, glibLib, "g_source_remove")
 	purego.RegisterLibFunc(&gIdleAdd, glibLib, "g_idle_add")
+	purego.RegisterLibFunc(&gIdleAddFull, glibLib, "g_idle_add_full")
 	purego.RegisterLibFunc(&gErrorFree, glibLib, "g_error_free")
 	purego.RegisterLibFunc(&gSetPrgname, glibLib, "g_set_prgname")
 	purego.RegisterLibFunc(&gStrfreev, glibLib, "g_strfreev")
@@ -586,6 +592,7 @@ func bind() {
 	purego.RegisterLibFunc(&gtkWidgetRemoveTickCallback, gtkLib, "gtk_widget_remove_tick_callback")
 	bindSyscall(&gtkWidgetQueueAllocate, gtkLib, "gtk_widget_queue_allocate")
 	bindSyscall(&gtkWidgetGetMapped, gtkLib, "gtk_widget_get_mapped")
+	purego.RegisterLibFunc(&gtkWidgetGetFrameClock, gtkLib, "gtk_widget_get_frame_clock")
 	purego.RegisterLibFunc(&gtkWidgetGrabFocus, gtkLib, "gtk_widget_grab_focus")
 	bindSyscall(&gtkWidgetGetRoot, gtkLib, "gtk_widget_get_root")
 	bindSyscall(&gtkWidgetSetFocusable, gtkLib, "gtk_widget_set_focusable")
@@ -593,6 +600,7 @@ func bind() {
 	bindSyscall(&gtkWidgetGetWidth, gtkLib, "gtk_widget_get_width")
 	bindSyscall(&gtkWidgetGetHeight, gtkLib, "gtk_widget_get_height")
 	bindSyscall(&gtkWidgetGetNative, gtkLib, "gtk_widget_get_native")
+	bindSyscall(&gtkWidgetGetDisplay, gtkLib, "gtk_widget_get_display")
 	bindSyscall(&gtkWidgetGetScaleFactor, gtkLib, "gtk_widget_get_scale_factor")
 	purego.RegisterLibFunc(&gtkWidgetGetStyleContext, gtkLib, "gtk_widget_get_style_context")
 	bindSyscall(&gtkWidgetGetParent, gtkLib, "gtk_widget_get_parent")
@@ -683,6 +691,12 @@ func bind() {
 	if _, err := purego.Dlsym(gtkLib, "gdk_monitor_get_scale"); err == nil {
 		purego.RegisterLibFunc(&gdkMonitorGetScale, gtkLib, "gdk_monitor_get_scale")
 	}
+	if _, err := purego.Dlsym(gtkLib, "gdk_x11_display_get_type"); err == nil {
+		purego.RegisterLibFunc(&gdkX11DisplayType, gtkLib, "gdk_x11_display_get_type")
+	}
+	if _, err := purego.Dlsym(gtkLib, "gdk_wayland_display_get_type"); err == nil {
+		purego.RegisterLibFunc(&gdkWaylandDisplayType, gtkLib, "gdk_wayland_display_get_type")
+	}
 	if _, err := purego.Dlsym(gtkLib, "gdk_x11_monitor_get_workarea"); err == nil {
 		if _, err := purego.Dlsym(gtkLib, "gdk_x11_monitor_get_type"); err == nil {
 			purego.RegisterLibFunc(&gdkX11MonitorGetType, gtkLib, "gdk_x11_monitor_get_type")
@@ -725,6 +739,7 @@ func bind() {
 	bindWidget()
 	bindRasterGTK()
 	bindDecor()
+	bindCaptionIcons()
 	bindFileDrop()
 	bindFileDrag()
 	bindPaste()
@@ -762,6 +777,7 @@ func bindCanvasLibs() {
 	bindSyscall(&pangoLayoutSetAutoDir, pangoLib, "pango_layout_set_auto_dir")
 	bindSyscall(&pangoLayoutGetContext, pangoLib, "pango_layout_get_context")
 	bindSyscall(&pangoContextSetBaseDir, pangoLib, "pango_context_set_base_dir")
+	bindSyscall(&pangoContextSetRoundGlyphPositions, pangoLib, "pango_context_set_round_glyph_positions")
 	bindSyscall(&pangoLayoutSetText, pangoLib, "pango_layout_set_text")
 	bindSyscall(&pangoLayoutGetText, pangoLib, "pango_layout_get_text")
 	bindSyscall(&pangoLayoutSetWidth, pangoLib, "pango_layout_set_width")

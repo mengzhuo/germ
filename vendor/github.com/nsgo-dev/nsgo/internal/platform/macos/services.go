@@ -292,6 +292,12 @@ func (s *surface) pickImages(r driver.PickRequest, id uint32) {
 
 // pickFiles shows an open panel for the files r offers and answers with their paths.
 func (s *surface) pickFiles(r driver.FilesRequest, id uint32) {
+	if s.test != nil && s.test.options.PickFiles != nil {
+		s.test.options.PickFiles(r, func(files []driver.File) {
+			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: files})
+		})
+		return
+	}
 	panel := objc.ID(apple.Class("NSOpenPanel")).Send(sel("openPanel"))
 	panel.Send(sel("setCanChooseFiles:"), true)
 	panel.Send(sel("setCanChooseDirectories:"), false)
@@ -313,6 +319,12 @@ func (s *surface) pickFiles(r driver.FilesRequest, id uint32) {
 
 // pickDirectories shows an open panel for folders and answers with their paths.
 func (s *surface) pickDirectories(r driver.DirectoriesRequest, id uint32) {
+	if s.test != nil && s.test.options.PickDirectories != nil {
+		s.test.options.PickDirectories(r, func(dirs []driver.Directory) {
+			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: dirs})
+		})
+		return
+	}
 	panel := objc.ID(apple.Class("NSOpenPanel")).Send(sel("openPanel"))
 	panel.Send(sel("setCanChooseFiles:"), false)
 	panel.Send(sel("setCanChooseDirectories:"), true)
@@ -327,7 +339,7 @@ func (s *surface) pickDirectories(r driver.DirectoriesRequest, id uint32) {
 			apple.ForEach(panel.Send(sel("URLs")), func(u objc.ID) {
 				d := driver.Directory{Path: apple.GoString(u.Send(sel("path")))}
 				if r.Persist {
-					if token, ok := apple.CreateDirectoryBookmark(u, true); ok {
+					if token, ok := apple.CreateDirectoryBookmark(u, true, r.Write); ok {
 						d.Token = token
 					}
 				}
@@ -373,6 +385,9 @@ func savePanel(r driver.SaveRequest) objc.ID {
 
 // saveFile shows a save panel for the file r suggests, then saves it where the user chose off the main thread.
 func (s *surface) saveFile(r driver.SaveRequest, id uint32) {
+	if s.test != nil && s.test.options.AnswerSave(r, id, &s.saves, s.engine.Dispatch) {
+		return
+	}
 	panel := savePanel(r)
 	panel.Send(sel("retain"))
 	var preflight *savePanelPreflight
@@ -405,9 +420,21 @@ func (s *surface) saveFile(r driver.SaveRequest, id uint32) {
 	})
 }
 
+// schedulePopup runs fn on the main run loop after the batch. It goes through apple.OnMain rather than a run loop block of its own: the run loop detaches its pending blocks while it calls one out, so OnMain work queued behind a block that tracks a menu would wait for the menu to close.
+func schedulePopup(fn func()) { apple.OnMain(fn) }
+
+// drainNextPopups schedules any popups queued while another menu was tracking.
+func (s *surface) drainNextPopups() {
+	next := s.nextPopups
+	s.nextPopups = nil
+	for _, fn := range next {
+		schedulePopup(fn)
+	}
+}
+
 // popupMenu shows entries as a context menu at p in the root's points.
-// AppKit tracks it in a loop of its own, so it opens from the main queue
-// after the batch, which keeps applying batches meanwhile.
+// AppKit tracks it in a loop of its own, so it opens from the main run loop
+// after the batch, which keeps applying batches and main-thread work meanwhile.
 func (s *surface) popupMenu(entries []driver.MenuEntry, p driver.Point, id uint32) {
 	s.ensureMenuTarget()
 	menu := s.submenu("", entries)
@@ -415,7 +442,7 @@ func (s *surface) popupMenu(entries []driver.MenuEntry, p driver.Point, id uint3
 	// One menu at a time: the one tracking closes first.
 	s.closePopup()
 	s.popup = menu
-	apple.OnMain(func() { s.showPopup(menu, p, id) })
+	schedulePopup(func() { s.showPopup(menu, p, id) })
 }
 
 // showPopup tracks menu unless another replaced it, once the menu
@@ -437,11 +464,7 @@ func (s *surface) showPopup(menu objc.ID, p driver.Point, id uint32) {
 	menu.Send(selRelease)
 	// The chosen item's action is sent before the menu returns.
 	s.engine.Dispatch(driver.Event{Kind: driver.EventMenuClosed, Count: id})
-	next := s.nextPopups
-	s.nextPopups = nil
-	for _, fn := range next {
-		apple.OnMain(fn)
-	}
+	s.drainNextPopups()
 }
 
 // closePopup closes the context menu that tracks, if any.
@@ -464,11 +487,20 @@ func (s *surface) applyAppearance() {
 		setAppearance(s.appearance)
 		return
 	}
+	if s.kind == driver.SurfaceTrayIcon {
+		return
+	}
 	a := s.appearance
 	if a == driver.AppearanceSystem {
 		a = s.host
 	}
-	s.native.Send(sel("setAppearance:"), nsAppearance(a))
+	app := nsAppearance(a)
+	s.native.Send(selSetAppearance, app)
+	for _, p := range overlayPanels {
+		if p.s == s && p.panel != 0 {
+			p.panel.Send(selSetAppearance, app)
+		}
+	}
 }
 
 // nsAppearance is AppKit's appearance of a, nil for the system's.
@@ -515,6 +547,10 @@ func (s *surface) setWindowFrame(f driver.WindowFrame) {
 	}
 	frame.Origin.Y = top - frame.Size.Height
 	if s.kind == driver.SurfacePanel {
+		if f.Move {
+			s.panelFramed = true
+			s.anchor, s.anchorBounds, s.placement, s.align = 0, driver.Bounds{}, driver.WindowPlaceDefault, driver.WindowAlignCenter
+		}
 		s.setPanelFrame(frame, f.Animated, time.Now())
 		return
 	}
@@ -601,6 +637,17 @@ func displaySnapshot(current objc.ID) ([]driver.DisplayInfo, string) {
 		})
 	}
 	return out, currentID
+}
+
+func screenWideColor(screen objc.ID) bool {
+	if screen == 0 {
+		return false
+	}
+	const nsDisplayGamutP3 = 2
+	if objc.Send[bool](screen, sel("respondsToSelector:"), sel("canRepresentDisplayGamut:")) {
+		return objc.Send[bool](screen, sel("canRepresentDisplayGamut:"), int64(nsDisplayGamutP3))
+	}
+	return false
 }
 
 func screenHDR(screen objc.ID) (hdr, supported bool, headroom float32) {

@@ -37,7 +37,7 @@ Git Bash 的实际形态是 **MinTTY + MSYS2 bash**，它的痛点是结构性�
 
 | 层 | 用什么 | 为什么不需要 cgo |
 | --- | --- | --- |
-| 窗口与控件 | nsgo v0.4.0，Windows 后端是 Direct2D / DirectWrite | 全部经 `syscall.NewLazyDLL` 调 COM 与 user32/gdi32 |
+| 窗口与控件 | nsgo v0.6.1-nightly.20261213，Windows 后端是 Direct2D / DirectWrite | 全部经 `syscall.NewLazyDLL` 调 COM 与 user32/gdi32 |
 | 终端仿真 | govt v0.8.0 | 纯 Go 实现，不加载 DLL，链接期不碰 C |
 | 伪终端 | `kernel32!CreatePseudoConsole` 等 6 个 API | 手写 STARTUPINFOEX 与进程属性列表，纯 `syscall` |
 | 标签页 / 主题 / 菜单 / 配置 / MCP | 本项目；MCP 使用官方 `modelcontextprotocol/go-sdk` | 全部是纯 Go，链接期不碰 C |
@@ -50,7 +50,7 @@ $ CGO_ENABLED=0 go build ./...        # 通过
 ```
 
 > govt 后端目前为实验性：不支持 Kitty 图形协议，终端状态镜像也不等同于完整的 Ghostty VT 状态镜像。Ghostty 仍用于主题集与主题文件格式。
-> vendor 里的 govt 是 v0.8.0 加上 `CursorVisibility` 回调接线；nsgo 有两处本地补丁：帧时钟按动画帧率定速，同步帧在显示光标后结束时先保留上一个稳定光标，等 ConPTY 把帧尾剩下的移动送来（最多等 60 ms）。数据见 [docs/performance.md](docs/performance.md)。
+> vendor 里的 govt 是 v0.8.0 加上 `CursorVisibility` 回调接线；nsgo 带着纯 Go 终端后端，并有 `frameRate` 上限、输出突发合并，以及同步帧在显示光标后结束时先保留上一个稳定光标、等 ConPTY 把帧尾剩下的移动送来（最多等 60 ms）的本地补丁。数据见 [docs/performance.md](docs/performance.md)。
 
 ## 安装
 
@@ -65,7 +65,7 @@ git clone https://github.com/mengzhuo/germ.git; cd germ
 
 ## 快速开始
 
-前置：Go 1.27.3+，以及任意一个你想跑的 shell（Git for Windows、MSYS2、PowerShell 都行）。
+前置：Go 1.27.5+，以及任意一个你想跑的 shell（Git for Windows、MSYS2、PowerShell 都行）。
 
 ```powershell
 git clone <this repo> germ; cd germ
@@ -423,7 +423,7 @@ tools/winshot                截图工具（纯 syscall + GDI），按需手动�
 | 组件 | 版本 | 许可 | 官网 |
 | --- | --- | --- | --- |
 | [govt](https://github.com/mengzhuo/govt) | v0.8.0 | MIT | https://github.com/mengzhuo/govt |
-| [nsgo](https://github.com/nsgo-dev/nsgo) | v0.5.1-nightly.20261208 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
+| [nsgo](https://github.com/nsgo-dev/nsgo) | v0.6.1-nightly.20261213 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.8.0 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
 | [Ghostty](https://ghostty.org)（主题集与格式） | 内置 | MIT | https://ghostty.org |
 | [Lucide](https://lucide.dev)（图标） | 内置 | ISC | https://lucide.dev |

@@ -29,6 +29,7 @@ type videoView interface {
 	Seek(time.Duration)
 	PictureInPictureCommand(uint32)
 	SetHolder(objc.ID)
+	Layout()
 	View() objc.ID
 	HitTestAlpha(driver.Point) bool
 	SampleHitTestAlpha() bool
@@ -86,6 +87,7 @@ var (
 	canvasImageReleases driver.Service[func(*surface, string)]
 	canvasImageClear    driver.Service[func(*surface)]
 	canvasImageLimit    driver.Service[func(int64)]
+	canvasImageTrim     driver.Service[func()]
 	renderDrawings      driver.Service[func(*surface, uint32, *driver.RenderDrawingRequest)]
 	offscreenReleases   driver.Service[func(uint64)]
 	trayApplies         driver.Service[func(*surface, driver.TrayConfig)]
@@ -267,7 +269,7 @@ func (s *surface) handleFilePicker(it *driver.MountItem) {
 	case driver.ItemPickDirectories:
 		s.pickDirectories(*it.Directories(), it.Count)
 	case driver.ItemOpenDirectory:
-		apple.HandleOpenDirectory(it.Value, it.Count, true, s.engine.Dispatch)
+		apple.HandleOpenDirectory(it.Value, it.On, it.Count, true, s.engine.Dispatch)
 	case driver.ItemReleaseDirectory:
 		apple.HandleReleaseDirectory(it.Value, it.Count, s.engine.Dispatch)
 	case driver.ItemPickScreenColor:
@@ -340,6 +342,7 @@ func (*surface) EnableCanvasImages() {
 	canvasImageReleases.Enable(func(s *surface, key string) { apple.ReleaseCanvasImage(s, key) })
 	canvasImageClear.Enable(func(s *surface) { apple.ReleaseCanvasImages(s) })
 	canvasImageLimit.Enable(apple.SetImageCacheLimit)
+	canvasImageTrim.Enable(apple.TrimCanvasImages)
 }
 
 // EnableCanvasVertices implements driver.CanvasVerticesEnabler.

@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/xml"
 	"slices"
-	"sort"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -70,7 +69,7 @@ func nameResourceID(icon bool) uint32 {
 // xmlResourceID is the first XML resource ID, following the optional launcher icon and app names in the resource table.
 func xmlResourceID(m Manifest) uint32 {
 	id := nameResourceID(m.Icon != nil)
-	if len(m.Names) > 0 || len(m.Widgets) > 0 {
+	if len(m.stringResources()) > 0 {
 		id += 1 << 16
 	}
 	return id
@@ -91,6 +90,7 @@ func (m Manifest) xmlResources() []xmlResource {
 		out = append(out, xmlResource{gameModeName, gameModeFile, gameModeConfig})
 	}
 	out = append(out, m.widgetXMLResources()...)
+	out = append(out, m.shortcutsXMLResources()...)
 	return out
 }
 
@@ -124,7 +124,7 @@ func sortedConfigs(configs map[string][]byte) [][]byte {
 	for key := range configs {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	out := make([][]byte, 0, len(keys))
 	for _, key := range keys {
 		out = append(out, configs[key])

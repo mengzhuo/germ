@@ -243,7 +243,7 @@ func (w *window) picture(pic *glPicture, host *view, ov float64, skip uintptr) b
 // childrenNode snapshots host's children, scaled to pixels, into a node
 // pw by ph pixels; 0 where there is nothing to draw.
 func (w *window) childrenNode(host *view, ov float64, skip uintptr) (node uintptr, pw, ph int) {
-	scale := float64(max(gtkWidgetGetScaleFactorG(host.widget), 1))
+	scale := float64(max(gtkWidgetGetScaleFactor(host.widget), 1))
 	size := host.shownFrame().Size
 	pw = min(int(math.Ceil((float64(size.Width)+2*ov)*scale)), 4096)
 	ph = min(int(math.Ceil((float64(size.Height)+2*ov)*scale)), 4096)
@@ -389,7 +389,7 @@ func (w *window) snapshotEffect(e, host *view, snap uintptr) bool {
 	}
 	if contentNode != 0 || backdropNode != 0 {
 		liveSlot := live
-		w.post(func() {
+		if !w.post(func() {
 			if contentNode != 0 {
 				defer gskRenderNodeUnref(contentNode)
 			}
@@ -405,7 +405,14 @@ func (w *window) snapshotEffect(e, host *view, snap uintptr) bool {
 				}
 				gtkGLAreaQueueRender(fx.gl.area)
 			}
-		})
+		}) {
+			if contentNode != 0 {
+				gskRenderNodeUnref(contentNode)
+			}
+			if backdropNode != 0 {
+				gskRenderNodeUnref(backdropNode)
+			}
+		}
 	}
 	fx.gl.pictures = [4]*glPicture{&fx.pics[0], &fx.pics[1], &fx.pics[2], &fx.pics[3]}
 	gtkGLAreaQueueRender(fx.gl.area)

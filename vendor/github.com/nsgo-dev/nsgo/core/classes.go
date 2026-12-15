@@ -1,9 +1,10 @@
 package core
 
 import (
-	"log"
 	"slices"
 	"strings"
+
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // A node's Tailwind classes (NSH's core/classes.rs): resolved for the
@@ -56,22 +57,29 @@ func (t *Tree) setClasses(n *node, class string) {
 		c.position = old.position
 	}
 	n.cls = c
+	inFlow := n.inFlow()
 	deferPositional := false
 	if l.positional && (old == nil || !old.list.positional) {
 		// The node's place is not known yet: its parent's walk resolves it again before the tree resolves, so mounting N positional children never searches N siblings each.
 		if p := n.nativeParent(); p != nil {
 			t.queueClassKids(p)
-			if !n.created && !l.spacing {
+			if inFlow && !n.created && !l.spacing {
 				deferPositional = true
 			}
 		}
 	}
+	deferPeer := false
 	if len(l.peers) > 0 || l.peerDependent {
 		t.peerStyled = true
-		t.queuePeerParent(n.nativeParent())
+		if p := n.nativeParent(); p != nil {
+			t.queuePeerParent(p)
+			if inFlow && !t.refreshingPeers && l.peerDependent && !n.created && !l.spacing {
+				deferPeer = true
+			}
+		}
 	}
 	t.trackClassRelations(n)
-	if !deferPositional || c.related {
+	if (!deferPositional && !deferPeer) || c.related {
 		t.resolveClasses(n)
 	}
 	// A replacement theme may define a previously unknown color.
@@ -272,6 +280,7 @@ func (t *Tree) queueClassKids(p *node) {
 		t.classParents = make(map[*node]bool)
 	}
 	t.classParents[p] = t.classParents[p] || p.cls != nil && p.cls.list.spacing
+	p.flags |= flagClassKidsQueued
 	t.changed = true
 }
 
@@ -279,6 +288,7 @@ func (t *Tree) updateClassKids() {
 	for len(t.classParents) > 0 {
 		for p, spacing := range t.classParents {
 			delete(t.classParents, p)
+			p.flags &^= flagClassKidsQueued
 			if !p.deleted {
 				t.classKids(p, spacing)
 			}
@@ -291,16 +301,25 @@ func (t *Tree) updateClassKids() {
 func (t *Tree) classKids(p *node, spacing bool) {
 	spacing = spacing || p.cls != nil && p.cls.list.spacing
 	kids := p.flatChildren()
+	var walk peerWalk
+	if t.peerStyled {
+		walk.reset(p)
+		prevScan := t.peerScan
+		t.peerScan = &walk
+		defer func() { t.peerScan = prevScan }()
+	}
 	for i, c := range kids {
 		positional := c.cls != nil && c.cls.list.positional
-		if !spacing && !positional {
-			continue
+		if spacing || positional {
+			if positional {
+				t.resolveClassesAt(c, childPosition(i, len(kids)))
+			}
+			if t.restyle(c) {
+				t.markLayout(c)
+			}
 		}
-		if positional {
-			t.resolveClassesAt(c, childPosition(i, len(kids)))
-		}
-		if t.restyle(c) {
-			t.markLayout(c)
+		if t.peerStyled && c.peerMarked() {
+			walk.record(t, c)
 		}
 	}
 }
@@ -499,9 +518,9 @@ func (rt *runtime) reportClassesWithoutPeers(l *classList, where string) {
 			continue
 		}
 		key := where + "\x00" + token
-		if _, seen := rt.reported.get(key); !seen {
-			rt.reported.put(key, true)
-			log.Printf("core: class %q is unsupported in %s: peer variants require sibling views", token, where)
+		if _, seen := rt.reported.Get(key); !seen {
+			rt.reported.Put(key, true)
+			logging.Warnf("core: class %q is unsupported in %s: peer variants require sibling views", token, where)
 		}
 	}
 }
@@ -509,9 +528,9 @@ func (rt *runtime) reportClassesWithoutPeers(l *classList, where string) {
 // reportUnknown logs unknown classes once while this graph caches them.
 func (rt *runtime) reportUnknown(l *classList) {
 	for _, u := range l.unknown {
-		if _, seen := rt.reported.get(u); !seen {
-			rt.reported.put(u, true)
-			log.Printf("core: unknown class %q", u)
+		if _, seen := rt.reported.Get(u); !seen {
+			rt.reported.Put(u, true)
+			logging.Warnf("core: unknown class %q", u)
 		}
 	}
 }

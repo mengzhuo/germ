@@ -67,7 +67,9 @@ var (
 	cgColorCreateSRGB          func(r, g, b, a float64) uintptr
 	keyCallBacks, valueCBs     uintptr
 	cfArrayCreate              func(alloc uintptr, values *uintptr, n int, cb uintptr) uintptr
+	cfDataCreate               func(alloc uintptr, bytes *byte, n int) uintptr
 	arrayCallBacks             uintptr
+	contentsFormatRGBA8        uintptr
 )
 
 var (
@@ -160,16 +162,22 @@ func init() {
 	keyCallBacks = symbol(cf, "kCFTypeDictionaryKeyCallBacks")
 	valueCBs = symbol(cf, "kCFTypeDictionaryValueCallBacks")
 	purego.RegisterLibFunc(&cfArrayCreate, cf, "CFArrayCreate")
+	purego.RegisterLibFunc(&cfDataCreate, cf, "CFDataCreate")
 	arrayCallBacks = symbol(cf, "kCFTypeArrayCallBacks")
 	purego.RegisterLibFunc(&cgColorCreateSRGB, cg, "CGColorCreateSRGB")
 	loadText(cf, cg)
 	loadWord(cf)
-	loadSystem()
+	loadSystem(cf)
 	loadImage(cf, cg)
 	loadSharedCG(cg)
 	loadBorders(cg)
+	loadSelectionLayer(cg)
+	loadTextBackgroundLayer(cg)
 	qc := load("/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
 	purego.RegisterLibFunc(&caCurrentMediaTime, qc, "CACurrentMediaTime")
+	if addr, err := purego.Dlsym(qc, "kCAContentsFormatRGBA8Uint"); err == nil && addr != 0 {
+		contentsFormatRGBA8 = **(**uintptr)(unsafe.Pointer(&addr))
+	}
 	libObjc := load("/usr/lib/libobjc.A.dylib")
 	purego.RegisterLibFunc(&msgSendFloat64, libObjc, "objc_msgSend")
 	purego.RegisterLibFunc(&msgSendSetFloat64, libObjc, "objc_msgSend")

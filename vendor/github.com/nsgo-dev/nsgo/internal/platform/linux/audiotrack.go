@@ -7,13 +7,12 @@ package linux
 import (
 	"context"
 	"fmt"
-	"log"
 	"math"
 	"strings"
 	"time"
-	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // trackPiece is the size of the pieces a track voice queues.
@@ -59,7 +58,7 @@ func (m *soundMixer) startTrack(volume float32) *trackVoice {
 		if v.bin != 0 {
 			gstObjectUnref(v.bin)
 		}
-		log.Print("nsgo: audio player: ", soundError(gerr))
+		logging.Errorf("nsgo: audio player: %v", soundError(gerr))
 		return nil
 	}
 	if gstBinAdd(m.pipeline, v.bin) == 0 {
@@ -117,10 +116,10 @@ func (m *soundMixer) removeTrack(v *trackVoice) {
 
 func (v *trackVoice) setVolume(volume float32) {
 	var value gValue
-	gValueInit(uintptr(unsafe.Pointer(&value)), gTypeDouble)
+	gValueInit(&value, gTypeDouble)
 	gValueSetDouble(&value, float64(volume))
 	gObjectSetProperty(v.volume, cstr("volume"), &value)
-	gValueUnset(uintptr(unsafe.Pointer(&value)))
+	gValueUnset(&value)
 }
 
 // trackTime is the time of n frames at the mixer's rate.
@@ -242,7 +241,7 @@ func (p *linuxPlayer) decodeTrack() {
 			}
 			return
 		}
-		p.owner.post(func() {
+		if !p.owner.post(func() {
 			// A closed player cancelled its decoding.
 			if p.closed || ctx.Err() != nil {
 				if track != nil {
@@ -265,7 +264,12 @@ func (p *linuxPlayer) decodeTrack() {
 			if p.audio != nil {
 				p.audio.ensureTick()
 			}
-		})
+		}) {
+			cancel()
+			if track != nil {
+				track.close()
+			}
+		}
 	}()
 }
 
@@ -345,10 +349,7 @@ func (p *linuxPlayer) startTrack() {
 	p.stopTrack()
 	a := p.audio
 	a.checkOutput()
-	if a.mixer == nil {
-		a.mixer = newSoundMixer(a.playbackEnded)
-	}
-	if a.mixer == nil {
+	if a.openMixer() == nil {
 		p.fail(driver.AudioUnavailable, "GStreamer has no audio output")
 		return
 	}

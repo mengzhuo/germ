@@ -75,9 +75,16 @@ type host interface {
 	service(it *driver.MountItem)
 	// imageURL is what an <image> or <video> loads for src.
 	imageURL(src driver.ImageSource) string
+	// viewImageURL is what mounted image view id loads for src, pinning any
+	// USER_DATA_PATH temp file for id and releasing any previous pin held by id.
+	viewImageURL(id driver.NodeID, src driver.ImageSource) string
 	// imageMaskURL is a CSS-usable URL (https/http or data URI) for a tinted
 	// image's mask-image layer.
 	imageMaskURL(src driver.ImageSource) string
+	// loadAsset reports true when src can be loaded now; otherwise it loads the
+	// subpackage holding src and calls done once it has (with the surface's lock
+	// held), with nil on success or the subpackage's error on failure.
+	loadAsset(src driver.ImageSource, done func(error)) bool
 	supportsPixelImages() bool
 	// imagePixels writes a version into an image view (recoloring opaque pixels
 	// when tint != 0), or releases it for nil.
@@ -96,6 +103,8 @@ type host interface {
 	drawCanvas(id driver.NodeID, d *driver.Drawing, ops []driver.DrawOp, size driver.Size, scale float64, smooth bool) bool
 	// tick asks for a call of mounter.tick at the next frame.
 	tick()
+	// releaseView drops host-owned temporary resources (such as canvas temp files) for a deleted or cleared view.
+	releaseView(id driver.NodeID)
 }
 
 // view is the mounter's record of one view.
@@ -149,6 +158,8 @@ type view struct {
 	picture      bool
 	image        *driver.ImageConfig
 	imageNatural driver.Size
+	imageGen     uint32
+	imageSent    bool
 	pixelImage   *driver.ImageConfig
 	pixelTint    driver.Color
 	pixelCSS     string
@@ -178,6 +189,8 @@ type mounter struct {
 	alerts   map[uint32]*driver.AlertConfig
 	viewport driver.Size
 	o        ops
+	emitOps  bool
+	dirty    bool
 	animator *driver.Animator
 	// ticking is set while a frame is asked for.
 	ticking     bool
@@ -187,7 +200,9 @@ type mounter struct {
 	// back is whether back goes through the app, as last sent.
 	back    bool
 	reduce  bool // the environment reduces motion
+	apple   bool // "mod" is Command (iOS / macOS)
 	touches touches
+	keys    keyState
 	// repaint are canvases whose drawing waits for an image.
 	repaint map[driver.NodeID]bool
 	// presenting holds modals currently playing their entrance keyframe animation until tick reaches their end and reports EventModalShown.
@@ -231,7 +246,7 @@ const (
 )
 
 func newMounter(h host) *mounter {
-	m := &mounter{h: h, wallNow: time.Now, alerts: map[uint32]*driver.AlertConfig{}, repaint: map[driver.NodeID]bool{}, presenting: map[driver.NodeID]modalPresent{}}
+	m := &mounter{h: h, emitOps: true, wallNow: time.Now, alerts: map[uint32]*driver.AlertConfig{}, repaint: map[driver.NodeID]bool{}, presenting: map[driver.NodeID]modalPresent{}}
 	m.animator = driver.NewAnimator(h.dispatch)
 	return m
 }
@@ -276,7 +291,10 @@ func kindName(k driver.ViewKind) string {
 
 // mount applies a batch and hands its operations to the host.
 func (m *mounter) mount(b *driver.MountBatch) {
-	m.o.reset()
+	if m.emitOps {
+		m.o.reset()
+	}
+	m.dirty = false
 	var lb *driver.LayoutAnimation
 	if b.LayoutAnimation != nil && !m.reduce {
 		lb = b.LayoutAnimation
@@ -286,7 +304,9 @@ func (m *mounter) mount(b *driver.MountBatch) {
 	}
 	m.applyAnimated()
 	m.refreshSelection()
-	m.flushVideos()
+	if m.emitOps {
+		m.flushVideos()
+	}
 	m.flush()
 	if m.animator.Running() {
 		m.startTicking()
@@ -295,6 +315,13 @@ func (m *mounter) mount(b *driver.MountBatch) {
 
 // flush hands what was written to the host.
 func (m *mounter) flush() {
+	if !m.emitOps {
+		if m.dirty {
+			m.dirty = false
+			m.h.submit(nil)
+		}
+		return
+	}
 	if !m.o.empty() {
 		m.h.submit(m.o.bytes())
 		m.o.reset()
@@ -306,22 +333,39 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 	case driver.ItemAnimation:
 		m.animator.Apply(it.Animation())
 		return
+	case driver.ItemKeymap:
+		m.setKeymap(it.Keys(), it.HeldKeys)
+		return
+	case driver.ItemClearTextSelection:
+		m.clearSelection()
+		return
 	case driver.ItemCreate:
 		for len(m.views) <= int(it.ID) {
 			m.views = append(m.views, nil)
 		}
 		v := &view{id: it.ID, kind: it.View, style: driver.DefaultViewStyle}
 		m.views[it.ID] = v
-		m.o.op("c", it.ID).str(kindName(it.View))
-		if it.ID == b.Root {
-			m.root = it.ID
-			m.o.op("root", it.ID)
+		if m.emitOps {
+			m.o.op("c", it.ID).str(kindName(it.View))
+			if it.ID == b.Root {
+				m.root = it.ID
+				m.o.op("root", it.ID)
+			}
+		} else {
+			if it.ID == b.Root {
+				m.root = it.ID
+			}
+			m.dirty = true
 		}
 		return
 	case driver.ItemHistory:
 		if on := it.Count > 0; on != m.back {
 			m.back = on
-			m.o.op("bk", 0).boolean(on)
+			if m.emitOps {
+				m.o.op("bk", 0).boolean(on)
+			} else {
+				m.dirty = true
+			}
 		}
 		return
 	case driver.ItemAppearance, driver.ItemDirection:
@@ -376,17 +420,21 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		if v.kind == driver.KindModal {
 			m.modals = append(m.modals, v)
 		}
-		m.o.op("i", parent.id).num(float64(v.id))
-		if before := m.view(it.Before); before != nil && before.parent == parent {
-			m.o.num(float64(before.id))
+		if m.emitOps {
+			m.o.op("i", parent.id).num(float64(v.id))
+			if before := m.view(it.Before); before != nil && before.parent == parent {
+				m.o.num(float64(before.id))
+			} else {
+				m.o.null()
+			}
+			// Placed in its new parent's padding box, styled by its props.
+			if v.framed {
+				m.sendFrame(v)
+			}
+			m.sendStyle(v)
 		} else {
-			m.o.null()
+			m.dirty = true
 		}
-		// Placed in its new parent's padding box, styled by its props.
-		if v.framed {
-			m.sendFrame(v)
-		}
-		m.sendStyle(v)
 		if v.kind == driver.KindModal && !v.shown {
 			v.shown = true
 			m.present(v)
@@ -396,11 +444,16 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		}
 	case driver.ItemRemove:
 		m.detach(v)
-		m.o.op("r", v.id)
+		if m.emitOps {
+			m.o.op("r", v.id)
+		} else {
+			m.dirty = true
+		}
 	case driver.ItemDelete:
 		if v.pixelImage != nil {
 			m.h.imagePixels(v.id, nil, 0)
 		}
+		m.h.releaseView(v.id)
 		if m.selecting != nil && m.selecting.Area == v.id {
 			m.clearSelection()
 		}
@@ -426,24 +479,30 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		m.animator.Forget(v.id)
 		delete(m.repaint, v.id)
 		m.touches.forget(v)
-		m.o.op("d", v.id)
+		if m.emitOps {
+			m.o.op("d", v.id)
+		} else {
+			m.dirty = true
+		}
 		if isModal {
 			m.h.dispatch(driver.Event{Kind: driver.EventModalDismissed, ID: v.id})
 		}
 	case driver.ItemFrame:
 		resized := v.frame.Size != it.Frame.Size
 		v.frame, v.framed = it.Frame, true
-		tr := it.Transition()
-		if lb != nil && lb.Update != nil {
-			tr = lb.Update
-		}
-		switch {
-		case tr != nil && tr.Duration > 0 && !m.reduce:
-			v.transition = true
-			m.o.op("tr", v.id).str(layoutTransitionCSS(tr))
-		case v.transition:
-			v.transition = false
-			m.o.op("tr", v.id).str("")
+		if m.emitOps {
+			tr := it.Transition()
+			if lb != nil && lb.Update != nil {
+				tr = lb.Update
+			}
+			switch {
+			case tr != nil && tr.Duration > 0 && !m.reduce:
+				v.transition = true
+				m.o.op("tr", v.id).str(layoutTransitionCSS(tr))
+			case v.transition:
+				v.transition = false
+				m.o.op("tr", v.id).str("")
+			}
 		}
 		m.sendFrame(v)
 		if resized && v.kind == driver.KindScroll && m.scrollChanged != nil {
@@ -495,7 +554,7 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 				m.sendImage(v)
 			}
 		}
-		if v.style.Animation != anim {
+		if !v.style.Animation.Equal(anim) {
 			m.keyframes(v)
 		}
 		if v.animated.Set != 0 {
@@ -538,25 +597,61 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		}
 		v.value = it.Value
 		v.selectedAll = false
-		m.o.op("iv", v.id).str(it.Value)
+		if m.emitOps {
+			m.o.op("iv", v.id).str(it.Value)
+		} else {
+			m.dirty = true
+		}
 	case driver.ItemFocus:
+		prev := m.focused
 		m.focused = v
 		if m.focusChanged != nil {
+			if prev != nil && prev != v {
+				if prev.kind == driver.KindInput {
+					m.focusChanged(prev, false)
+				}
+				m.send(prev, driver.Event{Kind: driver.EventBlur})
+			}
 			m.focusChanged(v, true)
+			if v.kind != driver.KindInput && prev != v {
+				m.send(v, driver.Event{Kind: driver.EventFocus})
+			}
+			if !m.emitOps {
+				m.dirty = true
+			}
 			break
 		}
-		m.o.op("fo", v.id).boolean(true)
+		if m.emitOps {
+			m.o.op("fo", v.id).boolean(true)
+		} else {
+			m.dirty = true
+		}
 	case driver.ItemBlur:
-		if m.focused == v {
+		wasFocused := m.focused == v
+		if wasFocused {
 			m.focused = nil
 		}
 		if m.focusChanged != nil {
 			m.focusChanged(v, false)
+			if wasFocused && v.kind != driver.KindInput {
+				m.send(v, driver.Event{Kind: driver.EventBlur})
+			}
+			if !m.emitOps {
+				m.dirty = true
+			}
 			break
 		}
-		m.o.op("fo", v.id).boolean(false)
+		if m.emitOps {
+			m.o.op("fo", v.id).boolean(false)
+		} else {
+			m.dirty = true
+		}
 	case driver.ItemSelection:
-		m.o.op("sel", v.id).num(float64(it.Selection.Start)).num(float64(it.Selection.End))
+		if m.emitOps {
+			m.o.op("sel", v.id).num(float64(it.Selection.Start)).num(float64(it.Selection.End))
+		} else {
+			m.dirty = true
+		}
 	case driver.ItemScrollConfig:
 		v.horizontal = it.Scroll().Horizontal
 		v.scrollBehavior = it.Scroll().Behavior
@@ -565,33 +660,55 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		if m.scrollChanged != nil && refreshing != v.refreshing {
 			m.scrollChanged(v)
 		}
-		var cfg object
-		cfg.boolean("h", it.Scroll().Horizontal).boolean("hide", it.Scroll().HideIndicator).
-			boolean("rf", it.Scroll().Refreshable).boolean("rt", it.Scroll().Refreshing).
-			boolean("off", it.Scroll().Behavior.NoScroll).boolean("bounce", !it.Scroll().Behavior.NoBounces).
-			boolean("paging", it.Scroll().Behavior.Paging)
-		m.o.op("sc", v.id).raw(cfg.bytes())
+		if m.emitOps {
+			var cfg object
+			cfg.boolean("h", it.Scroll().Horizontal).boolean("hide", it.Scroll().HideIndicator).
+				boolean("rf", it.Scroll().Refreshable).boolean("rt", it.Scroll().Refreshing).
+				boolean("off", it.Scroll().Behavior.NoScroll).boolean("bounce", !it.Scroll().Behavior.NoBounces).
+				boolean("paging", it.Scroll().Behavior.Paging)
+			m.o.op("sc", v.id).raw(cfg.bytes())
+		} else {
+			m.dirty = true
+		}
 	case driver.ItemScrollContent:
 		v.contentSize = it.Size
 		if m.scrollChanged != nil {
 			m.scrollChanged(v)
 		}
-		m.o.op("ss", v.id).pt(it.Size.Width).pt(it.Size.Height)
+		if m.emitOps {
+			m.o.op("ss", v.id).pt(it.Size.Width).pt(it.Size.Height)
+		} else {
+			m.dirty = true
+		}
 	case driver.ItemScrollTo:
 		v.applied++
 		if m.scrollTo != nil {
 			m.scrollTo(v, it.Point, it.Animated)
+			if !m.emitOps {
+				m.dirty = true
+			}
 			break
 		}
-		m.o.op("so", v.id).pt(it.Point.X).pt(it.Point.Y).boolean(it.Animated)
+		if m.emitOps {
+			m.o.op("so", v.id).pt(it.Point.X).pt(it.Point.Y).boolean(it.Animated)
+		} else {
+			m.dirty = true
+		}
 	case driver.ItemScrollBy:
 		v.applied++
 		if m.scrollBy != nil {
 			m.scrollBy(v, it.Point)
+			if !m.emitOps {
+				m.dirty = true
+			}
 			break
 		}
-		to := driver.Point{X: v.offset.X + it.Point.X, Y: v.offset.Y + it.Point.Y}
-		m.o.op("so", v.id).pt(to.X).pt(to.Y).boolean(false)
+		if m.emitOps {
+			to := driver.Point{X: v.offset.X + it.Point.X, Y: v.offset.Y + it.Point.Y}
+			m.o.op("so", v.id).pt(to.X).pt(to.Y).boolean(false)
+		} else {
+			m.dirty = true
+		}
 	case driver.ItemStickyCells:
 		for _, c := range v.sticky {
 			if cell := m.view(c.Cell); cell != nil && cell.shift != (driver.Point{}) {
@@ -607,10 +724,13 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 				v.pixelTint = v.style.TintColor
 				m.h.imagePixels(v.id, it.Image().Source.Pixels, v.style.TintColor)
 			}
-			if v.pixelImage == nil {
+			if v.pixelImage == nil && m.emitOps {
 				m.o.op("im", v.id).str("").str("").str("")
 			}
+			m.h.releaseView(v.id)
 			v.image, v.imageNatural = nil, driver.Size{}
+			v.imageGen++
+			v.imageSent = false
 			v.pixelImage = it.Image()
 			m.placePixelImage(v)
 			break
@@ -618,7 +738,11 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		if v.pixelImage != nil {
 			v.pixelImage, v.pixelCSS, v.pixelTint = nil, "", 0
 			m.h.imagePixels(v.id, nil, 0)
-			m.o.op("px", v.id).str("")
+			if m.emitOps {
+				m.o.op("px", v.id).str("")
+			} else {
+				m.dirty = true
+			}
 		}
 		if v.image == nil || v.image.Source.Key() != it.Image().Source.Key() {
 			v.imageNatural = driver.Size{}
@@ -631,15 +755,17 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		m.seekVideo(v, it.Time)
 	case driver.ItemCanvas:
 		// A drawing that animates, or that replaces one liveCanvasRedraws times within liveCanvasWindow, is drawn again and again: where the host has canvas nodes it goes on one from now on (paint). One redrawn now and then, as an icon is when its color or size changes, stays a picture.
-		if it.Drawing != nil && len(it.Drawing.Slots) > 0 {
-			v.liveCanvas = true
-		} else if it.Drawing != nil && v.drawing != nil && !v.liveCanvas {
-			now := m.wallNow()
-			if v.redraws == 0 || now.Sub(v.redrawsSince) > liveCanvasWindow {
-				v.redraws, v.redrawsSince = 0, now
+		if m.emitOps {
+			if it.Drawing != nil && len(it.Drawing.Slots) > 0 {
+				v.liveCanvas = true
+			} else if it.Drawing != nil && v.drawing != nil && !v.liveCanvas {
+				now := m.wallNow()
+				if v.redraws == 0 || now.Sub(v.redrawsSince) > liveCanvasWindow {
+					v.redraws, v.redrawsSince = 0, now
+				}
+				v.redraws++
+				v.liveCanvas = v.redraws >= liveCanvasRedraws
 			}
-			v.redraws++
-			v.liveCanvas = v.redraws >= liveCanvasRedraws
 		}
 		v.drawing = it.Drawing
 		var slots []driver.DrawSlot
@@ -711,12 +837,20 @@ func samplingCSS(sampling driver.ImageSampling) string {
 
 // sendImage emits the "im" op for an encoded image view, including a CSS mask
 // layer when TintColor is non-zero so opaque pixels recolor without leaking
-// untinted pixels.
+// untinted pixels. If the image is an asset in an unloaded subpackage, it loads
+// the subpackage first and emits the op (or reports the subpackage's error)
+// once the load completes.
 func (m *mounter) sendImage(v *view) {
+	if !m.emitOps {
+		m.dirty = true
+		return
+	}
 	c := v.image
 	if c == nil {
 		return
 	}
+	v.imageGen++
+	gen := v.imageGen
 	mode := "aspectFill"
 	switch c.ResizeMode {
 	case driver.Contain, driver.ScaleDown:
@@ -726,11 +860,33 @@ func (m *mounter) sendImage(v *view) {
 	case driver.Center:
 		mode = "center"
 	}
+	inline := imageInlineCSS(c)
 	src := ""
 	if c.Source.URI != "" || len(c.Source.Data) > 0 {
-		src = m.h.imageURL(c.Source)
+		if !m.h.loadAsset(c.Source, func(err error) {
+			if m.view(v.id) != v || v.image == nil || v.imageGen != gen {
+				return
+			}
+			if err != nil {
+				m.send(v, driver.Event{Kind: driver.EventError, Text: err.Error()})
+				m.send(v, driver.Event{Kind: driver.EventLoadEnd})
+				return
+			}
+			m.sendImage(v)
+			m.flush()
+		}) {
+			if v.imageSent {
+				v.imageSent = false
+				m.h.releaseView(v.id)
+				m.o.op("im", v.id).str("").str(mode).str(inline)
+			}
+			return
+		}
+		src = m.h.viewImageURL(v.id, c.Source)
+	} else {
+		m.h.releaseView(v.id)
 	}
-	inline := imageInlineCSS(c)
+	v.imageSent = src != ""
 	if v.style.TintColor != 0 && src != "" {
 		maskURL := m.h.imageMaskURL(c.Source)
 		if maskURL == "" {
@@ -767,6 +923,10 @@ func (m *mounter) imageLoaded(id driver.NodeID, width, height driver.Points) {
 
 // placePixelImage keeps the buffer at its fitted rectangle as its box changes.
 func (m *mounter) placePixelImage(v *view) {
+	if !m.emitOps {
+		m.dirty = true
+		return
+	}
 	c := v.pixelImage
 	natural := c.Source.Size
 	if natural.Width <= 0 || natural.Height <= 0 {
@@ -817,6 +977,10 @@ func (m *mounter) detach(v *view) {
 // sendFrame sends v's frame in its parent's padding box, which CSS
 // places absolute children in.
 func (m *mounter) sendFrame(v *view) {
+	if !m.emitOps {
+		m.dirty = true
+		return
+	}
 	f := v.frame
 	if p := v.parent; p != nil && v.kind != driver.KindModal {
 		b := p.border()
@@ -827,6 +991,10 @@ func (m *mounter) sendFrame(v *view) {
 }
 
 func (m *mounter) sendStyle(v *view) {
+	if !m.emitOps {
+		m.dirty = true
+		return
+	}
 	if c := viewCSS(v, v.parent); c != v.css {
 		v.css = c
 		m.o.op("s", v.id).str(c)
@@ -834,6 +1002,10 @@ func (m *mounter) sendStyle(v *view) {
 }
 
 func (m *mounter) sendAccess(v *view) {
+	if !m.emitOps {
+		m.dirty = true
+		return
+	}
 	data := accessJSON(v.kind, &v.props)
 	s := string(data)
 	if s == v.ax {
@@ -849,6 +1021,10 @@ func (m *mounter) sendAccess(v *view) {
 
 // animatedStyle sends what v's animated values draw, when it changed.
 func (m *mounter) animatedStyle(v *view) {
+	if !m.emitOps {
+		m.dirty = true
+		return
+	}
 	if c := animatedCSS(v); c != v.acss {
 		v.acss = c
 		m.o.op("a", v.id).str(c)
@@ -856,6 +1032,10 @@ func (m *mounter) animatedStyle(v *view) {
 }
 
 func (m *mounter) sendEvents(v *view) {
+	if !m.emitOps {
+		m.dirty = true
+		return
+	}
 	ev := v.events
 	if v.props.PointerEvents == driver.PointerEventsNone {
 		ev = 0
@@ -894,6 +1074,10 @@ func (m *mounter) sendEvents(v *view) {
 
 // sendText sends a text's runs, in its view's padding box.
 func (m *mounter) sendText(v *view) {
+	if !m.emitOps {
+		m.dirty = true
+		return
+	}
 	l := v.layout
 	if l == nil {
 		m.o.op("t", v.id).null()
@@ -978,12 +1162,18 @@ func (m *mounter) sendText(v *view) {
 // sendInput configures a text field: the <input> or <textarea> the
 // render layer shows in its content box.
 func (m *mounter) sendInput(v *view, c *driver.InputConfig) {
+	if !m.emitOps {
+		m.dirty = true
+		return
+	}
 	var j object
 	css := fontCSS(c.Style.Font) + "color:" + webstyle.Color(c.Style.Color) + ";"
 	if c.Multiline && driver.KeepAllWords(c.Style.Font.Language) {
 		css += "word-break:keep-all;"
 	}
-	if c.CaretColor != 0 {
+	if c.HideCaret {
+		css += "caret-color:transparent;"
+	} else if c.CaretColor != 0 {
 		css += "caret-color:" + webstyle.Color(c.CaretColor) + ";"
 	}
 	switch c.Style.Align {
@@ -1041,11 +1231,19 @@ func (m *mounter) present(v *view) {
 	}
 	switch anim {
 	case driver.ModalSlide:
-		m.o.op("ka", v.id).raw([]byte(`{"d":` + ms(driver.ModalSlide.Duration()) +
-			`,"n":1,"f":[{"offset":0,"translateY":"100%","ease":"cubic-bezier(0.2,0.8,0.2,1)"},{"offset":1,"translateY":"0%"}]}`))
+		if m.emitOps {
+			m.o.op("ka", v.id).raw([]byte(`{"d":` + ms(driver.ModalSlide.Duration()) +
+				`,"n":1,"f":[{"offset":0,"translateY":"100%","ease":"cubic-bezier(0.2,0.8,0.2,1)"},{"offset":1,"translateY":"0%"}]}`))
+		} else {
+			m.dirty = true
+		}
 	case driver.ModalFade:
-		m.o.op("ka", v.id).raw([]byte(`{"d":` + ms(driver.ModalFade.Duration()) +
-			`,"n":1,"f":[{"offset":0,"opacity":0,"ease":"ease-out"},{"offset":1,"opacity":1}]}`))
+		if m.emitOps {
+			m.o.op("ka", v.id).raw([]byte(`{"d":` + ms(driver.ModalFade.Duration()) +
+				`,"n":1,"f":[{"offset":0,"opacity":0,"ease":"ease-out"},{"offset":1,"opacity":1}]}`))
+		} else {
+			m.dirty = true
+		}
 	default:
 		m.h.dispatch(driver.Event{Kind: driver.EventModalShown, ID: v.id})
 		return
@@ -1061,7 +1259,7 @@ func (m *mounter) present(v *view) {
 // appear fades a view the batch inserts in, as its layout animation's
 // Create says.
 func (m *mounter) appear(v *view, tr *driver.LayoutTransition) {
-	if tr.Duration <= 0 {
+	if !m.emitOps || tr.Duration <= 0 {
 		return
 	}
 	from := `"opacity":0`
@@ -1076,6 +1274,10 @@ func (m *mounter) appear(v *view, tr *driver.LayoutTransition) {
 // it going with no work here.
 func (m *mounter) keyframes(v *view) {
 	v.animationStart, _ = m.startTime()
+	if !m.emitOps {
+		m.dirty = true
+		return
+	}
 	a := v.style.Animation
 	d, frames := a.Cycle()
 	if d <= 0 || m.reduce {
@@ -1084,6 +1286,13 @@ func (m *mounter) keyframes(v *view) {
 	}
 	var j object
 	j.num("d", float64(d.Milliseconds())).num("n", float64(a.Iterations)).num("delay", float64(a.Delay.Milliseconds()))
+	hasX := false
+	for _, f := range frames {
+		if f.TranslateX != 0 {
+			hasX = true
+			break
+		}
+	}
 	list := []byte{'['}
 	for k, f := range frames {
 		if k > 0 {
@@ -1091,7 +1300,11 @@ func (m *mounter) keyframes(v *view) {
 		}
 		var o object
 		o.num("offset", float64(f.Offset)).num("opacity", float64(f.Opacity)).num("scale", float64(f.Scale)).
-			num("rotate", float64(f.Rotate)).str("translateY", formatPercent(f.TranslateY))
+			num("rotate", float64(f.Rotate))
+		if hasX {
+			o.str("translateX", formatPercent(f.TranslateX))
+		}
+		o.str("translateY", formatPercent(f.TranslateY))
 		if f.Easing != (driver.Curve{}) {
 			o.str("ease", webstyle.Easing(f.Easing))
 		}
@@ -1107,6 +1320,10 @@ func formatPercent(f float32) string { return string(appendNum(nil, float64(f)*1
 
 // paint draws a canvas's drawing, with its animated arguments, inside its border. A canvas drawn once or redrawn now and then, such as an icon, is shown as a picture; one whose drawing animates or is redrawn again and again (liveCanvasRedraws) mounts a canvas node where the host has them and draws each change on it, keeping its last picture under the node until the node has drawn, so a page of icons mounts no canvas nodes and a redrawn canvas sends no pictures.
 func (m *mounter) paint(v *view) {
+	if !m.emitOps {
+		m.dirty = true
+		return
+	}
 	if v.drawing == nil || !v.framed {
 		if v.drawing == nil {
 			if v.canvasNode {
@@ -1114,6 +1331,9 @@ func (m *mounter) paint(v *view) {
 				m.o.op("cn", v.id).boolean(false)
 			}
 			if v.picture || !m.h.supportsCanvasNodes() {
+				if v.picture {
+					m.h.releaseView(v.id)
+				}
 				v.picture = false
 				m.o.op("cv", v.id).str("")
 			}
@@ -1137,6 +1357,7 @@ func (m *mounter) paint(v *view) {
 		delete(m.repaint, v.id)
 		if v.picture {
 			v.picture = false
+			m.h.releaseView(v.id)
 			m.o.op("cv", v.id).str("")
 		}
 		return

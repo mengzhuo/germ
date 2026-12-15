@@ -31,17 +31,19 @@ func (headlessHost) NewGPUHeadless(cfg driver.GPUViewConfig, width, height int, 
 
 // newGPUHeadless makes a Metal device of no view whose surface is width by height pixels of cfg's depth and sample count, from any goroutine. emit reports its events from any goroutine. It fails where the machine has no Metal device.
 func newGPUHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent)) (*headlessGPU, error) {
-	if !loadMetal() {
+	dev, devGen := retainMetalDevice()
+	if dev == 0 {
 		return nil, errors.New("this machine has no Metal device")
 	}
-	queue := mtlDevice.Send(sel("newCommandQueue"))
+	queue := dev.Send(sel("newCommandQueue"))
 	if queue == 0 {
+		dev.Send(selRelease)
 		return nil, errors.New("Metal could not make a command queue")
 	}
 	if cfg.SampleCount != 4 {
 		cfg.SampleCount = 1
 	}
-	r := newGPURender(0, queue, cfg, driver.GPUFormatRGBA8Unorm, driver.GPUColorSpaceSRGB, emit)
+	r := newGPURender(dev, devGen, 0, queue, cfg, driver.GPUFormatRGBA8Unorm, driver.GPUColorSpaceSRGB, emit)
 	r.width, r.height = width, height
 	go r.loop()
 	return &headlessGPU{render: r, ready: r.readyEvent(width, height)}, nil
@@ -53,11 +55,16 @@ func (h *headlessGPU) Ready() *driver.GPUEvent { return h.ready }
 // Submit queues frame for the render goroutine.
 func (h *headlessGPU) Submit(frame driver.GPUFrame) { h.render.submit(frame) }
 
-// Wait blocks until the GPU has finished every frame submitted before it.
+// Wait blocks until the GPU has finished every frame submitted before it, including any asynchronous texture-source decodes.
 func (h *headlessGPU) Wait() {
 	done := make(chan struct{})
 	if h.render.enqueue(gpuWork{done: done}) {
 		<-done
+	}
+	h.render.sourceWG.Wait()
+	done2 := make(chan struct{})
+	if h.render.enqueue(gpuWork{done: done2}) {
+		<-done2
 	}
 }
 

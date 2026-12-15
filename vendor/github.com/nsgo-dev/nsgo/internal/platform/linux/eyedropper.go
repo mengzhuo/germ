@@ -54,7 +54,7 @@ func (w *window) screenColorAvailable() bool {
 func probeScreenColorPortal(appID string) {
 	screenColorProbeOnce.Do(func() {
 		bindScreenColor()
-		portalQueue() <- func() {
+		portalQueue().enqueue(func() {
 			bus := portalBus(appID)
 			if bus == 0 {
 				return
@@ -67,14 +67,14 @@ func probeScreenColorPortal(appID string) {
 			windowHandles.Range(func(_, value any) bool {
 				if w, ok := value.(*window); ok {
 					w.post(func() {
-						if !w.closing {
+						if !w.closing.Load() {
 							w.updateEnvironment()
 						}
 					})
 				}
 				return true
 			})
-		}
+		})
 	})
 }
 
@@ -141,7 +141,7 @@ func portalPropertyUint32(reply uintptr) (uint32, bool) {
 // pickScreenColor invokes org.freedesktop.portal.Screenshot.PickColor and
 // answers id when Request::Response arrives.
 func (w *window) pickScreenColor(id uint32) {
-	if w.closing || w.engine == nil {
+	if w.closing.Load() || w.engine == nil {
 		return
 	}
 	if w.colorPick != nil {
@@ -152,14 +152,14 @@ func (w *window) pickScreenColor(id uint32) {
 	w.colorPick = pick
 	appID := w.appID
 	w.withPortalParent(func(parent string) {
-		portalQueue() <- func() {
+		portalQueue().enqueue(func() {
 			bus := portalBus(appID)
 			if bus == 0 {
 				w.post(func() { w.finishColorPick(pick, 0, false) })
 				return
 			}
 			w.post(func() {
-				if w.closing || w.colorPick != pick || pick.done {
+				if w.closing.Load() || w.colorPick != pick || pick.done {
 					return
 				}
 				pick.bus = bus
@@ -175,7 +175,7 @@ func (w *window) pickScreenColor(id uint32) {
 					return
 				}
 				awaited := pick.request
-				portalQueue() <- func() {
+				portalQueue().enqueue(func() {
 					reply := portalCall(bus, globalShortcutPath, screenshotPortalIface, "PickColor",
 						gVariantNewString(cstr(parent)), portalOptions(token))
 					request := ""
@@ -187,7 +187,7 @@ func (w *window) pickScreenColor(id uint32) {
 						return
 					}
 					w.post(func() {
-						if w.closing || w.colorPick != pick || pick.done || pick.request != awaited {
+						if w.closing.Load() || w.colorPick != pick || pick.done || pick.request != awaited {
 							return
 						}
 						if pick.sub != 0 {
@@ -204,9 +204,9 @@ func (w *window) pickScreenColor(id uint32) {
 							w.finishColorPick(pick, 0, false)
 						}
 					})
-				}
+				})
 			})
-		}
+		})
 	})
 }
 
@@ -268,7 +268,7 @@ func (w *window) finishColorPick(pick *portalColorPick, c driver.Color, ok bool)
 		gDBusConnectionSignalUnsubscribe(pick.bus, pick.sub)
 		pick.sub = 0
 	}
-	if w.engine != nil && !w.closing {
+	if w.engine != nil && !w.closing.Load() {
 		w.engine.Dispatch(portalColorResultEvent(pick.id, c, ok))
 	}
 }
@@ -281,6 +281,6 @@ func (w *window) cancelColorPick() {
 	bus, path := pick.bus, pick.request
 	w.finishColorPick(pick, 0, false)
 	if bus != 0 && path != "" {
-		portalQueue() <- func() { gVariantUnrefNonZero(portalCall(bus, path, globalRequestIface, "Close")) }
+		portalQueue().enqueue(func() { gVariantUnrefNonZero(portalCall(bus, path, globalRequestIface, "Close")) })
 	}
 }

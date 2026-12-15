@@ -5,6 +5,7 @@ package apple
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -22,25 +23,27 @@ import (
 )
 
 var (
-	cfDataCreate                 func(alloc uintptr, bytes *byte, n int) uintptr
-	cfDictionaryGetValue         func(dict, key uintptr) uintptr
-	cfNumberGetValue             func(num uintptr, kind int, value unsafe.Pointer) bool
-	cgImageGetWidth              func(uintptr) int
-	cgImageGetHeight             func(uintptr) int
-	cgImageGetAlphaInfo          func(uintptr) uint32
-	cgImageSourceCreateWithData  func(data, options uintptr) uintptr
-	cgImageSourceCopyProperties  func(src uintptr, i int, options uintptr) uintptr
-	cgImageSourceCreateThumbnail func(src uintptr, i int, options uintptr) uintptr
-	cgImageSourceGetCount        func(src uintptr) int
-	cgColorSpaceCreateWithName   func(name uintptr) uintptr
-	cgDataProviderCreateWithData func(data uintptr) uintptr
-	cgImageCreate                func(w, h, bits, pixelBits, row int, space uintptr, info uint32, provider, decode uintptr, interpolate bool, intent int32) uintptr
-	srgb                         uintptr
-	cgExtendedLinearSRGB         uintptr
-	cgITUR2100PQ                 uintptr
-	cgITUR2100HLG                uintptr
-	cgDisplayP3                  uintptr
-	cfTrue                       uintptr
+	cfDictionaryGetValue            func(dict, key uintptr) uintptr
+	cfNumberGetValue                func(num uintptr, kind int, value unsafe.Pointer) bool
+	cgImageGetWidth                 func(uintptr) int
+	cgImageGetHeight                func(uintptr) int
+	cgImageGetAlphaInfo             func(uintptr) uint32
+	cgImageGetColorSpace            func(uintptr) uintptr
+	cgImageCreateCopyWithColorSpace func(image, space uintptr) uintptr
+	cgImageSourceCreateWithData     func(data, options uintptr) uintptr
+	cgImageSourceCopyProperties     func(src uintptr, i int, options uintptr) uintptr
+	cgImageSourceCreateImage        func(src uintptr, i int, options uintptr) uintptr
+	cgImageSourceCreateThumbnail    func(src uintptr, i int, options uintptr) uintptr
+	cgImageSourceGetCount           func(src uintptr) int
+	cgColorSpaceCreateWithName      func(name uintptr) uintptr
+	cgDataProviderCreateWithData    func(data uintptr) uintptr
+	cgImageCreate                   func(w, h, bits, pixelBits, row int, space uintptr, info uint32, provider, decode uintptr, interpolate bool, intent int32) uintptr
+	srgb                            uintptr
+	cgExtendedLinearSRGB            uintptr
+	cgITUR2100PQ                    uintptr
+	cgITUR2100HLG                   uintptr
+	cgDisplayP3                     uintptr
+	cfTrue                          uintptr
 	// The dictionaries of the animated formats, each with its delay keys
 	// (unclamped first) and loop count.
 	animatedKeys                  [][4]uintptr
@@ -66,12 +69,13 @@ var (
 
 func loadImage(cf, cg uintptr) {
 	reg := purego.RegisterLibFunc
-	reg(&cfDataCreate, cf, "CFDataCreate")
 	reg(&cfDictionaryGetValue, cf, "CFDictionaryGetValue")
 	reg(&cfNumberGetValue, cf, "CFNumberGetValue")
 	reg(&cgImageGetWidth, cg, "CGImageGetWidth")
 	reg(&cgImageGetHeight, cg, "CGImageGetHeight")
 	reg(&cgImageGetAlphaInfo, cg, "CGImageGetAlphaInfo")
+	reg(&cgImageGetColorSpace, cg, "CGImageGetColorSpace")
+	reg(&cgImageCreateCopyWithColorSpace, cg, "CGImageCreateCopyWithColorSpace")
 	reg(&cgColorSpaceCreateWithName, cg, "CGColorSpaceCreateWithName")
 	reg(&cgDataProviderCreateWithData, cg, "CGDataProviderCreateWithCFData")
 	reg(&cgImageCreate, cg, "CGImageCreate")
@@ -87,6 +91,7 @@ func ensureImageIO() {
 		reg := purego.RegisterLibFunc
 		reg(&cgImageSourceCreateWithData, io, "CGImageSourceCreateWithData")
 		reg(&cgImageSourceCopyProperties, io, "CGImageSourceCopyPropertiesAtIndex")
+		reg(&cgImageSourceCreateImage, io, "CGImageSourceCreateImageAtIndex")
 		reg(&cgImageSourceCreateThumbnail, io, "CGImageSourceCreateThumbnailAtIndex")
 		reg(&cgImageSourceGetCount, io, "CGImageSourceGetCount")
 		for _, k := range [][4]string{
@@ -199,8 +204,67 @@ type decoded struct {
 	alpha  map[uintptr]imageAlpha
 }
 
-// maxFrames bounds the frames of an animated image, as NSH's iOS does.
-const maxFrames = 600
+const (
+	// maxFrames bounds the frames of an animated image, as NSH's iOS does.
+	maxFrames = 600
+	// maxAnimationBytes bounds the total decoded pixel buffer of an animated
+	// image, matching imagedecode.MaxAnimationBytes (48 MiB): larger animations
+	// decode their first frame only.
+	maxAnimationBytes = 48 << 20
+	// maxBitmapPixels bounds a decoded bitmap, matching
+	// imagedecode.MaxBitmapPixels (64 Mi pixels): larger ones are refused.
+	maxBitmapPixels = 1 << 26
+)
+
+// checkBitmapSize refuses a bitmap without pixels or over maxBitmapPixels,
+// matching imagedecode.checkBitmap.
+func checkBitmapSize(w, h float64) error {
+	if !(w > 0 && h > 0) || math.IsInf(w, 0) || math.IsInf(h, 0) {
+		return errors.New("apple: image has no pixels")
+	}
+	if w > float64(maxBitmapPixels)/h || w*h > float64(maxBitmapPixels) {
+		return fmt.Errorf("%w: %.0f×%.0f pixels", svgdecode.ErrTooLarge, w, h)
+	}
+	return nil
+}
+
+// animatedFramesFit reports whether frames of up to maxW×maxH pixels (scaled
+// to maxSide on the longer side when maxSide > 0) fit within maxBitmapPixels
+// per frame and maxAnimationBytes in total.
+func animatedFramesFit(frames int, maxW, maxH, maxSide float64) bool {
+	if maxW <= 0 || maxH <= 0 {
+		return true
+	}
+	dw, dh := maxW, maxH
+	if maxSide > 0 {
+		if long := max(dw, dh); long > maxSide {
+			scale := maxSide / long
+			dw, dh = dw*scale, dh*scale
+		}
+	}
+	if checkBitmapSize(dw, dh) != nil {
+		return false
+	}
+	return animatedFrameLimit(frames, int(math.Ceil(dw)), int(math.Ceil(dh)), maxAnimationBytes) > 1
+}
+
+// animatedFrameLimit returns how many frames of a w×h animation fit within
+// budget bytes, matching imagedecode's rule: all frames when they fit, or 1
+// still frame when they exceed budget.
+func animatedFrameLimit(frames, w, h int, budget int64) int {
+	if frames <= 1 || budget <= 0 || w <= 0 || h <= 0 {
+		return min(max(frames, 0), 1)
+	}
+	maxPixels := budget / 4
+	if int64(w) > maxPixels/int64(h) {
+		return 1
+	}
+	frameBytes := int64(w) * int64(h) * 4
+	if int64(frames) > budget/frameBytes {
+		return 1
+	}
+	return frames
+}
 
 // release releases the images d holds.
 func (d *decoded) release() {
@@ -210,38 +274,46 @@ func (d *decoded) release() {
 	}
 }
 
-// animation reads the delays and loop count of an animated source's
-// frames; ok is false for a still one.
-func animation(src uintptr) (delays []float64, loops int, ok bool) {
+// animation reads the delays, loop count, and maximum frame dimensions of an
+// animated source's frames; ok is false for a still one.
+func animation(src uintptr) (delays []float64, loops int, maxW, maxH float64, ok bool) {
 	n := min(cgImageSourceGetCount(src), maxFrames)
 	if n < 2 {
-		return nil, 0, false
+		return nil, 0, 0, 0, false
 	}
 	for i := range n {
 		delay := 0.1
 		props := cgImageSourceCopyProperties(src, i, 0)
-		for _, k := range animatedKeys {
-			dict := cfDictionaryGetValue(props, k[0])
-			if dict == 0 {
-				continue
+		if props != 0 {
+			fw, fh := number(props, keyWidth), number(props, keyHeight)
+			if number(props, keyTurn) >= 5 {
+				fw, fh = fh, fw
 			}
-			d := number(dict, k[1])
-			if d <= 0 && k[2] != 0 {
-				d = number(dict, k[2])
+			maxW = max(maxW, fw)
+			maxH = max(maxH, fh)
+			for _, k := range animatedKeys {
+				dict := cfDictionaryGetValue(props, k[0])
+				if dict == 0 {
+					continue
+				}
+				d := number(dict, k[1])
+				if d <= 0 && k[2] != 0 {
+					d = number(dict, k[2])
+				}
+				// Browsers show frames of 10 ms or less for 100 ms.
+				if d > 0.01 {
+					delay = d
+				}
+				if i == 0 && k[3] != 0 {
+					loops = int(number(dict, k[3]))
+				}
+				break
 			}
-			// Browsers show frames of 10 ms or less for 100 ms.
-			if d > 0.01 {
-				delay = d
-			}
-			if i == 0 && k[3] != 0 {
-				loops = int(number(dict, k[3]))
-			}
-			break
+			Release(props)
 		}
-		Release(props)
 		delays = append(delays, delay)
 	}
-	return delays, loops, true
+	return delays, loops, maxW, maxH, true
 }
 
 // decode decodes data upright and at once, at the size r shows it, in
@@ -257,6 +329,13 @@ func decode(ctx context.Context, data []byte, r request) (decoded, error) {
 	defer done()
 	if svgdecode.Sniff(data) {
 		return decodeSVG(data, r)
+	}
+	if driver.IsKTX2(data) {
+		comp, err := driver.ParseKTX2(data)
+		if err != nil {
+			return decoded{}, err
+		}
+		return decodeCompressed(comp, r)
 	}
 	ensureImageIO()
 	cfData := cfDataCreate(0, &data[0], len(data))
@@ -276,9 +355,23 @@ func decode(ctx context.Context, data []byte, r request) (decoded, error) {
 		w, h = h, w
 	}
 	Release(props)
+	if !(w > 0 && h > 0) || math.IsInf(w, 0) || math.IsInf(h, 0) {
+		return decoded{}, errors.New("apple: image has no pixels")
+	}
+	m := r.maxPixels(w, h)
+	if m == 0 {
+		if err := checkBitmapSize(w, h); err != nil {
+			return decoded{}, err
+		}
+	} else {
+		scale := m / max(w, h)
+		if err := checkBitmapSize(w*scale, h*scale); err != nil {
+			return decoded{}, err
+		}
+	}
 	keys := []uintptr{keyAlways, keyUpright, keyDecodeNow}
 	values := []uintptr{cfTrue, cfTrue, cfTrue}
-	if m := r.maxPixels(w, h); m > 0 {
+	if m > 0 {
 		n := float64Number(m)
 		defer Release(n)
 		keys, values = append(keys, keyMax), append(values, n)
@@ -291,17 +384,23 @@ func decode(ctx context.Context, data []byte, r request) (decoded, error) {
 	}
 	// An animated image plays unblurred, as NSH's does.
 	if !r.still && r.blur <= 0 {
-		if delays, loops, ok := animation(src); ok {
-			d := decoded{image: img, width: w, height: h, scale: r.scale, points: pointsOf(w, h, r.scale), frames: []uintptr{img}, loops: loops}
-			for i := 1; i < len(delays); i++ {
-				f := cgImageSourceCreateThumbnail(src, i, opts)
-				if f == 0 {
-					break
+		n := min(cgImageSourceGetCount(src), maxFrames)
+		if animatedFrameLimit(n, cgImageGetWidth(img), cgImageGetHeight(img), maxAnimationBytes) > 1 {
+			if delays, loops, maxW, maxH, ok := animation(src); ok && animatedFramesFit(len(delays), maxW, maxH, m) {
+				d := decoded{image: img, width: w, height: h, scale: r.scale, points: pointsOf(w, h, r.scale), frames: make([]uintptr, 1, len(delays)), loops: loops}
+				d.frames[0] = img
+				for i := 1; i < len(delays); i++ {
+					f := cgImageSourceCreateThumbnail(src, i, opts)
+					if f == 0 {
+						break
+					}
+					d.frames = append(d.frames, f)
 				}
-				d.frames = append(d.frames, f)
+				if len(d.frames) > 1 {
+					d.delays = delays[:len(d.frames)]
+					return d, nil
+				}
 			}
-			d.delays = delays[:len(d.frames)]
-			return d, nil
 		}
 	}
 	if r.blur > 0 {
@@ -325,6 +424,12 @@ func LoadStillImage(ctx context.Context, src driver.ImageSource) (uintptr, CGSiz
 	var img decoded
 	if src.Pixels != nil {
 		img = pixelsImage(src, r)
+	} else if src.Compressed != nil {
+		var err error
+		img, err = decodeCompressed(src.Compressed, r)
+		if err != nil {
+			return 0, CGSize{}
+		}
 	} else {
 		data, err := imageload.Load(ctx, src, nil)
 		if err != nil || ctx.Err() != nil {
@@ -423,28 +528,74 @@ func DecodeStillRGBA(data []byte, cover int, scale float32) (*StillRGBA, error) 
 	}, nil
 }
 
+// cgColorSpace returns the CoreGraphics CGColorSpaceRef for cs, defaulting to
+// sRGB for ImageColorSpaceSRGB or if the requested named space is unavailable.
+func cgColorSpace(cs driver.ImageColorSpace) uintptr {
+	switch cs {
+	case driver.ImageColorSpaceDisplayP3:
+		ensureHDRColorSpaces()
+		if cgDisplayP3 != 0 {
+			return cgDisplayP3
+		}
+	case driver.ImageColorSpaceExtendedLinearSRGB:
+		ensureHDRColorSpaces()
+		if cgExtendedLinearSRGB != 0 {
+			return cgExtendedLinearSRGB
+		}
+	}
+	return srgb
+}
+
+// retagColorSpace returns a CGImage re-tagged with cs (releasing img when a
+// copy is created), or img unchanged when cs is sRGB or retagging fails.
+func retagColorSpace(img uintptr, cs driver.ImageColorSpace) uintptr {
+	if img == 0 || cs == driver.ImageColorSpaceSRGB {
+		return img
+	}
+	space := cgColorSpace(cs)
+	if space == 0 || cgImageGetColorSpace(img) == space {
+		return img
+	}
+	if tagged := cgImageCreateCopyWithColorSpace(img, space); tagged != 0 {
+		Release(img)
+		return tagged
+	}
+	return img
+}
+
 // RGBAImage returns a CGImage of a copy of pix, premultiplied RGBA rows of w
 // pixels, or 0. The caller releases it with Release.
 func RGBAImage(pix []byte, w, h int) uintptr { return rgbaImage(pix, w, h) }
 
 // rgbaImage returns a CGImage of a copy of pix, premultiplied RGBA rows of w pixels, or 0.
 func rgbaImage(pix []byte, w, h int) uintptr {
+	return rgbaImageWithSpace(pix, w, h, srgb)
+}
+
+func rgbaImageInSpace(pix []byte, w, h int, cs driver.ImageColorSpace) uintptr {
+	return rgbaImageWithSpace(pix, w, h, cgColorSpace(cs))
+}
+
+func rgbaImageWithSpace(pix []byte, w, h int, space uintptr) uintptr {
 	if w <= 0 || h <= 0 || len(pix) < w*h*4 {
 		return 0
+	}
+	if space == 0 {
+		space = srgb
 	}
 	cfData := cfDataCreate(0, &pix[0], w*h*4)
 	defer Release(cfData)
 	provider := cgDataProviderCreateWithData(cfData)
 	defer Release(provider)
 	const premultipliedLast = 1
-	return cgImageCreate(w, h, 8, 32, w*4, srgb, premultipliedLast, provider, 0, true, 0)
+	return cgImageCreate(w, h, 8, 32, w*4, space, premultipliedLast, provider, 0, true, 0)
 }
 
 // pixelsImage makes a CGImage of src's pixels, as the core copied them, blurred as r asks: at once, on the main thread, with no load or decode. Its natural size is the one src declares, else a point a pixel.
 func pixelsImage(src driver.ImageSource, r request) decoded {
 	p := src.Pixels
 	w, h := p.Rect.Dx(), p.Rect.Dy()
-	img := rgbaImage(p.Pix, w, h)
+	img := rgbaImageInSpace(p.Pix, w, h, src.ColorSpace)
 	if img == 0 {
 		return decoded{}
 	}
@@ -486,6 +637,9 @@ func imageSize(data []byte) (driver.Size, error) {
 	}
 	if svgdecode.Sniff(data) {
 		return svgdecode.Size(data)
+	}
+	if driver.IsKTX2(data) {
+		return driver.KTX2Size(data)
 	}
 	return cgImageSize(data)
 }
@@ -567,7 +721,7 @@ func hasSource(s driver.ImageSource) bool { return !s.Empty() }
 
 func sameSource(a, b driver.ImageSource) bool {
 	return a.URI == b.URI && len(a.Data) == len(b.Data) && (len(a.Data) == 0 || &a.Data[0] == &b.Data[0]) &&
-		a.Pixels == b.Pixels && a.Offscreen.Same(b.Offscreen) && a.Version == b.Version
+		a.Compressed.Same(b.Compressed) && a.Pixels == b.Pixels && a.Offscreen.Same(b.Offscreen) && a.Version == b.Version
 }
 
 // ImageView shows an image view's source, and its placeholder until the
@@ -595,8 +749,11 @@ type ImageView struct {
 
 	image   uintptr // the CGImage shown, retained
 	shown   decoded // what image was decoded from
+	shownID uint64  // monotonic generation bumped each time shown changes
 	source  bool    // whether image is the source rather than the placeholder
 	reduced bool    // whether image is smaller than the source
+
+	frameAnim frameAnimState
 
 	load    int // numbers loads; an older load's results are dropped
 	cancel  context.CancelFunc
@@ -641,6 +798,8 @@ func (iv *ImageView) Configure(c *driver.ImageConfig) {
 		iv.pending, iv.quiet = true, true // the mode may show more pixels
 	} else if old.MaxPixels != c.MaxPixels && iv.source {
 		iv.pending, iv.quiet = true, true
+	} else if old.Still != c.Still && c.Source.Pixels == nil && c.Source.Offscreen == nil && c.Source.Compressed == nil {
+		iv.pending, iv.quiet = true, iv.source
 	}
 	iv.render(0)
 }
@@ -688,7 +847,7 @@ func (iv *ImageView) Layout(size CGSize) {
 	// A frame the app draws shows at its own size, so only a decoded
 	// source shrinks.
 	src := iv.config.Source
-	if redecode(iv.reduced, src.Pixels == nil && src.Offscreen == nil, r.maxPixels(w, h), have) {
+	if redecode(iv.reduced, src.Pixels == nil && src.Offscreen == nil && src.Compressed == nil, r.maxPixels(w, h), have) {
 		iv.pending, iv.quiet = true, true
 	}
 }
@@ -706,7 +865,7 @@ func redecode(reduced, shrinks bool, m, have float64) bool {
 
 func (iv *ImageView) request(ratio float64) request {
 	return request{mode: iv.config.ResizeMode, view: iv.bounds, ratio: ratio,
-		scale: uriScale(iv.config.Source.URI), blur: float64(iv.config.BlurRadius), sampling: iv.config.Sampling, limit: iv.config.MaxPixels}
+		scale: uriScale(iv.config.Source.URI), blur: float64(iv.config.BlurRadius), sampling: iv.config.Sampling, limit: iv.config.MaxPixels, still: iv.config.Still}
 }
 
 // Start loads what Configure or Layout changed, for a screen of ratio
@@ -741,6 +900,26 @@ func (iv *ImageView) Start(ratio float64) {
 		iv.cancel = nil
 		if fn := decodeOffscreen.Load(); fn != nil {
 			iv.show((*fn)(src, iv.request(ratio)), true, 0)
+		}
+		return
+	}
+	if src := iv.config.Source; src.Compressed != nil {
+		iv.cancel = nil
+		img, err := decodeCompressed(src.Compressed, iv.request(ratio))
+		if err != nil {
+			if iv.Dispatch != nil {
+				iv.Dispatch(driver.Event{Kind: driver.EventError, Text: err.Error()})
+				iv.Dispatch(driver.Event{Kind: driver.EventLoadEnd})
+			}
+			return
+		}
+		if iv.testsAlpha() {
+			img.prepareAlpha()
+		}
+		iv.show(img, true, 0)
+		if iv.Dispatch != nil {
+			iv.Dispatch(driver.Event{Kind: driver.EventLoad, Size: driver.Size{Width: driver.Points(img.width), Height: driver.Points(img.height)}})
+			iv.Dispatch(driver.Event{Kind: driver.EventLoadEnd})
 		}
 		return
 	}
@@ -858,6 +1037,7 @@ func (iv *ImageView) show(img decoded, source bool, fade time.Duration) {
 		img.alpha = nil
 	}
 	iv.image, iv.shown, iv.source = img.image, img, source && img.image != 0
+	iv.shownID++
 	iv.reduced = img.image != 0 && float64(cgImageGetWidth(img.image)) < img.width
 	iv.render(fade)
 }
@@ -921,9 +1101,14 @@ func (iv *ImageView) render(fade time.Duration) {
 		target.Send(sel("setMinificationFilter:"), NSString(filter))
 		target.Send(sel("setMagnificationFilter:"), NSString(filter))
 		target.Send(selSetContents, iv.image)
-		target.Send(selRemoveAnimationForKey, NSString("nsgoFrames"))
-		if len(iv.shown.frames) > 1 && iv.tint == 0 {
-			target.Send(selAddAnimation, frameAnimation(&iv.shown), NSString("nsgoFrames"))
+		if removeFrom, add := iv.frameAnim.sync(target, iv.shownID, len(iv.shown.frames) > 1 && iv.tint == 0); removeFrom != 0 || add {
+			key := NSString(frameAnimationKey)
+			if removeFrom != 0 {
+				removeFrom.Send(selRemoveAnimationForKey, key)
+			}
+			if add {
+				target.Send(selAddAnimation, frameAnimation(&iv.shown), key)
+			}
 		}
 		target.Send(selSetContentsGravity, NSString("resize"))
 		scale := iv.shown.scale
@@ -986,15 +1171,48 @@ func (iv *ImageView) Close() {
 	}
 	iv.load++
 	iv.closed = true
+	if removeFrom, _ := iv.frameAnim.sync(0, 0, false); removeFrom != 0 {
+		removeFrom.Send(selRemoveAnimationForKey, NSString(frameAnimationKey))
+	}
 	iv.shown.release()
 	iv.image, iv.shown = 0, decoded{}
+	iv.shownID++
 	if iv.mask != 0 {
 		iv.mask.Send(selRelease)
 		iv.mask = 0
 	}
 }
 
+const frameAnimationKey = "nsgoFrames"
+
 var selRemoveAnimationForKey = sel("removeAnimationForKey:")
+
+// frameAnimState tracks which layer currently holds the frameAnimationKey
+// CAKeyframeAnimation and which decoded image generation it plays.
+type frameAnimState struct {
+	layer   objc.ID
+	shownID uint64
+}
+
+// sync updates s for the desired animation attachment on target and reports
+// which layer (if any) must have frameAnimationKey removed and whether a new
+// animation must be added to target.
+func (s *frameAnimState) sync(target objc.ID, shownID uint64, animate bool) (removeFrom objc.ID, add bool) {
+	if !animate || target == 0 {
+		if s.layer != 0 {
+			removeFrom = s.layer
+			*s = frameAnimState{}
+		}
+		return removeFrom, false
+	}
+	if s.layer == target && s.shownID == shownID {
+		return 0, false
+	}
+	removeFrom = s.layer
+	s.layer = target
+	s.shownID = shownID
+	return removeFrom, true
+}
 
 // frameAnimation plays an animated image's frames on its layer's contents,
 // each for its delay: a discrete keyframe animation, which Core Animation

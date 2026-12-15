@@ -1,12 +1,13 @@
 package core
 
 import (
-	"log"
 	"slices"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/devtools"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/layout"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // List renders a long run of rows lazily, as NSH's <List>: only the rows
@@ -44,8 +45,14 @@ type List struct {
 	MaxCells int
 	// NumColumns lays that many rows side by side across the list, each
 	// line of rows as long as its longest.
-	NumColumns    int
-	Horizontal    bool
+	NumColumns int
+	// Horizontal lays rows along the x axis.
+	Horizontal bool
+	// FitCross sizes a single-column list's intrinsic cross-axis extent
+	// from its mounted rows (growing monotonically while mounted so
+	// scrolling or filtering does not narrow an auto-sized container such
+	// as a dropdown popup). Ignored when NumColumns > 1.
+	FitCross      bool
 	HideIndicator bool
 	// Bar draws its scroll bar, over the app's (Scope.SetScrollbars).
 	Bar ScrollbarMaker
@@ -283,6 +290,8 @@ type listNode struct {
 	// waiting are the rows of the window not bound yet, in the order they
 	// bind; paced counts those bound in commit pacedIn.
 	waiting        []int
+	measured       []measuredItem
+	crossExtent    Points
 	paced, pacedIn int
 	reusedInPass   int
 	newCellNodes   uint64
@@ -316,9 +325,17 @@ func (t *Tree) pace(ln *listNode) bool {
 }
 
 // paceLater has the next display frame commit again while views wait to
-// be made (pace.go) or lists to bind rows.
+// be made (pace.go) or lists to bind rows, cancelling any pending frame
+// once nothing waits.
 func (t *Tree) paceLater() {
-	if t.paceStop != nil || !t.pacing() {
+	if !t.pacing() {
+		if t.paceStop != nil {
+			t.paceStop()
+			t.paceStop = nil
+		}
+		return
+	}
+	if t.paceStop != nil {
 		return
 	}
 	t.paceStop = t.root.RequestAnimationFrame(func(time.Time) {
@@ -333,7 +350,7 @@ func (t *Tree) pacing() bool {
 		return true
 	}
 	for _, l := range t.lists {
-		if !l.deleted && len(l.list.waiting) > 0 {
+		if !l.deleted && !l.hidden && len(l.list.waiting) > 0 {
 			return true
 		}
 	}
@@ -666,7 +683,7 @@ func (t *Tree) outer(ln *listNode) (outerInput, bool) {
 	in := outerInput{view: o, start: start, viewport: ln.main(o.frame.Size), settled: true}
 	if sc := o.scroll; sc != nil {
 		in.scrolls = true
-		at := sc.main(sc.offset)
+		at := sc.main(sc.Offset)
 		if sc.to != nil && !sc.to.Animated {
 			at = sc.main(sc.to.Point)
 		}
@@ -712,22 +729,54 @@ func (t *Tree) updateList(v *node) bool {
 		st.rebuild()
 	}
 
-	// Rows laid out since the last update correct the estimates, each
-	// anchored as the ones before it left the offset, in any order.
-	var anchor Points
+	// Rows and extras laid out since the last update correct the estimates
+	// in deterministic index order against the pre-pass viewport boundary,
+	// so an inverted list's natural offset is not shifted mid-batch before
+	// anchorEnd reconciles the new content length.
+	ln.measured = ln.measured[:0]
 	for i, c := range ln.byIndex {
 		if c.node.layoutDirty || c.node.frame.Size == (Size{}) {
 			continue
 		}
-		d := st.measured(i, ln.main(c.node.frame.Size))
-		st.offset += d
-		anchor += d
+		ln.measured = append(ln.measured, measuredItem{index: i, size: ln.main(c.node.frame.Size)})
 	}
+	var extras [3]Points
+	var hasExtra [3]bool
 	for kind, c := range ln.extras {
 		if c != nil && !c.layoutDirty {
-			d := st.measuredExtra(kind, ln.main(c.frame.Size))
-			st.offset += d
-			anchor += d
+			extras[kind] = ln.main(c.frame.Size)
+			hasExtra[kind] = true
+		}
+	}
+	anchor := st.measureBatch(ln.measured, extras, hasExtra)
+	if ln.spec.FitCross && st.columns <= 1 {
+		maxCross := ln.crossExtent
+		measureCross := func(n *node) {
+			if n == nil || n.layoutDirty {
+				return
+			}
+			sz := layout.MaxContentSize(n)
+			var w Points
+			if ln.spec.Horizontal {
+				w = Points(sz.Height)
+			} else {
+				w = Points(sz.Width)
+			}
+			if w > maxCross {
+				maxCross = w
+			}
+		}
+		for _, c := range ln.byIndex {
+			measureCross(c.node)
+		}
+		for _, c := range ln.extras {
+			measureCross(c)
+		}
+		if maxCross > 0 {
+			maxCross = ceil(maxCross, t.ratio)
+		}
+		if maxCross > ln.crossExtent {
+			ln.crossExtent = maxCross
 		}
 	}
 	if !st.parent {
@@ -919,8 +968,9 @@ func (t *Tree) updateList(v *node) bool {
 	ln.sticky = ranges
 
 	total := st.contentLen() - st.padStart - st.padEnd
-	if ln.main(Size{Width: ln.spacerLen(), Height: ln.spacerLen()}) != total {
-		t.setSpacer(ln, total)
+	wantCross := ln.crossExtent
+	if ln.spacerLen() != total || ln.spacerCross() != wantCross {
+		t.setSpacer(ln, total, wantCross)
 		t.relayout(ln.spacer)
 		changed = true
 	}
@@ -1114,12 +1164,28 @@ func (ln *listNode) spacerLen() Points {
 	return p
 }
 
-func (t *Tree) setSpacer(ln *listNode, total Points) {
-	total = max(total, 0)
+func (ln *listNode) spacerCross() Points {
+	l := ln.spacer.base.Width
 	if ln.spec.Horizontal {
-		ln.spacer.ownBase().Width = Pt(total)
+		l = ln.spacer.base.Height
+	}
+	p, _ := l.Points()
+	return p
+}
+
+func (t *Tree) setSpacer(ln *listNode, total, cross Points) {
+	total, cross = max(total, 0), max(cross, 0)
+	b := ln.spacer.ownBase()
+	if ln.spec.Horizontal {
+		b.Width = Pt(total)
+		if cross > 0 {
+			b.Height = Pt(cross)
+		}
 	} else {
-		ln.spacer.ownBase().Height = Pt(total)
+		b.Height = Pt(total)
+		if cross > 0 {
+			b.Width = Pt(cross)
+		}
 	}
 	t.restyle(ln.spacer)
 }
@@ -1215,7 +1281,7 @@ func (t *Tree) runListUpdate(l *node) bool {
 				if ln.spec.TestID != "" {
 					label = " " + ln.spec.TestID
 				}
-				log.Printf("core: List%s created %d views while reusing %d cell(s); avoid Dynamic inside List.Row or set List.RowType to recycle by row kind", label, rebuilt, ln.reusedInPass)
+				logging.Warnf("core: List%s created %d views while reusing %d cell(s); avoid Dynamic inside List.Row or set List.RowType to recycle by row kind", label, rebuilt, ln.reusedInPass)
 			}
 		}
 	}
@@ -1255,7 +1321,7 @@ func (t *Tree) sendSticky() {
 	clear(t.stuckIn)
 	t.stuckIn = t.stuckIn[:0]
 	for v := range views {
-		if t.detached(v) {
+		if t.detached(v) || t.deferHidden(v) {
 			continue
 		}
 		sc := v.scroll
@@ -1362,7 +1428,7 @@ func (t *Tree) listCommand(ln *listNode, c listCommand) {
 
 // scrollTo sends scroll view n to p, counting the scroll.
 func (t *Tree) scrollTo(n *node, p Point, animated bool) {
-	n.scroll.issue(true, animated, p)
+	n.scroll.Issue(true, animated, p)
 	if devtools.Available && t.devDrawn != nil {
 		t.devDrawnScroll(n, p)
 	}
@@ -1380,9 +1446,11 @@ func (t *Tree) scrollTo(n *node, p Point, animated bool) {
 // lists that scroll with it.
 func (t *Tree) scrolled(n *node, ev driver.Event) {
 	sc := n.scroll
-	sc.report(ev.Point, ev.Count)
+	if !sc.Report(ev.Point, ev.Count) {
+		return
+	}
 	if ln := n.list; ln != nil && !ln.st.parent {
-		ln.st.movedTo(sc.main(sc.offset), sc.settled())
+		ln.st.movedTo(sc.main(sc.Offset), sc.settled())
 		t.changed = true
 	}
 	if len(sc.dependents) > 0 {
@@ -1410,15 +1478,10 @@ func (t *Tree) emitScrollBy(n *node, before bool) {
 		if c := &t.commands[i]; c.Kind == driver.ItemScrollTo && c.ID == n.id {
 			c.Point.X += d.X
 			c.Point.Y += d.Y
-			for k := len(sc.pending) - 1; k >= 0; k-- {
-				if sc.pending[k].to {
-					sc.pending[k].p = c.Point
-					break
-				}
-			}
+			sc.UpdateLastTo(c.Point)
 			if !c.Animated {
-				sc.offset.X += d.X
-				sc.offset.Y += d.Y
+				sc.Offset.X += d.X
+				sc.Offset.Y += d.Y
 				if t.overlayOps != nil {
 					t.overlayOps.followAnchoredOverlays(t)
 				}
@@ -1426,7 +1489,7 @@ func (t *Tree) emitScrollBy(n *node, before bool) {
 			return
 		}
 	}
-	sc.issue(false, false, d)
+	sc.Issue(false, false, d)
 	t.items = append(t.items, driver.MountItem{Kind: driver.ItemScrollBy, ID: n.id, Point: d})
 	if t.overlayOps != nil {
 		t.overlayOps.followAnchoredOverlays(t)
@@ -1447,7 +1510,7 @@ func (t *Tree) emitScrollTo(n *node) {
 	} else {
 		it.Point.Y = min(max(it.Point.Y, lo), hi)
 	}
-	sc.issue(true, it.Animated, it.Point)
+	sc.Issue(true, it.Animated, it.Point)
 	t.commands = append(t.commands, it)
 	if !it.Animated && t.overlayOps != nil {
 		t.overlayOps.followAnchoredOverlays(t)

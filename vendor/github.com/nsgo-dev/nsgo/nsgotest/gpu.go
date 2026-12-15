@@ -130,6 +130,7 @@ func (a *App) syncGPUViews(configured []*View, resized []*View) {
 					FramesInFlight:    driver.NormalizeFramesInFlight(st.cfg.FramesInFlight),
 					Limits:            driver.DefaultSoftwareGPULimits(),
 					Features:          a.gpuFeatures(),
+					Adapter:           driver.GPUAdapterInfo{API: driver.GPUAPISoftware, Vendor: "nsgo", Architecture: "software", Description: "NSGo Software Renderer"},
 				},
 			})
 		}
@@ -217,14 +218,23 @@ func (a *App) submitGPU(frame driver.GPUFrame) {
 	// Node IDs belong to a tree, so the surface selects the device map and the tree that must receive its errors and readbacks.
 	surface := owner.surfaceModels[frame.SurfaceID]
 	if surface == nil || surface.closed {
+		if frame.OnComplete != nil {
+			frame.OnComplete()
+		}
 		return
 	}
 	model := surface.model
 	st := model.gpuViews[frame.ViewID]
 	if st == nil || st.soft == nil || st.lost {
+		if frame.OnComplete != nil {
+			frame.OnComplete()
+		}
 		return
 	}
 	if frame.Generation != 0 && frame.Generation != st.generation {
+		if frame.OnComplete != nil {
+			frame.OnComplete()
+		}
 		return
 	}
 	st.frames = append(st.frames, rec)
@@ -251,6 +261,24 @@ func (a *App) submitGPU(frame driver.GPUFrame) {
 				ReadbackID: rb.ID,
 				Pixels:     rb.Pixels,
 				Message:    rb.Err,
+			},
+		})
+	}
+	for _, ts := range st.soft.LastTextureSources() {
+		model.postTo(model.tree, driver.Event{
+			Kind: driver.EventGPU,
+			ID:   frame.ViewID,
+			Data: &driver.GPUEvent{
+				Kind:       driver.GPUEventTextureSource,
+				Generation: st.generation,
+				RequestID:  ts.RequestID,
+				TextureID:  ts.TextureID,
+				Width:      int(ts.Width),
+				Height:     int(ts.Height),
+				MipLevels:  ts.MipLevels,
+				ErrorCode:  ts.ErrorCode,
+				ImageError: ts.ImageError,
+				Message:    ts.Message,
 			},
 		})
 	}
@@ -391,6 +419,7 @@ func (a *App) RestoreGPUDevice(selector string) {
 			FramesInFlight:    driver.NormalizeFramesInFlight(st.cfg.FramesInFlight),
 			Limits:            driver.DefaultSoftwareGPULimits(),
 			Features:          a.gpuFeatures(),
+			Adapter:           driver.GPUAdapterInfo{API: driver.GPUAPISoftware, Vendor: "nsgo", Architecture: "software", Description: "NSGo Software Renderer"},
 		},
 	})
 	a.Settle()

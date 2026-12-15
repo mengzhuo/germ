@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 var (
@@ -82,6 +83,54 @@ func clipboardFormatID(name string) (uintptr, error) {
 		return 0, fmt.Errorf("register clipboard format %q: %w", name, err)
 	}
 	return id, nil
+}
+
+// clipboardWrite is the text the app last put on the clipboard with ItemSetClipboard and the sequence number that left, so an expiry clears only that; on the UI thread, shared by every window as the clipboard is.
+var clipboardWrite struct {
+	text  string
+	count int64
+}
+
+// sensitiveClipboardItem is text with the formats Windows reads as a secret's: ExcludeClipboardContentFromMonitorProcessing keeps clipboard monitors and the history from it, and CanIncludeInClipboardHistory and CanUploadToCloudClipboard set to a DWORD 0 keep it out of the history (Win+V) and the cloud clipboard.
+func sensitiveClipboardItem(text string) driver.ClipboardItem {
+	never := make([]byte, 4)
+	return driver.ClipboardItem{Representations: []driver.ClipboardRepresentation{
+		{Type: "text/plain", Data: []byte(text)},
+		{Type: "ExcludeClipboardContentFromMonitorProcessing"},
+		{Type: "CanIncludeInClipboardHistory", Data: never},
+		{Type: "CanUploadToCloudClipboard", Data: never},
+	}}
+}
+
+// writeClipboardText answers an ItemSetClipboard, sensitive or not. Only a write that happened is recorded: one that failed, as when another app holds the clipboard open, forgets the last, so an expiry never empties what the clipboard holds instead.
+func (w *window) writeClipboardText(text string, sensitive bool) {
+	clipboardWrite.text = ""
+	if !sensitive {
+		if !w.setClipboard(text) {
+			return
+		}
+	} else if err := w.writeClipboardItems([]driver.ClipboardItem{sensitiveClipboardItem(text)}); err != nil {
+		// A secret is never written without its formats, which would put it in the history.
+		logging.Errorf("nsgo: sensitive clipboard text: %v", err)
+		return
+	}
+	clipboardWrite.text, clipboardWrite.count = text, clipboardChangeCount()
+}
+
+// clearClipboard answers an ItemClearClipboard: it empties the clipboard if nothing changed it since writeClipboardText put text there.
+func (w *window) clearClipboard(text string) {
+	if text == "" || clipboardWrite.text != text || clipboardWrite.count != clipboardChangeCount() {
+		return
+	}
+	if ok, _, _ := openClipboard.Call(w.hwnd); ok == 0 {
+		return
+	}
+	defer closeClipboard.Call()
+	// Re-check under the clipboard lock so a copy from another app between the check above and OpenClipboard stays.
+	if clipboardWrite.count == clipboardChangeCount() {
+		emptyClipboard.Call()
+	}
+	clipboardWrite.text = ""
 }
 
 func clipboardChangeCount() int64 {

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"strconv"
@@ -343,6 +344,7 @@ func getKeywords() map[string]func(s *Style) {
 			"align-text-top":    func(s *Style) { s.VerticalAlign = VerticalAlignTextTop },
 			"align-text-bottom": func(s *Style) { s.VerticalAlign = VerticalAlignTextBottom },
 			"align-middle":      func(s *Style) { s.VerticalAlign = VerticalAlignMiddle },
+			"align-center":      func(s *Style) { s.VerticalAlign = VerticalAlignCenter },
 			"whitespace-nowrap": func(s *Style) { s.WhiteSpace = WhiteSpaceNoWrap },
 			"text-nowrap":       func(s *Style) { s.WhiteSpace = WhiteSpaceNoWrap },
 			"whitespace-normal": func(s *Style) { s.WhiteSpace = WhiteSpaceNormal },
@@ -916,7 +918,7 @@ func initUtilityFamilies() {
 		}},
 		// Interactivity and SVG.
 		{"cursor-", false, func(t *tailwindTheme, v string, _ bool) (classDecl, bool) {
-			for c := CursorAuto; c <= CursorNeswResize; c++ {
+			for c := range cursorCount {
 				if c.Name() == v {
 					return set1(func(s *Style) { s.Cursor = c }), false
 				}
@@ -962,11 +964,7 @@ func initUtilityFamilies() {
 }
 
 func cmpOr[T comparable](a, b T) T {
-	var zero T
-	if a != zero {
-		return a
-	}
-	return b
+	return cmp.Or(a, b)
 }
 
 // envSpacing reads an arbitrary padding or margin of CSS's environment

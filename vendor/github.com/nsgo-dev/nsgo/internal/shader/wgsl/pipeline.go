@@ -3,6 +3,7 @@ package wgsl
 import (
 	"fmt"
 	"go/constant"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -61,6 +62,7 @@ type pipelineEntries struct {
 	base      shaderir.Program
 	global    *scope
 	src       string
+	initPriv  *shaderir.Func
 	vertices  []*fnDecl
 	fragments []*fnDecl
 	computes  []*fnDecl
@@ -79,7 +81,7 @@ func (e *pipelineEntries) selectEntries(vertex, fragment, compute string) (*shad
 	// The new program shares immutable helpers and resource bindings. Lower
 	// the fragment against the selected vertex's varying layout.
 	p := e.base
-	c := checker{user: len(e.src), pipeline: true, prog: &p, global: e.global, scope: e.global}
+	c := checker{user: len(e.src), pipeline: true, prog: &p, global: e.global, scope: e.global, initPriv: e.initPriv}
 	err := catch(func() {
 		if vertex != "" {
 			c.compileVertexEntry(findPipelineEntry(e.vertices, "vertex", vertex))
@@ -151,7 +153,8 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 		}
 	}
 
-	// 2. Module-scope consts and @group/@binding resource variables.
+	// 2. Module-scope consts, var<private>, var<workgroup>, and @group/@binding resource variables.
+	var privSyms []*symbol
 	for _, g := range m.globals {
 		if g.kind == "const" {
 			if g.init == nil {
@@ -165,10 +168,35 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 		}
 		grp, hasGrp := attrUint(g.attrs, "group")
 		bnd, hasBnd := attrUint(g.attrs, "binding")
-		if !hasGrp || !hasBnd {
-			if g.space == "private" {
-				fail(g.pos, "var<private> is not supported yet: declare the variable in the function")
+		if g.space == "private" {
+			if hasGrp || hasBnd {
+				fail(g.pos, "private variable %s must not have @group or @binding", g.name)
 			}
+			sym := &symbol{kind: symPrivate, constDecl: g}
+			c.declare(g.name, g.pos, sym)
+			privSyms = append(privSyms, sym)
+			continue
+		}
+		if g.space == "workgroup" {
+			if hasGrp || hasBnd {
+				fail(g.pos, "workgroup variable %s must not have @group or @binding", g.name)
+			}
+			if g.init != nil {
+				fail(g.pos, "workgroup variable %s cannot have an initializer", g.name)
+			}
+			if g.typ == nil {
+				fail(g.pos, "workgroup variable %s requires a type", g.name)
+			}
+			t := c.resolveType(g.typ)
+			if hasRuntimeSizedArray(t) {
+				fail(g.pos, "workgroup variable %s cannot have a runtime-sized array type", g.name)
+			}
+			idx := len(p.Workgroups)
+			p.Workgroups = append(p.Workgroups, t.ir())
+			c.declare(g.name, g.pos, &symbol{kind: symWorkgroup, t: t, binding: idx, mutable: true, addrSpace: "workgroup"})
+			continue
+		}
+		if !hasGrp || !hasBnd {
 			fail(g.pos, "resource variable %s requires @group(G) @binding(B)", g.name)
 		}
 		if g.typ == nil {
@@ -181,6 +209,9 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 		var storageAcc shaderir.StorageAccess
 		switch g.space {
 		case "uniform":
+			if containsAtomic(t) {
+				fail(g.pos, "uniform buffer %s cannot contain atomic types", g.name)
+			}
 			if t.k == kArray && t.n == 0 {
 				fail(g.pos, "uniform buffer %s cannot have a runtime-sized array type", g.name)
 			}
@@ -194,6 +225,9 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 		case "storage":
 			switch g.access {
 			case "", "read":
+				if containsAtomic(t) {
+					fail(g.pos, "read-only storage buffer %s cannot contain atomic types; use var<storage, read_write>", g.name)
+				}
 				kind = shaderir.BindingStorageBufferRead
 				storageAcc = shaderir.StorageAccessRead
 			case "read_write":
@@ -234,7 +268,7 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 			StorageFormat: storageFmt,
 			StorageAccess: storageAcc,
 		})
-		c.declare(g.name, g.pos, &symbol{kind: symBinding, t: t, binding: idx, mutable: mutable})
+		c.declare(g.name, g.pos, &symbol{kind: symBinding, t: t, binding: idx, mutable: mutable, addrSpace: g.space})
 	}
 
 	// 3. Separate helper functions from @vertex / @fragment / @compute entry points.
@@ -255,12 +289,18 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 				if t.k == kArray {
 					fail(prm.pos, "a function takes no arrays")
 				}
+				if containsAtomic(t) {
+					fail(prm.pos, "a function cannot take atomic types by value")
+				}
 				info.params = append(info.params, t)
 			}
 			if f.ret != nil {
 				info.ret = c.resolveType(f.ret)
 				if info.ret.k == kArray {
 					fail(f.ret.pos, "a function returns no arrays")
+				}
+				if containsAtomic(info.ret) {
+					fail(f.ret.pos, "a function cannot return atomic types")
 				}
 			}
 			c.fns = append(c.fns, info)
@@ -279,9 +319,23 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 		}
 	}
 
+	// Resolve var<private> types and build their constant initializer before compiling helper bodies.
+	c.initPriv, _ = c.initPrivates(privSyms)
+	for _, sym := range privSyms {
+		if containsAtomic(sym.t) {
+			fail(sym.constDecl.pos, "private variable %s cannot contain atomic types", sym.constDecl.name)
+		}
+		if hasRuntimeSizedArray(sym.t) {
+			fail(sym.constDecl.pos, "private variable %s cannot have a runtime-sized array type", sym.constDecl.name)
+		}
+	}
+
 	// 4. Compile helper functions first.
 	for _, f := range c.fns {
 		p.Funcs = append(p.Funcs, c.function(f))
+	}
+	if c.initPriv != nil {
+		p.Funcs = append(p.Funcs, *c.initPriv)
 	}
 	c.recursion()
 
@@ -293,6 +347,7 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 			base:      *p,
 			global:    c.global,
 			src:       src,
+			initPriv:  c.initPriv,
 			vertices:  vertFns,
 			fragments: fragFns,
 			computes:  compFns,
@@ -479,7 +534,11 @@ func (c *checker) compileVertexEntry(f *fnDecl) {
 		c.declare(plan.name, plan.pos, &symbol{kind: symLocal, t: plan.t, local: idx})
 	}
 
+	c.emitInitPrivates(&top.Stmts)
 	c.stmts(f.body.stmts, &top.Stmts)
+	if reachWorkgroup(info) {
+		fail(f.pos, "var<workgroup> is only allowed in @compute shaders")
+	}
 	if !returns(f.body.stmts) {
 		fail(f.pos, "%s does not return a value on every path", f.name)
 	}
@@ -700,7 +759,11 @@ func (c *checker) compileFragmentEntry(f *fnDecl) {
 		c.declare(plan.name, plan.pos, &symbol{kind: symLocal, t: plan.t, local: idx})
 	}
 
+	c.emitInitPrivates(&top.Stmts)
 	c.stmts(f.body.stmts, &top.Stmts)
+	if reachWorkgroup(info) {
+		fail(f.pos, "var<workgroup> is only allowed in @compute shaders")
+	}
 	if !p.FragmentVoid && !returns(f.body.stmts) {
 		fail(f.pos, "%s does not return a value on every path", f.name)
 	}
@@ -777,6 +840,7 @@ func (c *checker) compileComputeEntry(f *fnDecl) {
 		c.declare(plan.name, plan.pos, &symbol{kind: symLocal, t: plan.t, local: idx})
 	}
 
+	c.emitInitPrivates(&top.Stmts)
 	c.stmts(f.body.stmts, &top.Stmts)
 	c.pop()
 	for _, b := range c.cur.blocks {
@@ -784,6 +848,19 @@ func (c *checker) compileComputeEntry(f *fnDecl) {
 	}
 	c.cur = nil
 	p.ComputeFunc.Block = top
+}
+
+func (c *checker) emitInitPrivates(out *[]shaderir.Stmt) {
+	if c.initPriv == nil {
+		return
+	}
+	*out = append(*out, shaderir.Stmt{
+		Type: shaderir.ExprStmt,
+		Exprs: []shaderir.Expr{{
+			Type:  shaderir.Call,
+			Exprs: []shaderir.Expr{{Type: shaderir.FunctionExpr, Index: c.initPriv.Index}},
+		}},
+	})
 }
 
 func (c *checker) structConstruct(t ty, x *callExpr, out *[]shaderir.Stmt) value {
@@ -989,14 +1066,32 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 		}
 		return value{t: tF32, e: builtinCall(fn, tF32, args...)}, true
 	case "textureLoad":
-		if len(x.args) < 3 || len(x.args) > 4 {
-			fail(x.at(), "textureLoad takes 3 or 4 arguments")
+		if len(x.args) < 2 || len(x.args) > 4 {
+			fail(x.at(), "textureLoad takes 2 to 4 arguments")
 		}
 		tex := c.expr(x.args[0], out)
 		if tex.t.k == kTextureCube {
 			fail(x.args[0].at(), "textureLoad does not take texture_cube<f32>")
 		}
 		args := []shaderir.Expr{c.ir(tex)}
+		if tex.t.k == kTextureStorage2D {
+			if len(x.args) != 2 {
+				fail(x.at(), "textureLoad on %s takes 2 arguments (texture, coords)", tex.t)
+			}
+			if tex.t.storageAccess == shaderir.StorageAccessWrite {
+				fail(x.args[0].at(), "textureLoad requires a read or read_write storage texture")
+			}
+			coord := c.concrete(c.expr(x.args[1], out), x.args[1].at())
+			if coord.t.k != kVec || coord.t.n != 2 || !isInt(coord.t.elem) {
+				fail(x.args[1].at(), "textureLoad coordinates must be vec2<i32> or vec2<u32>, not %s", coord.t)
+			}
+			retT := storageTexelVecType(tex.t.storageFmt)
+			args = append(args, c.ir(coord))
+			return value{t: retT, e: builtinCall(shaderir.TextureLoad, retT, args...)}, true
+		}
+		if len(x.args) < 3 {
+			fail(x.at(), "textureLoad takes 3 or 4 arguments")
+		}
 		if tex.t.k == kTexture2DArray {
 			if len(x.args) != 4 {
 				fail(x.at(), "textureLoad on texture_2d_array<f32> takes 4 arguments (texture, coords, layer, level)")
@@ -1030,6 +1125,9 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 			fail(x.at(), "textureDimensions takes 1 or 2 arguments")
 		}
 		tex := c.expr(x.args[0], out)
+		if len(x.args) == 2 && (tex.t.k == kTextureStorage2D || tex.t.k == kTextureMultisampled2D) {
+			fail(x.at(), "textureDimensions on %s takes 1 argument", tex.t)
+		}
 		args := []shaderir.Expr{c.ir(tex)}
 		if len(x.args) == 2 {
 			args = append(args, checkLayer(x.args[1]))
@@ -1054,21 +1152,21 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 		if coord.t.k != kVec || coord.t.n != 2 || !isInt(coord.t.elem) {
 			fail(x.args[1].at(), "textureStore coords must be vec2<i32> or vec2<u32>, not %s", coord.t)
 		}
-		val := c.convert(c.expr(x.args[2], out), vec(kF32, 4), x.args[2].at())
+		val := c.convert(c.expr(x.args[2], out), storageTexelVecType(tex.t.storageFmt), x.args[2].at())
 		return value{t: tNone, e: builtinCall(shaderir.TextureStore, tNone, c.ir(tex), c.ir(coord), c.ir(val))}, true
 	case "arrayLength":
 		if len(x.args) != 1 {
 			fail(x.at(), "arrayLength takes 1 argument")
 		}
-		argExpr := x.args[0]
-		if u, ok := argExpr.(*unaryExpr); ok && u.op == "&" {
-			argExpr = u.x
+		v := c.expr(x.args[0], out)
+		arrT := v.t
+		if arrT.k == kPtr && arrT.arr != nil {
+			arrT = *arrT.arr
 		}
-		v := c.expr(argExpr, out)
-		if v.t.k != kArray || v.t.n != 0 {
+		if arrT.k != kArray || arrT.n != 0 {
 			fail(x.args[0].at(), "arrayLength requires a runtime-sized storage array, not %s", v.t)
 		}
-		return value{t: tU32, e: builtinCall(shaderir.ArrayLength, tU32, c.ir(v))}, true
+		return value{t: tU32, e: builtinCall(shaderir.ArrayLength, tU32, v.e)}, true
 	case "workgroupBarrier":
 		if len(x.args) != 0 {
 			fail(x.at(), "workgroupBarrier takes no arguments")
@@ -1087,6 +1185,155 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 		return value{t: tNone, e: builtinCall(shaderir.StorageBarrier, tNone)}, true
 	}
 	return value{}, false
+}
+
+var (
+	atomicCASResultU32 = &structType{
+		name: "__atomic_compare_exchange_result_u32",
+		fields: []structField{
+			{name: "old_value", t: tU32},
+			{name: "exchanged", t: tBool},
+		},
+		state:   2,
+		builtin: true,
+	}
+	atomicCASResultI32 = &structType{
+		name: "__atomic_compare_exchange_result_i32",
+		fields: []structField{
+			{name: "old_value", t: tI32},
+			{name: "exchanged", t: tBool},
+		},
+		state:   2,
+		builtin: true,
+	}
+)
+
+func atomicCompareExchangeResultTy(elem kind) ty {
+	if elem == kI32 {
+		return ty{k: kStruct, st: atomicCASResultI32}
+	}
+	return ty{k: kStruct, st: atomicCASResultU32}
+}
+
+func (c *checker) freezePointerExpr(e shaderir.Expr, out *[]shaderir.Stmt) shaderir.Expr {
+	switch e.Type {
+	case shaderir.FieldSelector:
+		base := c.freezePointerExpr(e.Exprs[0], out)
+		e.Exprs = []shaderir.Expr{base, e.Exprs[1]}
+		return e
+	case shaderir.Index:
+		base := c.freezePointerExpr(e.Exprs[0], out)
+		idx := e.Exprs[1]
+		if idx.Type != shaderir.NumberExpr {
+			idxT := tI32
+			if idx.Unsigned {
+				idxT = tU32
+			}
+			tmp := c.newLocal(idxT)
+			*out = append(*out, assign(local(tmp, idxT), idx))
+			idx = local(tmp, idxT)
+		}
+		e.Exprs = []shaderir.Expr{base, idx}
+		return e
+	}
+	return e
+}
+
+func reachWorkgroup(f *fnInfo) bool {
+	seen := map[*fnInfo]bool{}
+	var walk func(*fnInfo) bool
+	walk = func(cur *fnInfo) bool {
+		if cur == nil || seen[cur] {
+			return false
+		}
+		seen[cur] = true
+		if cur.usesWorkgroup {
+			return true
+		}
+		return slices.ContainsFunc(cur.calls, walk)
+	}
+	return walk(f)
+}
+
+func (c *checker) pipelineAtomicBuiltin(name string, x *callExpr, out *[]shaderir.Stmt) (value, bool) {
+	var irFn shaderir.BuiltinFunc
+	var wantArgs int
+	switch name {
+	case "atomicLoad":
+		irFn, wantArgs = shaderir.AtomicLoad, 1
+	case "atomicStore":
+		irFn, wantArgs = shaderir.AtomicStore, 2
+	case "atomicAdd":
+		irFn, wantArgs = shaderir.AtomicAdd, 2
+	case "atomicSub":
+		irFn, wantArgs = shaderir.AtomicSub, 2
+	case "atomicMax":
+		irFn, wantArgs = shaderir.AtomicMax, 2
+	case "atomicMin":
+		irFn, wantArgs = shaderir.AtomicMin, 2
+	case "atomicAnd":
+		irFn, wantArgs = shaderir.AtomicAnd, 2
+	case "atomicOr":
+		irFn, wantArgs = shaderir.AtomicOr, 2
+	case "atomicXor":
+		irFn, wantArgs = shaderir.AtomicXor, 2
+	case "atomicExchange":
+		irFn, wantArgs = shaderir.AtomicExchange, 2
+	case "atomicCompareExchangeWeak":
+		irFn, wantArgs = shaderir.AtomicCompareExchangeWeak, 3
+	default:
+		return value{}, false
+	}
+	if c.cur == nil {
+		fail(x.at(), "the call is not a constant")
+	}
+	if len(x.args) != wantArgs {
+		fail(x.at(), "%s takes %d argument(s), not %d", name, wantArgs, len(x.args))
+	}
+	ptr := c.expr(x.args[0], out)
+	if ptr.t.k != kPtr || ptr.t.arr == nil || ptr.t.arr.k != kAtomic {
+		fail(x.args[0].at(), "%s first argument must be a pointer to atomic<i32> or atomic<u32>, not %s", name, ptr.t)
+	}
+	if !ptr.mutable || (ptr.t.ptrSpace != "storage" && ptr.t.ptrSpace != "workgroup") {
+		fail(x.args[0].at(), "%s requires a read_write storage or workgroup atomic", name)
+	}
+	elemT := ty{k: ptr.t.arr.elem}
+	switch irFn {
+	case shaderir.AtomicLoad:
+		call := builtinCall(shaderir.AtomicLoad, elemT, ptr.e)
+		idx := c.newLocal(elemT)
+		*out = append(*out, assign(local(idx, elemT), call))
+		return value{t: elemT, e: local(idx, elemT)}, true
+	case shaderir.AtomicStore:
+		val := c.convert(c.expr(x.args[1], out), elemT, x.args[1].at())
+		call := builtinCall(shaderir.AtomicStore, elemT, ptr.e, c.ir(val))
+		return value{t: tNone, e: call}, true
+	case shaderir.AtomicCompareExchangeWeak:
+		cmp := c.convert(c.expr(x.args[1], out), elemT, x.args[1].at())
+		val := c.convert(c.expr(x.args[2], out), elemT, x.args[2].at())
+		resT := atomicCompareExchangeResultTy(elemT.k)
+		call := builtinCall(shaderir.AtomicCompareExchangeWeak, elemT, ptr.e, c.ir(cmp), c.ir(val))
+		idx := c.newLocal(resT)
+		*out = append(*out, assign(local(idx, resT), call))
+		return value{t: resT, e: local(idx, resT)}, true
+	default:
+		val := c.convert(c.expr(x.args[1], out), elemT, x.args[1].at())
+		call := builtinCall(irFn, elemT, ptr.e, c.ir(val))
+		idx := c.newLocal(elemT)
+		*out = append(*out, assign(local(idx, elemT), call))
+		return value{t: elemT, e: local(idx, elemT)}, true
+	}
+}
+
+func storageTexelVecType(f shaderir.StorageTextureFormat) ty {
+	switch f {
+	case shaderir.StorageFormatR32Uint:
+		return vec(kU32, 4)
+	case shaderir.StorageFormatR32Sint:
+		return vec(kI32, 4)
+	default:
+		return vec(kF32, 4)
+	}
 }
 
 func parseStorageTextureFormat(name string) (shaderir.StorageTextureFormat, bool) {
@@ -1216,6 +1463,9 @@ func attrString(attrs []attr, name string) (string, bool) {
 }
 
 func parseStageField(name string, t ty, attrs []attr, pos int, fieldIdx int) stageFieldBinding {
+	if containsAtomic(t) {
+		fail(pos, "stage input/output %s cannot contain atomic types", name)
+	}
 	fb := stageFieldBinding{fieldIdx: fieldIdx, name: name, t: t}
 	if b, ok := attrString(attrs, "builtin"); ok {
 		switch b {
@@ -1275,6 +1525,8 @@ func parseStageField(name string, t ty, attrs []attr, pos int, fieldIdx int) sta
 // be bound as uniforms without changing their offsets or size.
 func uniformLayoutError(t shaderir.Type, prefix string) (member, reason string, ok bool) {
 	switch t.Main {
+	case shaderir.Mat2, shaderir.Mat3x2, shaderir.Mat4x2:
+		return prefix, fmt.Sprintf("has type mat%dx2<f32>, whose 8-byte columns diverge from 16-byte GLSL std140 and HLSL cbuffer layout; use mat%dx4<f32> or vec4<f32> fields in uniform buffers", t.MatrixCols(), t.MatrixCols()), true
 	case shaderir.Array:
 		if len(t.Sub) == 0 {
 			return "", "", false

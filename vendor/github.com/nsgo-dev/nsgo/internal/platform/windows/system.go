@@ -5,6 +5,7 @@ package windows
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -254,7 +255,7 @@ func (w *window) openFile(f driver.SharedFile, id uint32) {
 	switch {
 	case r != 0:
 		ev.Finished = true
-	case err != syscall.Errno(errNoAssociation):
+	case !errors.Is(err, syscall.Errno(errNoAssociation)):
 		ev.Text = err.Error()
 	}
 	w.engine.Dispatch(ev)
@@ -515,17 +516,33 @@ func (w *window) pickImages(r driver.PickRequest, id uint32) {
 		return
 	}
 	w.queueDialog(func() {
-		paths, _ := w.openDialog(syscall.StringToUTF16("Images"), r.DialogExtensions(), r.Limit)
+		paths, _ := w.openDialog("Images", r.DialogExtensions(), r.Limit)
+		if !w.modalAlive() {
+			return
+		}
+		eng := w.engine
 		go func() {
-			w.engine.Dispatch(driver.Event{Kind: driver.EventPick, Count: id, Data: picked.ReadFiles(r, paths)})
+			ev := driver.Event{Kind: driver.EventPick, Count: id, Data: picked.ReadFiles(r, paths)}
+			if !w.isClosed() && eng != nil {
+				eng.Dispatch(ev)
+			}
 		}()
 	})
 }
 
 // pickFiles queues a pick of the files r offers.
 func (w *window) pickFiles(r driver.FilesRequest, id uint32) {
+	if t := w.opts.test; t != nil && t.options.PickFiles != nil {
+		t.options.PickFiles(r, func(files []driver.File) {
+			w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: files})
+		})
+		return
+	}
 	w.queueDialog(func() {
 		paths, err := w.fileDialog(r)
+		if !w.modalAlive() {
+			return
+		}
 		ev := driver.Event{Kind: driver.EventFiles, Count: id}
 		if err != nil {
 			ev.Text = err.Error()
@@ -535,14 +552,23 @@ func (w *window) pickFiles(r driver.FilesRequest, id uint32) {
 			files = append(files, driver.File{Path: p})
 		}
 		ev.Data = files
-		w.engine.Dispatch(ev)
+		w.dispatchModalEvent(ev)
 	})
 }
 
 // pickDirectories queues a pick of folders.
 func (w *window) pickDirectories(r driver.DirectoriesRequest, id uint32) {
+	if t := w.opts.test; t != nil && t.options.PickDirectories != nil {
+		t.options.PickDirectories(r, func(dirs []driver.Directory) {
+			w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: dirs})
+		})
+		return
+	}
 	w.queueDialog(func() {
 		paths, err := w.folderDialog(r)
+		if !w.modalAlive() {
+			return
+		}
 		ev := driver.Event{Kind: driver.EventFiles, Count: id}
 		if err != nil {
 			ev.Text = err.Error()
@@ -556,7 +582,7 @@ func (w *window) pickDirectories(r driver.DirectoriesRequest, id uint32) {
 			dirs = append(dirs, d)
 		}
 		ev.Data = dirs
-		w.engine.Dispatch(ev)
+		w.dispatchModalEvent(ev)
 	})
 }
 
@@ -582,12 +608,25 @@ func (w *window) openDirectory(token string, id uint32) {
 // saveFile queues a save: the save dialog suggests r's name, and the
 // file is written where the user chose on a goroutine.
 func (w *window) saveFile(r driver.SaveRequest, id uint32) {
+	if t := w.opts.test; t != nil {
+		eng := w.engine
+		if t.options.AnswerSave(r, id, &w.saves, func(ev driver.Event) {
+			if !w.isClosed() && eng != nil {
+				eng.Dispatch(ev)
+			}
+		}) {
+			return
+		}
+	}
 	w.queueDialog(func() {
 		var preflight *saveDialogPreflight
 		if r.Preflight {
 			preflight = &saveDialogPreflight{w: w, id: id}
 		}
 		path, err := w.saveDialog(r.Name, r.Start, preflight)
+		if !w.modalAlive() {
+			return
+		}
 		if err != nil || path == "" {
 			ev := driver.Event{Kind: driver.EventFiles, Count: id}
 			if err != nil {
@@ -595,33 +634,159 @@ func (w *window) saveFile(r driver.SaveRequest, id uint32) {
 			} else if preflight != nil && preflight.refusal.Data != nil {
 				ev = preflight.refusal
 			}
-			w.engine.Dispatch(ev)
+			w.dispatchModalEvent(ev)
 			return
 		}
-		go func() { w.engine.Dispatch(driver.SaveResult(r, id, path)) }()
+		eng := w.engine
+		go func() {
+			ev := driver.SaveResult(r, id, path)
+			if !w.isClosed() && eng != nil {
+				eng.Dispatch(ev)
+			}
+		}()
 	})
 }
 
-// queueDialog runs show from a message of its own, one dialog at a
-// time.
-func (w *window) queueDialog(show func()) {
-	w.dialogs = append(w.dialogs, show)
-	postMessageW.Call(w.hwnd, wmDialog, 0, 0)
+// modalDialogs serializes modal file dialogs across all windows sharing a UI
+// thread so a second window cannot nest IFileDialog::Show or GetOpenFileNameW
+// inside another window's active modal message loop.
+var (
+	modalDialogs threadModalQueues[*window]
+
+	// Indirections for tests verifying modal serialization and post-destroy
+	// continuation guards without invoking Win32 UI loops.
+	modalPostMessageFn = func(hwnd, msg, wParam, lParam uintptr) {
+		postMessageW.Call(hwnd, msg, wParam, lParam)
+	}
+	endMenuFn = func() {
+		endMenu.Call()
+	}
+	createPopupMenuFn = func() uintptr {
+		m, _, _ := createPopupMenu.Call()
+		return m
+	}
+	destroyMenuFn = func(menu uintptr) {
+		destroyMenu.Call(menu)
+	}
+	clientToScreenFn = func(hwnd uintptr, p *point) {
+		clientToScreen.Call(hwnd, uintptr(unsafe.Pointer(p)))
+	}
+	setForegroundWindowFn = func(hwnd uintptr) {
+		setForegroundWindow.Call(hwnd)
+	}
+	trackPopupMenuExFn = func(menu, flags, x, y, owner, params uintptr) uintptr {
+		r, _, _ := trackPopupMenuEx.Call(menu, flags, x, y, owner, params)
+		return r
+	}
+	appendPopupMenuFn = func(w *window, menu uintptr, entries []driver.MenuEntry, refs *[]menuRef, bitmaps *[]uintptr) int {
+		return w.appendMenuTo(menu, entries, refs, bitmaps)
+	}
+	modalDispatchEventFn = func(w *window, ev driver.Event) {
+		if w != nil && w.engine != nil {
+			w.engine.Dispatch(ev)
+		}
+	}
+	currentThreadIDFn = func() uint32 {
+		id, _, _ := getCurrentThreadID.Call()
+		return uint32(id)
+	}
+)
+
+// modalAlive reports whether w (and its app root, if secondary) still has a
+// live HWND and engine that may receive post-modal continuations.
+func (w *window) modalAlive() bool {
+	if w == nil || w.destroying || w.destroyed || w.engineClosed || w.hwnd == 0 {
+		return false
+	}
+	if app := w.appWindow(); app != nil && (app.destroying || app.destroyed) {
+		return false
+	}
+	return true
 }
 
-// showDialog shows the first dialog queued.
-func (w *window) showDialog() {
-	if w.inDialog || len(w.dialogs) == 0 {
+// isClosed reports whether w's closed channel has been closed in onDestroy.
+// Safe to call from background goroutines.
+func (w *window) isClosed() bool {
+	if w == nil || w.closed == nil {
+		return false
+	}
+	select {
+	case <-w.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *window) dispatchModalEvent(ev driver.Event) {
+	if !w.modalAlive() {
 		return
 	}
-	show := w.dialogs[0]
-	w.dialogs = w.dialogs[1:]
-	w.inDialog = true
-	show()
-	w.inDialog = false
-	if len(w.dialogs) > 0 {
-		postMessageW.Call(w.hwnd, wmDialog, 0, 0)
+	modalDispatchEventFn(w, ev)
+}
+
+func (w *window) endPopupForDestroy() {
+	if w.popupTracking && !w.popupEnding {
+		w.popupEnding = true
+		endMenuFn()
 	}
+}
+
+func windowModalAlive(w *window) bool { return w.modalAlive() }
+
+func postDialogWake(w *window) {
+	if w.modalAlive() {
+		modalPostMessageFn(w.hwnd, wmDialog, 0, 0)
+	}
+}
+
+// queueDialog enqueues show on this UI thread's shared modal dialog queue so
+// dialogs across windows on the same thread run one at a time.
+func (w *window) queueDialog(show func()) {
+	if !w.modalAlive() {
+		return
+	}
+	tid := currentThreadIDFn()
+	w.dialogThread = tid
+	q := modalDialogs.getOrCreate(tid)
+	if wakeOwner, ok := q.enqueue(w, windowModalAlive, show, nil); ok {
+		postDialogWake(wakeOwner)
+	}
+}
+
+// cancelDialogs drops any queued dialogs belonging to w on its UI thread and
+// wakes the next live window's queued dialog if w was the scheduled wake target.
+func (w *window) cancelDialogs() {
+	tid := w.dialogThread
+	if tid == 0 {
+		return
+	}
+	q := modalDialogs.get(tid)
+	if q == nil {
+		return
+	}
+	if wakeOwner, ok := q.cancelOwner(w, windowModalAlive); ok {
+		postDialogWake(wakeOwner)
+	}
+	modalDialogs.pruneIfEmpty(tid, q)
+}
+
+// showDialog runs the next live dialog queued on this UI thread.
+func (w *window) showDialog() {
+	tid := w.dialogThread
+	if tid == 0 {
+		tid = currentThreadIDFn()
+	}
+	q := modalDialogs.get(tid)
+	if q == nil {
+		return
+	}
+	if !w.modalAlive() {
+		w.cancelDialogs()
+		return
+	}
+	q.runNext(windowModalAlive, postDialogWake)
+	modalDialogs.pruneIfEmpty(tid, q)
 }
 
 // dialogError is what CommDlgExtendedError says failed in a dialog that
@@ -637,19 +802,8 @@ func dialogError() error {
 // openDialog returns the paths of the files chosen in Windows' open
 // dialog, at most limit, offering those of exts under name, or every
 // file for none; none when it was cancelled.
-func (w *window) openDialog(name []uint16, exts []string, limit int) ([]string, error) {
-	var pattern []uint16
-	for i, ext := range exts {
-		if i > 0 {
-			pattern = append(pattern, ';')
-		}
-		pattern = append(pattern, syscall.StringToUTF16("*."+ext)...)
-		pattern = pattern[:len(pattern)-1]
-	}
-	if len(exts) == 0 {
-		pattern = append(pattern, '*', '.', '*')
-	}
-	filter := append(name, append(pattern, 0, 0)...)
+func (w *window) openDialog(name string, exts []string, limit int) ([]string, error) {
+	filter := openDialogFilter(name, exts)
 	buf := make([]uint16, 64<<10)
 	ofn := openFileName{Owner: w.owner(), Filter: &filter[0], File: &buf[0], MaxFile: uint32(len(buf)),
 		Flags: ofnExplorer | ofnFileMustExist | ofnPathMustExist | ofnNoChangeDir}
@@ -658,7 +812,13 @@ func (w *window) openDialog(name []uint16, exts []string, limit int) ([]string, 
 	}
 	ofn.StructSize = uint32(unsafe.Sizeof(ofn))
 	if ok, _, _ := getOpenFileNameW.Call(uintptr(unsafe.Pointer(&ofn))); ok == 0 {
+		if !w.modalAlive() {
+			return nil, nil
+		}
 		return nil, dialogError()
+	}
+	if !w.modalAlive() {
+		return nil, nil
 	}
 	// One path, or the directory then each name, NUL-separated.
 	var parts []string
@@ -806,6 +966,9 @@ func fileDialogEventsDefaultResponse(_ *fileDialogEvents, _, _ uintptr, response
 // as Explorer's does, and the field is emptied so Select Folder picks the
 // folder open.
 func (w *window) leaveVirtualFolder() {
+	if !w.modalAlive() {
+		return
+	}
 	d := w.folderPick
 	if d == nil {
 		return
@@ -875,6 +1038,9 @@ func (w *window) fileDialog(r driver.FilesRequest) ([]string, error) {
 	}
 	setDialogFolder(dialog, r.Start)
 	hr := dialog.call(fileDialogShow, w.owner())
+	if !w.modalAlive() {
+		return nil, nil
+	}
 	if uint32(hr) == hresultCancelled {
 		return nil, nil
 	}
@@ -899,7 +1065,7 @@ func (w *window) fileDialog(r driver.FilesRequest) ([]string, error) {
 // fileFilter is the one entry of the file dialog's type menu: r's extensions under TypesName, else "Files", or every file under TypesName, else "All files", when a type has no extensions.
 func fileFilter(r driver.FilesRequest) (name, pattern string) {
 	exts, every := r.Extensions()
-	name = r.TypesName
+	name = truncateAtNUL(r.TypesName)
 	if every {
 		if name == "" {
 			name = "All files"
@@ -909,11 +1075,18 @@ func fileFilter(r driver.FilesRequest) (name, pattern string) {
 	if name == "" {
 		name = "Files"
 	}
-	for i, ext := range exts {
-		if i > 0 {
+	for _, ext := range exts {
+		ext = truncateAtNUL(ext)
+		if ext == "" {
+			continue
+		}
+		if pattern != "" {
 			pattern += ";"
 		}
 		pattern += "*." + ext
+	}
+	if pattern == "" {
+		pattern = "*.*"
 	}
 	return name, pattern
 }
@@ -999,7 +1172,9 @@ func (w *window) folderDialog(r driver.DirectoriesRequest) ([]string, error) {
 	dialog.call(fileDialogSetOptions, uintptr(options))
 	events := &fileDialogEvents{vtbl: &fileDialogEventsVtbl, folderOpen: func() {
 		// Check the folder once the dialog has finished opening and naming it.
-		postMessageW.Call(w.hwnd, wmFolderChange, 0, 0)
+		if w.modalAlive() {
+			modalPostMessageFn(w.hwnd, wmFolderChange, 0, 0)
+		}
 	}}
 	var cookie uint32
 	advised := !failed(dialog.call(fileDialogAdvise, uintptr(unsafe.Pointer(events)), uintptr(unsafe.Pointer(&cookie))))
@@ -1010,6 +1185,9 @@ func (w *window) folderDialog(r driver.DirectoriesRequest) ([]string, error) {
 		dialog.call(fileDialogUnadvise, uintptr(cookie))
 	}
 	runtime.KeepAlive(events)
+	if !w.modalAlive() {
+		return nil, nil
+	}
 	if uint32(hr) == hresultCancelled {
 		return nil, nil
 	} else if failed(hr) {
@@ -1091,6 +1269,9 @@ func (w *window) saveDialog(name, start string, preflight *saveDialogPreflight) 
 		}()
 	}
 	hr := dialog.call(fileDialogShow, w.owner())
+	if !w.modalAlive() {
+		return "", nil
+	}
 	if uint32(hr) == hresultCancelled {
 		return "", nil
 	}
@@ -1127,73 +1308,91 @@ type popupRequest struct {
 // popupMenu queues a context menu: TrackPopupMenuEx's loop must not run
 // in the batch's. One shows at a time, so one tracking ends first.
 func (w *window) popupMenu(entries []driver.MenuEntry, at driver.Point, id uint32) {
+	if !w.modalAlive() {
+		return
+	}
 	if w.popupTracking {
-		endMenu.Call()
+		endMenuFn()
 	}
 	w.popups = append(w.popups, popupRequest{entries: entries, at: at, id: id})
-	postMessageW.Call(w.hwnd, wmPopup, 0, 0)
+	modalPostMessageFn(w.hwnd, wmPopup, 0, 0)
 }
 
 // trayMenu queues a menu for the shell icon. Its coordinates are already in
 // screen pixels because the shell callback does not belong to the client.
 func (w *window) trayMenu(id uint32, entries []driver.MenuEntry, popup uint32) {
+	if !w.modalAlive() {
+		return
+	}
 	if w.popupTracking {
-		endMenu.Call()
+		endMenuFn()
 	}
 	var at point
 	getCursorPos.Call(uintptr(unsafe.Pointer(&at)))
 	w.popups = append(w.popups, popupRequest{entries: entries, at: driver.Point{X: driver.Points(at.X), Y: driver.Points(at.Y)}, id: popup, screen: true, tray: id})
-	postMessageW.Call(w.hwnd, wmPopup, 0, 0)
+	modalPostMessageFn(w.hwnd, wmPopup, 0, 0)
 }
 
 // showPopup tracks the first context menu queued, chooses its item and
 // reports it closed. A later one replaces those queued before it.
 func (w *window) showPopup() {
+	if !w.modalAlive() {
+		w.popups = nil
+		w.popupChoice = nil
+		return
+	}
 	if w.popupTracking || len(w.popups) == 0 {
 		return
 	}
 	p := w.popups[0]
 	w.popups = w.popups[1:]
 	if p.tray != 0 && w.trays[p.tray] == nil {
-		w.engine.Dispatch(driver.Event{Kind: driver.EventMenuClosed, Count: p.id})
-		if len(w.popups) > 0 {
-			postMessageW.Call(w.hwnd, wmPopup, 0, 0)
+		w.dispatchModalEvent(driver.Event{Kind: driver.EventMenuClosed, Count: p.id})
+		if len(w.popups) > 0 && w.modalAlive() {
+			modalPostMessageFn(w.hwnd, wmPopup, 0, 0)
 		}
 		return
 	}
 	if len(w.popups) > 0 {
 		// Replaced before it showed.
-		w.engine.Dispatch(driver.Event{Kind: driver.EventMenuClosed, Count: p.id})
-		postMessageW.Call(w.hwnd, wmPopup, 0, 0)
+		w.dispatchModalEvent(driver.Event{Kind: driver.EventMenuClosed, Count: p.id})
+		if w.modalAlive() {
+			modalPostMessageFn(w.hwnd, wmPopup, 0, 0)
+		}
 		return
 	}
-	menu, _, _ := createPopupMenu.Call()
+	menu := createPopupMenuFn()
 	var refs []menuRef
 	var bitmaps []uintptr
 	if menu != 0 {
-		w.appendMenuTo(menu, p.entries, &refs, &bitmaps)
+		appendPopupMenuFn(w, menu, p.entries, &refs, &bitmaps)
 		at := point{w.px(p.at.X), w.px(p.at.Y)}
 		owner := w.hwnd
 		if !p.screen {
-			clientToScreen.Call(w.hwnd, uintptr(unsafe.Pointer(&at)))
+			clientToScreenFn(w.hwnd, &at)
 		} else {
 			at = point{int32(p.at.X), int32(p.at.Y)}
 			// The menu closes as it loses the focus only when its owner is in front, which a shown window of the app's must not be brought for.
 			owner = w.trayMenuOwner()
-			setForegroundWindow.Call(owner)
+			setForegroundWindowFn(owner)
 		}
-		w.popupTracking, w.popupShown = true, p.entries
+		w.popupTracking, w.popupEnding, w.popupShown = true, false, p.entries
 		if p.keyboard {
 			// The menu's loop takes the thread's key messages, so a Down queued before it starts selects the first item.
-			postMessageW.Call(w.hwnd, wmKeyDown, vkDown, 0)
+			modalPostMessageFn(w.hwnd, wmKeyDown, vkDown, 0)
 		}
-		chosen, _, _ := trackPopupMenuEx.Call(menu, w.popupFlags(), uintptr(at.X), uintptr(at.Y), owner, 0)
-		if p.screen {
-			postMessageW.Call(owner, wmNull, 0, 0)
+		chosen := trackPopupMenuExFn(menu, w.popupFlags(), uintptr(at.X), uintptr(at.Y), owner, 0)
+		if p.screen && owner != 0 && w.modalAlive() {
+			modalPostMessageFn(owner, wmNull, 0, 0)
 		}
-		w.popupTracking, w.popupShown = false, nil
-		destroyMenu.Call(menu)
+		w.popupTracking, w.popupEnding, w.popupShown = false, false, nil
+		destroyMenuFn(menu)
 		freeBitmaps(bitmaps)
+		if !w.modalAlive() {
+			w.popupChoice = nil
+			w.popups = nil
+			return
+		}
 		if c := w.popupChoice; c != nil {
 			// A test chose, which ended the tracking.
 			w.popupChoice, chosen = nil, 0
@@ -1207,15 +1406,22 @@ func (w *window) showPopup() {
 			w.chooseMenu(refs[i])
 		}
 	}
-	w.engine.Dispatch(driver.Event{Kind: driver.EventMenuClosed, Count: p.id})
-	if len(w.popups) > 0 {
-		postMessageW.Call(w.hwnd, wmPopup, 0, 0)
+	if !w.modalAlive() {
+		w.popups = nil
+		return
+	}
+	w.dispatchModalEvent(driver.Event{Kind: driver.EventMenuClosed, Count: p.id})
+	if len(w.popups) > 0 && w.modalAlive() {
+		modalPostMessageFn(w.hwnd, wmPopup, 0, 0)
 	}
 }
 
 // shownDark reports whether the app shows dark: as it forces, else as
-// the system is.
+// the system is. A tray icon's view follows the taskbar's appearance.
 func (w *window) shownDark() bool {
+	if w.kind == driver.SurfaceTrayIcon {
+		return w.env.Dark
+	}
 	for _, a := range []driver.Appearance{w.appearance, w.host} {
 		switch a {
 		case driver.AppearanceLight:
@@ -1314,6 +1520,10 @@ func (w *window) setWindowFrame(f driver.WindowFrame) {
 	}
 	if panel {
 		w.panelFrameSerial++
+		if f.Move {
+			w.panelFramed = true
+			w.anchor, w.anchorBounds, w.placement, w.align = 0, driver.Bounds{}, driver.WindowPlaceDefault, driver.WindowAlignCenter
+		}
 	}
 	serial := w.panelFrameSerial
 	if w.zoomed() || isIconicWindow(w.hwnd) {
@@ -1388,10 +1598,10 @@ func (w *window) raiseTopmost() {
 	setWindowPos.Call(w.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
 }
 
-// placePanel moves a panel beside the rectangle beside on side when side is set (core.Window.ShowAt), inside the work area of the monitor that holds its center, else beside tray icon anchor, else, with no anchor or none the shell places, to the upper middle of the monitor with the pointer, as macOS shows it.
-func (w *window) placePanel(anchor uint32, beside driver.Bounds, side driver.WindowPlacement) {
+// placePanel moves a panel beside the rectangle beside on side aligned by align when side is set (core.Window.ShowAt), inside the work area of the monitor that holds its center, else beside tray icon anchor, else, with no anchor or none the shell places, to the upper middle of the monitor with the pointer, as macOS shows it.
+func (w *window) placePanel(anchor uint32, beside driver.Bounds, side driver.WindowPlacement, align driver.WindowAlign) {
 	w.cancelPanelFrame()
-	if side != driver.WindowPlaceDefault && w.placeBeside(beside, side) {
+	if side != driver.WindowPlaceDefault && w.placeBeside(beside, side, align) {
 		return
 	}
 	if anchor != 0 && w.placeAtTray(anchor) {
@@ -1443,7 +1653,7 @@ func (w *window) fitPanel(f driver.WindowFrame) {
 			}
 			return
 		case w.placement != driver.WindowPlaceDefault:
-			if placed, ok := w.besidePanelFrame(w.anchorBounds, w.placement, f.Width, f.Height); ok {
+			if placed, ok := w.besidePanelFrame(w.anchorBounds, w.placement, w.align, f.Width, f.Height); ok {
 				w.setPanelFrame(current, placed, false)
 				return
 			}
@@ -1481,14 +1691,20 @@ func (w *window) movePanel(x, y, width, height int32) {
 		return
 	}
 	dpi, _, _ := getDpiForWindow.Call(w.hwnd)
-	if dpi == 0 || float64(dpi)/96 == w.scale {
+	if dpi != 0 && float64(dpi)/96 != w.scale {
+		w.scale = float64(dpi) / 96
+		if w.engine != nil {
+			size := w.point(width, height)
+			w.engine.Resize(driver.Size{Width: size.X, Height: size.Y}, driver.Geometry{})
+			w.updateEnvironment()
+		}
 		return
 	}
-	w.scale = float64(dpi) / 96
 	if w.engine != nil {
-		size := w.point(width, height)
-		w.engine.Resize(driver.Size{Width: size.X, Height: size.Y}, driver.Geometry{})
-		w.updateEnvironment()
+		if f := w.windowFrame(); f != w.env.WindowFrame {
+			w.env.WindowFrame = f
+			w.engine.SetEnvironment(w.env)
+		}
 	}
 }
 
@@ -1520,10 +1736,10 @@ func (w *window) placeAtTray(id uint32) bool {
 	return true
 }
 
-// besidePanelFrame puts the requested size beside at on side, on the monitor
+// besidePanelFrame puts the requested size beside at on side aligned by align, on the monitor
 // that holds at's center at that monitor's scale. Without a new size it uses
 // the panel's current size in points, as on show.
-func (w *window) besidePanelFrame(at driver.Bounds, side driver.WindowPlacement, width, height driver.Points) (rect, bool) {
+func (w *window) besidePanelFrame(at driver.Bounds, side driver.WindowPlacement, align driver.WindowAlign, width, height driver.Points) (rect, bool) {
 	monitors := monitorLayout()
 	if len(monitors) == 0 {
 		return rect{}, false
@@ -1550,14 +1766,14 @@ func (w *window) besidePanelFrame(at driver.Bounds, side driver.WindowPlacement,
 		return rect{}, false
 	}
 	size := driver.Size{Width: driver.Points(float64(cx) / on.scale), Height: driver.Points(float64(cy) / on.scale)}
-	p, _ := driver.PlaceWindow(at, size, on.display.VisibleFrame, side)
+	p, _ := driver.PlaceWindow(at, size, on.display.VisibleFrame, side, align)
 	x, y := on.pixel(p.X, p.Y)
 	return rect{x, y, x + cx, y + cy}, true
 }
 
-// placeBeside moves a panel beside at, a rectangle in Env.Displays' points, on side, sized at the scale of the monitor it goes on; false where there is no monitor or the panel has no size yet.
-func (w *window) placeBeside(at driver.Bounds, side driver.WindowPlacement) bool {
-	r, ok := w.besidePanelFrame(at, side, 0, 0)
+// placeBeside moves a panel beside at, a rectangle in Env.Displays' points, on side aligned by align, sized at the scale of the monitor it goes on; false where there is no monitor or the panel has no size yet.
+func (w *window) placeBeside(at driver.Bounds, side driver.WindowPlacement, align driver.WindowAlign) bool {
+	r, ok := w.besidePanelFrame(at, side, align, 0, 0)
 	if !ok {
 		return false
 	}

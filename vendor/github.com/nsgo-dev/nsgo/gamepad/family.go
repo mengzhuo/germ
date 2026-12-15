@@ -129,6 +129,11 @@ func parseWebGamepadID(id string) (vendorID, productID uint16) {
 			}
 		}
 	}
+	// Windows HID-style format: "...VID_054C&PID_0CE6..."
+	if vid, ok := parseLabeledHex16(id, "vid_"); ok {
+		pid, _ := parseLabeledHex16(id, "pid_")
+		return vid, pid
+	}
 	return 0, 0
 }
 
@@ -160,7 +165,7 @@ func parseHex16(s string) (uint16, bool) {
 	if len(s) == 0 || len(s) > 4 {
 		return 0, false
 	}
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if !isHexDigit(s[i]) {
 			return 0, false
 		}

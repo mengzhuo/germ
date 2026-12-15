@@ -2,6 +2,7 @@ package driver
 
 import (
 	"cmp"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -349,6 +350,12 @@ func (a *Animator) end(r *arun, finished bool) {
 // settles, so the backend keeps its frame callback.
 func (a *Animator) Running() bool { return len(a.runs) > 0 || len(a.settling) > 0 }
 
+// HasPending reports whether any bound view, canvas, or native prop has
+// changes waiting to be applied.
+func (a *Animator) HasPending() bool {
+	return len(a.changed) > 0 || a.viewsStale || a.canvasesStale || a.nativesStale
+}
+
 // Ending reports whether something runs that ends on its own: an
 // animation without an endless loop that is not marked Endless, or a
 // settling clamp. Tests wait for
@@ -683,11 +690,9 @@ func (a *Animator) drive(m map[NodeID][2]uint32, view NodeID, p Point) bool {
 		}
 	}
 	// Scrolling again ends the settling where it is.
-	for n := range a.settling {
-		if a.dependsOn(n.op.Input, ids) {
-			delete(a.settling, n)
-		}
-	}
+	maps.DeleteFunc(a.settling, func(n *anode, _ bool) bool {
+		return a.dependsOn(n.op.Input, ids)
+	})
 	a.touch()
 	return true
 }

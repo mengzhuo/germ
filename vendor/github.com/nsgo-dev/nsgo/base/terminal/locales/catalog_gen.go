@@ -5,13 +5,16 @@ package locales
 import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/i18n"
+	"maps"
+	"sync"
+	"sync/atomic"
 )
 
 // Source is the language the messages are written in.
 const Source = "en"
 
-// Catalog holds the messages' languages: en, the source, zh-Hans, and those other packages supply.
-var Catalog = i18n.NewCatalog("en", "zh-Hans")
+// Catalog holds the messages' languages: en, the source, ja, zh-Hans, and those other packages supply.
+var Catalog = i18n.NewCatalog("en", "ja", "zh-Hans")
 
 // Messages say the messages in one language, their times in the hour
 // cycle hc the user set; with mark, the source's with their arguments
@@ -52,7 +55,9 @@ type Translation struct {
 	ProcessExitedWithCode func(code int) string
 }
 
-var supplied = map[string]Translation{}
+var supplyMu sync.Mutex
+
+var supplied atomic.Pointer[map[string]Translation]
 
 // The indexes of the messages without arguments in the tables.
 const (
@@ -107,6 +112,13 @@ var textsEn = i18n.NewTexts("[Process exited][Disconnected]EscTabCtrlAltLeft arr
 		10, 5,
 	})
 
+// textsJa are the messages without arguments in ja.
+var textsJa = i18n.NewTexts("[プロセスが完了しました][接続が解除されました]EscTabCtrlAlt左矢印右矢印上矢印下矢印HomeEndページアップページダウンコピーペーストすべてを選択クリア",
+	[]uint16{
+		35, 32, 3, 3, 4, 3, 9, 9, 9, 9, 4, 3, 18, 18, 9, 12,
+		18, 9,
+	})
+
 // textsZhHans are the messages without arguments in zh-Hans.
 var textsZhHans = i18n.NewTexts("[进程已退出][连接已断开]EscTabCtrlAlt左方向键右方向键上方向键下方向键HomeEnd向上翻页向下翻页复制粘贴全选清空",
 	[]uint16{
@@ -120,6 +132,8 @@ func texts(lang string) *i18n.Texts {
 	switch lang {
 	case "en":
 		return textsEn
+	case "ja":
+		return textsJa
 	case "zh-Hans":
 		return textsZhHans
 	}
@@ -128,7 +142,7 @@ func texts(lang string) *i18n.Texts {
 
 // suppliedTexts are the messages without arguments other packages
 // supply, by language and index.
-var suppliedTexts = map[string]*[numTexts]string{}
+var suppliedTexts atomic.Pointer[map[string]*[numTexts]string]
 
 // text says the message without arguments at i in the language of msgs,
 // else of the languages it falls back to, else of the source.
@@ -138,9 +152,12 @@ func (msgs Messages) text(i int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, textsEn.At(i))
 	}
+	st := suppliedTexts.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if t := suppliedTexts[lang]; t != nil && t[i] != "" {
-			return t[i]
+		if st != nil {
+			if t := (*st)[lang]; t != nil && t[i] != "" {
+				return t[i]
+			}
 		}
 		if lang == "" {
 			return textsEn.At(i)
@@ -165,23 +182,37 @@ func textFor(cx *core.Scope, i int) string {
 // nsgo writes the calls, in the package that supplies them, which runs
 // them as it initializes.
 func Supply(lang string, t Translation) {
+	supplyMu.Lock()
+	defer supplyMu.Unlock()
 	if len(t.Texts) > 0 {
-		st := suppliedTexts[lang]
-		if st == nil {
-			st = new([numTexts]string)
-			suppliedTexts[lang] = st
+		next := map[string]*[numTexts]string{}
+		if old := suppliedTexts.Load(); old != nil {
+			next = make(map[string]*[numTexts]string, len(*old)+1)
+			maps.Copy(next, *old)
+		}
+		var st [numTexts]string
+		if prev := next[lang]; prev != nil {
+			st = *prev
 		}
 		for i, key := range keyOfText {
 			if s, ok := t.Texts[key]; ok {
 				st[i] = s
 			}
 		}
+		next[lang] = &st
+		suppliedTexts.Store(&next)
 	}
-	s := supplied[lang]
+	next := map[string]Translation{}
+	if old := supplied.Load(); old != nil {
+		next = make(map[string]Translation, len(*old)+1)
+		maps.Copy(next, *old)
+	}
+	s := next[lang]
 	if t.ProcessExitedWithCode != nil {
 		s.ProcessExitedWithCode = t.ProcessExitedWithCode
 	}
-	supplied[lang] = s
+	next[lang] = s
+	supplied.Store(&next)
 	Catalog.Add(lang)
 }
 
@@ -216,13 +247,18 @@ func (msgs Messages) ProcessExitedWithCode(code int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ProcessExitedWithCode(code))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ProcessExitedWithCode; f != nil {
-			return f(code)
+		if s != nil {
+			if f := (*s)[lang].ProcessExitedWithCode; f != nil {
+				return f(code)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return "[Process exited with code " + msgs.arg(i18n.FormatNumber("en", float64(code))) + "]"
+		case "ja":
+			return "[プロセスが終了コード " + i18n.FormatNumber("ja", float64(code)) + " で終了しました]"
 		case "zh-Hans":
 			return "[进程已退出，退出码 " + i18n.FormatNumber("zh-Hans", float64(code)) + "]"
 		}

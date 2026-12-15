@@ -5,13 +5,16 @@ package locales
 import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/i18n"
+	"maps"
+	"sync"
+	"sync/atomic"
 )
 
 // Source is the language the messages are written in.
 const Source = "en"
 
-// Catalog holds the messages' languages: en, the source, zh-Hans, and those other packages supply.
-var Catalog = i18n.NewCatalog("en", "zh-Hans")
+// Catalog holds the messages' languages: en, the source, ja, zh-Hans, and those other packages supply.
+var Catalog = i18n.NewCatalog("en", "ja", "zh-Hans")
 
 // Messages say the messages in one language, their times in the hour
 // cycle hc the user set; with mark, the source's with their arguments
@@ -62,7 +65,9 @@ type Translation struct {
 	StateLevel       func(level string) string
 }
 
-var supplied = map[string]Translation{}
+var supplyMu sync.Mutex
+
+var supplied atomic.Pointer[map[string]Translation]
 
 // The indexes of the messages without arguments in the tables.
 const (
@@ -87,6 +92,7 @@ const (
 	textExitFullScreen
 	textClose
 	textCancel
+	textOk
 	textScanCode
 	textTakePhoto
 	textGuideDragHint
@@ -139,6 +145,16 @@ const (
 	textStatePressed
 	textStateBusy
 	textSpokenSeparator
+	textKeyEnter
+	textKeyEscape
+	textKeyTab
+	textKeyBackspace
+	textKeyDelete
+	textKeyHome
+	textKeyEnd
+	textKeyPageUp
+	textKeyPageDown
+	textKeySpace
 	numTexts
 )
 
@@ -166,6 +182,7 @@ var keyOfText = [numTexts]string{
 	"exitFullScreen",
 	"close",
 	"cancel",
+	"ok",
 	"scanCode",
 	"takePhoto",
 	"guideDragHint",
@@ -218,26 +235,49 @@ var keyOfText = [numTexts]string{
 	"statePressed",
 	"stateBusy",
 	"spokenSeparator",
+	"keyEnter",
+	"keyEscape",
+	"keyTab",
+	"keyBackspace",
+	"keyDelete",
+	"keyHome",
+	"keyEnd",
+	"keyPageUp",
+	"keyPageDown",
+	"keySpace",
 }
 
 // textsEn are the messages without arguments in en.
-var textsEn = i18n.NewTexts("EditWindowAboutHideHide OthersShow AllQuitUndoRedoCutCopyPasteDeleteSelect AllMinimizeZoomToggle Full ScreenEnter Full ScreenExit Full ScreenCloseCancelScan CodeTake PhotoDragAccessibilityDevice Control and Data AccessScreen RecordingScreen & System Audio RecordingInput MonitoringFull Disk AccessApp ManagementDeveloper ToolsBluetoothMedia & Apple MusicYou can close this page and return to the app.Paste and Match StyleStart SpeakingStop SpeakingBring All to FrontCheck for Updates…ServicesHelplinktabsearch boxstatusmenumenu itemdialogalerttablegridrowcolumn headercelltree gridrow headerspin buttonlist boxoptioncombo boxgroupregionnavigationtreetree itemtoolbarpartially checkedexpandedcollapsedpressedbusy, ",
+var textsEn = i18n.NewTexts("EditWindowAboutHideHide OthersShow AllQuitUndoRedoCutCopyPasteDeleteSelect AllMinimizeZoomToggle Full ScreenEnter Full ScreenExit Full ScreenCloseCancelOKScan CodeTake PhotoDragAccessibilityDevice Control and Data AccessScreen RecordingScreen & System Audio RecordingInput MonitoringFull Disk AccessApp ManagementDeveloper ToolsBluetoothMedia & Apple MusicYou can close this page and return to the app.Paste and Match StyleStart SpeakingStop SpeakingBring All to FrontCheck for Updates…ServicesHelplinktabsearch boxstatusmenumenu itemdialogalerttablegridrowcolumn headercelltree gridrow headerspin buttonlist boxoptioncombo boxgroupregionnavigationtreetree itemtoolbarpartially checkedexpandedcollapsedpressedbusy, EnterEscTabBackspaceDelHomeEndPgUpPgDnSpace",
 	[]uint16{
 		4, 6, 5, 4, 11, 8, 4, 4, 4, 3, 4, 5, 6, 10, 8, 4,
-		18, 17, 16, 5, 6, 9, 10, 4, 13, 30, 16, 31, 16, 16, 14, 15,
-		9, 19, 46, 21, 14, 13, 18, 20, 8, 4, 4, 3, 10, 6, 4, 9,
-		6, 5, 5, 4, 3, 13, 4, 9, 10, 11, 8, 6, 9, 5, 6, 10,
-		4, 9, 7, 17, 8, 9, 7, 4, 2,
+		18, 17, 16, 5, 6, 2, 9, 10, 4, 13, 30, 16, 31, 16, 16, 14,
+		15, 9, 19, 46, 21, 14, 13, 18, 20, 8, 4, 4, 3, 10, 6, 4,
+		9, 6, 5, 5, 4, 3, 13, 4, 9, 10, 11, 8, 6, 9, 5, 6,
+		10, 4, 9, 7, 17, 8, 9, 7, 4, 2, 5, 3, 3, 9, 3, 4,
+		3, 4, 4, 5,
+	})
+
+// textsJa are the messages without arguments in ja.
+var textsJa = i18n.NewTexts("編集ウィンドウこのアプリについて隠すほかを隠すすべてを表示終了取り消すやり直すカットコピーペースト削除すべてを選択しまう拡大/縮小フルスクリーンの切り替えフルスクリーンにするフルスクリーンを解除閉じるキャンセルOKコードをスキャン写真を撮るドラッグアクセシビリティデバイスコントロールとデータアクセス画面収録画面収録とシステムオーディオ録音入力監視フルディスクアクセスアプリ管理デベロッパツールBluetoothメディアとApple Musicこのページを閉じてアプリに戻ることができます。ペーストしてスタイルを合わせる読み上げを開始読み上げを停止すべてを手前に移動アップデートを確認…サービスヘルプリンクタブ検索ボックスステータスメニューメニュー項目ダイアログアラート表グリッド行列見出しセルツリーグリッド行見出しスピンボタンリストボックスオプションコンボボックスグループ領域ナビゲーションツリーツリー項目ツールバー一部選択済み展開済み折りたたみ済み押下状態処理中、EnterEscTabBackspaceDelHomeEndPgUpPgDnスペース",
+	[]uint16{
+		6, 15, 27, 6, 15, 18, 6, 12, 12, 9, 9, 12, 6, 18, 9, 13,
+		36, 30, 30, 9, 15, 2, 24, 15, 12, 24, 54, 12, 48, 12, 30, 15,
+		24, 9, 26, 69, 45, 21, 21, 27, 30, 12, 9, 9, 6, 18, 15, 12,
+		18, 15, 12, 3, 12, 3, 12, 6, 21, 12, 18, 21, 15, 21, 12, 6,
+		21, 9, 15, 15, 18, 12, 21, 12, 9, 3, 5, 3, 3, 9, 3, 4,
+		3, 4, 4, 12,
 	})
 
 // textsZhHans are the messages without arguments in zh-Hans.
-var textsZhHans = i18n.NewTexts("编辑窗口关于隐藏隐藏其他全部显示退出撤销重做剪切复制粘贴删除全选最小化缩放切换全屏幕进入全屏幕退出全屏幕关闭取消扫码拍照拖移辅助功能设备控制和数据访问录屏录屏与系统录音输入监控完全磁盘访问权限App管理开发者工具蓝牙媒体与Apple Music现在可以关闭此页面并返回应用。粘贴并匹配样式开始讲话停止讲话前置全部窗口检查更新…服务帮助链接标签页搜索框状态菜单菜单项对话框提醒表格网格行列标题单元格树形网格行标题微调按钮列表框选项组合框分组区域导航树形视图树形项工具栏部分选中已展开已收起已按下忙碌，",
+var textsZhHans = i18n.NewTexts("编辑窗口关于隐藏隐藏其他全部显示退出撤销重做剪切复制粘贴删除全选最小化缩放切换全屏幕进入全屏幕退出全屏幕关闭取消好扫码拍照拖移辅助功能设备控制和数据访问录屏录屏与系统录音输入监控完全磁盘访问权限App管理开发者工具蓝牙媒体与Apple Music现在可以关闭此页面并返回应用。粘贴并匹配样式开始讲话停止讲话前置全部窗口检查更新…服务帮助链接标签页搜索框状态菜单菜单项对话框提醒表格网格行列标题单元格树形网格行标题微调按钮列表框选项组合框分组区域导航树形视图树形项工具栏部分选中已展开已收起已按下忙碌，回车EscTab退格删除HomeEndPgUpPgDn空格",
 	[]uint16{
 		6, 6, 6, 6, 12, 12, 6, 6, 6, 6, 6, 6, 6, 6, 9, 6,
-		15, 15, 15, 6, 6, 6, 6, 6, 12, 27, 6, 21, 12, 24, 9, 15,
-		6, 20, 45, 21, 12, 12, 18, 15, 6, 6, 6, 9, 9, 6, 6, 9,
-		9, 6, 6, 6, 3, 9, 9, 12, 9, 12, 9, 6, 9, 6, 6, 6,
-		12, 9, 9, 12, 9, 9, 9, 6, 3,
+		15, 15, 15, 6, 6, 3, 6, 6, 6, 12, 27, 6, 21, 12, 24, 9,
+		15, 6, 20, 45, 21, 12, 12, 18, 15, 6, 6, 6, 9, 9, 6, 6,
+		9, 9, 6, 6, 6, 3, 9, 9, 12, 9, 12, 9, 6, 9, 6, 6,
+		6, 12, 9, 9, 12, 9, 9, 9, 6, 3, 6, 3, 3, 6, 6, 4,
+		3, 4, 4, 6,
 	})
 
 // texts returns the messages without arguments in lang, nil for a
@@ -246,6 +286,8 @@ func texts(lang string) *i18n.Texts {
 	switch lang {
 	case "en":
 		return textsEn
+	case "ja":
+		return textsJa
 	case "zh-Hans":
 		return textsZhHans
 	}
@@ -254,7 +296,7 @@ func texts(lang string) *i18n.Texts {
 
 // suppliedTexts are the messages without arguments other packages
 // supply, by language and index.
-var suppliedTexts = map[string]*[numTexts]string{}
+var suppliedTexts atomic.Pointer[map[string]*[numTexts]string]
 
 // text says the message without arguments at i in the language of msgs,
 // else of the languages it falls back to, else of the source.
@@ -264,9 +306,12 @@ func (msgs Messages) text(i int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, textsEn.At(i))
 	}
+	st := suppliedTexts.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if t := suppliedTexts[lang]; t != nil && t[i] != "" {
-			return t[i]
+		if st != nil {
+			if t := (*st)[lang]; t != nil && t[i] != "" {
+				return t[i]
+			}
 		}
 		if lang == "" {
 			return textsEn.At(i)
@@ -291,19 +336,32 @@ func textFor(cx *core.Scope, i int) string {
 // nsgo writes the calls, in the package that supplies them, which runs
 // them as it initializes.
 func Supply(lang string, t Translation) {
+	supplyMu.Lock()
+	defer supplyMu.Unlock()
 	if len(t.Texts) > 0 {
-		st := suppliedTexts[lang]
-		if st == nil {
-			st = new([numTexts]string)
-			suppliedTexts[lang] = st
+		next := map[string]*[numTexts]string{}
+		if old := suppliedTexts.Load(); old != nil {
+			next = make(map[string]*[numTexts]string, len(*old)+1)
+			maps.Copy(next, *old)
+		}
+		var st [numTexts]string
+		if prev := next[lang]; prev != nil {
+			st = *prev
 		}
 		for i, key := range keyOfText {
 			if s, ok := t.Texts[key]; ok {
 				st[i] = s
 			}
 		}
+		next[lang] = &st
+		suppliedTexts.Store(&next)
 	}
-	s := supplied[lang]
+	next := map[string]Translation{}
+	if old := supplied.Load(); old != nil {
+		next = make(map[string]Translation, len(*old)+1)
+		maps.Copy(next, *old)
+	}
+	s := next[lang]
 	if t.AboutApp != nil {
 		s.AboutApp = t.AboutApp
 	}
@@ -322,7 +380,8 @@ func Supply(lang string, t Translation) {
 	if t.StateLevel != nil {
 		s.StateLevel = t.StateLevel
 	}
-	supplied[lang] = s
+	next[lang] = s
+	supplied.Store(&next)
 	Catalog.Add(lang)
 }
 
@@ -371,13 +430,18 @@ func (msgs Messages) AboutApp(app string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.AboutApp(app))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].AboutApp; f != nil {
-			return f(app)
+		if s != nil {
+			if f := (*s)[lang].AboutApp; f != nil {
+				return f(app)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return "About " + msgs.arg(app)
+		case "ja":
+			return app + "について"
 		case "zh-Hans":
 			return "关于 " + app
 		}
@@ -402,13 +466,18 @@ func (msgs Messages) HideApp(app string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.HideApp(app))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].HideApp; f != nil {
-			return f(app)
+		if s != nil {
+			if f := (*s)[lang].HideApp; f != nil {
+				return f(app)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return "Hide " + msgs.arg(app)
+		case "ja":
+			return app + "を隠す"
 		case "zh-Hans":
 			return "隐藏 " + app
 		}
@@ -447,13 +516,18 @@ func (msgs Messages) QuitApp(app string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.QuitApp(app))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].QuitApp; f != nil {
-			return f(app)
+		if s != nil {
+			if f := (*s)[lang].QuitApp; f != nil {
+				return f(app)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return "Quit " + msgs.arg(app)
+		case "ja":
+			return app + "を終了"
 		case "zh-Hans":
 			return "退出 " + app
 		}
@@ -560,6 +634,15 @@ func Cancel(cx *core.Scope) string { return textFor(cx, textCancel) }
 // Cancel is the package's Cancel in the language of msgs.
 func (msgs Messages) Cancel() string { return msgs.text(textCancel) }
 
+// Ok says "OK"
+// in the language the app shows under cx.
+//
+// The default dismissal button of an alert shown with no actions.
+func Ok(cx *core.Scope) string { return textFor(cx, textOk) }
+
+// Ok is the package's Ok in the language of msgs.
+func (msgs Messages) Ok() string { return msgs.text(textOk) }
+
 // ScanCode says "Scan Code"
 // in the language the app shows under cx.
 func ScanCode(cx *core.Scope) string { return textFor(cx, textScanCode) }
@@ -589,13 +672,18 @@ func (msgs Messages) GuideDrag(app string, permission string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.GuideDrag(app, permission))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].GuideDrag; f != nil {
-			return f(app, permission)
+		if s != nil {
+			if f := (*s)[lang].GuideDrag; f != nil {
+				return f(app, permission)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return "Drag " + msgs.arg(app) + " to the list above to allow " + msgs.arg(permission) + "."
+		case "ja":
+			return permission + "を許可するには、" + app + "を上のリストにドラッグしてください。"
 		case "zh-Hans":
 			return "将 " + app + " 拖到上方列表以允许“" + permission + "”。"
 		}
@@ -940,13 +1028,18 @@ func (msgs Messages) RoleHeadingLevel(level string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.RoleHeadingLevel(level))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].RoleHeadingLevel; f != nil {
-			return f(level)
+		if s != nil {
+			if f := (*s)[lang].RoleHeadingLevel; f != nil {
+				return f(level)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return "heading level " + msgs.arg(level)
+		case "ja":
+			return "見出しレベル " + level
 		case "zh-Hans":
 			return level + " 级标题"
 		}
@@ -964,13 +1057,18 @@ func (msgs Messages) StateLevel(level string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.StateLevel(level))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].StateLevel; f != nil {
-			return f(level)
+		if s != nil {
+			if f := (*s)[lang].StateLevel; f != nil {
+				return f(level)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return "level " + msgs.arg(level)
+		case "ja":
+			return "レベル " + level
 		case "zh-Hans":
 			return "第 " + level + " 级"
 		}
@@ -1111,3 +1209,93 @@ func SpokenSeparator(cx *core.Scope) string { return textFor(cx, textSpokenSepar
 
 // SpokenSeparator is the package's SpokenSeparator in the language of msgs.
 func (msgs Messages) SpokenSeparator() string { return msgs.text(textSpokenSeparator) }
+
+// KeyEnter says "Enter"
+// in the language the app shows under cx.
+//
+// The Enter key's word label in shortcuts and key hints on non-Apple platforms.
+func KeyEnter(cx *core.Scope) string { return textFor(cx, textKeyEnter) }
+
+// KeyEnter is the package's KeyEnter in the language of msgs.
+func (msgs Messages) KeyEnter() string { return msgs.text(textKeyEnter) }
+
+// KeyEscape says "Esc"
+// in the language the app shows under cx.
+//
+// The Escape key's word label in shortcuts and key hints on non-Apple platforms.
+func KeyEscape(cx *core.Scope) string { return textFor(cx, textKeyEscape) }
+
+// KeyEscape is the package's KeyEscape in the language of msgs.
+func (msgs Messages) KeyEscape() string { return msgs.text(textKeyEscape) }
+
+// KeyTab says "Tab"
+// in the language the app shows under cx.
+//
+// The Tab key's word label in shortcuts and key hints on non-Apple platforms.
+func KeyTab(cx *core.Scope) string { return textFor(cx, textKeyTab) }
+
+// KeyTab is the package's KeyTab in the language of msgs.
+func (msgs Messages) KeyTab() string { return msgs.text(textKeyTab) }
+
+// KeyBackspace says "Backspace"
+// in the language the app shows under cx.
+//
+// The Backspace key's word label in shortcuts and key hints on non-Apple platforms.
+func KeyBackspace(cx *core.Scope) string { return textFor(cx, textKeyBackspace) }
+
+// KeyBackspace is the package's KeyBackspace in the language of msgs.
+func (msgs Messages) KeyBackspace() string { return msgs.text(textKeyBackspace) }
+
+// KeyDelete says "Del"
+// in the language the app shows under cx.
+//
+// The Delete key's word label in shortcuts and key hints on non-Apple platforms.
+func KeyDelete(cx *core.Scope) string { return textFor(cx, textKeyDelete) }
+
+// KeyDelete is the package's KeyDelete in the language of msgs.
+func (msgs Messages) KeyDelete() string { return msgs.text(textKeyDelete) }
+
+// KeyHome says "Home"
+// in the language the app shows under cx.
+//
+// The Home key's word label in shortcuts and key hints on non-Apple platforms.
+func KeyHome(cx *core.Scope) string { return textFor(cx, textKeyHome) }
+
+// KeyHome is the package's KeyHome in the language of msgs.
+func (msgs Messages) KeyHome() string { return msgs.text(textKeyHome) }
+
+// KeyEnd says "End"
+// in the language the app shows under cx.
+//
+// The End key's word label in shortcuts and key hints on non-Apple platforms.
+func KeyEnd(cx *core.Scope) string { return textFor(cx, textKeyEnd) }
+
+// KeyEnd is the package's KeyEnd in the language of msgs.
+func (msgs Messages) KeyEnd() string { return msgs.text(textKeyEnd) }
+
+// KeyPageUp says "PgUp"
+// in the language the app shows under cx.
+//
+// The Page Up key's word label in shortcuts and key hints on non-Apple platforms.
+func KeyPageUp(cx *core.Scope) string { return textFor(cx, textKeyPageUp) }
+
+// KeyPageUp is the package's KeyPageUp in the language of msgs.
+func (msgs Messages) KeyPageUp() string { return msgs.text(textKeyPageUp) }
+
+// KeyPageDown says "PgDn"
+// in the language the app shows under cx.
+//
+// The Page Down key's word label in shortcuts and key hints on non-Apple platforms.
+func KeyPageDown(cx *core.Scope) string { return textFor(cx, textKeyPageDown) }
+
+// KeyPageDown is the package's KeyPageDown in the language of msgs.
+func (msgs Messages) KeyPageDown() string { return msgs.text(textKeyPageDown) }
+
+// KeySpace says "Space"
+// in the language the app shows under cx.
+//
+// The Space key's word label in shortcuts and key hints on every platform.
+func KeySpace(cx *core.Scope) string { return textFor(cx, textKeySpace) }
+
+// KeySpace is the package's KeySpace in the language of msgs.
+func (msgs Messages) KeySpace() string { return msgs.text(textKeySpace) }

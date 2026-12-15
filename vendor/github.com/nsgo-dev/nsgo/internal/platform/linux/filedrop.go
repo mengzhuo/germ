@@ -224,21 +224,21 @@ type gSList struct {
 
 func dropMotionCallback(target uintptr, x, y float64, data uintptr) uint32 {
 	w := windowOf(data)
-	if w == nil || w.closing {
+	if w == nil || w.closing.Load() {
 		return 0
 	}
 	return w.dragOver(driver.Point{X: driver.Points(x), Y: driver.Points(y)})
 }
 
 func dropLeaveCallback(target uintptr, data uintptr) {
-	if w := windowOf(data); w != nil && !w.closing {
+	if w := windowOf(data); w != nil && !w.closing.Load() {
 		w.setDropOver(nil)
 	}
 }
 
 func dropCallback(target, value uintptr, x, y float64, data uintptr) int32 {
 	w := windowOf(data)
-	if w == nil || w.closing {
+	if w == nil || w.closing.Load() {
 		return 0
 	}
 	return boolInt(w.dropFiles(driver.Point{X: driver.Points(x), Y: driver.Points(y)}, fileURIs(value)))
@@ -255,10 +255,10 @@ var (
 	gTypeCheckValueHolds      func(uintptr, uintptr) int32
 	gValueGetBoxed            func(uintptr) uintptr
 	gValueGetObject           func(uintptr) uintptr
-	gValueInit                func(uintptr, uintptr) uintptr
-	gValueTakeBoxed           func(uintptr, uintptr)
-	gValueTakeObject          func(uintptr, uintptr)
-	gValueUnset               func(uintptr)
+	gValueInit                func(*gValue, uintptr)
+	gValueTakeBoxed           func(*gValue, uintptr)
+	gValueTakeObject          func(*gValue, uintptr)
+	gValueUnset               func(*gValue)
 	gSlistFree                func(uintptr)
 	gFileGetType              func() uintptr
 	gFileGetPath              func(uintptr) uintptr
@@ -277,8 +277,8 @@ func bindFileDrop() {
 	purego.RegisterLibFunc(&gValueGetBoxed, gobjectLib, "g_value_get_boxed")
 	purego.RegisterLibFunc(&gValueGetObject, gobjectLib, "g_value_get_object")
 	bindSyscall(&gValueInit, gobjectLib, "g_value_init")
-	purego.RegisterLibFunc(&gValueTakeBoxed, gobjectLib, "g_value_take_boxed")
-	purego.RegisterLibFunc(&gValueTakeObject, gobjectLib, "g_value_take_object")
+	bindSyscall(&gValueTakeBoxed, gobjectLib, "g_value_take_boxed")
+	bindSyscall(&gValueTakeObject, gobjectLib, "g_value_take_object")
 	bindSyscall(&gValueUnset, gobjectLib, "g_value_unset")
 	purego.RegisterLibFunc(&gSlistFree, glibLib, "g_slist_free")
 	purego.RegisterLibFunc(&gFileGetType, gioLib, "g_file_get_type")

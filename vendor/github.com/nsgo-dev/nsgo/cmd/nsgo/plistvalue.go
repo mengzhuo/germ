@@ -7,7 +7,6 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"sort"
 	"strconv"
 
 	"github.com/nsgo-dev/nsgo/internal/appstartup"
@@ -21,23 +20,68 @@ func (p *project) SetsInfo(key string) bool {
 
 // InfoPlist is apple.info as the Info.plist holds it: with NSLocalNetworkUsageDescription, NSBonjourServices also lists the Bonjour type core.PermissionLocalNetwork asks with (appstartup.LocalNetworkProbeType), after the app's own, as iOS refuses to browse a type it does not list.
 func (p *project) InfoPlist() (map[string]any, error) {
-	if _, ok := p.Apple.Info["NSLocalNetworkUsageDescription"]; !ok {
+	return p.infoPlist(false, false)
+}
+
+// RefreshInfoPlist is InfoPlist for iOS and tvOS, the systems whose BGTaskScheduler runs core.OnBackgroundRefresh and core.OnBackgroundProcessing: with background.refresh and/or background.processing, BGTaskSchedulerPermittedIdentifiers lists the permitted tasks and UIBackgroundModes adds fetch and/or processing, after the app's own. macOS and watchOS plists leave them out, as nothing there reads them.
+func (p *project) RefreshInfoPlist() (map[string]any, error) {
+	return p.infoPlist(p.Background.Refresh, p.Background.Processing)
+}
+
+func (p *project) infoPlist(refresh, processing bool) (map[string]any, error) {
+	_, network := p.Apple.Info["NSLocalNetworkUsageDescription"]
+	if !network && !refresh && !processing {
 		return p.Apple.Info, nil
 	}
 	info := maps.Clone(p.Apple.Info)
-	var services []any
-	switch v := info["NSBonjourServices"].(type) {
+	if info == nil {
+		info = map[string]any{}
+	}
+	if network {
+		if err := appendInfoList(info, "NSBonjourServices", appstartup.LocalNetworkProbeType, "service types, such as [_example._tcp]"); err != nil {
+			return nil, err
+		}
+	}
+	if refresh {
+		if err := appendInfoList(info, "BGTaskSchedulerPermittedIdentifiers", p.backgroundRefreshTask(), "task identifiers"); err != nil {
+			return nil, err
+		}
+		if err := appendInfoList(info, "UIBackgroundModes", "fetch", "background modes, such as [audio]"); err != nil {
+			return nil, err
+		}
+	}
+	if processing {
+		if err := appendInfoList(info, "BGTaskSchedulerPermittedIdentifiers", p.backgroundProcessingTask(), "task identifiers"); err != nil {
+			return nil, err
+		}
+		if err := appendInfoList(info, "UIBackgroundModes", "processing", "background modes, such as [audio]"); err != nil {
+			return nil, err
+		}
+	}
+	return info, nil
+}
+
+// backgroundRefreshTask is the identifier of the BGTaskScheduler task core.OnBackgroundRefresh runs in on iOS and tvOS, which the backend registers as the bundle's identifier with this suffix.
+func (p *project) backgroundRefreshTask() string { return p.ID + ".refresh" }
+
+// backgroundProcessingTask is the identifier of the BGTaskScheduler task core.OnBackgroundProcessing runs in on iOS and tvOS.
+func (p *project) backgroundProcessingTask() string { return p.ID + ".processing" }
+
+// appendInfoList appends value to info's list key, unless it lists it already, as apple.info may give the key itself; what describes the list's values in the error for a key that is not a list.
+func appendInfoList(info map[string]any, key, value, what string) error {
+	var list []any
+	switch v := info[key].(type) {
 	case nil:
 	case []any:
-		services = slices.Clone(v)
+		list = slices.Clone(v)
 	default:
-		return nil, fmt.Errorf("apple.info: NSBonjourServices must be a list of service types, such as [_example._tcp]")
+		return fmt.Errorf("apple.info: %s must be a list of %s", key, what)
 	}
-	if !slices.Contains(services, any(appstartup.LocalNetworkProbeType)) {
-		services = append(services, appstartup.LocalNetworkProbeType)
+	if !slices.Contains(list, any(value)) {
+		list = append(list, value)
 	}
-	info["NSBonjourServices"] = services
-	return info, nil
+	info[key] = list
+	return nil
 }
 
 // InfoValue writes the types apple.info can express in an Info.plist.
@@ -71,11 +115,7 @@ func (*project) InfoValue(value any) (string, error) {
 			out.WriteString("<real>" + strconv.FormatFloat(v, 'g', -1, 64) + "</real>")
 		case map[string]any:
 			out.WriteString("<dict>")
-			keys := make([]string, 0, len(v))
-			for key := range v {
-				keys = append(keys, key)
-			}
-			sort.Strings(keys)
+			keys := slices.Sorted(maps.Keys(v))
 			for _, key := range keys {
 				out.WriteString("<key>")
 				if err := xml.EscapeText(&out, []byte(key)); err != nil {

@@ -4,13 +4,14 @@ package windows
 
 import (
 	"errors"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"unicode/utf16"
 	"unsafe"
+
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 const (
@@ -91,7 +92,7 @@ func loginTurnedOff(approved []byte) bool {
 
 func setLaunchAtLogin(on bool, id string) {
 	if err := setLoginEntry(on, id); err != nil {
-		log.Printf("nsgo: launch at login: %v", err)
+		logging.Errorf("nsgo: launch at login: %v", err)
 	}
 }
 
@@ -136,7 +137,7 @@ func deleteRegValue(path, name string) error {
 	}
 	defer syscall.RegCloseKey(key)
 	result, _, _ := regDeleteValueW.Call(uintptr(key), uintptr(unsafe.Pointer(wide(name))))
-	if err := registryError(result); err != nil && err != syscall.ERROR_FILE_NOT_FOUND {
+	if err := registryError(result); err != nil && !errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) {
 		return err
 	}
 	return nil

@@ -5,17 +5,16 @@ package apple
 import (
 	"fmt"
 	"image"
-	"log"
 	"math"
 	"strings"
 	"structs"
 	"sync"
 	"unsafe"
 
-	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/canvasshade"
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 	"github.com/nsgo-dev/nsgo/internal/shaderir/msl"
@@ -29,28 +28,22 @@ import (
 // process on a goroutine, as a shader view's does; a canvas that drew
 // before its program was ready draws again once it is.
 
-// shadeCanvas runs a shaded op, set by EnableCanvasShaders: nil leaves
+// shadeCanvas runs a shaded op, set by EnableCanvasShaders: unset leaves
 // DrawShader out and draws shaded images plain.
-var shadeCanvas func(p *player, op *driver.DrawOp) bool
+var shadeCanvas driver.Service[func(p *player, op *driver.DrawOp) bool]
 
 // EnableCanvasShaders links the Metal path of canvas ops that shade with
 // programs.
 func EnableCanvasShaders() {
-	if shadeCanvas == nil {
-		shadeCanvas = (*player).shade
-	}
+	shadeCanvas.Enable((*player).shade)
 }
 
 // shaded runs op through its program when it shades with one, reporting
 // whether it did; a false report draws an image op plain.
 func (p *player) shaded(op *driver.DrawOp) bool {
-	return shadeCanvas != nil && canvasshade.Shades(p.drawing, op) && shadeCanvas(p, op)
+	fn, ok := shadeCanvas.Get()
+	return ok && canvasshade.Shades(p.drawing, op) && fn(p, op)
 }
-
-var (
-	cgContextGetClipBoundingBox func(ctx uintptr) CGRect
-	loadClipBoundingBox         sync.Once
-)
 
 // canvasPipeline is a program compiled for canvas passes: its pipeline
 // state, 0 until ready or when it failed, and where its lanes lie.
@@ -100,10 +93,6 @@ func (p *player) shade(op *driver.DrawOp) bool {
 	if !loadMetal() {
 		return false
 	}
-	loadClipBoundingBox.Do(func() {
-		cg := load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-		purego.RegisterLibFunc(&cgContextGetClipBoundingBox, cg, "CGContextGetClipBoundingBox")
-	})
 	sh := driver.PaintShader(op.Shader)
 	pipe := p.canvasPipeline(sh.Program)
 	if pipe == nil {
@@ -211,11 +200,16 @@ func (p *player) shadeImage(src driver.ImageSource) *shadeImage {
 	} else if load, ok := canvasImageLoader.Get(); ok {
 		im = load(src, p.host)
 	}
-	if im == nil || im.image == 0 {
+	if !im.ready() {
 		p.waited = p.waited || im == nil || !im.failed
 		return nil
 	}
-	w, h := int(cgImageGetWidth(im.image)), int(cgImageGetHeight(im.image))
+	var w, h int
+	if im.image != 0 {
+		w, h = int(cgImageGetWidth(im.image)), int(cgImageGetHeight(im.image))
+	} else {
+		w, h = int(im.width), int(im.height)
+	}
 	if im.metal == 0 {
 		im.metal = textureOf(im.image, w, h)
 		if im.metal == 0 {
@@ -234,18 +228,30 @@ func renderCanvasPass(state objc.ID, w, h int, vertices []float32, count int, un
 }
 
 func encodeCanvasPass(state objc.ID, w, h int, vertices []float32, count int, uniforms []byte, textures []objc.ID) uintptr {
+	dev, queue, _ := retainMetalDeviceAndQueue()
+	if dev == 0 || queue == 0 {
+		if queue != 0 {
+			queue.Send(selRelease)
+		}
+		if dev != 0 {
+			dev.Send(selRelease)
+		}
+		return 0
+	}
+	defer dev.Send(selRelease)
+	defer queue.Send(selRelease)
 	desc := objc.ID(Class("MTLTextureDescriptor")).Send(
 		sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), uint(mtlPixelFormatBGRA8Unorm), uint(w), uint(h), false)
 	const usageShaderRead, usageRenderTarget, storagePrivate = 1, 4, 2
 	desc.Send(sel("setUsage:"), uint(usageShaderRead|usageRenderTarget))
 	desc.Send(sel("setStorageMode:"), uint(storagePrivate))
-	target := mtlDevice.Send(sel("newTextureWithDescriptor:"), desc)
+	target := dev.Send(sel("newTextureWithDescriptor:"), desc)
 	if target == 0 {
 		return 0
 	}
 	defer target.Send(selRelease)
 	row := w * 4
-	out := mtlDevice.Send(sel("newBufferWithLength:options:"), uint(row*h), uint(0))
+	out := dev.Send(sel("newBufferWithLength:options:"), uint(row*h), uint(0))
 	if out == 0 {
 		return 0
 	}
@@ -256,7 +262,7 @@ func encodeCanvasPass(state objc.ID, w, h int, vertices []float32, count int, un
 	att.Send(sel("setLoadAction:"), uint(mtlLoadActionClear))
 	att.Send(sel("setStoreAction:"), uint(mtlStoreActionStore))
 	att.Send(sel("setClearColor:"), mtlClearColor{})
-	cb := mtlQueue.Send(sel("commandBuffer"))
+	cb := queue.Send(sel("commandBuffer"))
 	enc := cb.Send(sel("renderCommandEncoderWithDescriptor:"), pass)
 	enc.Send(sel("setRenderPipelineState:"), state)
 	vbytes := len(vertices) * 4
@@ -264,14 +270,14 @@ func encodeCanvasPass(state objc.ID, w, h int, vertices []float32, count int, un
 	if vbytes <= mtlMaxBytes {
 		enc.Send(sel("setVertexBytes:length:atIndex:"), unsafe.Pointer(&vertices[0]), uint(vbytes), uint(1))
 	} else {
-		vbuf = mtlDevice.Send(sel("newBufferWithBytes:length:options:"), unsafe.Pointer(&vertices[0]), uint(vbytes), uint(0))
+		vbuf = dev.Send(sel("newBufferWithBytes:length:options:"), unsafe.Pointer(&vertices[0]), uint(vbytes), uint(0))
 		enc.Send(sel("setVertexBuffer:offset:atIndex:"), vbuf, uint(0), uint(1))
 		defer vbuf.Send(selRelease)
 	}
 	if len(uniforms) <= mtlMaxBytes {
 		enc.Send(sel("setFragmentBytes:length:atIndex:"), unsafe.Pointer(&uniforms[0]), uint(len(uniforms)), uint(0))
 	} else {
-		ubuf = mtlDevice.Send(sel("newBufferWithBytes:length:options:"), unsafe.Pointer(&uniforms[0]), uint(len(uniforms)), uint(0))
+		ubuf = dev.Send(sel("newBufferWithBytes:length:options:"), unsafe.Pointer(&uniforms[0]), uint(len(uniforms)), uint(0))
 		enc.Send(sel("setFragmentBuffer:offset:atIndex:"), ubuf, uint(0), uint(0))
 		defer ubuf.Send(selRelease)
 	}
@@ -352,7 +358,7 @@ func compileCanvasMetal(prog *driver.ShaderProgram) *canvasPipeline {
 	go withPool(func() {
 		state, err := canvasPipelineState(src)
 		if err != "" {
-			log.Printf("nsgo: canvas shader: Metal: %s", err)
+			logging.Errorf("nsgo: canvas shader: Metal: %s", err)
 		}
 		canvasPipelinesMu.Lock()
 		p.state, p.ready = state, true
@@ -374,8 +380,13 @@ func compileCanvasMetal(prog *driver.ShaderProgram) *canvasPipeline {
 // canvasPipelineState compiles src into a pipeline state that blends
 // premultiplied colors source over, or returns Metal's error.
 func canvasPipelineState(src string) (objc.ID, string) {
+	dev, _ := retainMetalDevice()
+	if dev == 0 {
+		return 0, "no Metal device"
+	}
+	defer dev.Send(selRelease)
 	var errObj objc.ID
-	lib := mtlDevice.Send(sel("newLibraryWithSource:options:error:"), NSString(src), objc.ID(0), unsafe.Pointer(&errObj))
+	lib := dev.Send(sel("newLibraryWithSource:options:error:"), NSString(src), objc.ID(0), unsafe.Pointer(&errObj))
 	if lib == 0 {
 		return 0, errorText(errObj)
 	}
@@ -397,7 +408,7 @@ func canvasPipelineState(src string) (objc.ID, string) {
 	att.Send(sel("setDestinationRGBBlendFactor:"), uint(oneMinusSourceAlpha))
 	att.Send(sel("setDestinationAlphaBlendFactor:"), uint(oneMinusSourceAlpha))
 	errObj = 0
-	state := mtlDevice.Send(sel("newRenderPipelineStateWithDescriptor:error:"), desc, unsafe.Pointer(&errObj))
+	state := dev.Send(sel("newRenderPipelineStateWithDescriptor:error:"), desc, unsafe.Pointer(&errObj))
 	if state == 0 {
 		return 0, errorText(errObj)
 	}

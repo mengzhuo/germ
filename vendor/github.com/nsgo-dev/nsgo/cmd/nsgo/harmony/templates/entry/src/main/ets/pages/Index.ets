@@ -3,6 +3,7 @@ import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { i18n, resourceManager } from '@kit.LocalizationKit';
 import { deviceInfo, pasteboard, settings } from '@kit.BasicServicesKit';
+import type { BusinessError } from '@kit.BasicServicesKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { camera, cameraPicker } from '@kit.CameraKit';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
@@ -15,7 +16,17 @@ import type { Permissions, PermissionRequestResult } from '@kit.AbilityKit';
 import { userAuth } from '@kit.UserAuthenticationKit';
 import MeasureText, { MeasureOptions } from '@ohos.measure';
 import { SandboxFiles } from './SandboxFiles';
+import {
+  FolderItem,
+  OHOS_EISDIR,
+  folderListOk,
+  folderDataOk,
+  folderError,
+  checkFolderReadSize
+} from './FolderBridge';
 import { SpanBackgroundPaint, SpanRectangle, backgroundBand, spanLineRange, joinSpanBoxes } from './SpanBackground';
+import { CoalescingDispatcher, MeasureTextRequest, MeasureTextSize, measureTextJSON } from './HostBridge';
+import { canInsertInput, clampInputText, decideInputPaste } from './InputLimits';
 import {
   WebHeaderPair,
   WebConfigOp,
@@ -75,11 +86,16 @@ interface WidgetData {
   title: string;
 }
 
-// FolderItem is one entry the host lists in a folder the user picked.
-interface FolderItem {
-  n: string;
-  d: boolean;
-  s: number;
+// folderCatchError turns a caught @ohos.file.fs BusinessError or JS Error into
+// a JSON error envelope carrying its message and numeric error code.
+function folderCatchError(e: Error): string {
+  if (e === null || e === undefined) {
+    return folderError('harmonyos folder error', 0);
+  }
+  const be = e as BusinessError;
+  const errCode: number = Number.isFinite(be.code) ? be.code : 0;
+  const msg: string = typeof be.message === 'string' && be.message !== '' ? be.message : ('' + e);
+  return folderError(msg, errCode);
 }
 
 // PickedFolderInfo is a folder the folder picker gave: its name and the
@@ -425,6 +441,12 @@ class VNode {
   multiline: boolean = false;
   readonly: boolean = false;
   disabled: boolean = false;
+  maxLength: number = 0;
+  pasteBehavior: number = 0;
+  // curSelStart and curSelEnd track the field's last reported UTF-16 selection
+  // range so onWillInsert knows how many code units an edit replaces.
+  curSelStart: number = 0;
+  curSelEnd: number = 0;
   // A text field's content box in its frame: where its text goes, inside its padding and border.
   inX: number = 0;
   inY: number = 0;
@@ -859,8 +881,13 @@ class Tree {
           v.italic = o[21] as boolean;
           v.lh = o[22] as number;
           v.align = o[23] as number;
+          const ml = o.length > 24 ? (o[24] as number) : 0;
+          v.maxLength = ml > 0 ? ml : 0;
+          v.pasteBehavior = o.length > 25 ? (o[25] as number) : 0;
         } else if (code === 'iv') {
           v.value = o[2] as string;
+          v.curSelStart = v.value.length;
+          v.curSelEnd = v.value.length;
         } else if (code === 'im') {
           v.src = o[2] as string;
           v.fit = o[3] as string;
@@ -1059,6 +1086,8 @@ class Bridge {
       return;
     }
     v.value = value;
+    v.curSelStart = value.length;
+    v.curSelEnd = value.length;
     host.renderer.shown.delete(id);
     host.renderer.input(v, node);
   }
@@ -1130,11 +1159,11 @@ class Bridge {
   }
 
   listdir(uri: string, name: string): string {
-    return this.host === undefined ? '[]' : this.host.listdir(uri, name);
+    return this.host === undefined ? folderError('harmonyos host unavailable', 0) : this.host.listdir(uri, name);
   }
 
   readfile(uri: string, name: string): string {
-    return this.host === undefined ? '' : this.host.readfile(uri, name);
+    return this.host === undefined ? folderError('harmonyos host unavailable', 0) : this.host.readfile(uri, name);
   }
 
   pickdirectories(id: number, limit: number): void {
@@ -1236,31 +1265,35 @@ class Bridge {
   }
 
   measure(text: string, size: number, weight: number, italic: boolean, family: string, width: number): string {
-    const opts = {
-      textContent: text,
-      fontSize: size,
-      fontWeight: weight,
-      fontStyle: italic ? FontStyle.Italic : FontStyle.Normal
-    } as MeasureOptions;
-    if (width > 0) {
-      const wrapped = {
-        textContent: text,
-        fontSize: size,
-        fontWeight: weight,
-        fontStyle: italic ? FontStyle.Italic : FontStyle.Normal,
-        constraintWidth: width
-      } as MeasureOptions;
-      // measureTextSize answers the constraint's width rather than the
-      // text's own, so a label measured for its line's room came back as wide
-      // as the room and every centering it sat in started at the left edge.
-      // The call without a constraint says which width is the text's.
-      const sw = MeasureText.measureTextSize(wrapped);
-      const own = MeasureText.measureTextSize(opts);
-      const w = Math.min(Number(sw.width), Number(own.width));
-      return '[' + px2vp(w) + ',' + px2vp(Number(sw.height)) + ']';
-    }
-    const s = MeasureText.measureTextSize(opts);
-    return '[' + px2vp(Number(s.width)) + ',' + px2vp(Number(s.height)) + ']';
+    // Measure unwrapped first with fontFamily so text that already fits width
+    // skips the second measureTextSize call; when it wraps, measureTextSize
+    // answers the constraint's width rather than the text's own, so the
+    // unwrapped width keeps centering tight.
+    return measureTextJSON(
+      text,
+      size,
+      weight,
+      italic,
+      family,
+      width,
+      (px: number): number => px2vp(px),
+      (req: MeasureTextRequest): MeasureTextSize => {
+        const mo = {
+          textContent: req.textContent,
+          fontSize: req.fontSize,
+          fontWeight: req.fontWeight,
+          fontStyle: req.italic ? FontStyle.Italic : FontStyle.Normal
+        } as MeasureOptions;
+        if (req.fontFamily !== undefined) {
+          mo.fontFamily = req.fontFamily;
+        }
+        if (req.constraintWidth !== undefined) {
+          mo.constraintWidth = req.constraintWidth;
+        }
+        const sz = MeasureText.measureTextSize(mo);
+        return { width: Number(sz.width), height: Number(sz.height) };
+      }
+    );
   }
 }
 
@@ -1292,6 +1325,10 @@ struct Index {
   private sync: displaySync.DisplaySync | undefined = undefined;
   // framePending is a frame the page has not finished. The display clock fires every vsync whether or not the engine kept up, and each runJavaScript queues behind the last, so a frame slower than the vsync let dozens queue in the page (over a hundred at launch on a phone) and every touch waited behind them. A vsync that finds a frame pending is skipped; the engine's clock reads the time, so the next frame catches up.
   private framePending: boolean = false;
+  // inputDispatch serializes input/event runJavaScript calls so continuous
+  // TouchMove, scroll, and zoom bursts coalesce to one pending evaluation
+  // while discrete Down/Up/Cancel and lifecycle events stay lossless and ordered.
+  private inputDispatch: CoalescingDispatcher | undefined = undefined;
   // pinchState is the pinch in progress over a zoomable scroll view.
   private pinchState: PinchState | undefined = undefined;
   private ticking: boolean = false;
@@ -2043,25 +2080,61 @@ struct Index {
           // A vanished entry is simply left out of the listing.
         }
       }
-      return JSON.stringify(out);
+      return folderListOk(out);
     } catch (e) {
       console.error('NSGO harmony: list folder: ' + e);
-      return '[]';
+      return folderCatchError(e as Error);
     }
   }
 
-  // readfile gives the Go side a picked folder's file as base64.
+  // readfile gives the Go side a picked folder's file as base64 inside a JSON
+  // envelope, or an error envelope when the file cannot be read or exceeds the
+  // bridge size cap.
   readfile(uri: string, name: string): string {
     try {
       const f = fs.openSync(uri + '/' + name, fs.OpenMode.READ_ONLY);
-      const st = fs.statSync(f.fd);
-      const buf = new ArrayBuffer(st.size);
-      fs.readSync(f.fd, buf);
-      fs.closeSync(f);
-      return new util.Base64Helper().encodeToStringSync(new Uint8Array(buf));
+      try {
+        const st = fs.statSync(f.fd);
+        if (st.isDirectory()) {
+          return folderError('is a directory', OHOS_EISDIR);
+        }
+        const sizeErr = checkFolderReadSize(st.size);
+        if (sizeErr !== '') {
+          return sizeErr;
+        }
+        if (st.size === 0) {
+          return folderDataOk('');
+        }
+        const buf = new ArrayBuffer(st.size);
+        let total: number = fs.readSync(f.fd, buf);
+        if (total < st.size) {
+          const out = new Uint8Array(buf);
+          const chunkSize: number = Math.min(st.size - total, 256 * 1024);
+          const chunk = new ArrayBuffer(chunkSize);
+          const chunkView = new Uint8Array(chunk);
+          while (total < st.size) {
+            const want: number = Math.min(chunkSize, st.size - total);
+            const n: number = fs.readSync(f.fd, chunk, { offset: total, length: want });
+            if (n <= 0) {
+              break;
+            }
+            out.set(chunkView.subarray(0, n), total);
+            total += n;
+          }
+        }
+        if (total === 0) {
+          return folderDataOk('');
+        }
+        return folderDataOk(new util.Base64Helper().encodeToStringSync(new Uint8Array(buf, 0, total)));
+      } finally {
+        try {
+          fs.closeSync(f);
+        } catch (_e) {
+        }
+      }
     } catch (e) {
       console.error('NSGO harmony: read folder file: ' + e);
-      return '';
+      return folderCatchError(e as Error);
     }
   }
 
@@ -2327,7 +2400,12 @@ struct Index {
         parts.push('{"i":' + t.id + ',"x":' + t.x + ',"y":' + t.y + ',"c":true}');
       }
     }
-    this.controller.runJavaScript(`nsgoTouches(${phase},${Date.now()},'[` + parts.join(',') + `]')`);
+    const script = `nsgoTouches(${phase},${Date.now()},'[` + parts.join(',') + `]')`;
+    if (phase === 2) {
+      this.dispatcher().enqueueCoalesced('touchmove', script);
+    } else {
+      this.dispatcher().enqueue(script);
+    }
   }
 
   // applyAppearance shows the app in the appearance it asks for, which the
@@ -2458,15 +2536,24 @@ struct Index {
     }
   }
 
+  private dispatcher(): CoalescingDispatcher {
+    if (this.inputDispatch === undefined) {
+      this.inputDispatch = new CoalescingDispatcher((script: string): Promise<string> => {
+        return this.controller.runJavaScript(script);
+      });
+    }
+    return this.inputDispatch;
+  }
+
   // scrolled reports where a scroll view is, as the user left it.
   scrolled(id: number, x: number, y: number): void {
-    this.send('scroll', id, x, y, '');
+    this.dispatcher().enqueueCoalesced('scroll:' + id, 'nsgoEvent("scroll",' + id + ',' + x + ',' + y + ')');
   }
 
   // zoomed reports a scroll view's scale and the offset a pinch left it
   // at.
   zoomed(id: number, z: number, x: number, y: number): void {
-    this.controller.runJavaScript('nsgoEvent("zoom",' + id + ',' + z + ',' + x + ',' + y + ')');
+    this.dispatcher().enqueueCoalesced('zoom:' + id, 'nsgoEvent("zoom",' + id + ',' + z + ',' + x + ',' + y + ')');
   }
 
   send(name: string, id: number, x: number, y: number, text: string, detail: string = ''): void {
@@ -2478,7 +2565,7 @@ struct Index {
       js += ',' + JSON.stringify(detail);
     }
     js += ')';
-    this.controller.runJavaScript(js);
+    this.dispatcher().enqueue(js);
   }
 
   serve(url: string): WebResourceResponse {
@@ -5429,8 +5516,22 @@ class Renderer {
       .type(v.masked ? InputType.Password : InputType.Normal)
       .enabled(!(v.disabled || v.propDisabled))
       // A read-only field still focuses, selects and copies; it only refuses what the user would insert or delete.
-      .onWillInsert(() => !v.readonly)
+      .onWillInsert((info: InsertValue): boolean => canInsertInput(
+        v.readonly, this.shown.get(v.id) ?? v.value, v.curSelStart, v.curSelEnd,
+        info.insertOffset, info.insertValue, v.maxLength))
       .onWillDelete(() => !v.readonly)
+      .onPaste((value: string, event?: PasteEvent) => {
+        const decision = decideInputPaste(v.disabled || v.propDisabled, v.readonly, v.pasteBehavior);
+        if (decision.preventDefault && event !== undefined && event.preventDefault !== undefined) {
+          event.preventDefault();
+        }
+        if (decision.dispatch) {
+          const host = this.host;
+          if (host !== undefined) {
+            host.send('paste', v.id, 0, 0, value);
+          }
+        }
+      })
       .padding(pad)
       .placeholderFont({ size: v.fs, weight: v.fw })
       .onFocus(() => {
@@ -5450,14 +5551,41 @@ class Renderer {
         if (this.shown.get(v.id) === t) {
           return;
         }
-        this.shown.set(v.id, t);
+        const prev = this.shown.get(v.id) ?? v.value;
+        const clamped = clampInputText(prev, t, v.maxLength);
+        this.shown.set(v.id, clamped.text);
         const host = this.host;
-        if (host !== undefined) {
-          const n = host.tree.at(v.id);
+        const n = host !== undefined ? host.tree.at(v.id) : undefined;
+        if (n !== undefined) {
+          n.value = clamped.text;
+        } else {
+          v.value = clamped.text;
+        }
+        if (clamped.text !== t) {
+          v.curSelStart = clamped.caret;
+          v.curSelEnd = clamped.caret;
           if (n !== undefined) {
-            n.value = t;
+            n.curSelStart = clamped.caret;
+            n.curSelEnd = clamped.caret;
           }
-          host.send('input', v.id, 0, 0, t);
+          if (control !== undefined) {
+            i.initialize({ text: clamped.text, placeholder: v.ph, controller: control });
+            const caret = clamped.caret;
+            const kept = clamped.text;
+            setTimeout(() => {
+              if (this.shown.get(v.id) === kept) {
+                control.caretPosition(caret);
+              }
+            }, 0);
+          } else {
+            i.initialize({ text: clamped.text, placeholder: v.ph });
+          }
+          if (clamped.text === prev) {
+            return;
+          }
+        }
+        if (host !== undefined) {
+          host.send('input', v.id, 0, 0, clamped.text);
         }
       })
       .onSubmit(() => {
@@ -5467,6 +5595,8 @@ class Renderer {
         }
       })
       .onTextSelectionChange((start: number, end: number) => {
+        v.curSelStart = start;
+        v.curSelEnd = end;
         const host = this.host;
         if (host !== undefined) {
           host.send('selection', v.id, start, end, '');

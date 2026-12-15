@@ -156,9 +156,9 @@ func SetWindowControls(cx *core.Scope, c WindowControls) { cx.SetWindowControls(
 
 // SetWindowMaterial puts m behind the window's content, or makes the
 // window opaque again with WindowMaterialNone; nsgo.WindowMaterial
-// starts the window with one. macOS changes it any time; Windows 11 22H2
-// and later only in a window started with a material, others staying
-// opaque.
+// starts the window with one. macOS and composited Linux displays change
+// it any time; Windows 11 22H2 and later only in a window started with a
+// material, others staying opaque.
 func SetWindowMaterial(cx *core.Scope, m WindowMaterial) { cx.SetWindowMaterial(m) }
 
 // SetWindowBorderColor sets the native window border to c on Windows 11, and restores the system's color when c is zero. Other systems keep their own border appearance.
@@ -173,16 +173,16 @@ func SetWindowShadow(cx *core.Scope, on bool) { cx.SetWindowShadow(on) }
 // SetSkipTaskbar keeps the window off the Windows taskbar and Alt+Tab, off the task list on X11, and out of macOS's Window menu and Cmd+`, or puts it back; WindowOptions.SkipTaskbar and nsgo.SkipTaskbar open a window so. On macOS the Dock shows the app rather than its windows, and SetDockVisible takes it out. CanSkipTaskbar says whether it takes effect.
 func SetSkipTaskbar(cx *core.Scope, on bool) { cx.SetSkipTaskbar(on) }
 
-// CanMakeWindowsTransparent reports whether the scope's window shows what is behind it while transparent: on macOS; on Windows in a window opened transparent where DirectComposition draws it, the only one SetWindowTransparent changes; on Linux where the display composites with an RGBA visual, as Wayland always does and X11 with a compositing manager. It is false elsewhere, where a transparent window stays opaque, and for a view a host embeds, the app's own scope, a panel or a tray icon, which show in no window of their own. It is what the window could do, not what it does: Transparent says whether the window or a transparent panel draws nothing of its own now.
+// CanMakeWindowsTransparent reports whether the scope's window shows what is behind it while transparent: on macOS; on Windows in a window opened transparent where DirectComposition draws it, the only one SetWindowTransparent changes; on Linux where the display composites with an RGBA visual, as Wayland always does and X11 with a compositing manager. It is false elsewhere, where a transparent window stays opaque, and for a view a host embeds, the app's own scope, a panel or a tray icon, which show in no window of their own. To check before opening a window or panel, or from the app or a tray scope, read Capabilities(cx).Transparent. It is what the window could do, not what it does: Transparent says whether the window or a transparent panel draws nothing of its own now.
 func CanMakeWindowsTransparent(cx *core.Scope) bool { return cx.Env().CanMakeWindowsTransparent() }
 
-// CanSkipTaskbar reports whether SkipTaskbar and SetSkipTaskbar keep the scope's window off the taskbar: on Windows, on Linux under X11, and on macOS, where they keep it out of the Window menu and Cmd+` and SetDockVisible is the Dock's. Wayland has no way for an app to, and it is false there, on phones and the web, and for a view a host embeds, the app's own scope, a panel or a tray icon.
+// CanSkipTaskbar reports whether SkipTaskbar and SetSkipTaskbar keep the scope's window off the taskbar: on Windows, on Linux under X11, and on macOS, where they keep it out of the Window menu and Cmd+` and SetDockVisible is the Dock's. Wayland has no way for an app to, and it is false there, on phones and the web, and for a view a host embeds, the app's own scope, a panel or a tray icon. To check before opening a window, or from the app or a tray scope, read Capabilities(cx).SkipTaskbar.
 func CanSkipTaskbar(cx *core.Scope) bool { return cx.Env().CanSkipTaskbar() }
 
 // SetWindowExcludedFromCapture keeps the scope's window or panel out of screenshots, screen recordings and screen sharing, as a recorder's controls, an annotation overlay or a password prompt needs, or lets them capture it again; WindowOptions.ExcludeFromCapture, PanelOptions.ExcludeFromCapture and nsgo.WindowExcludedFromCapture open one so from its first frame. macOS sets the window's sharing type to none, which AppKit documents as keeping other processes from reading its contents; whether a given recorder honours it is up to the capture API it uses, so check the ones that matter to the app; macOS 26 was seen, without a display, to keep a window's sharing type at none when it was turned back on, and the window then stays excluded and the app's log says so. Windows 10 version 2004 and later leave the window out of what is captured, showing what is behind it, rather than blacking it out. While the window is excluded, Scope.Capture of anything in it reports an error rather than an image. CanExcludeWindowsFromCapture says whether it takes effect.
 func SetWindowExcludedFromCapture(cx *core.Scope, on bool) { cx.SetWindowExcludedFromCapture(on) }
 
-// CanExcludeWindowsFromCapture reports whether ExcludeFromCapture and SetWindowExcludedFromCapture keep the scope's window or panel out of captures: on macOS, and on Windows 10 version 2004 and later. It is false on earlier Windows, where only a black rectangle could stand in for the window, on Linux, whose X11 and Wayland have no such hint, on phones and the web, and for a view a host embeds, the app's own scope or a tray icon, which show in no window of their own.
+// CanExcludeWindowsFromCapture reports whether ExcludeFromCapture and SetWindowExcludedFromCapture keep the scope's window or panel out of captures: on macOS, and on Windows 10 version 2004 and later. It is false on earlier Windows, where only a black rectangle could stand in for the window, on Linux, whose X11 and Wayland have no such hint, on phones and the web, and for a view a host embeds, the app's own scope or a tray icon, which show in no window of their own. To check before opening a window or panel, or from the app or a tray scope, read Capabilities(cx).ExcludeFromCapture.
 func CanExcludeWindowsFromCapture(cx *core.Scope) bool {
 	return cx.Env().CanExcludeWindowsFromCapture()
 }
@@ -203,6 +203,19 @@ func Maximized(cx *core.Scope) bool { return cx.Env().Maximized() }
 // FullScreen reports whether the window is in full screen.
 func FullScreen(cx *core.Scope) bool { return cx.Env().FullScreen() }
 
+// CanFullScreen reports whether SetFullScreen and ToggleFullScreen can put the surface in full screen: true for a desktop window of the app's own on macOS, Windows and Linux, and on the web where the browser allows full screen (document.fullscreenEnabled). It is false on phones, in a browser or iframe that forbids full screen, and for an embedded desktop view, a panel, a tray icon or the app's own hidden scope.
+func CanFullScreen(cx *core.Scope) bool { return cx.Env().CanFullScreen() }
+
+var (
+	// ErrFullScreenNotAllowed reports that the platform or browser refused a full-screen request, such as without user activation or inside an iframe without allow="fullscreen".
+	ErrFullScreenNotAllowed = core.ErrFullScreenNotAllowed
+	// ErrFullScreenUnsupported reports that full screen is unavailable on this platform or browser. It wraps errors.ErrUnsupported.
+	ErrFullScreenUnsupported = core.ErrFullScreenUnsupported
+)
+
+// OnFullScreenError runs fn, under cx, when a SetFullScreen or ToggleFullScreen request fails on this surface, such as a browser refusing entry without user activation or inside an iframe without allow="fullscreen" (ErrFullScreenNotAllowed) or lacking the Fullscreen API (ErrFullScreenUnsupported).
+func OnFullScreenError(cx *core.Scope, fn func(error)) { cx.OnFullScreenError(fn) }
+
 // Minimized reports whether the window is minimized, so an app can stop work the user cannot see and resume it once the window is restored. It is always false on phones and the web, and on Wayland, which reports no minimized state.
 func Minimized(cx *core.Scope) bool { return cx.Env().Minimized() }
 
@@ -216,6 +229,9 @@ func Frame(cx *core.Scope) WindowFrame { return cx.Env().WindowFrame() }
 
 // NativeWindow returns the identity on its platform of the window or panel cx's view is in, as Window.NativeHandle returns it for a window the app holds, tracked. It reaches the main window the platform opens for nsgo.Run(Root) on Windows and Linux, which has no Window, so MainWindow returns nil there. It returns false in the app's own scope where that is no window, in a view a host embeds, before the platform reported the handle and where the platform has none.
 func NativeWindow(cx *core.Scope) (NativeHandle, bool) { return cx.Env().NativeWindow() }
+
+// PortalParent returns the XDG desktop portal parent_window identifier of the window or panel cx's view is in, as Window.PortalParent returns it for a window the app holds, tracked: "x11:<xid>" on X11 and "wayland:<handle>" on Wayland once the compositor has exported the mapped toplevel through xdg-foreign. It returns "" in the app's own scope where that is no window, in a view a host embeds, before the platform reported the handle, while hidden on Wayland, and where neither applies.
+func PortalParent(cx *core.Scope) string { return cx.Env().PortalParent() }
 
 // Monitors returns the displays and their bounds in desktop screen coordinates.
 func Monitors(cx *core.Scope) []core.DisplayInfo { return cx.Env().Displays() }
@@ -238,13 +254,16 @@ func ToggleMaximize(cx *core.Scope) { cx.ToggleMaximize() }
 func SetMaximized(cx *core.Scope, on bool) { cx.SetMaximized(on) }
 
 // ToggleFullScreen enters or leaves full screen.
-// On the web, call it from a press handler. Browser refusals go to the log.
+// On the web, call it from a press handler; check CanFullScreen beforehand and
+// use OnFullScreenError to observe refusals or unsupported browsers.
 func ToggleFullScreen(cx *core.Scope) { cx.ToggleFullScreen() }
 
 // SetFullScreen enters or leaves full screen. A display ID from Env.Displays
 // selects a desktop display. An omitted ID uses the window's current display.
-// On the web, call it from a press or another user gesture. The browser chooses
-// the display and Env.FullScreen follows changes, including leaving with Esc.
+// On the web, call it from a press or another user gesture; check CanFullScreen
+// beforehand and use OnFullScreenError to observe refusals or unsupported
+// browsers. The browser chooses the display and Env.FullScreen follows changes,
+// including leaving with Esc.
 func SetFullScreen(cx *core.Scope, on bool, displayID ...string) { cx.SetFullScreen(on, displayID...) }
 
 // CloseWindow closes the window as its close button does: the window's
@@ -257,16 +276,16 @@ func SetWindowFrame(cx *core.Scope, f WindowFrame) { cx.SetWindowFrame(f) }
 // SetWindowLevel puts the window at level among the others. macOS floats it at NSFloatingWindowLevel, or sinks it to the desktop's icons on every space; Windows makes it topmost, or puts it at the bottom of the z-order; Linux on X11 asks the window manager for _NET_WM_STATE_ABOVE or _NET_WM_STATE_BELOW, again each time the window shows. A Wayland compositor stacks its windows itself, and where CanSetWindowLevel is false the level does nothing.
 func SetWindowLevel(cx *core.Scope, level WindowLevel) { cx.SetWindowLevel(level) }
 
-// CanSetWindowLevel reports whether SetWindowLevel stacks the scope's window: on macOS, Windows and Linux on X11, but not for a view a host embeds, the app's own scope or a tray icon's, which show in no window, a Linux panel no window manager manages, or on Wayland.
+// CanSetWindowLevel reports whether SetWindowLevel stacks the scope's window: on macOS, Windows and Linux on X11, but not for a view a host embeds, the app's own scope or a tray icon's, which show in no window, a Linux panel no window manager manages, or on Wayland. To check before opening a window, or from the app or a tray scope, read Capabilities(cx).Level.
 func CanSetWindowLevel(cx *core.Scope) bool { return cx.Env().CanSetWindowLevel() }
 
-// CanPlaceWindows reports whether SetWindowFrame moves the scope's window to the position it gives: on macOS, Windows and X11, and for an Android overlay (mobile.OpenOverlay), which it keeps on the screen, but not for a view a host embeds, the app's own scope or a tray icon's, which show in no window, or an ordinary Wayland toplevel.
+// CanPlaceWindows reports whether SetWindowFrame moves the scope's window to the position it gives: on macOS, Windows and X11, and for an Android overlay (mobile.OpenOverlay), which it keeps on the screen, but not for a view a host embeds, the app's own scope or a tray icon's, which show in no window, or an ordinary Wayland toplevel. To check before opening a window or panel, or from the app or a tray scope, read Capabilities(cx).Place.
 func CanPlaceWindows(cx *core.Scope) bool { return cx.Env().CanPlaceWindows() }
 
 // SetWindowWorkspaces shows the window on every workspace, as a desktop pet, a HUD or a timer does, or back on one, the one the user is on; WindowOptions.Workspaces opens a window so. On macOS a window on every Space also shows over other apps' full screen spaces and stays out of Cmd-` cycling, and SetWindowLevel keeps it on every Space; a level that floats keeps it above the windows there, and the desktop's level behind them, out of full screen spaces. Linux puts it on every virtual desktop on X11, where the window manager supports _NET_WM_DESKTOP. Windows, which has no public way to pin a window to every virtual desktop, and Wayland leave it on the one it opened on; CanSetWindowWorkspaces says whether it takes effect.
 func SetWindowWorkspaces(cx *core.Scope, w WindowWorkspaces) { cx.SetWindowWorkspaces(w) }
 
-// CanSetWindowWorkspaces reports whether SetWindowWorkspaces puts the scope's window on the workspaces it names: on macOS, and on Linux on X11 where the window manager lists _NET_WM_DESKTOP among the hints it supports (_NET_SUPPORTED), as it says when the window opens. It is false on Windows, on Wayland, on phones and the web, and for a view a host embeds, the app's own scope or a tray icon's, which show in no window, or a Linux panel no window manager manages.
+// CanSetWindowWorkspaces reports whether SetWindowWorkspaces puts the scope's window on the workspaces it names: on macOS, and on Linux on X11 where the window manager lists _NET_WM_DESKTOP among the hints it supports (_NET_SUPPORTED), as it says when the window opens. It is false on Windows, on Wayland, on phones and the web, and for a view a host embeds, the app's own scope or a tray icon's, which show in no window, or a Linux panel no window manager manages. To check before opening a window, or from the app or a tray scope, read Capabilities(cx).Workspaces.
 func CanSetWindowWorkspaces(cx *core.Scope) bool { return cx.Env().CanSetWindowWorkspaces() }
 
 // SetWindowPointerEvents says where the window takes the pointer, from its next frame: everywhere, the default, nowhere, or only where it draws something, the pointer going through to the windows below elsewhere. WindowOptions.PointerEvents and PanelOptions.PointerEvents open a window so. A window that takes none hears no presses, so an app that lets one through entirely switches it back from elsewhere, such as a global shortcut or a tray icon; one that takes the pointer where it draws hears it there:

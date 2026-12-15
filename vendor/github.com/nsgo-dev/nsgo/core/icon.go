@@ -53,6 +53,25 @@ func (i Icon) mountIn(t *Tree, cx *Scope, parent *node) {
 		(*fn)(t, cx, parent, i)
 		return
 	}
+	if i.SVGFunc != nil {
+		// Lazy icon accessors (such as icons/lucide) parse their SVG on first
+		// call, which installs iconMountHook through ParseSVG. Probe untracked
+		// so the enclosing computation does not subscribe to signals SVGFunc reads.
+		cx.Untrack(func() { i.SVGFunc() })
+		if fn := iconMountHook.Load(); fn != nil {
+			(*fn)(t, cx, parent, i)
+			return
+		}
+		// SVGFunc returned nil before any SVG has been parsed in this process:
+		// watch it in a region and replace the placeholder with a canvas icon
+		// once ParseSVG runs and installs iconMountHook.
+		t.mountPendingIcon(cx, parent, i)
+		return
+	}
+	t.mountEmptyIcon(cx, parent, i)
+}
+
+func (t *Tree) mountEmptyIcon(cx *Scope, parent *node, i Icon) {
 	// No SVG has been parsed in this process: mount an empty view so nil-SVG
 	// placeholders keep their layout and accessibility props without linking
 	// canvas or SVG rendering into apps that never call ParseSVG.
@@ -63,6 +82,36 @@ func (i Icon) mountIn(t *Tree, cx *Scope, parent *node) {
 	n.setHandlers(handlers{press: i.OnPress, layout: i.OnLayout})
 	n.setProps(driver.ViewProps{Label: i.Label, TestID: i.TestID})
 	t.bindIllustrationLabel(cx, n, i.LabelFunc)
+}
+
+func (t *Tree) mountPendingIcon(cx *Scope, parent *node, i Icon) {
+	owner := cx.current()
+	region := t.newRegion(parent, owner)
+	var placeholder *Scope
+	var watch *computation
+	watch = cx.renderEffect(func() {
+		_ = i.SVGFunc()
+		if fn := iconMountHook.Load(); fn != nil {
+			if placeholder != nil {
+				placeholder.Dispose()
+				placeholder = nil
+				t.clear(region)
+			}
+			t.within(owner, func() { (*fn)(t, owner, region, i) })
+			if watch != nil {
+				watch.Dispose()
+			}
+			return
+		}
+		if placeholder == nil {
+			placeholder = &Scope{}
+			owner.adopt(placeholder)
+			t.within(placeholder, func() { t.mountEmptyIcon(placeholder, region, i) })
+		}
+	})
+	if iconMountHook.Load() != nil {
+		watch.Dispose()
+	}
 }
 
 // SVGView draws an SVG document as authored, as an <svg> written inline in
@@ -94,6 +143,14 @@ type iconDrawingKey struct {
 	svg   *SVG
 	size  Size
 	color Color
+}
+
+type textIconDrawingKey struct {
+	treeID uint32
+	svg    *SVG
+	size   Size
+	color  Color
+	fonts  uint32
 }
 
 // iconNode is an icon's drawing state: the document, the color it inherits
@@ -179,16 +236,28 @@ func (t *Tree) mountIcon(cx *Scope, parent *node, v Icon) {
 		var d *driver.Drawing
 		if svg != nil && !svg.HasText() {
 			key := iconDrawingKey{svg: svg, size: size, color: color}
-			if cached, ok := t.rt.iconDrawings.get(key); ok {
+			if cached, ok := t.rt.iconDrawings.Get(key); ok {
 				d = cached
 			} else {
 				d = driver.NewDrawing(nil)
 				svg.Draw(d, size, color)
-				t.rt.iconDrawings.put(key, d)
+				t.rt.iconDrawings.Put(key, d)
+			}
+		} else if svg != nil {
+			key := textIconDrawingKey{treeID: t.id, svg: svg, size: size, color: color, fonts: t.fonts}
+			if cached, ok := t.rt.textIconDrawings.Get(key); ok {
+				d = cached
+			} else {
+				d = driver.NewDrawing(t.text)
+				svg.Draw(d, size, color)
+				t.rt.textIconDrawings.Put(key, d)
 			}
 		} else {
 			d = driver.NewDrawing(t.text)
 			svg.Draw(d, size, color)
+		}
+		if len(d.Images) > 0 {
+			driver.MaybeEnableCanvasImages(unwrapPlatform(t.text))
 		}
 		cn.drawing, cn.fresh = d, true
 		t.touch(n)

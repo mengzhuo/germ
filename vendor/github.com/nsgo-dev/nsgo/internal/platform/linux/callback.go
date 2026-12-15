@@ -8,14 +8,16 @@ package linux
 // rebuilt as an app changes sections, and per-connection trampolines
 // would exhaust purego's limit.
 var (
-	cbCloseRequest uintptr
-	cbApply        uintptr
-	cbRun          uintptr
-	cbWindowState  uintptr
-	cbMapped       uintptr
-	cbLevelMapped  uintptr
-	cbWindowMapped uintptr
-	cbActivity     uintptr
+	cbCloseRequest   uintptr
+	cbApply          uintptr
+	cbPresentPainted uintptr
+	cbRun            uintptr
+	cbPangoWork      uintptr
+	cbWindowState    uintptr
+	cbMapped         uintptr
+	cbLevelMapped    uintptr
+	cbWindowMapped   uintptr
+	cbActivity       uintptr
 
 	cbPreviewSelection  uintptr
 	cbPreviewProperties uintptr
@@ -49,6 +51,7 @@ var (
 
 	cbWebLoadChanged         uintptr
 	cbWebLoadFailed          uintptr
+	cbWebProcessTerminated   uintptr
 	cbWebNavigationChanged   uintptr
 	cbWebHistoryChanged      uintptr
 	cbWebResourceStarted     uintptr
@@ -105,6 +108,7 @@ var (
 	cbGlobalHotKeyResponse  uintptr
 	cbGlobalHotKeyActivated uintptr
 	cbColorPickResponse     uintptr
+	cbFileChoiceResponse    uintptr
 	cbX11HotKeyEvent        uintptr
 	cbFrontmostEvent        uintptr
 	cbSecretPrompt          uintptr
@@ -127,7 +131,9 @@ func init() {
 	cbCloseRequest = newCallback(closeRequestCallback)
 	cbMenuIconVisible = newCallback(menuIconVisibleCallback)
 	cbApply = newCallback(applyCallback)
+	cbPresentPainted = newCallback(presentPaintedCallback)
 	cbRun = newCallback(runCallback)
+	cbPangoWork = newCallback(pangoWorkCallback)
 	cbWindowState = newCallback(windowStateCallback)
 	cbMapped = newCallback(mappedCallback)
 	cbLevelMapped = newCallback(levelMappedCallback)

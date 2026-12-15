@@ -80,6 +80,8 @@ func newCacheKey(in *layoutInput) cacheKey {
 	}
 }
 
+func (k cacheKey) parentSizeBits() uint64 { return k.parentSize & nonSignBitsMask }
+
 func (k cacheKey) xAxisParentSize() uint64 { return k.parentSize & (xAxisValueMask & nonSignBitsMask) }
 
 func (k cacheKey) requestedAxisBits() uint64 { return k.parentSize & bothSignBitsMask }
@@ -111,6 +113,7 @@ type measureEntry struct {
 	size                       Size[float32]
 	knownDimensionsAreDefinite Size[bool]
 	valid                      bool
+	ignoresParentHeight        bool
 }
 
 func (e *measureEntry) key() cacheKey {
@@ -119,6 +122,33 @@ func (e *measureEntry) key() cacheKey {
 		parentSize:                 e.parentSize,
 		knownDimensionsAreDefinite: e.knownDimensionsAreDefinite,
 	}
+}
+
+func (e *measureEntry) matches(key cacheKey) bool {
+	if !e.valid ||
+		e.kdAvailableSpace != key.kdAvailableSpace ||
+		e.knownDimensionsAreDefinite != key.knownDimensionsAreDefinite {
+		return false
+	}
+	ek := e.key()
+	if !ek.sizeIsValidFor(key) {
+		return false
+	}
+	return ek.parentSizeBits() == key.parentSizeBits() ||
+		e.ignoresParentHeight && ek.xAxisParentSize() == key.xAxisParentSize()
+}
+
+func (e *measureEntry) matchesStoreKey(key cacheKey, ignoresParentHeight bool) bool {
+	if !e.valid ||
+		e.kdAvailableSpace != key.kdAvailableSpace ||
+		e.knownDimensionsAreDefinite != key.knownDimensionsAreDefinite {
+		return false
+	}
+	if e.parentSize == key.parentSize {
+		return true
+	}
+	return e.ignoresParentHeight && ignoresParentHeight &&
+		e.parentSize&(xAxisValueMask|bothSignBitsMask) == key.parentSize&(xAxisValueMask|bothSignBitsMask)
 }
 
 // cache is Taffy's Cache: one final layout and a few size measurements, all
@@ -132,11 +162,16 @@ type cache struct {
 	finalParentSize  uint64
 	finalDefinite    Size[bool]
 	recentlyUsed     uint16
-	hasFinal         bool
+	finalFlags       uint8
 	filled           bool
 	next             uint8
 	mode             uint8
 }
+
+const (
+	finalPresent uint8 = 1 << iota
+	finalIgnoresParentHeight
+)
 
 func (c *cache) finalKey() cacheKey {
 	return cacheKey{
@@ -152,6 +187,15 @@ func (c *cache) setFinalKey(k cacheKey) {
 	c.finalDefinite = k.knownDimensionsAreDefinite
 }
 
+func (c *cache) matchesFinal(key cacheKey) bool {
+	return c.finalFlags&finalPresent != 0 &&
+		c.finalKdAvailable == key.kdAvailableSpace &&
+		c.finalDefinite == key.knownDimensionsAreDefinite &&
+		(c.finalParentSize == key.parentSize ||
+			c.finalFlags&finalIgnoresParentHeight != 0 &&
+				c.finalParentSize&(xAxisValueMask|bothSignBitsMask) == key.parentSize&(xAxisValueMask|bothSignBitsMask))
+}
+
 func (c *cache) get(in *layoutInput) (layoutOutput, bool) {
 	if c.mode != cacheModeOf(in) {
 		return layoutOutput{}, false
@@ -159,20 +203,13 @@ func (c *cache) get(in *layoutInput) (layoutOutput, bool) {
 	key := newCacheKey(in)
 	switch in.runMode {
 	case performLayout:
-		if c.hasFinal && c.finalKey() == key {
+		if c.matchesFinal(key) {
 			return c.final.clone(), true
 		}
 	case computeSize:
 		for i := range c.measure {
 			e := &c.measure[i]
-			if !e.valid {
-				continue
-			}
-			ek := e.key()
-			if ek.kdAvailableSpace == key.kdAvailableSpace &&
-				ek.knownDimensionsAreDefinite == key.knownDimensionsAreDefinite &&
-				ek.xAxisParentSize() == key.xAxisParentSize() &&
-				ek.sizeIsValidFor(key) {
+			if e.matches(key) {
 				c.recentlyUsed |= 1 << i
 				return outputFromOuterSize(e.size), true
 			}
@@ -181,7 +218,7 @@ func (c *cache) get(in *layoutInput) (layoutOutput, bool) {
 	return layoutOutput{}, false
 }
 
-func (c *cache) store(in *layoutInput, out *layoutOutput) {
+func (c *cache) store(in *layoutInput, out *layoutOutput, ignoresParentHeight bool) {
 	if in.runMode == performHiddenLayout {
 		return
 	}
@@ -195,7 +232,10 @@ func (c *cache) store(in *layoutInput, out *layoutOutput) {
 		c.filled = true
 		c.setFinalKey(key)
 		c.final = out.clone()
-		c.hasFinal = true
+		c.finalFlags = finalPresent
+		if ignoresParentHeight {
+			c.finalFlags |= finalIgnoresParentHeight
+		}
 	case computeSize:
 		// Measurements keep only the size, and a hit rebuilds the output from
 		// it, losing margin-collapse metadata: outputs carrying some are not
@@ -206,24 +246,28 @@ func (c *cache) store(in *layoutInput, out *layoutOutput) {
 		}
 		c.filled = true
 		for i := range c.measure {
-			if c.measure[i].valid && c.measure[i].key() == key {
+			if c.measure[i].matchesStoreKey(key, ignoresParentHeight) {
+				c.measure[i].parentSize = key.parentSize
 				c.measure[i].size = out.size
+				c.measure[i].ignoresParentHeight = ignoresParentHeight
 				c.recentlyUsed |= 1 << i
 				return
 			}
+		}
+		entry := measureEntry{
+			kdAvailableSpace:           key.kdAvailableSpace,
+			parentSize:                 key.parentSize,
+			size:                       out.size,
+			knownDimensionsAreDefinite: key.knownDimensionsAreDefinite,
+			valid:                      true,
+			ignoresParentHeight:        ignoresParentHeight,
 		}
 		if len(c.measure) < cacheSize {
 			if c.measure == nil {
 				c.measure = c.measureBuf[:0]
 			}
 			i := len(c.measure)
-			c.measure = append(c.measure, measureEntry{
-				kdAvailableSpace:           key.kdAvailableSpace,
-				parentSize:                 key.parentSize,
-				size:                       out.size,
-				knownDimensionsAreDefinite: key.knownDimensionsAreDefinite,
-				valid:                      true,
-			})
+			c.measure = append(c.measure, entry)
 			c.recentlyUsed |= 1 << i
 			c.next = uint8((i + 1) % cacheSize)
 			return
@@ -236,13 +280,7 @@ func (c *cache) store(in *layoutInput, out *layoutOutput) {
 			}
 		}
 		i := c.next
-		c.measure[i] = measureEntry{
-			kdAvailableSpace:           key.kdAvailableSpace,
-			parentSize:                 key.parentSize,
-			size:                       out.size,
-			knownDimensionsAreDefinite: key.knownDimensionsAreDefinite,
-			valid:                      true,
-		}
+		c.measure[i] = entry
 		c.recentlyUsed |= 1 << i
 		c.next++
 		if c.next == cacheSize {
@@ -257,7 +295,7 @@ func (c *cache) clear() bool {
 	if !c.filled {
 		return false
 	}
-	c.hasFinal = false
+	c.finalFlags = 0
 	c.measure = c.measure[:0]
 	c.recentlyUsed = 0
 	c.next = 0
@@ -267,7 +305,7 @@ func (c *cache) clear() bool {
 
 // isEmpty reports whether the cache holds no results.
 func (c *cache) isEmpty() bool {
-	if c.hasFinal {
+	if c.finalFlags&finalPresent != 0 {
 		return false
 	}
 	for i := range c.measure {

@@ -37,17 +37,9 @@ var (
 		fdList uintptr, outFDList *uintptr, cancellable uintptr, err *uintptr) uintptr
 )
 
-var (
-	cbSharePortalResponseOnce sync.Once
-	cbSharePortalResponseVal  uintptr
-)
-
-func cbSharePortalResponse() uintptr {
-	cbSharePortalResponseOnce.Do(func() {
-		cbSharePortalResponseVal = func() uintptr { return purego.NewCallback(sharePortalResponse) }()
-	})
-	return cbSharePortalResponseVal
-}
+var cbSharePortalResponse = sync.OnceValue(func() uintptr {
+	return purego.NewCallback(sharePortalResponse)
+})
 
 var bindShareOnce sync.Once
 
@@ -93,14 +85,14 @@ var (
 
 // share carries out ItemShare on Linux via the desktop portal or file manager.
 func (w *window) share(r driver.ShareRequest, id uint32) {
-	if w.closing {
+	if w.closing.Load() {
 		return
 	}
 	bindShare()
 	appID := w.appID
 	req := r
 	w.withPortalParent(func(parent string) {
-		portalQueue() <- func() {
+		portalQueue().enqueue(func() {
 			plan, err := prepareLinuxShare(req, filepath.Join(os.TempDir(), "nsgo-share"))
 			if err != nil {
 				w.dispatchShareEvent(driver.Event{Kind: driver.EventFiles, Count: id, Text: err.Error()})
@@ -130,21 +122,21 @@ func (w *window) share(r driver.ShareRequest, id uint32) {
 				return
 			}
 			w.post(func() {
-				if w.closing {
+				if w.closing.Load() {
 					return
 				}
 				pending := registerLinuxShare(w, id, bus, expected, plan.paths)
 				if pending == nil {
-					portalQueue() <- func() {
+					portalQueue().enqueue(func() {
 						if len(plan.paths) > 0 {
 							w.shareViaFileManager(id, plan.paths)
 						} else {
 							w.dispatchShareEvent(driver.Event{Kind: driver.EventFiles, Count: id, Text: driver.NoShareSheet})
 						}
-					}
+					})
 					return
 				}
-				portalQueue() <- func() {
+				portalQueue().enqueue(func() {
 					var reply uintptr
 					if plan.kind == linuxShareURI {
 						reply = portalCall(bus, globalShortcutPath, openURIIface, "OpenURI",
@@ -168,9 +160,9 @@ func (w *window) share(r driver.ShareRequest, id uint32) {
 					if actual != "" && actual != expected {
 						w.post(func() { rebindLinuxShare(pending.key, actual) })
 					}
-				}
+				})
 			})
-		}
+		})
 	})
 }
 
@@ -189,7 +181,7 @@ func (w *window) shareViaFileManager(id uint32, paths []string) {
 
 func (w *window) dispatchShareEvent(ev driver.Event) {
 	w.post(func() {
-		if !w.closing && w.engine != nil {
+		if !w.closing.Load() && w.engine != nil {
 			w.engine.Dispatch(ev)
 		}
 	})
@@ -246,7 +238,7 @@ func rebindLinuxShare(key uintptr, actual string) {
 	linuxSharesMu.Lock()
 	req := linuxShares[key]
 	linuxSharesMu.Unlock()
-	if req == nil || req.w.closing {
+	if req == nil || req.w.closing.Load() {
 		return
 	}
 	if req.sub != 0 {
@@ -269,7 +261,7 @@ func sharePortalResponse(conn, sender, path, iface, signal, params, data uintptr
 		gDBusConnectionSignalUnsubscribe(req.bus, req.sub)
 		req.sub = 0
 	}
-	if req.w.closing || req.w.engine == nil {
+	if req.w.closing.Load() || req.w.engine == nil {
 		return
 	}
 	code := portalTupleUint32(params, 0)
@@ -281,7 +273,7 @@ func sharePortalResponse(conn, sender, path, iface, signal, params, data uintptr
 	case shareOutcomeFallback:
 		paths := req.paths
 		w, id := req.w, req.id
-		portalQueue() <- func() { w.shareViaFileManager(id, paths) }
+		portalQueue().enqueue(func() { w.shareViaFileManager(id, paths) })
 	default:
 		req.w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: req.id, Text: driver.NoShareSheet})
 	}

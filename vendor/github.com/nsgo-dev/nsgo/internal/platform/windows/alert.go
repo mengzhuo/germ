@@ -3,9 +3,12 @@
 package windows
 
 import (
+	"slices"
 	"syscall"
+	"unicode/utf16"
 	"unsafe"
 
+	"github.com/nsgo-dev/nsgo/desktop/locales"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
@@ -53,6 +56,10 @@ type shownAlert struct {
 
 // showAlert shows the first queued alert unless one is showing.
 func (w *window) showAlert() {
+	if !w.modalAlive() {
+		w.alerts = nil
+		return
+	}
 	if w.alerting || len(w.alerts) == 0 {
 		return
 	}
@@ -70,8 +77,9 @@ func (w *window) showAlert() {
 		}
 	}
 	if len(s.labels) == 0 {
-		// The system's own OK, in the user's language.
-		ok := "OK"
+		// The system's own OK, in the user's language, falling back to
+		// desktop/locales in the app's language.
+		ok := locales.In(w.language).Ok()
 		if r, _, _ := mbGetString.Call(0); r != 0 {
 			p := *(**uint16)(unsafe.Pointer(&r))
 			ok = syscall.UTF16ToString(unsafe.Slice(p, wcslen(p)))
@@ -117,7 +125,12 @@ func (w *window) answerAlert(index int) {
 		releaseAll(&s.buttonLayouts[i])
 	}
 	w.alert, w.alerting = nil, false
-	w.engine.Dispatch(driver.Event{Kind: driver.EventAlert, Count: s.config.ID, Index: index})
+	w.dispatchModalEvent(driver.Event{Kind: driver.EventAlert, Count: s.config.ID, Index: index})
+	if !w.modalAlive() {
+		w.alertRestore = nil
+		w.alerts = nil
+		return
+	}
 	if in := w.alertRestore; in != nil {
 		w.alertRestore = nil
 		if !in.v.deleted {
@@ -151,8 +164,10 @@ func alertText(text string, font driver.Font, width float32, rtl bool) (*comObje
 		return nil, 0
 	}
 	defer releaseAll(&format)
-	units := syscall.StringToUTF16(text)
-	units = units[:len(units)-1]
+	units := utf16.Encode([]rune(text))
+	if len(units) == 0 {
+		return nil, 0
+	}
 	var layout *comObject
 	if failed(dwriteFactory().callF(dwCreateTextLayout, 0b11000, uintptr(unsafe.Pointer(&units[0])), uintptr(len(units)),
 		format.ptr(), f32(width), f32(1e6), uintptr(unsafe.Pointer(&layout)))) {
@@ -306,12 +321,9 @@ func (p *painter) strokeRounded(r rectF, radius, width float32, c driver.Color) 
 
 // buttonAt returns the button under p, -1 for none.
 func (s *shownAlert) buttonAt(p driver.Point) int {
-	for i, r := range s.buttons {
-		if float32(p.X) >= r.left && float32(p.X) < r.right && float32(p.Y) >= r.top && float32(p.Y) < r.bottom {
-			return i
-		}
-	}
-	return -1
+	return slices.IndexFunc(s.buttons, func(r rectF) bool {
+		return float32(p.X) >= r.left && float32(p.X) < r.right && float32(p.Y) >= r.top && float32(p.Y) < r.bottom
+	})
 }
 
 // alertMouse takes the pointer while an alert shows; it reports whether

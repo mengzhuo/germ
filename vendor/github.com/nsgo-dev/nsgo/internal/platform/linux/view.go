@@ -129,6 +129,8 @@ type view struct {
 	// keyframeStart is when the keyframe animation of style began.
 	keyframeStart time.Time
 	scrolling     *scrollbar.OffsetAnimation
+	// wheeling is a mouse wheel's eased movement of a scroll view (wheelEase).
+	wheeling *scrollbar.OffsetAnimation
 	// animated holds the values the animator binds over the style, nil
 	// while none are bound.
 	animated *driver.AnimatedValues
@@ -227,7 +229,8 @@ func (w *window) titleBarArea() driver.Edges {
 	if !w.captionButtons() {
 		return driver.Edges{Top: w.chrome.height}
 	}
-	return driver.Edges{Top: caption.Height(w.chrome.height), Right: caption.Right(w.caption.controls)}
+	left, right := caption.Insets(w.caption.controls, w.captionPlacement())
+	return driver.Edges{Top: caption.Height(w.chrome.height), Left: left, Right: right}
 }
 
 // shortcutOf returns e's shortcut, its role's when it has none.
@@ -235,8 +238,8 @@ func shortcutOf(e *driver.MenuEntry) string {
 	return driver.MenuShortcutKey(*e, false)
 }
 
-// menuKeys gathers the shortcuts of entries' items, but the editing
-// roles': the focused GtkEntry handles those keys itself.
+// menuKeys gathers the shortcuts of entries' items, skipping editing roles
+// without OnSelect (ID == 0), whose keys the focused GtkEntry handles itself.
 func (w *window) menuKeys(entries []driver.MenuEntry) {
 	for i := range entries {
 		e := &entries[i]
@@ -245,7 +248,7 @@ func (w *window) menuKeys(entries []driver.MenuEntry) {
 		case len(e.Items) > 0:
 			w.menuKeys(e.Items)
 		default:
-			if k := shortcutOf(e); k != "" && !e.Role.EditsText() {
+			if k := shortcutOf(e); k != "" && (!e.Role.EditsText() || e.ID != 0) {
 				if _, taken := w.chrome.keys[k]; !taken {
 					w.chrome.keys[k] = menuRef{e.ID, e.Role, e.NotInText}
 				}
@@ -270,7 +273,9 @@ func (v *view) ScrollbarContains(local driver.Point) bool {
 	return v.kind == driver.KindScroll && !v.scroll.HideIndicator && !v.scroll.Behavior.NoScroll && v.bar().Contains(local)
 }
 
-func (v *view) PointerModal() bool { return v.kind == driver.KindModal }
+func (v *view) PointerModal() bool {
+	return v.kind == driver.KindModal || v.props.BeyondWindow || v.events.Has(driver.EventPressOutside)
+}
 
 func (v *view) PointerReach(p driver.Point) (local driver.Point, self, children bool) {
 	local = v.local(p)
@@ -282,10 +287,26 @@ func (v *view) PointerReach(p driver.Point) (local driver.Point, self, children 
 }
 
 // scrollsAt appends the scroll views under p, outermost first; p is in
-// the coordinates of v's parent's content.
+// the coordinates of v's parent's content. A view with ScrollTarget redirects
+// the ancestor walk to its target scroll view, keeping inner scroll views ahead
+// of the redirected target.
 func scrollsAt(v *view, p driver.Point, out []*view) []*view {
-	out, _ = viewsAt(v, p, func(v *view) bool { return v.kind == driver.KindScroll }, out)
-	return out
+	return viewtree.ScrollsAt(v, p,
+		func(n *view) bool { return n.kind == driver.KindScroll },
+		func(n *view) (*view, bool) {
+			tid := n.props.ScrollTarget
+			if tid == 0 {
+				return nil, false
+			}
+			if n.win != nil {
+				t := n.win.view(tid)
+				return t, t != nil
+			}
+			return viewtree.Find(v, func(c *view) bool { return c.id == tid })
+		},
+		func(n *view) (*view, bool) { return n.parent, n.parent != nil },
+		out,
+	)
 }
 
 func viewsAt(v *view, p driver.Point, match func(*view) bool, out []*view) ([]*view, bool) {
@@ -305,9 +326,10 @@ func (w *window) movePointer(at driver.Point, state uint32) {
 	}
 }
 
-// updatePointerCursor shows the resize-edge cursor, view cursor, or text-span
-// cursor under the pointer, restoring a widget's own cursor as the pointer
-// leaves an edge or span: GTK shows the cursor of the deepest picked widget.
+// updatePointerCursor shows the resize-edge cursor, view cursor, text-span
+// cursor, or selectable-text I-beam under the pointer, restoring a widget's own
+// cursor as the pointer leaves an edge, span, or glyph: GTK shows the cursor of
+// the deepest picked widget.
 func (w *window) updatePointerCursor() {
 	if !w.pointerIn && w.cursorText == nil && w.cursorEdge == nil {
 		return
@@ -355,8 +377,11 @@ func (w *window) updatePointerCursor() {
 		cursor := driver.CursorAuto
 		var custom *driver.CustomCursor
 		if root != nil {
-			text = hit(root, w.lastPointer, func(v *view) bool { return v.kind == driver.KindText })
-			for v := hit(root, w.lastPointer, func(*view) bool { return true }); v != nil; v = v.parent {
+			top := hit(root, w.lastPointer, func(*view) bool { return true })
+			if top != nil && top.kind == driver.KindText {
+				text = top
+			}
+			for v := top; v != nil; v = v.parent {
 				st := v.shownStyle()
 				if st.CursorImage != nil {
 					cursor, custom = st.Cursor, st.CursorImage
@@ -397,13 +422,24 @@ func (w *window) updatePointerCursor() {
 		}
 	}
 	c, ok := driver.CursorAuto, false
-	// A text whose spans name no cursor keeps its layout untouched: glyphAt would make one it has not drawn.
-	if text != nil && driver.HasSpanCursor(text.spans) {
-		if l, isText := text.text.(*textLayout); isText {
-			if _, shown := w.surfaceBounds(text); shown {
-				local := text.surfacePoint(w.lastPointer)
-				c, ok = driver.SpanCursor(text.spans, l.glyphAt(local.X-text.content.Origin.X,
-					local.Y-text.content.Origin.Y))
+	// A text whose spans name no cursor and that does not select keeps its layout untouched: glyphAt would make one it has not drawn.
+	if text != nil {
+		hasSpanCursor := driver.HasSpanCursor(text.spans)
+		st := text.shownStyle()
+		canSelect := st.CursorImage == nil && st.Cursor == driver.CursorAuto && text.selects()
+		if hasSpanCursor || canSelect {
+			if l, isText := text.text.(*textLayout); isText {
+				if _, shown := w.surfaceBounds(text); shown {
+					local := text.surfacePoint(w.lastPointer)
+					idx := l.glyphAt(local.X-text.content.Origin.X, local.Y-text.content.Origin.Y)
+					if hasSpanCursor {
+						c, ok = driver.SpanCursor(text.spans, idx)
+					}
+					presses := text.events.Has(driver.EventPress) || text.events.Has(driver.EventLongPress) || text.events.Has(driver.EventPressDown)
+					if !ok && canSelect && idx >= 0 && !(presses && driver.PressesAt(text.spans, idx)) {
+						c, ok = driver.CursorText, true
+					}
+				}
 			}
 		}
 	}
@@ -482,12 +518,18 @@ type barDrag struct {
 	v            *view
 	from, origin driver.Point
 	drag         scrollbar.Drag
+	virtual      bool
+	virtualAt    float64
 }
 
 // bar returns a scroll view's scroll bar.
 func (v *view) bar() scrollbar.Bar {
-	return scrollbar.Bar{Horizontal: v.scroll.Horizontal, RTL: v.win != nil && v.win.dir == gtkTextDirRTL, Frame: v.frame.Size, Content: v.size, Offset: v.offset,
-		Inset: v.scroll.Behavior.ContentInset}
+	b := scrollbar.Bar{Horizontal: v.scroll.Horizontal, RTL: v.win != nil && v.win.dir == gtkTextDirRTL, Frame: v.frame.Size, Content: v.size, Offset: v.offset,
+		Inset: v.scroll.Behavior.ContentInset, VirtualTotal: v.scroll.VirtualTotal, VirtualOrigin: v.scroll.VirtualOrigin}
+	if v.win != nil && v.win.barDrag != nil && v.win.barDrag.v == v && v.win.barDrag.virtual {
+		b.VirtualAt, b.HasVirtualAt = v.win.barDrag.virtualAt, true
+	}
+	return b
 }
 
 // hoverBars shows the bars of the scroll views under at, the pointer.
@@ -533,7 +575,14 @@ func (w *window) dragBar(at driver.Point) {
 		return
 	}
 	w.interruptScroll(d.v) // the bar takes over
-	w.scrollTo(d.v, d.drag.Offset(driver.Point{X: at.X - d.origin.X, Y: at.Y - d.origin.Y}))
+	local := driver.Point{X: at.X - d.origin.X, Y: at.Y - d.origin.Y}
+	if target, ok := d.drag.VirtualOffset(local); ok {
+		d.virtual, d.virtualAt = true, target
+		gtkWidgetQueueDraw(w.surface)
+		w.engine.Dispatch(driver.Event{Kind: driver.EventVirtualScroll, ID: d.v.id, VirtualOffset: target, Count: d.v.applied})
+		return
+	}
+	w.scrollTo(d.v, d.drag.Offset(local))
 	gtkWidgetQueueDraw(w.surface)
 }
 
@@ -541,17 +590,26 @@ func barAt(v *view, p driver.Point) (*view, driver.Point) {
 	return viewtree.BarAt(v, p)
 }
 
+// pressTarget is the view a click at at in the surface goes to.
+func (w *window) pressTarget(at driver.Point) *view {
+	root := w.view(w.root)
+	if root == nil {
+		return nil
+	}
+	return hit(root, at, func(v *view) bool {
+		return v.events.Has(driver.EventPress) || v.kind == driver.KindInput || v.kind == driver.KindWeb
+	})
+}
+
 // press reports a click at p in the surface, with the modifiers and
 // count of its press: on text with links, with the offset of the
 // character under it; elsewhere the engine finds the view.
 func (w *window) press(at driver.Point) {
-	root := w.view(w.root)
-	if root == nil {
-		return
-	}
-	v := hit(root, at, func(v *view) bool {
-		return v.events.Has(driver.EventPress) || v.kind == driver.KindInput || v.kind == driver.KindWeb
-	})
+	w.pressOn(w.pressTarget(at), at)
+}
+
+// pressOn reports a click at at in the surface on v, its press target.
+func (w *window) pressOn(v *view, at driver.Point) {
 	if v == nil {
 		return
 	}

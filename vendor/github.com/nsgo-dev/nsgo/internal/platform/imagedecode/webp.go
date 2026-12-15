@@ -32,8 +32,9 @@ func riffChunks(b []byte) []riffChunk {
 		if uint64(n) > uint64(len(b)-8) {
 			break
 		}
-		chunks = append(chunks, riffChunk{string(b[:4]), b[8 : 8+n]})
-		b = b[8+n:]
+		end := 8 + int(n)
+		chunks = append(chunks, riffChunk{string(b[:4]), b[8:end]})
+		b = b[end:]
 		if n&1 == 1 && len(b) > 0 {
 			b = b[1:]
 		}
@@ -62,9 +63,10 @@ func riff(chunks ...riffChunk) []byte {
 func le24(b []byte) int { return int(b[0]) | int(b[1])<<8 | int(b[2])<<16 }
 
 // decodeWebP decodes a still WebP with x/image/webp, or the frames of an
-// animated one composited on its canvas. x/image/webp reads still images
-// only, so each frame of an animation becomes a still WebP of its own.
-func decodeWebP(data []byte) (*Image, error) {
+// animated one composited on its canvas (or only frame 0 when stillOnly is set).
+// x/image/webp reads still images only, so each frame of an animation becomes
+// a still WebP of its own.
+func decodeWebP(data []byte, straight, stillOnly bool) (*Image, error) {
 	end := len(data)
 	if size := uint64(binary.LittleEndian.Uint32(data[4:])) + 8; size < uint64(end) {
 		end = int(max(size, 12))
@@ -72,6 +74,13 @@ func decodeWebP(data []byte) (*Image, error) {
 	body := data[12:end]
 	chunks := riffChunks(body)
 	if len(chunks) == 0 || chunks[0].id != "VP8X" || len(chunks[0].data) < 10 || chunks[0].data[0]&0x02 == 0 {
+		if len(chunks) > 0 && chunks[0].id == "VP8X" && len(chunks[0].data) >= 10 {
+			vp8x := chunks[0].data
+			cw, ch := 1+le24(vp8x[4:]), 1+le24(vp8x[7:])
+			if err := checkBitmap(cw, ch); err != nil {
+				return nil, err
+			}
+		}
 		cfg, err := webp.DecodeConfig(bytes.NewReader(data))
 		if err != nil {
 			return nil, err
@@ -83,11 +92,15 @@ func decodeWebP(data []byte) (*Image, error) {
 		if err != nil {
 			return nil, err
 		}
-		return still(m), nil
+		return still(m, straight), nil
 	}
 	vp8x := chunks[0].data
 	cw, ch := 1+le24(vp8x[4:]), 1+le24(vp8x[7:])
-	if cw*ch > MaxPixels {
+	if stillOnly {
+		if err := checkBitmap(cw, ch); err != nil {
+			return nil, err
+		}
+	} else if int64(cw)*int64(ch) > MaxPixels {
 		return nil, fmt.Errorf("%w: a %d×%d animation", ErrTooLarge, cw, ch)
 	}
 	img := &Image{
@@ -96,21 +109,27 @@ func decodeWebP(data []byte) (*Image, error) {
 		Size:   driver.Size{Width: driver.Points(cw), Height: driver.Points(ch)},
 	}
 	var frames [][]byte
+scan:
 	for _, c := range chunks[1:] {
 		switch c.id {
 		case "ANIM":
 			// The background color is a hint browsers ignore, as this does.
-			if len(c.data) >= 6 {
+			if !stillOnly && len(c.data) >= 6 {
 				img.Plays = int(binary.LittleEndian.Uint16(c.data[4:]))
 			}
 		case "ANMF":
 			frames = append(frames, c.data)
+			if stillOnly {
+				break scan
+			}
 		}
 	}
 	keep := min(len(frames), MaxFrames)
-	if keep*cw*ch*4 > MaxAnimationBytes {
-		keep = 1
+	if stillOnly {
+		keep = min(len(frames), 1)
 	}
+	outW, outH := animationOutputSize(cw, ch, keep)
+	img.Width, img.Height = outW, outH
 	canvas := image.NewRGBA(image.Rect(0, 0, cw, ch))
 	var dispose image.Rectangle
 	for i, f := range frames[:keep] {
@@ -129,7 +148,7 @@ func decodeWebP(data []byte) (*Image, error) {
 			op = draw.Src
 		}
 		draw.Draw(canvas, r, m, b.Min.Add(r.Min.Sub(image.Pt(x, y))), op)
-		img.Frames = append(img.Frames, Frame{Pix: bytes.Clone(canvas.Pix), Delay: frameDelay(delay)})
+		img.Frames = append(img.Frames, Frame{Pix: snapshotFrame(canvas, outW, outH), Delay: frameDelay(delay)})
 		dispose = image.Rectangle{}
 		if flags&0x01 != 0 {
 			dispose = r
@@ -140,6 +159,9 @@ func decodeWebP(data []byte) (*Image, error) {
 	}
 	if len(img.Frames) == 1 {
 		img.Frames[0].Delay = 0
+	}
+	if straight {
+		unpremultiplyFrames(img.Frames)
 	}
 	return img, nil
 }
@@ -155,7 +177,7 @@ func webpFrame(f []byte) (m image.Image, x, y int, delay time.Duration, flags by
 	w, h := 1+le24(f[6:]), 1+le24(f[9:])
 	delay = time.Duration(le24(f[12:])) * time.Millisecond
 	flags = f[15]
-	if w*h > MaxPixels {
+	if int64(w)*int64(h) > MaxPixels {
 		return nil, 0, 0, 0, 0, ErrTooLarge
 	}
 	var alph, vp8, vp8l []byte

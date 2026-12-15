@@ -58,7 +58,7 @@ func (s *surface) frameRateRange() apple.CAFrameRateRange {
 			maximum = float32(n)
 		}
 	}
-	if s.preferredRate.Preferred > 0 && !s.animating() && s.selecting == nil && s.perf == nil {
+	if s.preferredRate.Preferred > 0 && !s.animating() && !s.held() && s.selecting == nil && s.perf == nil {
 		return s.preferredRate.Clamped(maximum)
 	}
 	return apple.FrameRateRange(maximum)
@@ -115,7 +115,7 @@ func (s *surface) startTicking() {
 // wantedPace is the rate the frame clock need run at: the animations' own
 // when they are all it steps, else the screen's highest.
 func (s *surface) wantedPace() float64 {
-	if s.panelRepickAfter != 0 || s.panelMotion.Active() || len(s.motions) > 0 || len(s.transitions) > 0 || len(s.ghosts) > 0 || len(s.live) > 0 || s.frameWanted.Load() || s.selecting != nil || s.perf != nil {
+	if s.panelRepickAfter != 0 || s.panelMotion.Active() || len(s.motions) > 0 || len(s.transitions) > 0 || len(s.ghosts) > 0 || len(s.live) > 0 || s.held() || s.frameWanted.Load() || s.selecting != nil || s.perf != nil {
 		return 0
 	}
 	return s.animator.FrameRate()
@@ -252,11 +252,13 @@ func (s *surface) tick(period time.Duration, linked bool) {
 	if s.animator.Running() {
 		s.animator.Step(now)
 	}
-	apple.WithoutAnimation(func() {
-		s.stepMotions(now)
-		s.stepTransitions(now)
-		s.applyAnimated()
-	})
+	if len(s.motions) > 0 || len(s.transitions) > 0 || s.animator.HasPending() || len(s.stickyBound) > 0 {
+		apple.WithoutAnimation(func() {
+			s.stepMotions(now)
+			s.stepTransitions(now)
+			s.applyAnimated()
+		})
+	}
 	if sh := shaders.Load(); sh != nil {
 		if dirty || selecting {
 			sh.staleEffects(s)
@@ -267,7 +269,10 @@ func (s *surface) tick(period time.Duration, linked bool) {
 	if len(s.motions) > 0 {
 		s.revisit()
 	}
-	if s.frameWanted.Swap(false) && s.engine != nil {
+	// Hold the next frame while earlier batches still wait: otherwise
+	// frame-driven producers queue faster than the main thread applies
+	// and input stalls behind the backlog.
+	if len(s.waiting) == 0 && s.frameWanted.Swap(false) && s.engine != nil {
 		var at time.Time
 		if linked && s.link != 0 {
 			at = apple.LinkFrameTime(s.link)
@@ -294,13 +299,37 @@ func (s *surface) tick(period time.Duration, linked bool) {
 
 // animating reports whether something moves on the frame clock: the
 // animation graph, a layout animation, or a scroll view moving or fading
-// its indicator. Batches wait for the start of a frame meanwhile.
+// its indicator.
 func (s *surface) animating() bool {
-	return s.panelRepickAfter != 0 || s.panelMotion.Active() || s.animator.Running() || len(s.motions) > 0 || len(s.transitions) > 0 || len(s.ghosts) > 0 || len(s.live) > 0 || s.geometryAnimating()
+	return s.animatingWithoutScrolls() || len(s.live) > 0
+}
+
+// animatingWithoutScrolls reports whether something other than a scroll
+// view moves on the frame clock.
+func (s *surface) animatingWithoutScrolls() bool {
+	return s.panelRepickAfter != 0 || s.panelMotion.Active() || s.animator.Running() || len(s.motions) > 0 || len(s.transitions) > 0 || len(s.ghosts) > 0 || s.geometryAnimating()
+}
+
+// holdsBatches reports whether batches wait for the start of the next
+// display frame: anything moving on the frame clock except a scroll view
+// whose scrollbar thumb is dragged directly (onThumb).
+func (s *surface) holdsBatches() bool {
+	if s.animatingWithoutScrolls() {
+		return true
+	}
+	for v := range s.live {
+		if v.sc.phase.kind != onThumb || v.sc.resampled.Active() {
+			return true
+		}
+	}
+	return false
 }
 
 // held reports whether batches wait for a frame.
 func (s *surface) held() bool { return len(s.waiting) > 0 || s.batches.Len() > 0 }
+
+// frameDue reports whether tick will dispatch a requested frame at its end.
+func (s *surface) frameDue() bool { return len(s.waiting) == 0 && s.frameWanted.Load() }
 
 // applyAnimated draws the animated values that changed.
 func (s *surface) applyAnimated() {
@@ -426,10 +455,15 @@ func (v *view) styleLayer(vs *driver.ViewStyle, bound uint16) {
 		drawn.Clip = false
 		vs = &drawn
 	}
-	if blursByRadius(vs, drawsGlass(vs)) && vs.Background != 0 {
-		// The tint draws the background over the blur, which would blur the layer's own and show it twice.
+	if v.hidesOwnBackground(vs) {
+		// The tint draws the background over the blur or behind-window material.
 		drawn := *vs
 		drawn.Background = 0
+		vs = &drawn
+	}
+	if vs.Animation.Active() && v.surface != nil && v.surface.motionReduced() {
+		drawn := *vs
+		drawn.Animation = driver.KeyframeAnimation{}
 		vs = &drawn
 	}
 	v.followScale(vs)
@@ -441,6 +475,7 @@ func (v *view) styleLayer(vs *driver.ViewStyle, bound uint16) {
 	if v.layer == 0 {
 		v.layer = objc.ID(apple.Msg(v.native, selLayer))
 	}
+	wasBlocked := v.transformBlocksClip()
 	layer := v.layer
 	if added := bound &^ v.bound; added != 0 {
 		apple.ClearBoundAnimations(layer, added)
@@ -457,8 +492,11 @@ func (v *view) styleLayer(vs *driver.ViewStyle, bound uint16) {
 		v.drawn = &cp
 	}
 	v.styled = true
-	if vs.Transform != (driver.Transform{}) || vs.Animation.Keyframes != 0 {
+	if vs.Transform != (driver.Transform{}) || vs.Animation.Active() {
 		v.transformed = true
+	}
+	if !wasBlocked && v.transformBlocksClip() {
+		v.unclipSubtree()
 	}
 }
 
@@ -521,6 +559,11 @@ func (v *view) place(f driver.Bounds) {
 			held := *v.drawnStyle()
 			held.Clip = v.clipHeld
 			v.fitHolder(&held)
+		}
+		if v.video != nil {
+			if vh := videos.Load(); vh != nil {
+				vh.layout(v)
+			}
 		}
 	}
 	if v.image != nil {

@@ -3,7 +3,9 @@
 package apple
 
 import (
-	"log"
+	"cmp"
+	"errors"
+	"fmt"
 	"maps"
 	neturl "net/url"
 	"os"
@@ -18,6 +20,7 @@ import (
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/privacy"
 )
 
@@ -49,6 +52,14 @@ type Web struct {
 	// ruling is set while WebKit compiles the content rules of WebConfig.Subresources, and deferred the source a load asked for meanwhile, which waits for them.
 	ruling   bool
 	deferred *driver.WebSource
+	// storeErr is non-nil when WebConfig.DataStore was requested on an Apple
+	// OS without WKWebsiteDataStore.dataStoreForIdentifier: (pre-macOS 14 /
+	// pre-iOS 17); loads fail closed instead of sharing the default store.
+	storeErr error
+	// proxyErr is non-nil when WebConfig.Proxy was invalid or unsupported on this OS; loads refuse to connect directly and report it through OnError.
+	proxyErr error
+	// recovery decides whether the page loads again when WebKit's content process ends.
+	recovery driver.WebRecovery
 }
 
 var (
@@ -116,7 +127,14 @@ func loadWebKit() {
 					if w.loading == navigation {
 						w.loading = 0
 					}
+					w.recovery.Loaded()
 					w.reportNavigation(w.navigation(false), driver.EventLoad, driver.EventNavigationStateChange)
+				}
+			}},
+			// WebKit's content process ended: it crashed, or the system ended it to reclaim memory, as iOS does to apps in the background, leaving the view blank and a load in progress never finishing.
+			{Cmd: sel("webViewWebContentProcessDidTerminate:"), Fn: func(self objc.ID, _ objc.SEL, _ objc.ID) {
+				if w := webHandlers[self]; w != nil {
+					w.processGone()
 				}
 			}},
 			{Cmd: sel("webView:didCommitNavigation:"), Fn: func(self objc.ID, _ objc.SEL, _, _ objc.ID) {
@@ -352,12 +370,12 @@ var usageKeys = [...]struct {
 // grants it and the app declares why, logging what is missing.
 func (w *Web) mayCapture(want driver.WebMedia) bool {
 	if !w.config.Media.Allows(want) {
-		log.Print("nsgo: a web view's page asked for a device its WebView's Media leaves out")
+		logging.Warnf("nsgo: a web view's page asked for a device its WebView's Media leaves out")
 		return false
 	}
 	for _, u := range usageKeys {
 		if want&u.media != 0 && !privacy.DeclaresUsage(u.key) {
-			log.Printf("nsgo: a web view's page needs %s in the app's Info.plist (nsgo.yaml's apple.info)", u.key)
+			logging.Errorf("nsgo: a web view's page needs %s in the app's Info.plist (nsgo.yaml's apple.info)", u.key)
 			return false
 		}
 	}
@@ -492,8 +510,23 @@ func (w *Web) make() {
 		name := GoString(config.Send(sel("applicationNameForUserAgent")))
 		config.Send(sel("setApplicationNameForUserAgent:"), NSString(driver.WebUserAgent(name, suffix)))
 	}
-	if w.config.Incognito {
-		store := objc.ID(Class("WKWebsiteDataStore")).Send(sel("nonPersistentDataStore"))
+	ephemeral := w.config.Incognito || (w.config.DataStore == "" && w.config.Proxy.URL != "")
+	var store objc.ID
+	if ephemeral {
+		store = objc.ID(Class("WKWebsiteDataStore")).Send(sel("nonPersistentDataStore"))
+	} else if w.config.DataStore != "" {
+		if s, ok := webDataStoreForName(w.config.DataStore); ok {
+			store = s
+		} else {
+			w.storeErr = fmt.Errorf("%s: %w", driver.NoWebDataStore, errors.ErrUnsupported)
+		}
+	}
+	if w.storeErr == nil && (w.config.Proxy.URL != "" || (!ephemeral && store != 0)) {
+		if err := applyWebProxy(store, w.config.Proxy); err != nil {
+			w.proxyErr = err
+		}
+	}
+	if store != 0 {
 		config.Send(sel("setWebsiteDataStore:"), store)
 	}
 	w.handler = objc.ID(classWebHandler).Send(sel("new"))
@@ -502,7 +535,7 @@ func (w *Web) make() {
 	for name := range w.config.SchemeHandlers {
 		// WebKit raises NSInvalidArgumentException, which ends the app, for a scheme it handles itself: core refuses those, and this keeps a later WebKit's own from ending it.
 		if objc.Send[bool](objc.ID(Class("WKWebView")), sel("handlesURLScheme:"), NSString(name)) {
-			log.Printf("nsgo: WebKit handles the %q scheme itself: the web view does not serve it", name)
+			logging.Warnf("nsgo: WebKit handles the %q scheme itself: the web view does not serve it", name)
 			continue
 		}
 		schemeHandlers[w.handler] = w
@@ -561,6 +594,24 @@ func (w *Web) addScripts() {
 }
 
 func (w *Web) load(src driver.WebSource) {
+	if w.storeErr != nil {
+		w.Dispatch(driver.Event{
+			Kind:       driver.EventError,
+			Text:       driver.NoWebDataStore,
+			Data:       &driver.WebFailure{Err: w.storeErr},
+			Navigation: &driver.WebNavigation{URL: src.Src},
+		})
+		return
+	}
+	if w.proxyErr != nil {
+		w.Dispatch(driver.Event{
+			Kind:       driver.EventError,
+			Text:       w.proxyErr.Error(),
+			Data:       &driver.WebFailure{Err: w.proxyErr},
+			Navigation: &driver.WebNavigation{URL: src.Src},
+		})
+		return
+	}
 	if w.ruling {
 		w.deferred = &src
 		return
@@ -804,6 +855,27 @@ func (w *Web) Command(c driver.WebCommand, value string, data any) {
 			w.load(*src)
 		}
 	}
+}
+
+// processGone reports that WebKit's content process ended and, as Apple advises, loads the page again, unless it ended again before that page finished loading.
+func (w *Web) processGone() {
+	w.loading = 0
+	shown := w.web.Send(sel("URL"))
+	url := GoString(shown.Send(sel("absoluteString")))
+	if url == "" {
+		url = cmp.Or(w.lastState.URL, w.pageSource.Src)
+	}
+	w.Dispatch(driver.WebProcessGoneEvent(url, "", 0, ""))
+	if w.web == 0 || !w.recovery.Gone() {
+		return
+	}
+	// A page that never committed leaves WebKit nothing to reload, so the app's source loads again.
+	if shown == 0 || w.ownPage && w.pageSource.HTML != "" {
+		w.load(w.pageSource)
+		return
+	}
+	w.ownNavigation, w.ownStep = w.ownPage, ""
+	w.web.Send(sel("reload"))
 }
 
 func (w *Web) useHistory(item objc.ID) {

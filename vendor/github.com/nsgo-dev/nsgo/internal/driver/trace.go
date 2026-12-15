@@ -109,7 +109,7 @@ var itemNames = map[ItemKind]string{
 	ItemScrollConfig: "scroll-config", ItemScrollContent: "scroll-content", ItemFocus: "focus",
 	ItemBlur: "blur", ItemImage: "image", ItemModal: "modal", ItemAlert: "alert",
 	ItemDismissKeyboard: "dismiss-keyboard", ItemScrollTo: "scroll-to", ItemCanvas: "canvas",
-	ItemSetClipboard: "set-clipboard", ItemReadClipboard: "read-clipboard", ItemAnnounce: "announce", ItemInputSource: "input-source",
+	ItemSetClipboard: "set-clipboard", ItemReadClipboard: "read-clipboard", ItemClearClipboard: "clear-clipboard", ItemAnnounce: "announce", ItemInputSource: "input-source",
 	ItemKeymap: "keymap", ItemStatusBar: "status-bar", ItemTitle: "title",
 	ItemBackUnhandled: "back-unhandled", ItemWindow: "window", ItemMenu: "menu", ItemDockMenu: "dock-menu", ItemRecentFile: "recent-file", ItemWeb: "web",
 	ItemWebCommand: "web-command", ItemVideo: "video", ItemVideoSeek: "video-seek", ItemPictureInPicture: "picture-in-picture", ItemPictureInPictureCommand: "picture-in-picture-command",
@@ -117,7 +117,7 @@ var itemNames = map[ItemKind]string{
 	ItemZoomTo: "zoom-to", ItemImageInfo: "image-info", ItemSelection: "selection",
 	ItemScrollBy: "scroll-by", ItemStickyCells: "sticky-cells", ItemAccessibilityLabel: "label",
 	ItemAccessibilityFocus: "accessibility-focus", ItemScreen: "screen", ItemOverflow: "overflow",
-	ItemBlockNative: "block-native", ItemShader: "shader", ItemSetClipboardImage: "set-clipboard-image", ItemSetClipboardFiles: "set-clipboard-files",
+	ItemBlockNative: "block-native", ItemShader: "shader", ItemSetClipboardImage: "set-clipboard-image", ItemSetClipboardFiles: "set-clipboard-files", ItemClearTextSelection: "clear-text-selection",
 	ItemOpenURL: "open-url", ItemPickImages: "pick-images",
 	ItemAppearance: "appearance", ItemPopupMenu: "popup-menu", ItemQuit: "quit", ItemQuitResponse: "quit-response", ItemOverlayPermission: "overlay-permission", ItemBackPreview: "back-preview", ItemHistory: "history",
 	ItemPickFiles: "pick-files", ItemSaveFile: "save-file", ItemDirection: "direction", ItemPickDirectories: "pick-directories", ItemOpenDirectory: "open-directory", ItemReleaseDirectory: "release-directory", ItemPickScreenColor: "pick-screen-color",
@@ -141,11 +141,14 @@ var itemNames = map[ItemKind]string{
 	ItemSystemGestures:  "system-gestures",
 	ItemCursorPoint:     "cursor-point",
 	ItemIdleTime:        "idle-time",
+	ItemAgeRange:        "age-range",
+	ItemWatchPointer:    "watch-pointer",
 	ItemEditMenu:        "edit-menu",
 	ItemImageCacheLimit: "image-cache-limit",
 	ItemAppClipOverlay:  "app-clip-overlay",
 	ItemCapture:         "capture",
 	ItemRenderDrawing:   "render-drawing",
+	ItemTrimMemory:      "trim-memory",
 }
 
 // TraceLine is the item as traces print it: its kind, its view and what
@@ -170,8 +173,15 @@ func (it *MountItem) TraceLine() string {
 		fmt.Fprintf(&b, " %g,%g %gx%g", f.Origin.X, f.Origin.Y, f.Size.Width, f.Size.Height)
 	case ItemText:
 		fmt.Fprintf(&b, " %q", it.Text.Text)
+	case ItemSetClipboard:
+		// A sensitive or expiring write is a secret, which a trace never shows.
+		if it.On || it.Time > 0 {
+			fmt.Fprintf(&b, " (%d bytes, sensitive=%t expire=%v)", len(it.Value), it.On, it.Time)
+		} else {
+			fmt.Fprintf(&b, " %q", it.Value)
+		}
 	case ItemInputValue, ItemTitle, ItemAnnounce, ItemAccessibilityLabel,
-		ItemSetClipboard, ItemOpenURL, ItemInputSource, ItemKeepImage, ItemReleaseImage:
+		ItemOpenURL, ItemInputSource, ItemKeepImage, ItemReleaseImage:
 		fmt.Fprintf(&b, " %q", it.Value)
 	case ItemViewProps:
 		if p := it.ViewProps; p.TestID != "" || p.Label != "" {
@@ -194,6 +204,8 @@ func (it *MountItem) TraceLine() string {
 		fmt.Fprintf(&b, " %d %s %q", it.Count, s.Command, s.Text)
 	case ItemPurchase:
 		fmt.Fprintf(&b, " %d %s", it.Count, it.Purchase().Command)
+	case ItemAgeRange:
+		fmt.Fprintf(&b, " %d %v", it.Count, it.AgeRange().Gates)
 	case ItemImageCacheLimit:
 		fmt.Fprintf(&b, " %d", it.Bytes)
 	}

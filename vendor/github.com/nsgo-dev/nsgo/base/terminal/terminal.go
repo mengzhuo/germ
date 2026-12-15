@@ -6,6 +6,7 @@
 package terminal
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -37,8 +38,10 @@ type Options struct {
 	// COLORTERM=truecolor, and LANG=en_US.UTF-8 when no locale is set.
 	Env []string
 	// Conn connects the terminal to what reads and writes, as an SSH
-	// session, instead of a program. A Conn with a method Resize(cols,
-	// rows int) error is told the screen's size.
+	// session, instead of a program. A Conn with ResizePixels(cols, rows,
+	// cellWidth, cellHeight int) error, or else Resize(cols, rows int) error,
+	// is told the screen's size; resize calls are made one at a time, in
+	// order, and may be coalesced so the latest size is always delivered last.
 	Conn io.ReadWriteCloser
 	// ResizeByConn leaves the size of the screen to whoever reads Conn: a
 	// view asks Conn's ResizePixels(cols, rows, cellWidth, cellHeight int)
@@ -61,11 +64,16 @@ type Options struct {
 	CursorBlink bool
 	// OnTitle, OnDir, OnExit and OnBell run on a goroutine of the terminal
 	// when the program sets the title, changes the working directory (OSC 7),
-	// ends or rings the bell.
+	// ends or rings the bell. OnBell also fires when input cannot be queued
+	// because the input buffer is full.
 	OnTitle func(title string)
 	OnDir   func(dir string)
 	OnExit  func(code int)
 	OnBell  func()
+	// OnNotification runs on a goroutine of the terminal when the program
+	// requests a desktop notification (OSC 9 or OSC 777), outside the
+	// terminal's lock. OSC 9 has an empty title.
+	OnNotification func(title, body string)
 	// OnOutput runs on a goroutine of the terminal with a copy of each chunk
 	// of raw bytes read from the program or Conn (or passed to Feed), after
 	// the emulator processes it and outside the terminal's lock.
@@ -86,6 +94,7 @@ type Modes struct {
 	MouseTracking      bool
 	SynchronizedOutput bool
 	FocusEvents        bool
+	InBandResize       bool
 	ModifyOtherKeys    bool
 	KittyKeyboardFlags int
 }
@@ -115,11 +124,16 @@ type Terminal struct {
 	opts      Options
 	clipboard *clipboardHost // guarded by mu
 	in        inputQueue
+	resizes   resizeQueue
+
+	// rsMu guards rs so painting and EndUpdate run outside mu without racing
+	// renderHold or Close. Lock order when both are needed: rsMu before mu.
+	rsMu sync.Mutex
+	rs   *vt.RenderState
 
 	// mu guards the emulator, which the reader changes and views read.
 	mu      sync.Mutex
 	term    *vt.Terminal
-	rs      *vt.RenderState
 	keys    *vt.KeyEncoder
 	size    gridSize
 	events  events
@@ -145,13 +159,18 @@ type Terminal struct {
 	cursorHold      bool
 	cursorHoldTimer *time.Timer
 	cursorHoldGen   uint64
-	theme           *Theme
+	// animEpoch is the first clock reading passed to AnimationTick so the
+	// terminal keeps one monotonic millisecond origin for its lifetime.
+	animEpoch  time.Time
+	animLastMS uint64
+	theme      *Theme
 	// mirrors are the terminal's Mirrors, each passing on what programs
 	// copy; asked is the size a view last asked Conn for.
-	mirrors []*Mirror
-	asked   gridSize
-	find    search
-	marks   commandTracker
+	mirrors    []*Mirror
+	asked      gridSize
+	find       search
+	contentGen uint64
+	marks      commandTracker
 	// lang is the language of the app showing the terminal, which says
 	// the terminal's own lines.
 	lang string
@@ -178,14 +197,19 @@ type gridSize struct{ cols, rows, cellW, cellH int }
 // cursor shown waits for the rest of its tail before the cursor is drawn.
 const cursorShowSettle = 60 * time.Millisecond
 
+type notification struct {
+	title, body string
+}
+
 // events are what a program did while the reader wrote its output, for
 // the callbacks, which run once the lock is released.
 type events struct {
-	title     bool
-	dir       bool
-	bells     int
-	clipboard []func()
-	marks     []CommandMark
+	title         bool
+	dir           bool
+	bells         int
+	notifications []notification
+	clipboard     []func()
+	marks         []CommandMark
 }
 
 var load struct {
@@ -223,7 +247,11 @@ func New(opts Options) (*Terminal, error) {
 	t := &Terminal{opts: opts, done: make(chan struct{}), size: gridSize{80, 24, 8, 16}}
 	var err error
 	t.term, err = vt.NewTerminal(80, 24, vt.Effects{
-		WritePTY:         func(p []byte) { t.in.push(append([]byte(nil), p...)) },
+		WritePTY: func(p []byte) {
+			if t.in.pushKind(bytes.Clone(p), inputNormal) == pushRefused {
+				t.events.bells++
+			}
+		},
 		Bell:             func() { t.events.bells++ },
 		TitleChanged:     func() { t.events.title = true },
 		PwdChanged:       func() { t.events.dir = true },
@@ -234,7 +262,10 @@ func New(opts Options) (*Terminal, error) {
 		ClipboardRead:    t.requestClipboard,
 		Size:             func() (int, int, int, int) { return t.size.cols, t.size.rows, t.size.cellW, t.size.cellH },
 		Dark:             func() bool { return t.theme == nil || t.theme.dark() },
-		SemanticPrompt:   t.handleSemanticPrompt,
+		Notify: func(title, body string) {
+			t.events.notifications = append(t.events.notifications, notification{title: title, body: body})
+		},
+		SemanticPrompt: t.handleSemanticPrompt,
 	})
 	if err != nil {
 		return nil, err
@@ -318,6 +349,23 @@ func queueClip(q []string, text string) []string {
 func (t *Terminal) run() {
 	go t.read()
 	go t.in.run(t.src)
+	if fn := connResizer(t.src); fn != nil {
+		go t.resizes.run(fn)
+	}
+}
+
+func connResizer(src io.ReadWriteCloser) func(gridSize) {
+	switch c := src.(type) {
+	case *pty.PTY:
+		return nil
+	case interface {
+		ResizePixels(cols, rows, cellWidth, cellHeight int) error
+	}:
+		return func(s gridSize) { _ = c.ResizePixels(s.cols, s.rows, s.cellW, s.cellH) }
+	case interface{ Resize(cols, rows int) error }:
+		return func(s gridSize) { _ = c.Resize(s.cols, s.rows) }
+	}
+	return nil
 }
 
 // start starts the program of o, which the caller took, in a
@@ -441,6 +489,7 @@ func (t *Terminal) write(p []byte) {
 	t.syncEndedToggled = false
 	if t.term != nil {
 		t.term.Write(p)
+		t.contentGen++
 		ev, t.events = t.events, events{}
 		if ev.title {
 			title = t.term.Title()
@@ -459,7 +508,7 @@ func (t *Terminal) write(p []byte) {
 	}
 	t.mu.Unlock()
 	if len(p) > 0 && t.opts.OnOutput != nil {
-		t.opts.OnOutput(append([]byte(nil), p...))
+		t.opts.OnOutput(bytes.Clone(p))
 	}
 	if ev.title && t.opts.OnTitle != nil {
 		t.opts.OnTitle(title)
@@ -473,6 +522,11 @@ func (t *Terminal) write(p []byte) {
 	for range ev.bells {
 		if t.opts.OnBell != nil {
 			t.opts.OnBell()
+		}
+	}
+	if t.opts.OnNotification != nil {
+		for _, n := range ev.notifications {
+			t.opts.OnNotification(n.title, n.body)
 		}
 	}
 	if t.opts.OnCommandMark != nil {
@@ -504,6 +558,7 @@ func (t *Terminal) ended() {
 			msg = "\r\n" + msg
 		}
 		t.term.Write([]byte("\x1b[0;2m" + msg + "\x1b[0m"))
+		t.contentGen++
 	}
 	t.mu.Unlock()
 	t.finish()
@@ -514,6 +569,7 @@ func (t *Terminal) finish() {
 	t.doneOnce.Do(func() {
 		close(t.done)
 		t.in.close()
+		t.resizes.close()
 		if t.opts.OnExit != nil {
 			t.opts.OnExit(int(t.code.Load()))
 		}
@@ -527,6 +583,18 @@ func (t *Terminal) Done() <-chan struct{} { return t.done }
 // ExitCode returns the exit code of the program once it exited: -1 for a
 // program that could not start.
 func (t *Terminal) ExitCode() int { return int(t.code.Load()) }
+
+// Pid returns the OS process ID of the spawned PTY child process, or 0 if the
+// terminal uses an external Conn, has not launched yet, or is running on a
+// platform without local PTY processes.
+func (t *Terminal) Pid() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.proc == nil {
+		return 0
+	}
+	return t.proc.Pid()
+}
 
 // Title returns the title the program set (OSC 0, OSC 2).
 func (t *Terminal) Title() string {
@@ -601,6 +669,7 @@ func (t *Terminal) Modes() Modes {
 		MouseTracking:      t.term.MouseTracking(),
 		SynchronizedOutput: t.term.Mode(vt.ModeSyncOutput),
 		FocusEvents:        t.term.Mode(vt.ModeFocusEvent),
+		InBandResize:       t.term.Mode(vt.ModeInBandResize),
 		ModifyOtherKeys:    t.term.ModifyOtherKeys(),
 		KittyKeyboardFlags: t.term.KittyKeyboardFlags(),
 	}
@@ -613,6 +682,7 @@ func (t *Terminal) Reset() {
 	if t.term != nil {
 		t.term.SetSelection(nil)
 		t.term.Reset()
+		t.contentGen++
 		t.held = false
 		t.cursorToggled, t.syncEndedToggled = false, false
 		t.clearCursorHoldLocked()
@@ -668,14 +738,31 @@ func (t *Terminal) ClearScreen() bool {
 	// Under the lock, so that no output comes between the cursor read and
 	// the rows deleted.
 	t.term.Write([]byte(seq))
+	t.contentGen++
 	t.syncMarks()
 	t.mu.Unlock()
 	t.redraw()
 	return true
 }
 
-// Send sends data to the program as if typed.
-func (t *Terminal) Send(data []byte) { t.in.push(append([]byte(nil), data...)) }
+// Send queues data for the program as if typed. It reports whether the data
+// was accepted; when the input queue is full, Send refuses data without
+// discarding earlier queued input and rings the bell.
+func (t *Terminal) Send(data []byte) bool {
+	res := t.in.pushKind(bytes.Clone(data), inputNormal)
+	if res == pushRefused {
+		t.notifyInputDropped()
+	}
+	return res == pushAccepted
+}
+
+// notifyInputDropped rings the terminal bell when non-coalesceable input is
+// refused under backpressure; must be called outside t.mu and t.rsMu.
+func (t *Terminal) notifyInputDropped() {
+	if t.opts.OnBell != nil {
+		t.opts.OnBell()
+	}
+}
 
 // EncodeKey returns the bytes the program receives for a key named as core
 // names keys (such as "ctrl+shift+left", "enter", "alt+b" or "a"), encoded
@@ -693,7 +780,7 @@ func (t *Terminal) EncodeKey(name string) []byte {
 
 // SendKey encodes a key named as core names keys with the terminal's current
 // modes and sends it to the program, scrolling to the bottom and clearing any
-// selection as a mounted View does. It reports whether any bytes were sent.
+// selection as a mounted View does. It reports whether any bytes were queued.
 func (t *Terminal) SendKey(name string) bool {
 	ev, ok := keyEvent(name)
 	if !ok {
@@ -705,10 +792,19 @@ func (t *Terminal) SendKey(name string) bool {
 		t.mu.Unlock()
 		return false
 	}
-	t.in.push(b)
-	t.term.ScrollToBottom()
-	t.term.SetSelection(nil)
+	res := t.in.pushKind(b, inputNormal)
+	if res == pushAccepted {
+		t.term.ScrollToBottom()
+		t.term.SetSelection(nil)
+	}
 	t.mu.Unlock()
+	if res == pushRefused {
+		t.notifyInputDropped()
+		return false
+	}
+	if res != pushAccepted {
+		return false
+	}
 	t.redraw()
 	return true
 }
@@ -729,25 +825,40 @@ func (t *Terminal) encodeKeyLocked(ev vt.KeyEvent) []byte {
 	if len(b) == 0 {
 		return nil
 	}
-	return append([]byte(nil), b...)
+	return bytes.Clone(b)
 }
 
 // Paste pastes text, bracketed when the program asks (mode 2004), so that
-// pasted lines do not run as commands.
-func (t *Terminal) Paste(text string) {
+// pasted lines do not run as commands. It reports whether the text was
+// accepted; when the input queue is full, Paste refuses it without discarding
+// earlier queued input and rings the bell.
+func (t *Terminal) Paste(text string) bool {
 	t.mu.Lock()
 	if t.term == nil {
 		t.mu.Unlock()
-		return
+		return false
 	}
 	p := vt.EncodePaste(text, t.term.Mode(vt.ModeBracketedPaste))
-	t.term.ScrollToBottom()
-	t.term.SetSelection(nil)
 	t.mu.Unlock()
+	res := pushAccepted
 	if len(p) > 0 {
-		t.in.push(p)
+		res = t.in.pushKind(p, inputNormal)
 	}
+	if res == pushRefused {
+		t.notifyInputDropped()
+		return false
+	}
+	if res != pushAccepted {
+		return false
+	}
+	t.mu.Lock()
+	if t.term != nil {
+		t.term.ScrollToBottom()
+		t.term.SetSelection(nil)
+	}
+	t.mu.Unlock()
 	t.redraw()
+	return true
 }
 
 // Feed shows data as if the program wrote it: text and escape sequences.
@@ -757,6 +868,7 @@ func (t *Terminal) Feed(data []byte) { t.write(data) }
 // shows it now.
 func (t *Terminal) SetCursor(s CursorStyle) {
 	t.mu.Lock()
+	t.opts.Cursor = s
 	if t.term != nil {
 		t.term.SetDefaultCursor(vtCursor(s), t.opts.CursorBlink)
 		t.term.Write([]byte("\x1b[0 q"))
@@ -774,6 +886,19 @@ func (t *Terminal) MouseCaptured() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.term != nil && t.term.MouseTracking()
+}
+
+// SetCursorBlink changes whether the cursor programs reset to blinks, as
+// Options.CursorBlink, and applies it now.
+func (t *Terminal) SetCursorBlink(blink bool) {
+	t.mu.Lock()
+	t.opts.CursorBlink = blink
+	if t.term != nil {
+		t.term.SetDefaultCursor(vtCursor(t.opts.Cursor), blink)
+		t.term.Write([]byte("\x1b[0 q"))
+	}
+	t.mu.Unlock()
+	t.redraw()
 }
 
 // ClearScrollback clears the scrollback, leaving the screen as it is.
@@ -797,6 +922,7 @@ func (t *Terminal) Close() error {
 	t.clearCursorHoldLocked()
 	t.launch = nil
 	src := t.src
+	t.resizes.close()
 	t.mu.Unlock()
 	var err error
 	if src != nil {
@@ -808,6 +934,7 @@ func (t *Terminal) Close() error {
 	// no view or reader can reach it.
 	go func() {
 		<-t.done
+		t.rsMu.Lock()
 		t.mu.Lock()
 		if t.term != nil {
 			t.endSearch()
@@ -820,6 +947,7 @@ func (t *Terminal) Close() error {
 			t.term, t.rs = nil, nil
 		}
 		t.mu.Unlock()
+		t.rsMu.Unlock()
 		t.redraw()
 	}()
 	return err
@@ -840,10 +968,11 @@ func (t *Terminal) closeSrc() error {
 }
 
 // useTheme gives the terminal the colors of a view; t.mu held or not yet
-// shared.
-func (t *Terminal) useTheme(th *Theme) {
+// shared. It reports whether a mode 2031 color-scheme report was refused by a
+// full input queue.
+func (t *Terminal) useTheme(th *Theme) bool {
 	if th == t.theme {
-		return
+		return false
 	}
 	old := t.theme
 	t.theme = th
@@ -855,8 +984,9 @@ func (t *Terminal) useTheme(th *Theme) {
 		if th.dark() {
 			report = "\x1b[?997;1n"
 		}
-		t.in.push([]byte(report))
+		return t.in.pushKind([]byte(report), inputNormal) == pushRefused
 	}
+	return false
 }
 
 // resize sets the size of the screen, from a view; t.mu is held. The
@@ -874,15 +1004,19 @@ func (t *Terminal) resize(s gridSize) {
 		return
 	}
 	t.size = s
-	t.term.Resize(s.cols, s.rows, s.cellW, s.cellH)
 	switch src := t.src.(type) {
 	case *pty.PTY:
+		// Update the PTY winsize (posting SIGWINCH on Unix) before the
+		// emulator emits any DEC mode 2048 in-band resize report, so a
+		// program reading the report sees the new size from TIOCGWINSZ too.
 		src.Resize(s.cols, s.rows, s.cols*s.cellW, s.rows*s.cellH)
-	case interface{ Resize(cols, rows int) error }:
-		if !t.opts.ResizeByConn { // else the size came from Conn's reader
-			go src.Resize(s.cols, s.rows)
+	default:
+		if src != nil && !t.opts.ResizeByConn { // else the size came from Conn's reader
+			t.resizes.push(s)
 		}
 	}
+	t.term.Resize(s.cols, s.rows, s.cellW, s.cellH)
+	t.contentGen++
 }
 
 // viewResize gives the screen the size the view fits, s, or with
@@ -904,21 +1038,21 @@ func (t *Terminal) viewResize(s gridSize) {
 		return
 	}
 	t.asked = s
-	switch src := t.src.(type) {
-	case interface {
-		ResizePixels(cols, rows, cellWidth, cellHeight int) error
-	}:
-		go src.ResizePixels(s.cols, s.rows, s.cellW, s.cellH)
-	case interface{ Resize(cols, rows int) error }:
-		go src.Resize(s.cols, s.rows)
+	if t.src != nil {
+		t.resizes.push(s)
 	}
 }
 
 // renderHold starts or ends a program's synchronized update; t.mu is held.
+// TryLock preserves the rsMu -> mu lock order: if a view is already painting
+// t.rs outside t.mu, t.rs already holds a valid pre-update snapshot.
 func (t *Terminal) renderHold(held bool) {
-	if held && t.rs != nil {
-		t.rs.Update(t.term)
+	if held {
 		t.heldSince = time.Now()
+		if t.rs != nil && t.rsMu.TryLock() {
+			t.rs.Update(t.term)
+			t.rsMu.Unlock()
+		}
 	}
 	t.held = held
 }
@@ -1017,14 +1151,51 @@ func unhex(c byte) (byte, bool) {
 	return 0, false
 }
 
+const (
+	defaultInputQueueChunks = 1024
+	defaultInputQueueBytes  = 256 << 10 // 256 KiB
+)
+
+type inputKind uint8
+
+const (
+	inputNormal inputKind = iota
+	inputMotion
+)
+
+type inputChunk struct {
+	data []byte
+	kind inputKind
+}
+
+type pushResult uint8
+
+const (
+	pushAccepted pushResult = iota
+	pushRefused
+	pushClosed
+)
+
 // inputQueue writes what is typed to the program in order, from a
 // goroutine of its own: a program that does not read its input must not
-// block the reader, which answers its queries.
+// block the reader, which answers its queries. Its ring buffer is bounded by
+// chunk count and total bytes: mouse motion reports coalesce in place and are
+// dropped first under backpressure, while other queued input is never evicted
+// from the middle; when the queue is still full, new chunks are refused at the
+// tail so what the program reads stays a prefix of accepted input.
 type inputQueue struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queue  [][]byte
-	closed bool
+	mu          sync.Mutex
+	cond        *sync.Cond
+	buf         []inputChunk
+	head        int
+	count       int
+	bytes       int
+	motionCount int
+	motionBytes int
+	maxChunks   int
+	maxBytes    int
+	dropped     uint64
+	closed      bool
 }
 
 func (q *inputQueue) init() {
@@ -1033,21 +1204,190 @@ func (q *inputQueue) init() {
 	}
 }
 
-func (q *inputQueue) push(p []byte) {
+func (q *inputQueue) maxChunksLimit() int {
+	if q.maxChunks > 0 {
+		return q.maxChunks
+	}
+	return defaultInputQueueChunks
+}
+
+func (q *inputQueue) maxBytesLimit() int {
+	if q.maxBytes > 0 {
+		return q.maxBytes
+	}
+	return defaultInputQueueBytes
+}
+
+func (q *inputQueue) grow() {
+	capLimit := q.maxChunksLimit()
+	newCap := len(q.buf) * 2
+	if newCap == 0 {
+		newCap = min(16, capLimit)
+	} else if newCap > capLimit {
+		newCap = capLimit
+	}
+	next := make([]inputChunk, newCap)
+	if q.count > 0 {
+		first := min(q.count, len(q.buf)-q.head)
+		copy(next, q.buf[q.head:q.head+first])
+		if rem := q.count - first; rem > 0 {
+			copy(next[first:], q.buf[:rem])
+		}
+	}
+	q.buf = next
+	q.head = 0
+}
+
+func (q *inputQueue) popLocked() []byte {
+	item := q.buf[q.head]
+	q.buf[q.head] = inputChunk{}
+	q.head++
+	if q.head == len(q.buf) {
+		q.head = 0
+	}
+	q.count--
+	q.bytes -= len(item.data)
+	if item.kind == inputMotion {
+		q.motionCount--
+		q.motionBytes -= len(item.data)
+	}
+	if q.count == 0 {
+		q.head = 0
+	}
+	return item.data
+}
+
+func (q *inputQueue) appendLocked(item inputChunk) {
+	if q.count == len(q.buf) {
+		q.grow()
+	}
+	tail := (q.head + q.count) % len(q.buf)
+	q.buf[tail] = item
+	q.count++
+	q.bytes += len(item.data)
+	if item.kind == inputMotion {
+		q.motionCount++
+		q.motionBytes += len(item.data)
+	}
+	q.cond.Signal()
+}
+
+// dropMotionLocked removes the oldest queued mouse motion reports while
+// preserving the FIFO order of remaining chunks, stopping once enough returns
+// true or no motion reports remain.
+func (q *inputQueue) dropMotionLocked(enough func() bool) {
+	if q.motionCount == 0 || enough() {
+		return
+	}
+	n := len(q.buf)
+	origCount := q.count
+	write := 0
+	for read := range origCount {
+		item := q.buf[(q.head+read)%n]
+		if item.kind == inputMotion && !enough() {
+			q.bytes -= len(item.data)
+			q.motionBytes -= len(item.data)
+			q.motionCount--
+			q.count--
+			q.dropped++
+			continue
+		}
+		if write != read {
+			q.buf[(q.head+write)%n] = item
+		}
+		write++
+	}
+	for i := write; i < origCount; i++ {
+		q.buf[(q.head+i)%n] = inputChunk{}
+	}
+	if q.count == 0 {
+		q.head = 0
+	}
+}
+
+func (q *inputQueue) push(p []byte) bool {
+	return q.pushKind(p, inputNormal) == pushAccepted
+}
+
+func (q *inputQueue) pushMotion(p []byte) bool {
+	return q.pushKind(p, inputMotion) == pushAccepted
+}
+
+func (q *inputQueue) pushKind(p []byte, kind inputKind) pushResult {
 	q.mu.Lock()
 	q.init()
-	if !q.closed {
-		q.queue = append(q.queue, p)
-		q.cond.Signal()
+	if q.closed {
+		q.mu.Unlock()
+		return pushClosed
 	}
+	if len(p) == 0 {
+		q.mu.Unlock()
+		return pushAccepted
+	}
+	maxChunks := q.maxChunksLimit()
+	maxBytes := q.maxBytesLimit()
+
+	if kind == inputMotion {
+		// Coalesce consecutive mouse motion reports at the tail in place so
+		// rapid pointer movement does not fill the queue.
+		if q.count > 0 {
+			tailIdx := (q.head + q.count - 1) % len(q.buf)
+			if tail := q.buf[tailIdx]; tail.kind == inputMotion {
+				newBytes := q.bytes - len(tail.data) + len(p)
+				if newBytes <= maxBytes {
+					q.buf[tailIdx].data = p
+					q.bytes = newBytes
+					q.motionBytes += len(p) - len(tail.data)
+					q.dropped++
+					q.mu.Unlock()
+					return pushAccepted
+				}
+			}
+		}
+		fits := func() bool {
+			return q.count < maxChunks && q.bytes+len(p) <= maxBytes
+		}
+		if !fits() {
+			if q.motionCount > 0 && q.count-q.motionCount < maxChunks && q.bytes-q.motionBytes+len(p) <= maxBytes {
+				q.dropMotionLocked(fits)
+			} else {
+				q.dropped++
+				q.mu.Unlock()
+				return pushRefused
+			}
+		}
+		q.appendLocked(inputChunk{data: p, kind: inputMotion})
+		q.mu.Unlock()
+		return pushAccepted
+	}
+
+	fits := func() bool {
+		return q.count == 0 || (q.count < maxChunks && q.bytes+len(p) <= maxBytes)
+	}
+	if !fits() {
+		nonMotionCount := q.count - q.motionCount
+		nonMotionBytes := q.bytes - q.motionBytes
+		if q.motionCount > 0 && (nonMotionCount == 0 || (nonMotionCount < maxChunks && nonMotionBytes+len(p) <= maxBytes)) {
+			q.dropMotionLocked(fits)
+		} else {
+			q.dropped++
+			q.mu.Unlock()
+			return pushRefused
+		}
+	}
+	q.appendLocked(inputChunk{data: p, kind: inputNormal})
 	q.mu.Unlock()
+	return pushAccepted
 }
 
 func (q *inputQueue) close() {
 	q.mu.Lock()
 	q.init()
 	q.closed = true
-	q.queue = nil
+	clear(q.buf)
+	q.buf = nil
+	q.head, q.count, q.bytes = 0, 0, 0
+	q.motionCount, q.motionBytes = 0, 0
 	q.cond.Broadcast()
 	q.mu.Unlock()
 }
@@ -1056,24 +1396,76 @@ func (q *inputQueue) run(w io.Writer) {
 	for {
 		q.mu.Lock()
 		q.init()
-		for len(q.queue) == 0 && !q.closed {
+		for q.count == 0 && !q.closed {
 			q.cond.Wait()
 		}
 		if q.closed {
 			q.mu.Unlock()
 			return
 		}
-		p := q.queue[0]
-		q.queue[0] = nil
-		q.queue = q.queue[1:]
-		if len(q.queue) == 0 {
-			q.queue = q.queue[:0]
-		}
+		p := q.popLocked()
 		q.mu.Unlock()
 		if _, err := w.Write(p); err != nil {
 			q.close()
 			return
 		}
+	}
+}
+
+// resizeQueue delivers size changes to Conn one at a time on a single
+// goroutine, coalescing bursts so the latest requested size always wins.
+type resizeQueue struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	pending gridSize
+	has     bool
+	closed  bool
+}
+
+func (q *resizeQueue) init() {
+	if q.cond == nil {
+		q.cond = sync.NewCond(&q.mu)
+	}
+}
+
+func (q *resizeQueue) push(s gridSize) {
+	q.mu.Lock()
+	q.init()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.pending = s
+	q.has = true
+	q.cond.Signal()
+	q.mu.Unlock()
+}
+
+func (q *resizeQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.has = false
+	if q.cond != nil {
+		q.cond.Broadcast()
+	}
+	q.mu.Unlock()
+}
+
+func (q *resizeQueue) run(fn func(gridSize)) {
+	for {
+		q.mu.Lock()
+		q.init()
+		for !q.has && !q.closed {
+			q.cond.Wait()
+		}
+		if q.closed {
+			q.mu.Unlock()
+			return
+		}
+		s := q.pending
+		q.has = false
+		q.mu.Unlock()
+		fn(s)
 	}
 }
 

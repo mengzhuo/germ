@@ -13,60 +13,69 @@ import (
 // Env is the environment as signals, one per part, so a binding runs
 // again only when a part it read changes.
 type Env struct {
-	owner                   *Scope
-	lazy, probed            driver.EnvLazy
-	network                 *networkState
-	deviceName, deviceModel *Signal[string]
-	window                  *Signal[Size]
-	safe, titleBar          *Signal[Edges]
-	menuButton              *Signal[Bounds]
-	maximized               *Signal[bool]
-	fullScreen              *Signal[bool]
-	minimized               *Signal[bool]
-	windowFrame             *Signal[WindowFrame]
-	nativeWindow            *Signal[NativeHandle]
-	keyboard                *Signal[Points]
-	keyboardDuration        *Signal[time.Duration]
-	dark, reduce, reader    *Signal[bool]
-	contrast                *Signal[bool]
-	screenColor, speech     *Signal[bool]
-	audio, speak, gamepads  *Signal[bool]
-	gpu                     *Signal[bool]
-	audioSchedule           *Signal[bool]
-	hapticPatterns          *Signal[bool]
-	clipboardItems          *Signal[bool]
-	clipboardFiles          *Signal[bool]
-	nowPlaying              *Signal[bool]
-	camera                  *Signal[bool]
-	scanCode                *Signal[bool]
-	cameraPreview           *Signal[bool]
-	cameras                 *Signal[*cameraList]
-	discoverServices        *Signal[bool]
-	canSendInput            *Signal[bool]
-	webInputFeatures        *Signal[driver.WebInputFeatures]
-	canLockPointer          *Signal[bool]
-	canLookUp               *Signal[bool]
-	canQuickLook            *Signal[bool]
-	canDockPanels           *Signal[bool]
-	level, place            *Signal[bool]
-	workspaces              *Signal[bool]
-	hasWebView              *Signal[bool]
-	appleSignIn             *Signal[bool]
-	miniSignIn              *Signal[bool]
-	miniAPIs                *Signal[MiniProgramAPI]
-	purchases               *Signal[bool]
-	canRequestReview        *Signal[bool]
-	gameServices            *Signal[bool]
-	cloudStorage            *Signal[bool]
-	scheduled               *Signal[bool]
-	notificationActions     *Signal[bool]
-	notificationReply       *Signal[bool]
-	notificationSound       *Signal[bool]
-	transparent, taskbar    *Signal[bool]
-	excludeCapture          *Signal[bool]
-	fontScale, ratio        *Signal[float32]
-	// typeScale is the platform's body text over the components' (Environment.TypeScale).
-	typeScale *Signal[float32]
+	owner                                          *Scope
+	lazy, probed                                   driver.EnvLazy
+	network                                        *networkState
+	deviceName, deviceModel                        *Signal[string]
+	hardwareConcurrency                            *Signal[int]
+	deviceMemoryGB                                 *Signal[float32]
+	window                                         *Signal[Size]
+	safe, titleBar                                 *Signal[Edges]
+	menuButton                                     *Signal[Bounds]
+	maximized                                      *Signal[bool]
+	fullScreen                                     *Signal[bool]
+	canFullScreen                                  *Signal[bool]
+	minimized                                      *Signal[bool]
+	windowFrame                                    *Signal[WindowFrame]
+	nativeWindow                                   *Signal[NativeHandle]
+	portalParent                                   *Signal[string]
+	keyboard                                       *Signal[Points]
+	keyboardDuration                               *Signal[time.Duration]
+	dark, reduce, reader                           *Signal[bool]
+	contrast                                       *Signal[bool]
+	captions, monoAudio, differentiateWithoutColor *Signal[bool]
+	dimFlashingLights, switchControl               *Signal[bool]
+	screenColor, speech                            *Signal[bool]
+	audio, speak, gamepads                         *Signal[bool]
+	gpu                                            *Signal[bool]
+	audioSchedule                                  *Signal[bool]
+	hapticPatterns                                 *Signal[bool]
+	clipboardItems                                 *Signal[bool]
+	clipboardFiles                                 *Signal[bool]
+	nowPlaying                                     *Signal[bool]
+	camera                                         *Signal[bool]
+	scanCode                                       *Signal[bool]
+	cameraPreview                                  *Signal[bool]
+	cameras                                        *Signal[*cameraList]
+	discoverServices                               *Signal[bool]
+	canSendInput                                   *Signal[bool]
+	webInputFeatures                               *Signal[driver.WebInputFeatures]
+	canLockPointer                                 *Signal[bool]
+	canLookUp                                      *Signal[bool]
+	canQuickLook                                   *Signal[bool]
+	canDockPanels                                  *Signal[bool]
+	windowCapabilities                             *Signal[WindowCapabilities]
+	level, place                                   *Signal[bool]
+	workspaces                                     *Signal[bool]
+	hasWebView                                     *Signal[bool]
+	isolatedWebDataStore                           *Signal[bool]
+	webViewCapabilities                            *Signal[WebViewCapabilities]
+	configured                                     bool
+	appleSignIn                                    *Signal[bool]
+	miniSignIn                                     *Signal[bool]
+	miniAPIs                                       *Signal[MiniProgramAPI]
+	purchases                                      *Signal[bool]
+	ageRange                                       *Signal[bool]
+	canRequestReview                               *Signal[bool]
+	gameServices                                   *Signal[bool]
+	cloudStorage                                   *Signal[bool]
+	scheduled                                      *Signal[bool]
+	notificationActions                            *Signal[bool]
+	notificationReply                              *Signal[bool]
+	notificationSound                              *Signal[bool]
+	transparent, taskbar                           *Signal[bool]
+	excludeCapture                                 *Signal[bool]
+	fontScale, ratio                               *Signal[float32]
 	// locale and systemRTL are the platform's or the host's; forced is
 	// the locale Scope.SetLocale forces.
 	locale, forced *Signal[string]
@@ -78,6 +87,7 @@ type Env struct {
 	rtl            *Memo[bool]
 	os             *Signal[OS]
 	version        *Signal[OSVersion]
+	displayServer  *Signal[string]
 	idiom          *Signal[Idiom]
 	pointer        *Signal[Pointer]
 	lifecycle      *Signal[Lifecycle]
@@ -86,26 +96,36 @@ type Env struct {
 	battery        *Signal[Battery]
 	appClip        *Signal[bool]
 	openedURL      *Signal[string]
+	installChannel *Signal[string]
 	appearance     *Signal[Appearance]
+	// dynamic is the system's dynamic colors, nil where it has none.
+	dynamic *Signal[*DynamicColors]
 
 	launchedAtLogin *Signal[bool]
-	// frontmost is the application in front, and canReadFrontmost says the platform follows it, which only Scope.FrontmostApp and Scope.CanReadFrontmostApp read, as Access holds them; canReadIdleTime says the platform answers the user's idle time, which only Scope.IdleTime and Scope.CanReadIdleTime read.
+	// frontmost is the application in front, and canReadFrontmost says the platform follows it, which only Scope.FrontmostApp and Scope.CanReadFrontmostApp read, as Access holds them; canReadIdleTime says the platform answers the user's idle time, which only Scope.IdleTime and Scope.CanReadIdleTime read; canWatchPointer says the platform observes global pointer events, which only Scope.WatchPointer and Scope.CanWatchPointer read.
 	frontmost         *Signal[FrontmostAppInfo]
 	canReadFrontmost  *Signal[bool]
 	canReadIdleTime   *Signal[bool]
+	canWatchPointer   *Signal[bool]
 	customCursor      *Signal[bool]
 	canRenderDrawings *Signal[bool]
+	wideColor         *Signal[bool]
 	secureRandom      *Signal[bool]
-	// systemDark is the system's appearance, which a forced one hides.
-	systemDark   bool
-	material     *Signal[WindowMaterial]
-	appleKeys    *Signal[bool]
-	keyCodeNames *Signal[map[string]string]
-	tokens       *Signal[hostColors]
+	// systemDark is the system's appearance, which a forced one hides, except
+	// when barAppearance is set (for a tray icon's view, which sits in the OS
+	// menu bar, taskbar or top bar rather than the app's own chrome).
+	systemDark       bool
+	barAppearance    bool
+	material         *Signal[WindowMaterial]
+	appleKeys        *Signal[bool]
+	hardwareKeyboard *Signal[bool]
+	keyCodeNames     *Signal[map[string]string]
+	tokens           *Signal[hostColors]
 	// geometry is the fold geometry Tree.Resize sets; shown is it with each region's safe area.
-	geometry    *Signal[Geometry]
-	shown       *Memo[Geometry]
-	verticalBar *Signal[VerticalBarEdge]
+	geometry             *Signal[Geometry]
+	shown                *Memo[Geometry]
+	verticalBar          *Signal[VerticalBarEdge]
+	interfaceOrientation *Signal[Orientation]
 	// clear is whether the window or panel draws nothing of its own now (WindowTransparent), apart from transparent, whether the platform can make the scope's window so.
 	clear *Signal[bool]
 	// headers are the system header's heights, which only the tree reads.
@@ -126,98 +146,117 @@ func newFalseSignal(cx *Scope) *Signal[bool] { return NewSignal(cx, false) }
 func newEnv(cx *Scope, app *Env) *Env {
 	f := func() *Signal[bool] { return newFalseSignal(cx) }
 	e := &Env{
-		owner:               cx,
-		deviceName:          NewSignal(cx, ""),
-		deviceModel:         NewSignal(cx, ""),
-		window:              NewSignal(cx, Size{}),
-		geometry:            NewSignalFunc(cx, driver.Divide(Size{}, nil), Geometry.Equal),
-		verticalBar:         NewSignal(cx, VerticalBarUnspecified),
-		safe:                NewSignal(cx, Edges{}),
-		titleBar:            NewSignal(cx, Edges{}),
-		menuButton:          NewSignal(cx, Bounds{}),
-		maximized:           f(),
-		fullScreen:          f(),
-		minimized:           f(),
-		windowFrame:         NewSignal(cx, WindowFrame{}),
-		nativeWindow:        NewSignal(cx, NativeHandle{}),
-		keyboard:            NewSignal(cx, Points(0)),
-		keyboardDuration:    NewSignal(cx, 250*time.Millisecond),
-		dark:                f(),
-		reduce:              f(),
-		contrast:            f(),
-		systemRTL:           f(),
-		reader:              f(),
-		screenColor:         f(),
-		speech:              f(),
-		clipboardItems:      f(),
-		clipboardFiles:      f(),
-		audio:               f(),
-		audioSchedule:       f(),
-		hapticPatterns:      f(),
-		nowPlaying:          f(),
-		speak:               f(),
-		gamepads:            f(),
-		gpu:                 f(),
-		camera:              f(),
-		scanCode:            f(),
-		cameraPreview:       f(),
-		cameras:             NewSignal(cx, &cameraList{}),
-		discoverServices:    f(),
-		canSendInput:        f(),
-		webInputFeatures:    NewSignal(cx, driver.WebInputFeatures(0)),
-		canLockPointer:      f(),
-		canLookUp:           f(),
-		canQuickLook:        f(),
-		canDockPanels:       f(),
-		level:               f(),
-		place:               f(),
-		workspaces:          f(),
-		hasWebView:          f(),
-		appleSignIn:         f(),
-		miniSignIn:          f(),
-		miniAPIs:            NewSignal(cx, MiniProgramAPI(0)),
-		purchases:           f(),
-		canRequestReview:    f(),
-		gameServices:        f(),
-		cloudStorage:        f(),
-		scheduled:           f(),
-		notificationActions: f(),
-		notificationReply:   f(),
-		notificationSound:   f(),
-		transparent:         f(),
-		taskbar:             f(),
-		excludeCapture:      f(),
-		fontScale:           NewSignal(cx, float32(1)),
-		typeScale:           NewSignal(cx, float32(1)),
-		ratio:               NewSignal(cx, float32(1)),
-		locale:              NewSignal(cx, ""),
-		forced:              NewSignal(cx, ""),
-		settings:            NewSignal(cx, LocaleSettings{}),
-		displays:            NewSignal(cx, &displayList{}),
-		display:             NewSignal(cx, DisplayInfo{}),
-		os:                  NewSignal(cx, OS("")),
-		version:             NewSignal(cx, OSVersion{}),
-		idiom:               NewSignal(cx, IdiomPhone),
-		pointer:             NewSignal(cx, PointerCoarse),
-		lifecycle:           NewSignal(cx, LifecycleActive),
-		thermal:             NewSignal(cx, ThermalUnknown),
-		lowPower:            NewSignal(cx, LowPowerUnknown),
-		battery:             NewSignal(cx, Battery{}),
-		appClip:             f(),
-		openedURL:           NewSignal(cx, ""),
-		launchedAtLogin:     f(),
-		frontmost:           NewSignal(cx, FrontmostAppInfo{}),
-		canReadFrontmost:    f(),
-		canReadIdleTime:     f(),
-		customCursor:        f(),
-		canRenderDrawings:   f(),
-		secureRandom:        NewSignal(cx, true),
-		appearance:          NewSignal(cx, AppearanceSystem),
-		appleKeys:           f(),
-		keyCodeNames:        NewSignalFunc(cx, map[string]string(nil), maps.Equal[map[string]string]),
-		material:            NewSignal(cx, WindowMaterialNone),
-		clear:               f(),
-		tokens:              NewSignalFunc(cx, hostColors{}, nil),
+		owner:                     cx,
+		deviceName:                NewSignal(cx, ""),
+		deviceModel:               NewSignal(cx, ""),
+		hardwareConcurrency:       NewSignal(cx, 0),
+		deviceMemoryGB:            NewSignal(cx, float32(0)),
+		window:                    NewSignal(cx, Size{}),
+		geometry:                  NewSignalFunc(cx, driver.Divide(Size{}, nil), Geometry.Equal),
+		verticalBar:               NewSignal(cx, VerticalBarUnspecified),
+		interfaceOrientation:      NewSignal(cx, Orientation(0)),
+		safe:                      NewSignal(cx, Edges{}),
+		titleBar:                  NewSignal(cx, Edges{}),
+		menuButton:                NewSignal(cx, Bounds{}),
+		maximized:                 f(),
+		fullScreen:                f(),
+		canFullScreen:             f(),
+		minimized:                 f(),
+		windowFrame:               NewSignal(cx, WindowFrame{}),
+		nativeWindow:              NewSignal(cx, NativeHandle{}),
+		portalParent:              NewSignal(cx, ""),
+		keyboard:                  NewSignal(cx, Points(0)),
+		keyboardDuration:          NewSignal(cx, 250*time.Millisecond),
+		dark:                      f(),
+		reduce:                    f(),
+		contrast:                  f(),
+		systemRTL:                 f(),
+		reader:                    f(),
+		captions:                  f(),
+		monoAudio:                 f(),
+		differentiateWithoutColor: f(),
+		dimFlashingLights:         f(),
+		switchControl:             f(),
+		screenColor:               f(),
+		speech:                    f(),
+		clipboardItems:            f(),
+		clipboardFiles:            f(),
+		audio:                     f(),
+		audioSchedule:             f(),
+		hapticPatterns:            f(),
+		nowPlaying:                f(),
+		speak:                     f(),
+		gamepads:                  f(),
+		gpu:                       f(),
+		camera:                    f(),
+		scanCode:                  f(),
+		cameraPreview:             f(),
+		cameras:                   NewSignal(cx, &cameraList{}),
+		discoverServices:          f(),
+		canSendInput:              f(),
+		webInputFeatures:          NewSignal(cx, driver.WebInputFeatures(0)),
+		canLockPointer:            f(),
+		canLookUp:                 f(),
+		canQuickLook:              f(),
+		canDockPanels:             f(),
+		windowCapabilities:        NewSignal(cx, WindowCapabilities{}),
+		level:                     f(),
+		place:                     f(),
+		workspaces:                f(),
+		hasWebView:                f(),
+		isolatedWebDataStore:      f(),
+		webViewCapabilities:       NewSignal(cx, WebViewCapabilities{}),
+		appleSignIn:               f(),
+		miniSignIn:                f(),
+		miniAPIs:                  NewSignal(cx, MiniProgramAPI(0)),
+		purchases:                 f(),
+		ageRange:                  f(),
+		canRequestReview:          f(),
+		gameServices:              f(),
+		cloudStorage:              f(),
+		scheduled:                 f(),
+		notificationActions:       f(),
+		notificationReply:         f(),
+		notificationSound:         f(),
+		transparent:               f(),
+		taskbar:                   f(),
+		excludeCapture:            f(),
+		fontScale:                 NewSignal(cx, float32(1)),
+		ratio:                     NewSignal(cx, float32(1)),
+		locale:                    NewSignal(cx, ""),
+		forced:                    NewSignal(cx, ""),
+		settings:                  NewSignal(cx, LocaleSettings{}),
+		displays:                  NewSignal(cx, &displayList{}),
+		display:                   NewSignal(cx, DisplayInfo{}),
+		os:                        NewSignal(cx, OS("")),
+		version:                   NewSignal(cx, OSVersion{}),
+		displayServer:             NewSignal(cx, ""),
+		idiom:                     NewSignal(cx, IdiomPhone),
+		pointer:                   NewSignal(cx, PointerCoarse),
+		lifecycle:                 NewSignal(cx, LifecycleActive),
+		thermal:                   NewSignal(cx, ThermalUnknown),
+		lowPower:                  NewSignal(cx, LowPowerUnknown),
+		battery:                   NewSignal(cx, Battery{}),
+		appClip:                   f(),
+		openedURL:                 NewSignal(cx, ""),
+		installChannel:            NewSignal(cx, ""),
+		launchedAtLogin:           f(),
+		frontmost:                 NewSignal(cx, FrontmostAppInfo{}),
+		canReadFrontmost:          f(),
+		canReadIdleTime:           f(),
+		canWatchPointer:           f(),
+		customCursor:              f(),
+		canRenderDrawings:         f(),
+		wideColor:                 f(),
+		secureRandom:              NewSignal(cx, true),
+		appearance:                NewSignal(cx, AppearanceSystem),
+		dynamic:                   NewSignalFunc(cx, (*DynamicColors)(nil), sameDynamicColors),
+		appleKeys:                 f(),
+		hardwareKeyboard:          f(),
+		keyCodeNames:              NewSignalFunc(cx, map[string]string(nil), maps.Equal[map[string]string]),
+		material:                  NewSignal(cx, WindowMaterialNone),
+		clear:                     f(),
+		tokens:                    NewSignalFunc(cx, hostColors{}, nil),
 	}
 	if app != nil {
 		e.forced, e.appearance, e.tokens = app.forced, app.appearance, app.tokens
@@ -279,9 +318,6 @@ func (e *Env) set(v Environment) {
 	if v.FontScale <= 0 {
 		v.FontScale = 1
 	}
-	if v.TypeScale <= 0 {
-		v.TypeScale = 1
-	}
 	if v.PixelRatio <= 0 {
 		v.PixelRatio = 1
 	}
@@ -294,18 +330,31 @@ func (e *Env) set(v Environment) {
 	e.menuButton.Set(v.MenuButton)
 	e.maximized.Set(v.Maximized)
 	e.fullScreen.Set(v.FullScreen)
+	e.canFullScreen.Set(v.CanFullScreen)
 	e.minimized.Set(v.Minimized)
 	e.windowFrame.Set(v.WindowFrame)
 	e.nativeWindow.Set(v.NativeWindow)
+	e.portalParent.Set(v.PortalParent)
 	e.keyboard.Set(v.KeyboardHeight)
 	e.keyCodeNames.Set(maps.Clone(v.KeyCodeNames))
 	e.keyboardDuration.Set(v.KeyboardDuration)
 	e.systemDark = v.Dark
 	e.dark.Set(e.shownDark())
+	var dynamic *DynamicColors
+	if v.DynamicColors != nil {
+		d := *v.DynamicColors
+		dynamic = &d
+	}
+	e.dynamic.Set(dynamic)
 	e.reduce.Set(v.ReduceMotion)
 	e.contrast.Set(v.IncreaseContrast)
 	e.systemRTL.Set(v.RTL)
 	e.reader.Set(v.ScreenReader)
+	e.captions.Set(v.Captions)
+	e.monoAudio.Set(v.MonoAudio)
+	e.differentiateWithoutColor.Set(v.DifferentiateWithoutColor)
+	e.dimFlashingLights.Set(v.DimFlashingLights)
+	e.switchControl.Set(v.SwitchControl)
 	e.clipboardItems.Set(v.ClipboardItems)
 	e.clipboardFiles.Set(v.ClipboardFiles)
 	e.gamepads.Set(v.Gamepads)
@@ -315,9 +364,23 @@ func (e *Env) set(v Environment) {
 	e.canLookUp.Set(v.CanLookUp)
 	e.level.Set(v.CanSetWindowLevel)
 	e.place.Set(v.CanPlaceWindows)
-	e.canDockPanels.Set(v.CanDockPanels)
+	var wc WindowCapabilities
+	if !v.Simulated {
+		wc = v.WindowCapabilities
+		wc.DockPanels = v.CanDockPanels || v.WindowCapabilities.DockPanels
+	}
+	e.canDockPanels.Set(wc.DockPanels)
+	e.windowCapabilities.Set(wc)
 	e.workspaces.Set(v.CanSetWindowWorkspaces)
+	e.configured = true
 	e.hasWebView.Set(v.HasWebView)
+	var wvc WebViewCapabilities
+	if v.HasWebView {
+		wvc = v.WebViewCapabilities
+		wvc.IsolatedDataStore = v.HasIsolatedWebDataStore || v.WebViewCapabilities.IsolatedDataStore
+	}
+	e.isolatedWebDataStore.Set(wvc.IsolatedDataStore)
+	e.webViewCapabilities.Set(wvc)
 	e.appleSignIn.Set(v.SignInWithApple)
 	e.miniSignIn.Set(v.MiniProgramSignIn)
 	e.miniAPIs.Set(v.MiniProgramAPIs)
@@ -325,7 +388,6 @@ func (e *Env) set(v Environment) {
 	e.taskbar.Set(v.CanSkipTaskbar)
 	e.excludeCapture.Set(v.CanExcludeFromCapture)
 	e.fontScale.Set(v.FontScale)
-	e.typeScale.Set(v.TypeScale)
 	e.ratio.Set(v.PixelRatio)
 	e.locale.Set(v.Locale)
 	e.settings.Set(v.LocaleSettings)
@@ -341,7 +403,9 @@ func (e *Env) set(v Environment) {
 	e.display.Set(display)
 	e.os.Set(v.OS)
 	e.version.Set(v.OSVersion)
+	e.displayServer.Set(v.DisplayServer)
 	e.appleKeys.Set(!v.Simulated && (v.OS == OSMacOS || v.OS == OSIOS) || v.AppleKeyboard)
+	e.hardwareKeyboard.Set(hasHardwareKeyboard(v))
 	e.idiom.Set(v.Idiom)
 	e.pointer.Set(pointerOf(v))
 	e.lifecycle.Set(v.Lifecycle)
@@ -349,15 +413,19 @@ func (e *Env) set(v Environment) {
 	e.lowPower.Set(v.LowPowerMode)
 	e.appClip.Set(v.AppClip)
 	e.openedURL.Set(v.OpenedURL)
+	e.installChannel.Set(v.InstallChannel)
 	e.launchedAtLogin.Set(v.LaunchedAtLogin)
 	e.canReadFrontmost.Set(v.CanReadFrontmostApp)
 	e.canReadIdleTime.Set(v.CanReadIdleTime && !v.Simulated)
+	e.canWatchPointer.Set(v.CanWatchPointer && !v.Simulated)
 	e.customCursor.Set(supportsCustomCursor(v))
 	e.canRenderDrawings.Set(v.CanRenderDrawings)
+	e.wideColor.Set(v.WideColor)
 	e.secureRandom.Set(!v.WeakRandom)
 	e.material.Set(v.WindowMaterial)
 	e.clear.Set(v.WindowTransparent)
 	e.verticalBar.Set(v.VerticalBarEdge)
+	e.interfaceOrientation.Set(driver.SingleOrientation(v.InterfaceOrientation))
 	e.headers = [2]Points{v.HeaderHeight, max(v.LargeHeaderHeight, v.HeaderHeight)}
 	e.simulated = v.Simulated
 	if eager := ^v.Lazy; eager != 0 {
@@ -400,9 +468,13 @@ func (e *Env) applyGroup(group driver.EnvLazy, v Environment, seed bool) {
 		if seed {
 			e.deviceName.seed(v.DeviceName)
 			e.deviceModel.seed(v.DeviceModel)
+			e.hardwareConcurrency.seed(v.HardwareConcurrency)
+			e.deviceMemoryGB.seed(v.DeviceMemoryGB)
 		} else {
 			e.deviceName.Set(v.DeviceName)
 			e.deviceModel.Set(v.DeviceModel)
+			e.hardwareConcurrency.Set(v.HardwareConcurrency)
+			e.deviceMemoryGB.Set(v.DeviceMemoryGB)
 		}
 	}
 	if group&driver.EnvLazyScreenColor != 0 {
@@ -415,6 +487,9 @@ func (e *Env) applyGroup(group driver.EnvLazy, v Environment, seed bool) {
 	if group&driver.EnvLazyAudio != 0 {
 		setBool(e.audio, v.Audio)
 		setBool(e.audioSchedule, v.Audio && v.AudioSchedule)
+		if seed && e.owner != nil && e.owner.rt.audio != nil {
+			e.owner.rt.audio.otherAudio.seed(v.OtherAudioPlaying)
+		}
 	}
 	if group&driver.EnvLazyMedia != 0 {
 		setBool(e.hapticPatterns, v.HapticPatterns)
@@ -441,6 +516,7 @@ func (e *Env) applyGroup(group driver.EnvLazy, v Environment, seed bool) {
 	}
 	if group&driver.EnvLazyStore != 0 {
 		setBool(e.purchases, v.Purchases)
+		setBool(e.ageRange, v.AgeRange)
 		setBool(e.canRequestReview, v.CanRequestReview)
 		setBool(e.gameServices, v.CanUseGameServices)
 	}
@@ -481,6 +557,18 @@ func (e *Env) DeviceModel() string {
 	return e.deviceModel.Get()
 }
 
+// HardwareConcurrency returns the number of logical CPU cores available to the device: runtime.NumCPU on native targets and navigator.hardwareConcurrency on the web, or 0 when unavailable.
+func (e *Env) HardwareConcurrency() int {
+	e.resolve(driver.EnvLazyDevice)
+	return e.hardwareConcurrency.Get()
+}
+
+// DeviceMemoryGB returns the device's approximate physical memory in gigabytes: physical RAM in GiB on native targets and navigator.deviceMemory on the web, or 0 when unavailable.
+func (e *Env) DeviceMemoryGB() float32 {
+	e.resolve(driver.EnvLazyDevice)
+	return e.deviceMemoryGB.Get()
+}
+
 // ThermalState returns the system's thermal pressure, or ThermalUnknown when the system does not report it.
 func (e *Env) ThermalState() ThermalState { return e.thermal.Get() }
 
@@ -501,6 +589,17 @@ func (e *Env) Geometry() Geometry { return e.shown.Get().Clone() }
 
 // VerticalBarEdge returns the edge the system chose for a vertical bar, such as a tab bar drawn down a side, where it may place one, as iOS 27.1 does; VerticalBarUnspecified elsewhere.
 func (e *Env) VerticalBarEdge() VerticalBarEdge { return e.verticalBar.Get() }
+
+// InterfaceOrientation returns the surface's current interface orientation:
+// one of OrientationPortrait, OrientationPortraitUpsideDown,
+// OrientationLandscapeLeft or OrientationLandscapeRight, or 0 where the
+// platform reports none (as on desktops). Naming follows UIKit's
+// UIInterfaceOrientation: OrientationLandscapeLeft has the device's natural
+// bottom (home edge) on the left and natural top (camera/notch) on the right;
+// OrientationLandscapeRight has the natural bottom on the right and natural top
+// on the left. Bindings that read it update on rotation alongside Window and
+// SafeArea.
+func (e *Env) InterfaceOrientation() Orientation { return e.interfaceOrientation.Get() }
 
 // regionSafeArea is the part of safe, the surface's safe area at size, that falls in a region's frame, as insets of the region.
 func regionSafeArea(f Bounds, safe Edges, size Size) Edges {
@@ -541,6 +640,9 @@ func (e *Env) Maximized() bool { return e.maximized.Get() }
 // part of desktop.FullScreen, which apps use.
 func (e *Env) FullScreen() bool { return e.fullScreen.Get() }
 
+// CanFullScreen reports whether SetFullScreen and ToggleFullScreen can put the surface in full screen: the core's part of desktop.CanFullScreen, which apps use.
+func (e *Env) CanFullScreen() bool { return e.canFullScreen.Get() }
+
 // Minimized reports whether the window is minimized: the core's part of desktop.Minimized, which apps use.
 func (e *Env) Minimized() bool { return e.minimized.Get() }
 
@@ -554,6 +656,9 @@ func (e *Env) NativeWindow() (NativeHandle, bool) {
 	return h, h.Kind != NativeHandleNone
 }
 
+// PortalParent returns the XDG desktop portal parent_window identifier of the window cx is in, tracked, or "" where none applies: the core's part of desktop.PortalParent and Window.PortalParent, which apps use.
+func (e *Env) PortalParent() string { return e.portalParent.Get() }
+
 // CanSetWindowLevel reports whether SetWindowLevel stacks the scope's desktop window: the core's part of desktop.CanSetWindowLevel, which apps use.
 func (e *Env) CanSetWindowLevel() bool { return e.level.Get() }
 
@@ -563,15 +668,22 @@ func (e *Env) CanPlaceWindows() bool { return e.place.Get() }
 // CanDockPanels reports whether desktop.PanelOptions.Dock can attach a panel to a display's usable edge. Wayland needs gtk4-layer-shell and a compositor implementing layer-shell; an explicit display must still be connected.
 func (e *Env) CanDockPanels() bool { return e.canDockPanels.Get() }
 
+// WindowCapabilities reports what desktop windows and panels the app opens can do on this platform and session, known from startup even in the app's own scope or a tray icon's before any window opens: the core's part of desktop.Capabilities, which apps use.
+func (e *Env) WindowCapabilities() WindowCapabilities { return e.windowCapabilities.Get() }
+
 // CanSetWindowWorkspaces reports whether SetWindowWorkspaces puts the scope's desktop window on the workspaces it names: the core's part of desktop.CanSetWindowWorkspaces, which apps use.
 func (e *Env) CanSetWindowWorkspaces() bool { return e.workspaces.Get() }
 
 // KeyboardDuration returns how long the keyboard takes to move.
 func (e *Env) KeyboardDuration() time.Duration { return e.keyboardDuration.Get() }
 
-// shownDark is whether the app shows dark: as SetAppearance forces it,
-// else as the system's appearance is.
+// shownDark is whether the surface shows dark: a tray icon's view follows
+// the bar it sits in as reported by the platform, while other surfaces
+// follow SetAppearance when forced, else the system's appearance.
 func (e *Env) shownDark() bool {
+	if e.barAppearance {
+		return e.systemDark
+	}
 	switch e.appearance.GetUntracked() {
 	case AppearanceLight:
 		return false
@@ -584,6 +696,21 @@ func (e *Env) shownDark() bool {
 // Dark reports whether the app shows dark: the appearance Scope.SetAppearance
 // forces, else the system's.
 func (e *Env) Dark() bool { return e.dark.Get() }
+
+// DynamicColors returns the system's color scheme taken from the wallpaper, Material You's on Android 12 and later, in light and dark, and whether the device has one; elsewhere it has none. It follows a new wallpaper or system colors; a theme takes them with Theme.Dynamic.
+func (e *Env) DynamicColors() (DynamicColors, bool) {
+	if d := e.dynamic.Get(); d != nil {
+		return *d, true
+	}
+	return DynamicColors{}, false
+}
+
+func sameDynamicColors(a, b *DynamicColors) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
 
 // Appearance returns the appearance Scope.SetAppearance forces, or
 // AppearanceSystem.
@@ -600,6 +727,21 @@ func (e *Env) IncreaseContrast() bool { return e.contrast.Get() }
 
 // ScreenReader reports whether a screen reader is running.
 func (e *Env) ScreenReader() bool { return e.reader.Get() }
+
+// Captions reports whether the user enabled closed captions or subtitles system-wide.
+func (e *Env) Captions() bool { return e.captions.Get() }
+
+// MonoAudio reports whether the user asked the system to combine stereo audio channels into mono.
+func (e *Env) MonoAudio() bool { return e.monoAudio.Get() }
+
+// DifferentiateWithoutColor reports whether the user asked apps not to rely on color alone to convey information.
+func (e *Env) DifferentiateWithoutColor() bool { return e.differentiateWithoutColor.Get() }
+
+// DimFlashingLights reports whether the user asked to dim or reduce flashing and strobing content.
+func (e *Env) DimFlashingLights() bool { return e.dimFlashingLights.Get() }
+
+// SwitchControl reports whether a switch control or switch access assistive service is running.
+func (e *Env) SwitchControl() bool { return e.switchControl.Get() }
 
 // CanPickScreenColor reports whether Scope.PickScreenColor works here:
 // macOS, Windows, Linux where the desktop Screenshot portal is available,
@@ -703,6 +845,22 @@ func (e *Env) CanQuickLook() bool {
 // view host used by WebView.
 func (e *Env) HasWebView() bool { return e.hasWebView.Get() }
 
+// HasIsolatedWebDataStore reports whether named WebView.DataStore profiles and
+// named-store website data operations (Scope.SetWebCookiesIn, Scope.WebCookies
+// with WebCookieFilter.DataStore, Scope.ClearWebsiteDataIn and
+// Scope.DeleteWebsiteDataStore) isolate storage per name on this target: true
+// on macOS 14+, iOS 17+, Windows and Linux; false on Android, HarmonyOS, the
+// web, earlier Apple OS versions and targets without WebView. Where this is
+// false, requesting a named DataStore fails closed with
+// ErrWebDataStoreUnsupported (wrapping errors.ErrUnsupported) instead of
+// sharing the app's default store.
+func (e *Env) HasIsolatedWebDataStore() bool { return e.isolatedWebDataStore.Get() }
+
+// WebViewCapabilities reports which WebView storage, navigation, subresource,
+// custom-scheme and proxy security boundaries this target enforces. It is zero
+// where HasWebView is false.
+func (e *Env) WebViewCapabilities() WebViewCapabilities { return e.webViewCapabilities.Get() }
+
 // CanSignInWithApple reports whether Scope.SignInWithApple and Scope.AppleCredentialState reach Sign in with Apple here: macOS, iOS and tvOS.
 func (e *Env) CanSignInWithApple() bool { return e.appleSignIn.Get() }
 
@@ -718,6 +876,12 @@ func (e *Env) HasMiniProgramAPI(api MiniProgramAPI) bool {
 func (e *Env) CanPurchase() bool {
 	e.resolve(driver.EnvLazyStore)
 	return e.purchases.Get()
+}
+
+// CanRequestAgeRange reports whether RequestAgeRange reaches a platform age-signals API here: Apple Declared Age Range on iOS 26+ when nsgo.yaml sets ios.declared_age_range, or Google Play Age Signals on Android when packaged.
+func (e *Env) CanRequestAgeRange() bool {
+	e.resolve(driver.EnvLazyStore)
+	return e.ageRange.Get()
 }
 
 // CanRequestReview reports whether Scope.RequestReview can ask the platform's store for an in-app rating prompt here.
@@ -782,6 +946,12 @@ func (e *Env) SupportsCustomCursor() bool { return e.customCursor.Get() }
 // the platform.
 func (e *Env) CanRenderDrawings() bool { return e.canRenderDrawings.Get() }
 
+// WideColor reports whether this surface can display colors outside sRGB (such
+// as Display P3). It is false on Linux (Cairo is sRGB-only) and on displays or
+// contexts limited to sRGB, so apps can convert wide-gamut images to sRGB
+// instead of letting them clip silently.
+func (e *Env) WideColor() bool { return e.wideColor.Get() }
+
 // HasSecureRandom reports whether crypto/rand, and everything seeded from it (keys, nonces, tokens, math/rand/v2's default source), reads cryptographically secure bytes here. It is true on every target but a mini program or mini game on a host without a secure random source: Alipay, Douyin's sandbox, a Douyin base library before 2.87.0, and Douyin mini games, whose API documents none. There the app still starts, but crypto/rand serves ChaCha20 seeded from weak entropy (the time, performance.now and Math.random), which an attacker who can guess when the app started may reproduce; an app that makes secrets should make them on its server, or refuse the feature, when this is false.
 func (e *Env) HasSecureRandom() bool { return e.secureRandom.Get() }
 
@@ -823,8 +993,11 @@ func (e *Env) LocaleSettings() LocaleSettings { return e.settings.Get() }
 
 // Displays returns the reported displays in screen coordinates. Frame is the
 // whole display, VisibleFrame is the area available to windows, Scale is
-// device pixels per point, and Main marks the primary display. It is empty
-// where the platform has no display information.
+// device pixels per point, and Main marks the primary display. Each display's
+// ID matches the platform identifier (decimal CGDirectDisplayID on macOS, GDI
+// monitor device name on Windows, GDK connector name on Linux), which package
+// screencapture and desktop.SetFullScreen also use. It is empty where the
+// platform has no display information.
 func (e *Env) Displays() []DisplayInfo { return slices.Clone(e.displays.Get().values) }
 
 // Display reports the window's current display. Bindings that read it
@@ -924,8 +1097,12 @@ func (e *Env) hostUntracked() OS {
 }
 
 // OSVersion returns the system's version: Android's API level as its
-// major, zero on the web.
+// major, zero on the web and on HarmonyOS (which reports OSAndroid without
+// an Android API level).
 func (e *Env) OSVersion() OSVersion { return e.version.Get() }
+
+// DisplayServer returns the Linux display server GDK draws on: "x11" (Xwayland included) or "wayland", and "" off Linux or before a display is open.
+func (e *Env) DisplayServer() string { return e.displayServer.Get() }
 
 // Idiom returns the kind of device.
 func (e *Env) Idiom() Idiom { return e.idiom.Get() }
@@ -961,12 +1138,35 @@ func (e *Env) AppClip() bool { return e.appClip.Get() }
 // OpenedURL returns the link that last opened the app, "" when none did: the core's part of mobile.OpenedURL, which apps use.
 func (e *Env) OpenedURL() string { return e.openedURL.Get() }
 
+// InstallChannel returns the Android distribution channel stamped into the APK, "" when unstamped or on other platforms: the core's part of mobile.InstallChannel, which apps use.
+func (e *Env) InstallChannel() string { return e.installChannel.Get() }
+
 // LaunchedAtLogin reports whether the system started this run as a login item: the core's part of desktop.LaunchedAtLogin, which apps use.
 func (e *Env) LaunchedAtLogin() bool { return e.launchedAtLogin.Get() }
 
 // AppleKeys reports whether shortcuts follow Apple's conventions: "mod"
 // is Command and labels use ⌘.
 func (e *Env) AppleKeys() bool { return e.appleKeys.Get() }
+
+// HardwareKeyboard reports whether a physical keyboard is connected: always
+// true on desktop platforms and Mac-idiom runs, following hardware keyboard
+// attachment on iOS, iPadOS, tvOS and Android, and true on the web where
+// navigator.keyboard is available or after a non-virtual keydown has been seen.
+func (e *Env) HardwareKeyboard() bool { return e.hardwareKeyboard.Get() }
+
+func hasHardwareKeyboard(v Environment) bool {
+	if v.HardwareKeyboard {
+		return true
+	}
+	if v.Simulated {
+		return false
+	}
+	switch v.OS {
+	case OSMacOS, OSWindows, OSLinux:
+		return true
+	}
+	return v.Idiom == IdiomMac
+}
 
 // WindowMaterial returns the material behind the window's content, or
 // WindowMaterialNone when the window is opaque: the core's part of

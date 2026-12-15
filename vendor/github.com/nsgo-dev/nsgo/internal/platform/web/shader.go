@@ -4,13 +4,13 @@ package web
 
 import (
 	goimage "image"
-	"log"
 	"math"
 	"slices"
 	"strconv"
 	"syscall/js"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 	"github.com/nsgo-dev/nsgo/internal/shaderir/glsl"
 )
@@ -108,6 +108,17 @@ func (s *surface) texture(g *glShader, v *view, src driver.ImageSource) (glTextu
 	}
 	key := src.Key()
 	if t, ok := g.textures.get(key); ok {
+		return t, true
+	}
+	if comp, cerr := resolveCompressed(src); comp != nil || cerr != nil {
+		if cerr != nil {
+			return glTexture{}, false
+		}
+		t, bytes, ok := uploadCompressedGL(g.gl, comp)
+		if !ok {
+			return glTexture{}, false
+		}
+		g.textures.put(key, t, bytes)
 		return t, true
 	}
 	im := s.loadImage(src, v)
@@ -318,7 +329,7 @@ func (g *glShader) link(p *driver.ShaderProgram) bool {
 		gl.Call("shaderSource", sh, src)
 		gl.Call("compileShader", sh)
 		if !gl.Call("getShaderParameter", sh, gl.Get("COMPILE_STATUS")).Truthy() {
-			log.Printf("nsgo: shader: WebGL: %s", gl.Call("getShaderInfoLog", sh).String())
+			logging.Errorf("nsgo: shader: WebGL: %s", gl.Call("getShaderInfoLog", sh).String())
 			gl.Call("deleteShader", sh)
 			return js.Null()
 		}
@@ -335,7 +346,7 @@ func (g *glShader) link(p *driver.ShaderProgram) bool {
 	gl.Call("deleteShader", vs)
 	gl.Call("deleteShader", fs)
 	if !gl.Call("getProgramParameter", prog, gl.Get("LINK_STATUS")).Truthy() {
-		log.Printf("nsgo: shader: WebGL: %s", gl.Call("getProgramInfoLog", prog).String())
+		logging.Errorf("nsgo: shader: WebGL: %s", gl.Call("getProgramInfoLog", prog).String())
 		gl.Call("deleteProgram", prog)
 		return false
 	}
@@ -363,7 +374,7 @@ func (g *glShader) link(p *driver.ShaderProgram) bool {
 
 // release gives the view's context back to the browser, which keeps few.
 func (g *glShader) release() {
-	if g.gl.IsNull() {
+	if g.gl.IsNull() || g.gl.IsUndefined() {
 		return
 	}
 	for i := range g.pixels {
@@ -373,7 +384,8 @@ func (g *glShader) release() {
 		}
 	}
 	g.textures.clear()
-	if lose := g.gl.Call("getExtension", "WEBGL_lose_context"); !lose.IsNull() {
+	if lose := g.gl.Call("getExtension", "WEBGL_lose_context"); lose.Truthy() {
 		lose.Call("loseContext")
 	}
+	g.gl = js.Null()
 }

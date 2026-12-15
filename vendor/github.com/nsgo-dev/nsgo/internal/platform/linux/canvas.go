@@ -5,8 +5,8 @@ package linux
 import (
 	"context"
 	"image"
-	"log"
 	"math"
+	"runtime"
 	"slices"
 	"sync"
 	"unsafe"
@@ -14,6 +14,7 @@ import (
 	"github.com/ebitengine/purego"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
 
@@ -72,13 +73,12 @@ var (
 
 // What TextRenderingGeometricPrecision sets on a text's Pango context.
 var (
-	pangoContextGetFontMap             func(context uintptr) uintptr
-	pangoContextGetBaseDir             func(context uintptr) int32
-	pangoContextSetRoundGlyphPositions func(context uintptr, round bool)
-	pangoCairoContextSetFontOptions    func(context, options uintptr)
-	cairoFontOptionsCreate             func() uintptr
-	cairoFontOptionsSetHintMetrics     func(options uintptr, metrics int32)
-	cairoFontOptionsSetHintStyle       func(options uintptr, style int32)
+	pangoContextGetFontMap          func(context uintptr) uintptr
+	pangoContextGetBaseDir          func(context uintptr) int32
+	pangoCairoContextSetFontOptions func(context, options uintptr)
+	cairoFontOptionsCreate          func() uintptr
+	cairoFontOptionsSetHintMetrics  func(options uintptr, metrics int32)
+	cairoFontOptionsSetHintStyle    func(options uintptr, style int32)
 )
 
 // geometricFontOptions are Cairo's font options for glyphs placed exactly:
@@ -92,7 +92,8 @@ var (
 func geometricFontOptions() uintptr {
 	geometricFontOptionsOnce.Do(func() {
 		geometricFontOptionsVal = func() uintptr {
-			const hintStyleNone, hintMetricsOff = 1, 2
+			// CAIRO_HINT_STYLE_NONE = 1, CAIRO_HINT_METRICS_OFF = 1.
+			const hintStyleNone, hintMetricsOff = 1, 1
 			o := cairoFontOptionsCreate()
 			cairoFontOptionsSetHintStyle(o, hintStyleNone)
 			cairoFontOptionsSetHintMetrics(o, hintMetricsOff)
@@ -135,7 +136,6 @@ func bindCanvas(cairoLib, pangocairoLib uintptr) {
 	reg(&pangoCairoLayoutPath, pangocairoLib, "pango_cairo_layout_path")
 	bindSyscall(&pangoContextGetFontMap, pangoLib, "pango_context_get_font_map")
 	bindSyscall(&pangoContextGetBaseDir, pangoLib, "pango_context_get_base_dir")
-	bindSyscall(&pangoContextSetRoundGlyphPositions, pangoLib, "pango_context_set_round_glyph_positions")
 	bindSyscall(&pangoCairoContextSetFontOptions, pangocairoLib, "pango_cairo_context_set_font_options")
 	bindSyscall(&cairoFontOptionsCreate, cairoLib, "cairo_font_options_create")
 	bindSyscall(&cairoFontOptionsSetHintMetrics, cairoLib, "cairo_font_options_set_hint_metrics")
@@ -205,8 +205,8 @@ func (w *window) playCanvas(v *view, cr uintptr, r rect) {
 // playCanvasFrom replays ops into cr at r, leaving out what split skips
 // (raster.go) and calling before, when set, with each op's index first.
 func (w *window) playCanvasFrom(v *view, cr uintptr, r rect, ops []driver.DrawOp, split driver.CanvasSplit,
-	before func(at int)) {
-	w.playCanvasOps(v, v.drawing, cr, r, ops, split, before)
+	before func(at int)) bool {
+	return w.playCanvasOps(v, v.drawing, cr, r, ops, split, before)
 }
 
 func (w *window) playCanvasOps(v *view, d *driver.Drawing, cr uintptr, r rect, ops []driver.DrawOp, split driver.CanvasSplit,
@@ -576,6 +576,7 @@ func (p *canvasPlayer) shadowed(draw func(cr uintptr)) {
 	cairoMaskSurface(p.cr, surf, 0, 0)
 	cairoRestore(p.cr)
 	cairoSurfaceDestroy(surf)
+	runtime.KeepAlive(buf)
 	draw(p.cr)
 }
 
@@ -678,8 +679,10 @@ func (p *canvasPlayer) textLayout(text string, font driver.Font, precise bool) u
 		l = pangoCairoCreateLayout(p.cr) // in a context of its own
 		if precise {
 			geometricContext(pangoLayoutGetContext(l))
-			pangoLayoutContextChanged(l)
+		} else {
+			pangoContextSetRoundGlyphPositions(pangoLayoutGetContext(l), false)
 		}
+		pangoLayoutContextChanged(l)
 	}
 	desc := fontDescription(font, uiFontFamily())
 	defer pangoFontDescriptionFree(desc)
@@ -853,10 +856,19 @@ func (w *window) canvasImage(src driver.ImageSource, v *view) *imageSlot {
 	ld := &imageLoad{cancel: cancel}
 	s.load = ld
 	go func() {
-		data, err := imageload.Load(ctx, src, nil)
 		var pic *picture
-		if err == nil {
-			pic, err = decode(ctx, data)
+		var nbytes int64
+		var err error
+		if src.Compressed != nil {
+			pic, err = decodeCompressedPicture(src.Compressed)
+			nbytes = src.Compressed.ByteSize()
+		} else {
+			var data []byte
+			data, err = imageload.Load(ctx, src, nil)
+			if err == nil {
+				pic, err = decode(ctx, data)
+				nbytes = int64(len(data))
+			}
 		}
 		if ctx.Err() != nil {
 			return
@@ -870,11 +882,11 @@ func (w *window) canvasImage(src driver.ImageSource, v *view) *imageSlot {
 			waiting := w.canvasWaiting[key]
 			delete(w.canvasWaiting, key)
 			if err != nil {
-				log.Printf("nsgo: canvas: image %s: %v", key, err)
+				logging.Errorf("nsgo: canvas: image %s: %v", key, err)
 				return
 			}
 			s.pic = pic
-			s.bytes = int64(len(data))
+			s.bytes = nbytes
 			w.redrawWaiting(waiting)
 			if _, unkeptBytes := w.unkeptCanvasStats(); unkeptBytes > w.canvasImageBytesLimit() {
 				w.evictCanvasImages(0)
@@ -927,6 +939,24 @@ func (w *window) setCanvasImageCacheLimit(maxBytes int64) {
 		}
 		if v != nil && v.fx != nil && v.fx.gl != nil {
 			v.fx.gl.trimTextures(w, true, maxBytes)
+		}
+	}
+}
+
+func (w *window) trimCanvasImages() {
+	w.canvasPass = w.canvasImageUse
+	for key, slot := range w.canvasImages {
+		if w.canvasKept[key] == 0 && slot.load == nil {
+			slot.reset(driver.ImageSource{})
+			delete(w.canvasImages, key)
+		}
+	}
+	for _, v := range w.views {
+		if v != nil && v.shader != nil {
+			v.shader.trimAllUnkeptTextures(w)
+		}
+		if v != nil && v.fx != nil && v.fx.gl != nil {
+			v.fx.gl.trimAllUnkeptTextures(w)
 		}
 	}
 }

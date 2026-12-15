@@ -54,9 +54,11 @@ var (
 	canvasImageReleases driver.Service[func(*surface, string)]
 	canvasImageClear    driver.Service[func(*surface)]
 	canvasImageLimit    driver.Service[func(int64)]
+	canvasImageTrim     driver.Service[func()]
 	renderDrawings      driver.Service[func(*surface, uint32, *driver.RenderDrawingRequest)]
 	releaseOffscreens   driver.Service[func(uint64)]
 	purchases           driver.Service[func(*surface, *driver.MountItem)]
+	ageRanges           driver.Service[func(*surface, *driver.MountItem)]
 	notifications       driver.Service[func(*surface, *driver.MountItem)]
 	biometrics          driver.Service[func(*surface, *driver.MountItem)]
 	speaks              driver.Service[func(*surface, *driver.MountItem)]
@@ -148,6 +150,7 @@ func (*surface) EnableCanvasImages() {
 	canvasImageReleases.Enable(func(s *surface, key string) { apple.ReleaseCanvasImage(s, key) })
 	canvasImageClear.Enable(func(s *surface) { apple.ReleaseCanvasImages(s) })
 	canvasImageLimit.Enable(apple.SetImageCacheLimit)
+	canvasImageTrim.Enable(apple.TrimCanvasImages)
 }
 
 // EnableRenderDrawing implements driver.RenderDrawingEnabler.
@@ -164,6 +167,20 @@ func (*surface) EnableOffscreen() { releaseOffscreens.Enable(apple.ReleaseOffscr
 func (*surface) EnablePurchases() {
 	purchases.Enable(func(s *surface, it *driver.MountItem) {
 		apple.HandlePurchase(it, s.activeWindowScene(), s.engine.Dispatch)
+	})
+}
+
+// EnableAgeRange implements driver.AgeRangeEnabler.
+func (*surface) EnableAgeRange() {
+	ageRanges.Enable(func(s *surface, it *driver.MountItem) {
+		presentation := s.topController()
+		if presentation == 0 {
+			presentation = s.viewController()
+		}
+		if presentation == 0 {
+			presentation = s.activeWindowScene()
+		}
+		apple.HandleAgeRange(it, presentation, s.engine.Dispatch)
 	})
 }
 
@@ -213,7 +230,7 @@ func (*surface) EnableFilePickers() {
 		case driver.ItemPickDirectories:
 			s.pickDirectories(*it.Directories(), it.Count)
 		case driver.ItemOpenDirectory:
-			apple.HandleOpenDirectory(it.Value, it.Count, false, s.engine.Dispatch)
+			apple.HandleOpenDirectory(it.Value, it.On, it.Count, false, s.engine.Dispatch)
 		case driver.ItemReleaseDirectory:
 			apple.HandleReleaseDirectory(it.Value, it.Count, s.engine.Dispatch)
 		case driver.ItemOpenFile:

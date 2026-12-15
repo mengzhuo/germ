@@ -3,12 +3,17 @@ package core
 import (
 	"context"
 	"fmt"
+	"reflect"
+	goruntime "runtime"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/nsgo-dev/nsgo/core/internal/parse"
+	"github.com/nsgo-dev/nsgo/core/internal/scheduler"
 	"github.com/nsgo-dev/nsgo/internal/devtools"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
@@ -120,6 +125,8 @@ type RootOptions struct {
 	Updater UpdaterState
 	// GameServices is a per-app game services backend (such as nsgotest's fake) for package gameservices; nil uses the platform backend.
 	GameServices GameServices
+	// Attest is a per-app device attestation backend (such as nsgotest's fake) for package attest; nil uses the platform backend.
+	Attest Attester
 	// Cloud is an optional per-app cloud storage backend for package cloud, used by nsgotest to isolate each test app's in-memory cloud store. Nil uses the platform backend.
 	Cloud CloudStore
 	// DataDir, CacheDir and LogsDir are the app's directories, "" where the target has none.
@@ -142,6 +149,13 @@ type RootOptions struct {
 	// Tray is set where the platform supports app-level tray icons without
 	// opening additional windows.
 	Tray bool
+	// MaxComputationRuns caps how many times a single computation may run
+	// within one reactive flush before cycle detection aborts the flush.
+	// Zero uses the default (100).
+	MaxComputationRuns int
+	// MaxFlushRuns caps the total number of computation runs executed within
+	// one reactive flush before aborting. Zero uses the default (1,000,000).
+	MaxFlushRuns int
 }
 
 // NewRoot returns the root scope of a new graph.
@@ -150,8 +164,9 @@ func NewRoot(opts RootOptions) *Scope {
 		opts.Clock = SystemClock{}
 	}
 	rt := &runtime{graphOwner: newGraphOwner(opts.CheckCommits), post: opts.Post, clock: opts.Clock, report: opts.Report, checkCommits: opts.CheckCommits,
-		store: opts.Storage, secrets: opts.Secrets, readAsset: opts.ReadAsset, gameServices: opts.GameServices, cloud: opts.Cloud, dataDir: opts.DataDir, cacheDir: opts.CacheDir, logsDir: opts.LogsDir, userDir: opts.UserDir,
-		requestFrame: opts.RequestFrame, requestSurfaceFrame: opts.RequestSurfaceFrame, setFrameRate: opts.SetFrameRate, windows: opts.Windows, platformMain: opts.PlatformMain, takesHotKeys: opts.HotKeys, tray: opts.Tray, networkWatcher: opts.NetworkWatcher, envProbe: opts.EnvProbe}
+		store: opts.Storage, secrets: opts.Secrets, readAsset: opts.ReadAsset, gameServices: opts.GameServices, attest: opts.Attest, cloud: opts.Cloud, dataDir: opts.DataDir, cacheDir: opts.CacheDir, logsDir: opts.LogsDir, userDir: opts.UserDir,
+		requestFrame: opts.RequestFrame, requestSurfaceFrame: opts.RequestSurfaceFrame, setFrameRate: opts.SetFrameRate, windows: opts.Windows, platformMain: opts.PlatformMain, takesHotKeys: opts.HotKeys, tray: opts.Tray, networkWatcher: opts.NetworkWatcher, envProbe: opts.EnvProbe,
+		maxCompRuns: opts.MaxComputationRuns, maxFlushRuns: opts.MaxFlushRuns}
 	rt.root = &Scope{rt: rt}
 	if devtools.Enabled {
 		rt.dev = newDevState()
@@ -163,39 +178,141 @@ func NewRoot(opts RootOptions) *Scope {
 	return rt.root
 }
 
-const maxRuns = 1_000_000
+const (
+	// defaultMaxCompRuns caps how many times one computation may execute
+	// within a single flush before reactive cycle detection aborts it.
+	defaultMaxCompRuns = 100
+	// defaultMaxFlushRuns caps total computation runs within a single flush.
+	defaultMaxFlushRuns = 1_000_000
+
+	// flushQueueShrinkMinCap is the backing capacity above which a flush
+	// queue becomes eligible to shrink after sustained low utilization.
+	flushQueueShrinkMinCap = scheduler.QueueShrinkMinCap
+	// flushQueueShrinkFloor is the minimum retained capacity after shrinking,
+	// so steady-state flushes do not reallocate.
+	flushQueueShrinkFloor = scheduler.QueueShrinkFloor
+	// flushQueueShrinkStreak is the number of consecutive low-utilization
+	// flushes required before shrinking an oversized flush queue.
+	flushQueueShrinkStreak = scheduler.QueueShrinkStreak
+
+	// cycleTraceCap bounds the stack-allocated ring buffer of recent
+	// computations captured once a computation nears the cycle threshold.
+	cycleTraceCap = 16
+)
+
+// FlushStats reports reactive flush metrics for a graph.
+type FlushStats struct {
+	// Flushes is the number of reactive flushes completed or aborted.
+	Flushes uint64
+	// Runs is the total number of computation runs across all flushes.
+	Runs uint64
+	// LastRuns is the number of computation runs in the most recent flush.
+	LastRuns int
+	// MaxRuns is the highest number of computation runs in a single flush.
+	MaxRuns int
+	// LastDuration is the duration of the most recent flush.
+	LastDuration time.Duration
+	// MaxDuration is the longest single flush duration observed.
+	MaxDuration time.Duration
+	// PeakRenderCap is the all-time peak backing capacity of the render-effect queue.
+	PeakRenderCap int
+	// PeakUserCap is the all-time peak backing capacity of the user-effect queue.
+	PeakUserCap int
+	// RenderCap is the current backing capacity of the render-effect queue.
+	RenderCap int
+	// UserCap is the current backing capacity of the user-effect queue.
+	UserCap int
+	// Shrinks is the number of times a flush queue backing slice was shrunk after sustained low utilization.
+	Shrinks uint64
+	// CycleAborts is the number of flushes aborted due to cycle detection or flush run budget overflow.
+	CycleAborts uint64
+}
+
+// FlushStats returns reactive flush statistics for the scope's graph.
+func (cx *Scope) FlushStats() FlushStats {
+	rt := cx.rt
+	s := rt.flushStats
+	s.RenderCap = rt.render.Cap()
+	s.UserCap = rt.user.Cap()
+	return s
+}
+
+// CycleError is reported when a reactive flush aborts because a single
+// computation ran repeatedly without settling or because the flush exceeded
+// its total run budget.
+type CycleError struct {
+	// Kind is the kind of computation that tripped the limit ("effect", "binding" or "memo").
+	Kind string
+	// Site identifies the cycling computation's source location, when known.
+	Site string
+	// Runs is how many times that computation ran in this flush (for per-computation
+	// cycle detection), or the total flush run count when BudgetExceeded is true.
+	Runs int
+	// Limit is the threshold that was exceeded.
+	Limit int
+	// TotalRuns is the total number of computation runs executed in the aborted flush.
+	TotalRuns int
+	// BudgetExceeded reports whether the flush exceeded the total run budget
+	// rather than the per-computation cycle limit.
+	BudgetExceeded bool
+	// Chain lists the computations participating in the detected cycle, in execution order.
+	Chain []string
+}
+
+func (e *CycleError) Error() string {
+	target := e.Kind
+	if target == "" {
+		target = "computation"
+	}
+	if e.Site != "" {
+		target += " (" + e.Site + ")"
+	}
+	if e.BudgetExceeded {
+		return fmt.Sprintf("core: reactive flush exceeded %d runs without settling (last: %s)", e.Limit, target)
+	}
+	if len(e.Chain) > 0 {
+		return fmt.Sprintf("core: reactive cycle: %s ran %d times in one flush (limit %d, total runs %d; chain: %s)",
+			target, e.Runs, e.Limit, e.TotalRuns, strings.Join(e.Chain, " -> "))
+	}
+	return fmt.Sprintf("core: reactive cycle: %s ran %d times in one flush (limit %d, total runs %d)",
+		target, e.Runs, e.Limit, e.TotalRuns)
+}
 
 type runtime struct {
 	graphOwner
 	causalState
-	workObserved   bool
-	activeWork     *workObserver
-	automation     automationToolRegistry
-	aborted        bool // fault recovery must never schedule another computation
-	checkCommits   bool
-	classCache     parseCache[classSource, *classList]
-	templates      parseCache[GridTracks, *gridTemplate]
-	reported       parseCache[string, bool]
-	styles         styleIntern
-	layoutStyles   layoutStyleIntern
-	viewStyles     parseCache[driver.ViewStyle, *driver.ViewStyle]
-	textFieldCache parseCache[textFields, *textFields]
-	iconDrawings   parseCache[iconDrawingKey, *driver.Drawing]
-	tokenSets      uint64 // the host token sets given so far, which number them
+	workObserved     bool
+	activeWork       *workObserver
+	automation       automationToolRegistry
+	aborted          bool // fault recovery must never schedule another computation
+	disposing        bool // true while root.Dispose tears down the entire graph
+	checkCommits     bool
+	classCache       parse.Cache[classSource, *classList]
+	templates        parse.Cache[GridTracks, *gridTemplate]
+	reported         parse.Cache[string, bool]
+	styles           styleIntern
+	layoutStyles     layoutStyleIntern
+	viewStyles       parse.Cache[driver.ViewStyle, *driver.ViewStyle]
+	textFieldCache   parse.Cache[textFields, *textFields]
+	iconDrawings     parse.Cache[iconDrawingKey, *driver.Drawing]
+	textIconDrawings parse.Cache[textIconDrawingKey, *driver.Drawing]
+	tokenSets        uint64 // the host token sets given so far, which number them
 
-	owner      *Scope       // the owner of what running code creates
-	observer   *computation // the computation reads subscribe
-	batch      int
-	flushing   bool
-	committing bool
-	render     []*computation
-	user       []*computation
-	// renderAt and userAt are the next in each queue flush runs.
-	renderAt, userAt int
-	runs             int
-	post             func(func())
-	clock            Clock
-	report           func(error)
+	owner        *Scope       // the owner of what running code creates
+	observer     *computation // the computation reads subscribe
+	batch        int
+	flushing     bool
+	committing   bool
+	render       scheduler.Queue[*computation]
+	user         scheduler.Queue[*computation]
+	runs         int
+	maxCompRuns  int
+	maxFlushRuns int
+	flushGen     uint64
+	flushStats   FlushStats
+	post         func(func())
+	clock        Clock
+	report       func(error)
 
 	// firstFrames serves the first tree and scopes with no tree. Every
 	// other surface keeps its own queue and cadence.
@@ -215,6 +332,7 @@ type runtime struct {
 	secrets             driver.SecretStore
 	readAsset           func(context.Context, string) ([]byte, error)
 	gameServices        driver.GameServices
+	attest              driver.Attester
 	cloud               CloudStore
 	dataDir             string
 	cacheDir            string
@@ -254,6 +372,8 @@ type runtime struct {
 	dev *devState
 	// guide is the permission guide showing, one per engine.
 	guide *permissionGuide
+	// clipboardExpiry stops the pending expiry of the app's last clipboard write (ClipboardOptions.Expire), nil without one.
+	clipboardExpiry func() bool
 	// quits are the OnQuit handlers, oldest first.
 	quits []*quitHandler
 	// quitRequests are the handlers for user-initiated quit requests.
@@ -297,8 +417,9 @@ type runtime struct {
 	mainFrame     WindowFrame
 	mainView      *Signal[func(cx *Scope) Node]
 	// rootView is what the first tree mounted, which a platform's further scenes show when the app set no main view (openScene).
-	rootView func(cx *Scope) Node
-	reopens  []*reopenHandler
+	rootView        func(cx *Scope) Node
+	reopens         []*reopenHandler
+	memoryPressures []*memoryPressureHandler
 	// opens hear the files the system opens with the app, and links the app's own links (desktop.OnOpenLinks).
 	opens, links openQueue[string]
 	address      *appAddress
@@ -306,16 +427,24 @@ type runtime struct {
 	// authLinks claim the private redirect URIs whose callbacks arrive as open links, including sessions started in an opened surface.
 	authLinks map[string]*authSession
 	// dock is the app icon's menu, the one a surface set last.
-	dock     dockMenu
-	trays    map[uint32]*Tray
-	trayID   uint32
-	hotKeys  []*hotKey
-	hotKeyID uint32
+	dock   dockMenu
+	trays  map[uint32]*Tray
+	trayID uint32
+	// clickingTray is the tray icon whose primary click is running now, so panels shown during the same event carry its blur guard.
+	clickingTray uint32
+	hotKeys      []*hotKey
+	hotKeyID     uint32
 	// takesHotKeys is RootOptions.HotKeys.
 	takesHotKeys bool
-	// theme is DefaultTheme's, made on first use; subtreeAppearance
-	// whether any scope has forced one.
-	theme             *Theme
+	// pointerWatchers hear global pointer events across other apps (Scope.WatchPointer).
+	pointerWatchers []*pointerWatcher
+	pointerWatchOn  bool
+	// theme is DefaultTheme's, made on first use; subtreeTheme and subtreeAppearance say whether any scope has forced one.
+	theme *Theme
+	// dynamicThemes are the themes asking for dynamic colors in dynamicColors, by the theme set (Scope.Theme).
+	dynamicThemes     map[*Theme]*Theme
+	dynamicColors     DynamicColors
+	subtreeTheme      bool
 	subtreeAppearance bool
 	// confined is set once a scope is confined (Scope.Confine), as apps without one skip finding its frames and its owners (confinement).
 	confined bool
@@ -382,6 +511,9 @@ func (cx *Scope) Dispose() {
 		}
 	}()
 	disp := rt.beginExplicitDisposal(cx)
+	if cx == rt.root {
+		rt.disposing = true
+	}
 	cx.disposeOwned()
 	rt.endDisposal(disp)
 	cx.disposed.Store(true)
@@ -553,8 +685,17 @@ func init() {
 	}
 }
 
-// Context returns a context cancelled when the current owner is disposed
-// or runs again; pass it to work the owner starts on other goroutines.
+// Context returns a context owned by the running owner in cx's graph when one
+// exists (inside an Effect, a Dynamic run, or an event handler on a view that
+// a Dynamic or Show built), or by cx itself when no owner is running. The
+// context is cancelled when that owner is disposed or runs again, including
+// when an event handler inside a Dynamic updates a signal that re-runs that
+// Dynamic. Call Context on the graph's goroutine before spawning background
+// work; the returned context.Context is safe to use from any goroutine.
+//
+// To bind background work to cx itself rather than a transient running owner,
+// capture cx.Context() while cx is building outside the Dynamic, or call
+// Context inside [Scope.Run] on cx.
 func (cx *Scope) Context() context.Context { return cx.current().context() }
 
 func (o *Scope) context() context.Context {
@@ -649,7 +790,16 @@ func (o *Scope) stopTimers() {
 	}
 }
 
-// AfterFunc runs fn on the graph's goroutine after d, unless the current owner is disposed first or stop is called. stop reports whether it stopped the timer before fn ran, and may be called on any goroutine. A timer that has fired or been stopped keeps nothing on its owner, so re-arming one under a long-lived scope, as a debounce or a repeating tick does, does not grow it.
+// AfterFunc runs fn on the graph's goroutine after d, unless its owner is
+// disposed or runs again first, or stop is called. As with [Scope.Context],
+// the owner is the running owner in cx's graph when one exists (inside an
+// Effect, a Dynamic run, or an event handler on a view that a Dynamic or Show
+// built), not cx itself, so an event handler inside a Dynamic that updates a
+// signal and re-runs that Dynamic stops timers it armed unless armed inside
+// [Scope.Run] on cx. stop reports whether it stopped the timer before fn ran,
+// and may be called on any goroutine. A timer that has fired or been stopped
+// keeps nothing on its owner, so re-arming one under a long-lived scope, as a
+// debounce or a repeating tick does, does not grow it.
 func (cx *Scope) AfterFunc(d time.Duration, fn func()) (stop func() bool) {
 	o := cx.current()
 	t := &afterTimer{owner: o, fn: fn}
@@ -696,6 +846,13 @@ func Untracked[T any](cx *Scope, fn func() T) (v T) {
 }
 
 // Batch runs fn and then the effects its writes scheduled, once each.
+//
+// Batching defers downstream flushes; it is not a transaction and does not
+// roll back Signal.Set calls that ran before a panic. When fn panics inside a
+// guarded callback or effect, signals written before the panic retain their
+// new values and their surviving subscribers still flush when the batch ends.
+// For multi-signal invariants, validate and compute the next state before
+// committing writes, or group coupled fields into a single signal.
 func (cx *Scope) Batch(fn func()) {
 	cx.rt.check()
 	rt := cx.rt
@@ -856,7 +1013,8 @@ const (
 
 type source interface {
 	readers() *subscribers
-	refresh() // brings a memo up to date
+	refresh()           // brings a memo up to date
+	comp() *computation // the memo's computation, or nil for a signal
 }
 
 type computation struct {
@@ -867,6 +1025,11 @@ type computation struct {
 	kind   compKind
 	state  compState
 	queued bool
+	// notifyNeeded is set on a non-clean memo whose downstream reader was
+	// dropped when a flush aborted, so the next write still marks its readers.
+	notifyNeeded bool
+	flushRuns    uint32
+	flushGen     uint64
 	// sources are what c read, each with c's index in the source's
 	// readers, so unlinking takes constant time however many read it.
 	sources []sourceLink
@@ -898,11 +1061,12 @@ func (c *computation) mark(s compState) {
 		return
 	}
 	c.rt.noteMarked(c)
-	if c.state >= s {
+	if c.state >= s && !c.notifyNeeded {
 		return
 	}
-	wasClean := c.state == clean
-	c.state = s
+	wasClean := c.state == clean || c.notifyNeeded
+	c.notifyNeeded = false
+	c.state = max(c.state, s)
 	if !wasClean {
 		return
 	}
@@ -942,6 +1106,7 @@ func (c *computation) update() {
 		return
 	}
 	c.state = clean
+	c.notifyNeeded = false
 	c.clearPendingCause()
 }
 
@@ -1003,6 +1168,7 @@ func (c *computation) run() {
 	rt.endDisposal(disp)
 	c.unlink()
 	c.state = clean
+	c.notifyNeeded = false
 	prevOwner, prevObs := rt.owner, rt.observer
 	rt.owner, rt.observer = &c.Scope, c
 	changed := false
@@ -1043,9 +1209,9 @@ func (rt *runtime) enqueue(c *computation) {
 	}
 	c.queued = true
 	if c.kind == userEffect {
-		rt.user = append(rt.user, c)
+		rt.user.Push(c)
 	} else {
-		rt.render = append(rt.render, c)
+		rt.render.Push(c)
 	}
 }
 
@@ -1055,37 +1221,202 @@ func (rt *runtime) maybeFlush() {
 	}
 }
 
+func (rt *runtime) compRunLimit() int {
+	if rt.maxCompRuns > 0 {
+		return rt.maxCompRuns
+	}
+	return defaultMaxCompRuns
+}
+
+func (rt *runtime) flushRunLimit() int {
+	if rt.maxFlushRuns > 0 {
+		return rt.maxFlushRuns
+	}
+	return defaultMaxFlushRuns
+}
+
 func (rt *runtime) flush() {
-	if rt.aborted {
+	if rt.aborted || (!rt.render.HasPending() && !rt.user.HasPending()) {
 		return
 	}
 	rt.flushing = true
+	began := time.Now()
+	rt.flushGen++
+	gen := rt.flushGen
+	compLimit := rt.compRunLimit()
+	flushLimit := rt.flushRunLimit()
+	traceStart := max(2, compLimit-cycleTraceCap)
+	var trace [cycleTraceCap]*computation
+	traceHead, traceLen := 0, 0
 	defer func() { rt.flushing = false }()
 	for {
-		var c *computation
-		// Taken by index, so the queues keep what they grew to.
-		switch {
-		case rt.renderAt < len(rt.render):
-			c = rt.render[rt.renderAt]
-			rt.render[rt.renderAt] = nil
-			rt.renderAt++
-		case rt.userAt < len(rt.user):
-			c = rt.user[rt.userAt]
-			rt.user[rt.userAt] = nil
-			rt.userAt++
-		default:
-			rt.render, rt.user, rt.renderAt, rt.userAt = rt.render[:0], rt.user[:0], 0, 0
-			rt.runs = 0
+		c, ok := rt.render.Pop()
+		if !ok {
+			c, ok = rt.user.Pop()
+		}
+		if !ok {
+			rt.finishFlush(began)
 			return
 		}
 		c.queued = false
-		if rt.runs++; rt.runs > maxRuns {
-			rt.render, rt.user, rt.renderAt, rt.userAt = nil, nil, 0, 0
-			rt.runs = 0
-			rt.fail(&c.Scope, fmt.Errorf("core: effects ran %d times without settling", maxRuns))
+		if c.flushGen != gen {
+			c.flushGen = gen
+			c.flushRuns = 1
+		} else {
+			c.flushRuns++
+		}
+		if int(c.flushRuns) >= traceStart {
+			trace[traceHead] = c
+			traceHead = (traceHead + 1) % cycleTraceCap
+			if traceLen < cycleTraceCap {
+				traceLen++
+			}
+		}
+		rt.runs++
+		if int(c.flushRuns) > compLimit {
+			err := rt.cycleError(c, int(c.flushRuns), compLimit, rt.runs, false, trace[:], traceHead, traceLen)
+			rt.abortFlush(c, began, err)
+			return
+		}
+		if rt.runs > flushLimit {
+			err := rt.cycleError(c, rt.runs, flushLimit, rt.runs, true, trace[:], traceHead, traceLen)
+			rt.abortFlush(c, began, err)
 			return
 		}
 		c.runTop()
+	}
+}
+
+func (rt *runtime) recordFlushStats(began time.Time, aborted bool) {
+	dur := time.Since(began)
+	s := &rt.flushStats
+	s.Flushes++
+	s.Runs += uint64(rt.runs)
+	s.LastRuns = rt.runs
+	s.MaxRuns = max(s.MaxRuns, rt.runs)
+	s.LastDuration = dur
+	s.MaxDuration = max(s.MaxDuration, dur)
+	rt.render.RecordPeak()
+	rt.user.RecordPeak()
+	s.PeakRenderCap = rt.render.PeakCap()
+	s.PeakUserCap = rt.user.PeakCap()
+	if aborted {
+		s.CycleAborts++
+	}
+}
+
+func (rt *runtime) finishFlush(began time.Time) {
+	rt.recordFlushStats(began, false)
+	if rt.render.FinishFlush() {
+		rt.flushStats.Shrinks++
+	}
+	if rt.user.FinishFlush() {
+		rt.flushStats.Shrinks++
+	}
+	rt.runs = 0
+}
+
+func (rt *runtime) abortFlush(culprit *computation, began time.Time, err error) {
+	rt.recordFlushStats(began, true)
+	rt.resetAbortedComputation(culprit)
+	for _, q := range rt.render.Remaining() {
+		if q != nil {
+			rt.resetAbortedComputation(q)
+		}
+	}
+	for _, q := range rt.user.Remaining() {
+		if q != nil {
+			rt.resetAbortedComputation(q)
+		}
+	}
+	rt.render.AbortReset()
+	rt.user.AbortReset()
+	rt.runs = 0
+	// Clear flushing before reporting so Catch's failure signal flushes
+	// immediately and disposes the failing Try subtree.
+	rt.flushing = false
+	rt.fail(&culprit.Scope, err)
+}
+
+func (rt *runtime) resetAbortedComputation(c *computation) {
+	c.queued = false
+	c.state = clean
+	c.notifyNeeded = false
+	c.clearPendingCause()
+	markUpstreamMemosNotifyNeeded(c)
+}
+
+func markUpstreamMemosNotifyNeeded(c *computation) {
+	for _, link := range c.sources {
+		m := link.src.comp()
+		if m == nil || m.state == clean || m.notifyNeeded {
+			continue
+		}
+		m.notifyNeeded = true
+		markUpstreamMemosNotifyNeeded(m)
+	}
+}
+
+func (rt *runtime) compDiagnosticSite(c *computation) string {
+	if site := rt.compSite(c); site != "" {
+		return site
+	}
+	var fn any
+	if c.effect != nil {
+		fn = c.effect
+	} else if c.fn != nil {
+		fn = c.fn
+	}
+	if fn == nil {
+		return ""
+	}
+	pc := reflect.ValueOf(fn).Pointer()
+	if f := goruntime.FuncForPC(pc); f != nil {
+		file, line := f.FileLine(f.Entry())
+		if file != "" && line > 0 {
+			return fileSite(file, line)
+		}
+		return f.Name()
+	}
+	return ""
+}
+
+func (rt *runtime) compLabel(c *computation) string {
+	kind := compKindName(c.kind)
+	if site := rt.compDiagnosticSite(c); site != "" {
+		return kind + " " + site
+	}
+	return kind
+}
+
+func (rt *runtime) cycleError(c *computation, runs, limit, totalRuns int, budgetExceeded bool, trace []*computation, head, count int) *CycleError {
+	var chain []string
+	if count > 0 {
+		ordered := make([]*computation, count)
+		start := (head - count + len(trace)) % len(trace)
+		for i := range count {
+			ordered[i] = trace[(start+i)%len(trace)]
+		}
+		from := 0
+		for i := len(ordered) - 2; i >= 0; i-- {
+			if ordered[i] == c {
+				from = i
+				break
+			}
+		}
+		chain = make([]string, 0, len(ordered)-from)
+		for _, item := range ordered[from:] {
+			chain = append(chain, rt.compLabel(item))
+		}
+	}
+	return &CycleError{
+		Kind:           compKindName(c.kind),
+		Site:           rt.compDiagnosticSite(c),
+		Runs:           runs,
+		Limit:          limit,
+		TotalRuns:      totalRuns,
+		BudgetExceeded: budgetExceeded,
+		Chain:          chain,
 	}
 }
 
@@ -1206,19 +1537,27 @@ func NewSignalFunc[T any](cx *Scope, v T, equal func(a, b T) bool) *Signal[T] {
 }
 
 // Get returns the value and subscribes the running computation to it.
+// Must be called on the graph's goroutine; capture snapshots before spawning
+// background work and hand updates back through Scope.Post.
 func (s *Signal[T]) Get() T {
+	s.rt.check()
 	s.rt.track(s, &s.subs)
 	return s.value
 }
 
 // GetUntracked returns the value without subscribing.
-func (s *Signal[T]) GetUntracked() T { return s.value }
+// Must be called on the graph's goroutine.
+func (s *Signal[T]) GetUntracked() T {
+	s.rt.check()
+	return s.value
+}
 
 // seed sets the initial value before the signal has any subscribers, without
 // recording a reactive write or scheduling a flush.
 func (s *Signal[T]) seed(v T) { s.value = v }
 
 // Set stores v and schedules the computations that read the signal.
+// Must be called on the graph's goroutine; use Scope.Post from other goroutines.
 func (s *Signal[T]) Set(v T) {
 	s.rt.check()
 	s.set(v)
@@ -1244,10 +1583,12 @@ func (s *Signal[T]) set(v T) {
 }
 
 // Update sets the value fn returns for the current one.
+// Must be called on the graph's goroutine; use Scope.Post from other goroutines.
 func (s *Signal[T]) Update(fn func(T) T) { s.rt.check(); s.set(fn(s.value)) }
 
 func (s *Signal[T]) readers() *subscribers { return &s.subs }
 func (s *Signal[T]) refresh()              {}
+func (s *Signal[T]) comp() *computation    { return nil }
 
 // Memo caches a computed value and notifies its readers only when the
 // value changes.
@@ -1292,20 +1633,24 @@ func newMemo[T any](cx *Scope, fn func() T, equal func(a, b T) bool) *Memo[T] {
 }
 
 // Get returns the value, recomputing it first if needed, and subscribes
-// the running computation to it.
+// the running computation to it. Must be called on the graph's goroutine.
 func (m *Memo[T]) Get() T {
+	m.c.rt.check()
 	m.refresh()
 	m.c.rt.track(m, m.c.subs)
 	return m.value
 }
 
 // GetUntracked returns the up-to-date value without subscribing.
+// Must be called on the graph's goroutine.
 func (m *Memo[T]) GetUntracked() T {
+	m.c.rt.check()
 	m.refresh()
 	return m.value
 }
 
 func (m *Memo[T]) readers() *subscribers { return m.c.subs }
+func (m *Memo[T]) comp() *computation    { return m.c }
 func (m *Memo[T]) refresh() {
 	if m.c.state != clean {
 		m.c.update()

@@ -172,7 +172,7 @@ func viewDisposeCallback(object uintptr) {
 
 func viewSizeAllocateCallback(widget uintptr, width, height, baseline int32) {
 	r, ok := lookupWidget(widget)
-	if !ok || r.w.closing {
+	if !ok || r.w.closing.Load() {
 		return
 	}
 	if r.v == nil {
@@ -195,7 +195,7 @@ func viewFocusCallback(widget uintptr, direction int32) int32 {
 
 func viewSnapshotCallback(widget, snapshot uintptr) {
 	r, ok := lookupWidget(widget)
-	if !ok || r.w.closing {
+	if !ok || r.w.closing.Load() {
 		return
 	}
 	if r.v == nil {
@@ -436,7 +436,7 @@ func (w *window) allocateSurface(width, height int32) {
 					wantW := int32(w.opts.Width) + shortW
 					wantH := int32(w.opts.Height) + shortH
 					w.post(func() {
-						if !w.closing && w.win != 0 && w.chrome.titleBar == driver.TitleBarHidden && !w.transparent && gtkWindowIsMaximized(w.win) == 0 {
+						if !w.closing.Load() && w.win != 0 && w.chrome.titleBar == driver.TitleBarHidden && !w.transparent && gtkWindowIsMaximized(w.win) == 0 {
 							gtkWindowSetDefaultSize(w.win, wantW, wantH)
 						}
 					})
@@ -475,16 +475,17 @@ func (w *window) resize(size driver.Size) {
 		default:
 		}
 	}
+	if w.isTextClosed() {
+		return
+	}
 	done := w.engine.ResizeAndWait(size, driver.Geometry{})
 	if w.resized != nil || w.applying {
 		return
 	}
-	timer := time.NewTimer(resizeWait)
-	defer timer.Stop()
-	select {
-	case <-done:
+	switch pangoDispatcher.waitForEngine(engineWaitResize, &w.textGate, done, resizeWait) {
+	case waitCompleted:
 		w.applyBatches()
-	case <-timer.C:
+	case waitTimedOut:
 		w.resized = done
 	}
 }
@@ -618,7 +619,7 @@ func (w *window) snapshotSurface(snap uintptr) {
 	w.updateInputRegion()
 	root := w.view(w.root)
 	rect := grapheneRect{0, 0, float32(gtkWidgetGetWidth(w.surface)), float32(gtkWidgetGetHeight(w.surface))}
-	if !w.transparent || !displayComposites() {
+	if (!w.transparent && w.material == driver.WindowMaterialNone) || !displayComposites() {
 		bg := driver.RGB(0xffffff)
 		if root != nil {
 			bg = background(root)

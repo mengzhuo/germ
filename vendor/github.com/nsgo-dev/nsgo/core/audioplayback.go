@@ -6,12 +6,35 @@ import "github.com/nsgo-dev/nsgo/internal/driver"
 type Playback struct {
 	sound             *soundBuffer
 	id                uint32
-	ended             *Signal[bool]
+	ended, paused     *Signal[bool]
 	volume, rate, pan float32
 }
 
 // Ended reports whether playback finished, was stopped or evicted, or could not start. Reading it tracks the state in the current reactive scope.
 func (p *Playback) Ended() bool { return p == nil || p.ended == nil || p.ended.Get() }
+
+// Paused reports whether this playback is currently paused. Reading it tracks the state in the current reactive scope.
+func (p *Playback) Paused() bool { return p != nil && p.paused != nil && p.paused.Get() }
+
+// Pause suspends this playback without ending it. Calling it on a paused or ended playback does nothing.
+func (p *Playback) Pause() {
+	if p == nil || p.sound == nil || p.paused == nil || p.paused.value {
+		return
+	}
+	p.paused.Set(true)
+	b := p.sound
+	b.key.tree.sendAudio(b.id, driver.AudioRequest{Command: driver.AudioPlaybackPause, Playback: p.id})
+}
+
+// Resume continues a paused playback from where it paused. Calling it on a playing or ended playback does nothing.
+func (p *Playback) Resume() {
+	if p == nil || p.sound == nil || p.paused == nil || !p.paused.value {
+		return
+	}
+	p.paused.Set(false)
+	b := p.sound
+	b.key.tree.sendAudio(b.id, driver.AudioRequest{Command: driver.AudioPlaybackResume, Playback: p.id})
+}
 
 // SetVolume changes this playback's volume from zero (silence) to one.
 func (p *Playback) SetVolume(v float32) {
@@ -48,6 +71,9 @@ func (p *Playback) set(volume, rate, pan float32) {
 	}
 	p.volume, p.rate, p.pan = volume, rate, pan
 	b := p.sound
+	if b.reloading {
+		return
+	}
 	b.key.tree.sendAudio(b.id, driver.AudioRequest{
 		Command: driver.AudioPlaybackSet, Playback: p.id, Volume: volume, Rate: rate, Pan: pan,
 	})
@@ -59,12 +85,17 @@ func (p *Playback) Stop() {
 		return
 	}
 	b := p.sound
-	b.key.tree.sendAudio(b.id, driver.AudioRequest{Command: driver.AudioPlaybackStop, Playback: p.id})
+	if !b.reloading {
+		b.key.tree.sendAudio(b.id, driver.AudioRequest{Command: driver.AudioPlaybackStop, Playback: p.id})
+	}
 	p.finish()
 }
 
 func (p *Playback) finish() {
 	delete(p.sound.playbacks, p.id)
 	p.sound = nil
+	if p.paused != nil {
+		p.paused.Set(false)
+	}
 	p.ended.Set(true)
 }

@@ -29,8 +29,10 @@ type panGate struct {
 	at       driver.Point
 	local    driver.Point
 	page     driver.Point
+	screen   driver.Point
 	velocity driver.Point
 	time     float64
+	pointer  driver.PointerKind
 	active   bool // GestureBegan was delivered and no terminal phase has followed
 	// scroll is the scroll view a handing off pan's finger went down in,
 	// retained, and offset how far it was from its top; consuming is set
@@ -50,6 +52,7 @@ var (
 var (
 	selState, selSetState = sel("state"), sel("setState:")
 	selTimestamp          = sel("timestamp")
+	selType               = sel("type")
 	selView               = sel("view")
 	selPanAction          = sel("nsgoPan:")
 	selPinchAction        = sel("nsgoPinch:")
@@ -180,7 +183,12 @@ func gestureMethods() []objc.MethodDef {
 		{Cmd: selHoverAction, Fn: hovered},
 		{Cmd: selWheelAction, Fn: wheeled},
 		{Cmd: sel("gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:"),
-			Fn: func(self objc.ID, _ objc.SEL, r, other objc.ID) bool { return other.Send(selView) == self }},
+			Fn: func(self objc.ID, _ objc.SEL, r, other objc.ID) bool {
+				if v := views[self]; v != nil && v.hand != nil && (r == v.hand.pan || other == v.hand.pan) {
+					return false
+				}
+				return other.Send(selView) == self
+			}},
 		// OnWheel takes scrolls before outer UIScrollViews, while an inner UIScrollView takes its own first.
 		{Cmd: sel("gestureRecognizerShouldBegin:"), Fn: wheelShouldBegin},
 		{Cmd: sel("gestureRecognizer:shouldBeRequiredToFailByGestureRecognizer:"), Fn: wheelHoldsBack},
@@ -191,6 +199,9 @@ func gestureMethods() []objc.MethodDef {
 // inside a descendant UIScrollView, which takes its own scrolls first.
 func wheelShouldBegin(self objc.ID, _ objc.SEL, r objc.ID) bool {
 	v := views[self]
+	if v != nil && v.hand != nil && r == v.hand.pan {
+		return handShouldBegin(v, r)
+	}
 	if v == nil || (r != v.scrolls && r != v.notches) {
 		return true
 	}
@@ -322,8 +333,10 @@ func (g *panGate) updateLocations() {
 	}
 	local := objc.Send[apple.CGPoint](g.finger, selLocationInView, g.view.native)
 	page := objc.Send[apple.CGPoint](g.finger, selLocationInView, g.view.surface.native)
+	win := objc.Send[apple.CGPoint](g.finger, selLocationInView, objc.ID(0))
 	g.local = driver.Point{X: driver.Points(local.X), Y: driver.Points(local.Y)}
 	g.page = driver.Point{X: driver.Points(page.X), Y: driver.Points(page.Y)}
+	g.screen = driver.Point{X: driver.Points(win.X), Y: driver.Points(win.Y)}
 }
 
 func (g *panGate) report(phase driver.GesturePhase, velocity driver.Point) {
@@ -338,12 +351,14 @@ func (g *panGate) report(phase driver.GesturePhase, velocity driver.Point) {
 		at.Y = max(at.Y-g.offset, 0)
 	}
 	g.view.report(driver.Event{
-		Kind:         driver.EventPan,
-		Phase:        phase,
-		Point:        at,
-		Position:     g.local,
-		PagePosition: g.page,
-		Velocity:     velocity,
+		Kind:           driver.EventPan,
+		Phase:          phase,
+		Point:          at,
+		Position:       g.local,
+		PagePosition:   g.page,
+		ScreenPosition: g.screen,
+		Velocity:       velocity,
+		PointerKind:    g.pointer,
 	})
 }
 
@@ -371,8 +386,9 @@ func gateBegan(self objc.ID, _ objc.SEL, touches, _ objc.ID) {
 	}
 	touch := touches.Send(selAnyObject)
 	g.finger = touch.Send(sel("retain"))
+	g.pointer = touchPointerKind(objc.Send[int](touch, selType))
 	g.start = objc.Send[apple.CGPoint](touch, selLocationInView, objc.ID(0))
-	g.at, g.local, g.page, g.velocity = driver.Point{}, driver.Point{}, driver.Point{}, driver.Point{}
+	g.at, g.local, g.page, g.screen, g.velocity = driver.Point{}, driver.Point{}, driver.Point{}, driver.Point{}, driver.Point{}
 	g.active = false
 	g.time = objc.Send[float64](touch, selTimestamp)
 	g.updateLocations()
@@ -519,4 +535,20 @@ func wheeled(self objc.ID, _ objc.SEL, r objc.ID) {
 		return
 	}
 	v.report(ev)
+}
+
+// touchPointerKind maps UIKit's UITouchType to driver.PointerKind.
+func touchPointerKind(kind int) driver.PointerKind {
+	switch kind {
+	case 0: // UITouchTypeDirect
+		return driver.PointerTouch
+	case 1: // UITouchTypeIndirect
+		return driver.PointerTouchpad
+	case 2: // UITouchTypePencil
+		return driver.PointerPen
+	case 3: // UITouchTypeIndirectPointer
+		return driver.PointerMouse
+	default:
+		return driver.PointerTouch
+	}
 }

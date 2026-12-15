@@ -172,17 +172,28 @@ func parseLookup(body []byte) (version, link string, err error) {
 	return strings.TrimSpace(app.Version), link, nil
 }
 
-// get downloads u with the backend's HTTP client.
-func get(ctx context.Context, u string) ([]byte, error) {
-	if imageload.HTTP == nil {
+// get downloads rawURL with the backend's HTTP client, enforcing HTTPS and
+// rejecting redirects that downgrade from HTTPS to HTTP.
+func get(ctx context.Context, rawURL string) ([]byte, error) {
+	if imageload.HTTPNoRedirect == nil && imageload.HTTP == nil {
 		return nil, errors.New("updates: no HTTP client")
 	}
-	resp, err := imageload.HTTP(ctx, u, imageload.Header{"Cache-Control": {"no-cache"}}, func(int64, int64) {})
+	start, err := imageload.ParseHTTPSURL(rawURL, false)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("updates: %w", err)
+	}
+	headers := imageload.Header{"Cache-Control": {"no-cache"}}
+	resp, finalURL, err := imageload.FollowHTTPSRedirects(ctx, start, func(ctx context.Context, cur *url.URL) (*imageload.Response, error) {
+		if imageload.HTTPNoRedirect != nil {
+			return imageload.HTTPNoRedirect(ctx, cur.String(), headers, func(int64, int64) {})
+		}
+		return imageload.HTTP(ctx, cur.String(), headers, func(int64, int64) {})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("updates: %w", err)
 	}
 	if resp.Status != 200 {
-		return nil, fmt.Errorf("updates: %s answered %d", u, resp.Status)
+		return nil, fmt.Errorf("updates: %s answered %d", finalURL.String(), resp.Status)
 	}
 	return resp.Body, nil
 }
@@ -306,11 +317,11 @@ func pubDate(date string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// webURL returns link as a browser or a store opens it when it is an http
-// or https URL with a host, else "".
+// webURL returns link as a browser or a store opens it when it is an https
+// URL with a host, else "".
 func webURL(link string) string {
-	u, err := url.Parse(strings.TrimSpace(link))
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+	u, err := imageload.ParseHTTPSURL(strings.TrimSpace(link), false)
+	if err != nil {
 		return ""
 	}
 	return u.String()

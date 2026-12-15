@@ -53,6 +53,7 @@ var (
 	isClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")
 	trackPopupMenuEx           = user32.NewProc("TrackPopupMenuEx")
 	clientToScreen             = user32.NewProc("ClientToScreen")
+	getMessagePos              = user32.NewProc("GetMessagePos")
 )
 
 const (
@@ -88,7 +89,6 @@ const (
 	vkInsert  = 0x2D
 	vkDelete  = 0x2E
 	mkShift   = 0x0004
-	idcIBeam  = 32513
 	smCxClick = 36 // SM_CXDOUBLECLK
 	smCyClick = 37 // SM_CYDOUBLECLK
 
@@ -176,6 +176,8 @@ type textInput struct {
 	// re is the windowless RichEdit host (ITextServices2) when available on a real window; reTried avoids retrying after a permanent failure.
 	re      *richEditHost
 	reTried bool
+	// reBaseline is RichEdit's text as last set or reported. RichEdit normalizes a value it is given (CRLF to LF), so comparing with field.State's text would report that as the user's edit.
+	reBaseline string
 }
 
 func newTextInput(w *window, v *view) *textInput {
@@ -241,6 +243,9 @@ func (in *textInput) ensureRichEdit() *richEditHost {
 	in.re = re
 	if in.model.text != "" {
 		re.setText(in.model.text)
+		in.reBaseline = re.getText()
+	} else {
+		in.reBaseline = ""
 	}
 	s, e := in.model.selection()
 	re.setSel(driver.UTF16Units(in.model.text, s), driver.UTF16Units(in.model.text, e))
@@ -277,15 +282,34 @@ func (in *textInput) syncFromRichEdit() (textChanged, selChanged bool) {
 	return textChanged, selChanged
 }
 
+// reportRichEditText reports the mirrored text as the user's edit when an
+// editable field's RichEdit changed since reBaseline. Gating on reBaseline
+// rather than syncFromRichEdit's textChanged keeps the edit when EN_SELCHANGE
+// or another sync mirrors RichEdit's text before EN_CHANGE fires (such as on
+// TSF IME commits).
+func (in *textInput) reportRichEditText() bool {
+	if in == nil || in.w == nil || in.re == nil || !in.editable() {
+		return false
+	}
+	if in.model.text == in.reBaseline {
+		return false
+	}
+	in.reBaseline = in.model.text
+	if !in.fs.Edited(in.model.text) {
+		return false
+	}
+	in.w.uiaValueChanged(in)
+	return true
+}
+
 // onRichEditChange handles RichEdit's EN_CHANGE notification for user-driven edits (including TSF/IME commits and spellcheck replacements).
 func (in *textInput) onRichEditChange() {
 	if in == nil || in.w == nil {
 		return
 	}
-	changed, _ := in.syncFromRichEdit()
-	if changed {
-		in.fs.Edited(in.model.text)
-		in.w.uiaValueChanged(in)
+	in.syncFromRichEdit()
+	if in.re == nil || !in.re.composing {
+		in.reportRichEditText()
 	}
 	in.reportSelection()
 	in.wakeCaret()
@@ -302,6 +326,9 @@ func (in *textInput) onRichEditSelChange() {
 		return
 	}
 	in.syncFromRichEdit()
+	if in.re == nil || !in.re.composing {
+		in.reportRichEditText()
+	}
 	in.reportSelection()
 	in.caretMoved()
 	in.w.followCaretIME()
@@ -345,6 +372,7 @@ func (in *textInput) release() {
 		in.re = nil
 	}
 	in.reTried = false
+	in.reBaseline = ""
 	releaseAll(&in.layout, &in.hint, &in.format)
 	in.toLayout, in.fromLayout = nil, nil
 }
@@ -873,7 +901,8 @@ func (in *textInput) draw(p *painter, world matrix) {
 	if re := in.ensureRichEdit(); re != nil {
 		p.pushClipRect(in.clipRect())
 		defer p.pop()
-		if in.model.text == "" && !in.isComposing() {
+		// TSF IMEs (SES_USECTF) write inline preedit into RichEdit without WM_IME_* messages, so RichEdit must be empty too.
+		if in.model.text == "" && !in.isComposing() && re.isEmpty() {
 			if hint := in.placeholderLayout(); hint != nil {
 				y := cy + (in.height-layoutMetrics(hint).height)/2
 				if in.multiline() {
@@ -1042,10 +1071,8 @@ func (w *window) setFocus(in *textInput) {
 		w.notifyComposition(cpsComplete)
 		if old.re != nil {
 			old.re.focusLose()
-			if changed, _ := old.syncFromRichEdit(); changed {
-				old.fs.Edited(old.model.text)
-				w.uiaValueChanged(old)
-			}
+			old.syncFromRichEdit()
+			old.reportRichEditText()
 		}
 		old.focused = false
 		old.drag = dragNone
@@ -1264,8 +1291,13 @@ func (w *window) windowFocus(focused bool) {
 		w.cancelPanelFrame()
 		w.visible = false
 		showWindow.Call(w.hwnd, swHide)
-		if w.hostWindow != nil && w.anchor != 0 {
-			w.hostWindow.panelBlurred(w.anchor)
+		tray := w.blurTray
+		if tray == 0 {
+			tray = w.anchor
+		}
+		w.blurTray = 0
+		if w.hostWindow != nil && tray != 0 {
+			w.hostWindow.panelBlurred(tray)
 		}
 		if w.engine != nil {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventWindowHidden})
@@ -1497,16 +1529,19 @@ func (w *window) ime(message uint32, wParam, lParam uintptr) (uintptr, bool) {
 			re.suppressNotify++
 			re.sendMessage(wmImeComposition, wParam, lParam)
 			re.suppressNotify--
-			changed, _ := in.syncFromRichEdit()
-			if changed {
-				in.fs.Edited(in.model.text)
-				w.uiaValueChanged(in)
-			}
+			in.syncFromRichEdit()
 			if comp == nil || comp.text == "" {
 				comp = &imeText{}
 				re.composing = false
 			} else {
 				re.composing = true
+			}
+			// Do not report uncommitted inline preedit text as a user edit:
+			// mutating reBaseline/fs.Count mid-composition makes cancelling
+			// composition look like an edit back to the old text and drops
+			// any external Value update held until composition ends.
+			if !re.composing {
+				in.reportRichEditText()
 			}
 			in.model.composition = comp
 			in.reportSelection()
@@ -1522,11 +1557,8 @@ func (w *window) ime(message uint32, wParam, lParam uintptr) (uintptr, bool) {
 			re.suppressNotify--
 			re.composing = false
 			in.model.composition = nil
-			changed, _ := in.syncFromRichEdit()
-			if changed {
-				in.fs.Edited(in.model.text)
-				w.uiaValueChanged(in)
-			}
+			in.syncFromRichEdit()
+			in.reportRichEditText()
 			in.reportSelection()
 			in.reveal()
 			in.compose()
@@ -1536,8 +1568,8 @@ func (w *window) ime(message uint32, wParam, lParam uintptr) (uintptr, bool) {
 			re.suppressNotify++
 			res, _ := re.sendMessage(wmImeChar, wParam, lParam)
 			re.suppressNotify--
-			changed, _ := in.syncFromRichEdit()
-			if changed {
+			in.syncFromRichEdit()
+			if in.editable() && in.model.text != in.reBaseline {
 				in.afterEdit(true)
 			}
 			return res, true
@@ -1612,8 +1644,13 @@ func (in *textInput) afterEdit(changed bool) {
 	w := in.w
 	if changed {
 		in.relayout()
+		if in.re != nil {
+			in.reBaseline = in.model.text
+		}
 		in.fs.Edited(in.model.text)
 		w.uiaValueChanged(in)
+	} else if in.re != nil {
+		in.reportRichEditText()
 	}
 	in.reportSelection()
 	in.wakeCaret()
@@ -1649,6 +1686,8 @@ func (in *textInput) insert(text string) {
 			re.suppressNotify--
 			changed, _ := in.syncFromRichEdit()
 			in.afterEdit(changed)
+		} else {
+			in.reportRichEditText()
 		}
 		return
 	}
@@ -1747,6 +1786,10 @@ func (in *textInput) configure(c *driver.InputConfig) {
 	if in.focused && in.editable() && (c.Disabled || c.Readonly) {
 		in.w.notifyComposition(cpsComplete)
 	}
+	if in.re != nil && in.editable() && (c.Disabled || c.Readonly) {
+		in.syncFromRichEdit()
+		in.reportRichEditText()
+	}
 	in.config = *c
 	in.fs.Config = *c
 	in.setSize(float32(c.Content.Size.Width), float32(c.Content.Size.Height))
@@ -1778,6 +1821,7 @@ func (in *textInput) setValue(text string, count uint32) {
 func (in *textInput) setText(text string) {
 	if in.re != nil {
 		if in.model.text == text && in.re.getText() == text {
+			in.reBaseline = text
 			return
 		}
 		open := in.model.composition != nil
@@ -1786,6 +1830,7 @@ func (in *textInput) setText(text string) {
 			in.model.composition = &imeText{}
 		}
 		in.re.setText(text)
+		in.reBaseline = in.re.getText()
 		caretU16 := driver.UTF16Units(text, in.model.caret)
 		in.re.setSel(caretU16, caretU16)
 		in.relayout()
@@ -1970,6 +2015,7 @@ func (w *window) fieldUp(at driver.Point) bool {
 		in.re.sendMessage(wmLButtonUp, 0, in.re.packLocalPoint(at))
 		in.re.suppressNotify--
 		in.syncFromRichEdit()
+		in.reportRichEditText()
 	}
 	in.drag = dragNone
 	w.selecting = nil
@@ -2033,6 +2079,7 @@ func (w *window) fieldChar(unit uint16) {
 		s, e := in.model.selection()
 		kept, ok, whole := in.fs.Insert(in.model.text, driver.UTF16Len(in.model.text[s:e]), string(text))
 		if !ok {
+			in.reportRichEditText()
 			return
 		}
 		re.suppressNotify++
@@ -2166,6 +2213,7 @@ func (w *window) editKey(vk uintptr, ctrl, shift, alt bool) bool {
 // richEditKey dispatches a key event or synthetic menu/test command to RichEdit's ITextServices2 while preserving NSGo's Return/Submit, Paste, MaxLength, and synthetic modifier semantics.
 func (w *window) richEditKey(in *textInput, re *richEditHost, vk uintptr, ctrl, shift, alt bool) bool {
 	in.syncFromRichEdit()
+	in.reportRichEditText()
 	m := &in.model
 	forward := func(msg uint32, wp uintptr) bool {
 		re.suppressNotify++
@@ -2359,6 +2407,7 @@ func (w *window) fieldMenu(in *textInput, x, y int32) {
 	}
 	if in.re != nil {
 		in.syncFromRichEdit()
+		in.reportRichEditText()
 	}
 	m := &in.model
 	editable, masked, selected := in.editable(), in.masked(), m.hasSelection()

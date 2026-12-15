@@ -7,8 +7,8 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 )
 
-// Select picks one value from a list it opens under its trigger, the
-// selected item over the trigger, or as a sheet as Presentation says.
+// Select picks one value from a list it opens at its trigger or as a
+// sheet, according to Presentation.
 // Value makes the value controlled, nil for none, with its own
 // from DefaultValue otherwise. The list has no look: the app styles each
 // part, a row's Focused style following the highlight, its Selected style
@@ -39,7 +39,9 @@ type Select struct {
 
 	// Presentation is a popup at the trigger, or a sheet.
 	Presentation Presentation
-	Placement    core.Placement
+	// Placement sets the popup's preferred side. PlaceDefault aligns the
+	// selected row over the trigger when there is one.
+	Placement core.Placement
 	// Align lines the list up with its trigger, at its start when 0.
 	Align          core.Align
 	Offset, Margin core.Points
@@ -140,18 +142,18 @@ func (s Select) Render(cx *core.Scope) core.Node {
 	if anchor == nil {
 		anchor = new(core.Ref)
 	}
+	panel := new(core.Ref)
+	st.focusBack(cx, anchor, panel)
 	width := core.NewSignal[core.Points](cx, -1)
 	focused := core.NewSignal(cx, false)
-	how, closedBy := openedByPress, Reason(0)
+	how := openedByPress
 	disabled := func() bool { return is(s.Disabled) }
 	// The report comes before the state, so OnOpen and OnClose follow it.
 	change := func(next bool, r Reason) {
 		if next && core.Untracked(cx, disabled) || core.Untracked(cx, st.open) == next {
 			return
 		}
-		if !next {
-			closedBy = r
-		}
+		st.asked = r
 		if s.OnOpenChange != nil {
 			s.OnOpenChange(next, r)
 		}
@@ -256,13 +258,11 @@ func (s Select) Render(cx *core.Scope) core.Node {
 			if s.OnClose != nil {
 				s.OnClose()
 			}
-			// The keyboard goes back to the trigger, unless a press outside
-			// took it somewhere else.
-			if core.Untracked(cx, cx.Env().Desktop) && closedBy != ReasonPressOutside {
-				anchor.Focus()
-			}
-			closedBy = 0
 		}}
+	var cover *dropdownCover
+	if s.Presentation == PresentPopup && s.Placement == core.PlaceDefault {
+		cover = newDropdownCover(cx)
+	}
 	list := listParts{
 		frame: dropdownFrame{presentation: s.Presentation, placement: s.Placement, align: cmpAlign(s.Align), offset: s.Offset, margin: s.Margin,
 			popup:    parts.Of(s.PopupClass, s.PopupStyle, s.PopupStyleFunc),
@@ -273,7 +273,7 @@ func (s Select) Render(cx *core.Scope) core.Node {
 		item:   parts.Of(s.ItemClass, s.ItemStyle, s.ItemStyleFunc),
 		group:  parts.Of(s.GroupClass, s.GroupStyle, s.GroupStyleFunc),
 		search: &listSearch{class: s.SearchClass, style: s.SearchStyle, placeholder: s.SearchPlaceholder, placeholderFunc: s.SearchPlaceholderFunc, label: s.SearchLabel, labelFunc: s.SearchLabelFunc, field: s.SearchField},
-		cover:  newDropdownCover(cx), renderItem: s.RenderItem, renderGroup: s.RenderGroup, empty: s.Empty}
+		cover:  cover, renderItem: s.RenderItem, renderGroup: s.RenderGroup, empty: s.Empty}
 	measure := func() {
 		if b, ok := anchor.ContentBounds(); ok {
 			width.Set(b.Size.Width)
@@ -302,7 +302,7 @@ func (s Select) Render(cx *core.Scope) core.Node {
 			Children: []core.Node{s.ClearButton}}
 	}}
 	return core.View{Class: s.RootClass, Style: s.RootStyle, Invalid: s.Invalid, OnLayout: s.OnLayout, Tooltip: s.Tooltip, Children: []core.Node{trigger, clear,
-		lb.keys(st.open, pick), closedKeys, typed, lb.present(cx, anchor, width, true, list, hooks)}}
+		lb.keys(st.open, pick), closedKeys, typed, lb.present(cx, anchor, panel, width, true, true, list, hooks)}}
 }
 
 // ownValue is the value a select starts with, nil for none.

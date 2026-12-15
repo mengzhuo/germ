@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -289,17 +290,79 @@ func mergeFont(parent *font, s Style) *font {
 	return &f
 }
 
-// writeTimeline writes the timeline of entries into dir, with its images,
-// and removes the images of the timeline it replaces. Zero dates are now.
+type dirLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// dirLocks serializes filesystem writes per widget kind or activity directory
+// so concurrent updates cannot interleave image writes, timeline replacement
+// and stale-image pruning.
+var dirLocks struct {
+	mu    sync.Mutex
+	locks map[string]*dirLock
+}
+
+func lockDir(dir string) func() {
+	key := filepath.Clean(dir)
+	dirLocks.mu.Lock()
+	if dirLocks.locks == nil {
+		dirLocks.locks = map[string]*dirLock{}
+	}
+	l := dirLocks.locks[key]
+	if l == nil {
+		l = &dirLock{}
+		dirLocks.locks[key] = l
+	}
+	l.refs++
+	dirLocks.mu.Unlock()
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		dirLocks.mu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(dirLocks.locks, key)
+		}
+		dirLocks.mu.Unlock()
+	}
+}
+
+// timelineOrder returns entries in the order a timeline shows them: zero dates stamped now, then by date, earliest first, keeping the order of equal dates.
+func timelineOrder(entries []Entry, now time.Time) []Entry {
+	out := slices.Clone(entries)
+	for i := range out {
+		if out[i].Date.IsZero() {
+			out[i].Date = now
+		}
+	}
+	slices.SortStableFunc(out, func(a, b Entry) int { return a.Date.Compare(b.Date) })
+	return out
+}
+
+// currentEntry is the entry a timeline shows at now, in timelineOrder: the last whose date has passed, or the earliest when none has. ok is false without entries.
+func currentEntry(entries []Entry, now time.Time) (cur Entry, ok bool) {
+	ordered := timelineOrder(entries, now)
+	if len(ordered) == 0 {
+		return Entry{}, false
+	}
+	cur = ordered[0]
+	for _, e := range ordered[1:] {
+		if e.Date.After(now) {
+			break
+		}
+		cur = e
+	}
+	return cur, true
+}
+
+// writeTimeline writes the timeline of entries into dir, in timelineOrder, with its images, and removes the images of the timeline it replaces.
 func writeTimeline(dir string, entries []Entry, now time.Time) error {
 	e := &encoder{images: map[string][]byte{}}
 	tl := timeline{V: timelineVersion, Entries: []entry{}}
-	for _, en := range entries {
-		date := en.Date
-		if date.IsZero() {
-			date = now
-		}
-		out := entry{Date: float64(date.UnixNano()) / 1e9, URL: en.URL}
+	for _, en := range timelineOrder(entries, now) {
+		out := entry{Date: float64(en.Date.UnixNano()) / 1e9, URL: en.URL}
 		var err error
 		if out.View, err = e.node(en.View, nil); err != nil {
 			return err
@@ -321,19 +384,12 @@ func writeTimeline(dir string, entries []Entry, now time.Time) error {
 		}
 		tl.Entries = append(tl.Entries, out)
 	}
-	slices.SortStableFunc(tl.Entries, func(a, b entry) int {
-		switch {
-		case a.Date < b.Date:
-			return -1
-		case a.Date > b.Date:
-			return 1
-		}
-		return 0
-	})
 	data, err := json.Marshal(tl)
 	if err != nil {
 		return err
 	}
+	unlock := lockDir(dir)
+	defer unlock()
 	if err := writeImages(dir, e.images); err != nil {
 		return err
 	}
@@ -361,14 +417,19 @@ func writeImages(dir string, images map[string][]byte) error {
 }
 
 // pruneImages removes the images of dir that are not among keep.
-func pruneImages(dir string, keep map[string][]byte) error {
+func pruneImages[V any](dir string, keep map[string]V) error {
 	old, err := os.ReadDir(dir)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
 		return err
 	}
 	for _, f := range old {
-		if name := f.Name(); strings.HasPrefix(name, imagePrefix) && keep[name] == nil {
-			os.Remove(filepath.Join(dir, name))
+		if name := f.Name(); strings.HasPrefix(name, imagePrefix) {
+			if _, ok := keep[name]; !ok {
+				os.Remove(filepath.Join(dir, name))
+			}
 		}
 	}
 	return nil

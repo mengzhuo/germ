@@ -285,8 +285,91 @@ func (s simulatorTest) run(ctx context.Context, args, env []string, out io.Write
 	return code, readErr
 }
 
-// iosDeviceTestRunner signs the test build and installs it on an iPhone (-device's, else the only one connected), as nsgo dev -target ios does, and launches it with devicectl for each test, the test's environment as DEVICECTL_CHILD_ variables. devicectl bridges the app's standard output but not its exit code, so the test host marks this run's output and its code with the run's token.
+// iosDeviceCleanupTimeout bounds how long uninstalling the test build from an iPhone may take during cleanup.
+const iosDeviceCleanupTimeout = 15 * time.Second
+
+// iosDeviceTest runs tests in the test build installed on a physical iPhone under testProject's bundle ID and uninstalls that build when the run ends.
+type iosDeviceTest struct {
+	udid, name, id string
+	timeout        time.Duration
+	launchTimeout  time.Duration
+	cleanupTimeout time.Duration
+}
+
+// close removes the test build installed under testProject's bundle ID so it does not stay on the phone beside the developer's own app; iOS terminates any running instance of it as part of uninstalling.
+func (d iosDeviceTest) close(ctx context.Context) {
+	timeout := d.cleanupTimeout
+	if timeout <= 0 {
+		timeout = iosDeviceCleanupTimeout
+	}
+	// The test's context may already be cancelled, and a stalled or disconnected device must not turn cleanup into an unbounded wait.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	_ = run(ctx, "xcrun", "devicectl", "device", "uninstall", "app", "--device", d.udid, d.id)
+}
+
+func (d iosDeviceTest) run(ctx context.Context, args, env []string, out io.Writer) (int, error) {
+	token := strconv.FormatInt(time.Now().UnixNano(), 36)
+	launchTimeout := d.launchTimeout
+	if launchTimeout <= 0 {
+		launchTimeout = simulatorLaunchTimeout
+	}
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	launchTimer := time.AfterFunc(launchTimeout, func() { cancel(errDeviceLaunchTimeout) })
+	defer launchTimer.Stop()
+	// devicectl's console drops or stalls on a screenshot's few hundred kilobytes of chunks, so the test host saves each to a file in its container, which fetch copies back.
+	env = append(slices.Clip(env), screenshotFileDirEnv+"="+iosScreenshotDir)
+	cmd, logs, err := iosDeviceTestProcess(runCtx, d.udid, d.id, token, args, env)
+	if err != nil {
+		return -1, err
+	}
+	defer logs.Close()
+	if err := cmd.Start(); err != nil {
+		return -1, deviceLaunchError(runCtx, "app on "+d.name, err)
+	}
+	started := false
+	var testTimer *time.Timer
+	code, readErr := readMarkedRun(logs, token, out, func() error {
+		if runCtx.Err() != nil {
+			return runCtx.Err()
+		}
+		return fmt.Errorf("the app on %s ended without its exit code", d.name)
+	}, func() {
+		started = true
+		launchTimer.Stop()
+		if d.timeout > 0 {
+			testTimer = time.AfterFunc(d.timeout, func() { cancel(errDeviceTestTimeout) })
+		}
+	})
+	// The timers still bound an app that lingers after its marks, as devicectl returns only once it exits; on cancellation cmd.Cancel forwards an interrupt to the app and cmd.WaitDelay bounds the fallback kill.
+	waitErr := cmd.Wait()
+	launchTimer.Stop()
+	if testTimer != nil {
+		testTimer.Stop()
+	}
+	// A run that read its exit mark passed or failed on its own, even if a deadline fell just after.
+	if readErr == nil {
+		return code, nil
+	}
+	if runCtx.Err() != nil {
+		switch cause := context.Cause(runCtx); {
+		case errors.Is(cause, errDeviceTestTimeout):
+			return -1, timeoutError(d.timeout)
+		case errors.Is(cause, errDeviceLaunchTimeout):
+			return -1, fmt.Errorf("launch app on %s: the test host did not start within %v", d.name, launchTimeout)
+		}
+		return -1, testContextError(ctx, d.timeout)
+	}
+	if !started && waitErr != nil {
+		return -1, fmt.Errorf("launch app on %s: %w", d.name, waitErr)
+	}
+	return -1, readErr
+}
+
+// iosDeviceTestRunner signs the test build under testProject's bundle ID and installs it on an iPhone (-device's, else the only one connected), as nsgo dev -target ios does, and launches it with devicectl for each test, the test's environment as DEVICECTL_CHILD_ variables. devicectl bridges the app's standard output but not its exit code, so the test host marks this run's output and its code with the run's token.
 func iosDeviceTestRunner(ctx context.Context, p *project, sys *appleOS, dir string, opts testOptions) (targetRunner, error) {
+	test := testProject(p)
 	device, err := selectIOSDevice(ctx, sys, opts.device)
 	if err != nil {
 		return targetRunner{}, err
@@ -295,74 +378,19 @@ func iosDeviceTestRunner(ctx context.Context, p *project, sys *appleOS, dir stri
 	if err != nil {
 		return targetRunner{}, err
 	}
-	app, err := buildIOSApp(ctx, p, sys, filepath.Join(dir, "app"), false)
+	app, err := buildIOSApp(ctx, test, sys, filepath.Join(dir, "app"), false)
 	if err != nil {
 		return targetRunner{}, err
 	}
-	if err := installOnIOSDevice(ctx, p, sys, app, filepath.Join(dir, "sign"), team, device); err != nil {
+	if err := installOnIOSDevice(ctx, test, sys, app, filepath.Join(dir, "sign"), team, device); err != nil {
 		return targetRunner{}, err
 	}
+	runner := iosDeviceTest{udid: device.UDID, name: device.Name, id: test.ID, timeout: opts.timeout, launchTimeout: simulatorLaunchTimeout}
 	return targetRunner{
-		run: func(ctx context.Context, args, env []string, out io.Writer) (int, error) {
-			token := strconv.FormatInt(time.Now().UnixNano(), 36)
-			runCtx, cancel := context.WithCancelCause(ctx)
-			defer cancel(nil)
-			launchTimer := time.AfterFunc(simulatorLaunchTimeout, func() { cancel(errDeviceLaunchTimeout) })
-			defer launchTimer.Stop()
-			// devicectl's console drops or stalls on a screenshot's few hundred kilobytes of chunks, so the test host saves each to a file in its container, which fetch copies back.
-			env = append(slices.Clip(env), screenshotFileDirEnv+"="+iosScreenshotDir)
-			cmd, logs, err := iosDeviceTestProcess(runCtx, device.UDID, p.ID, token, args, env)
-			if err != nil {
-				return -1, err
-			}
-			defer logs.Close()
-			if err := cmd.Start(); err != nil {
-				return -1, deviceLaunchError(runCtx, "app on "+device.Name, err)
-			}
-			started := false
-			var testTimer *time.Timer
-			code, readErr := readMarkedRun(logs, token, out, func() error {
-				if runCtx.Err() != nil {
-					return runCtx.Err()
-				}
-				return fmt.Errorf("the app on %s ended without its exit code", device.Name)
-			}, func() {
-				started = true
-				launchTimer.Stop()
-				if opts.timeout > 0 {
-					testTimer = time.AfterFunc(opts.timeout, func() { cancel(errDeviceTestTimeout) })
-				}
-			})
-			if runCtx.Err() != nil {
-				cmd.Process.Kill()
-			}
-			// The timers still bound an app that lingers after its marks, as devicectl returns only once it exits.
-			waitErr := cmd.Wait()
-			launchTimer.Stop()
-			if testTimer != nil {
-				testTimer.Stop()
-			}
-			// A run that read its exit mark passed or failed on its own, even if a deadline fell just after.
-			if readErr == nil {
-				return code, nil
-			}
-			if runCtx.Err() != nil {
-				switch cause := context.Cause(runCtx); {
-				case errors.Is(cause, errDeviceTestTimeout):
-					return -1, timeoutError(opts.timeout)
-				case errors.Is(cause, errDeviceLaunchTimeout):
-					return -1, fmt.Errorf("launch app on %s: the test host did not start within %v", device.Name, simulatorLaunchTimeout)
-				}
-				return -1, testContextError(ctx, opts.timeout)
-			}
-			if !started && waitErr != nil {
-				return -1, fmt.Errorf("launch app on %s: %w", device.Name, waitErr)
-			}
-			return -1, readErr
-		},
-		close:          func() {},
+		run:            runner.run,
+		close:          func() { runner.close(ctx) },
 		timesFromStart: true,
-		fetch:          func(file string) ([]byte, error) { return copyFromIOSContainer(ctx, device.UDID, p.ID, file) },
+		fetch:          func(file string) ([]byte, error) { return copyFromIOSContainer(ctx, device.UDID, test.ID, file) },
 	}, nil
 }
 
@@ -405,6 +433,9 @@ func iosDeviceTestProcess(ctx context.Context, device, id, token string, args, e
 	cmd := exec.CommandContext(ctx, "xcrun", append([]string{"devicectl", "device", "process", "launch", "--console",
 		// After --, devicectl takes the test's flags, as -test.run, for the app's rather than its own.
 		"--terminate-existing", "--device", device, id, "--"}, args...)...)
+	// devicectl --console forwards catchable signals to the app on the phone, so an interrupt stops it cleanly before WaitDelay falls back to killing devicectl.
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = append(os.Environ(), "DEVICECTL_CHILD_NSGO_TEST_RUN="+token)
 	for _, kv := range env {
 		cmd.Env = append(cmd.Env, "DEVICECTL_CHILD_"+kv)
@@ -482,7 +513,16 @@ func androidTestRunner(ctx context.Context, p *project, dir string, opts testOpt
 	if err := d.run(ctx, "install", "-r", apk); err != nil {
 		return targetRunner{}, err
 	}
-	stop := func(ctx context.Context) { d.run(ctx, "shell", "am", "force-stop", test.ID) }
+	return newAndroidTestRunner(ctx, d, test.ID, opts.timeout), nil
+}
+
+// androidScreenshotDir is where, in its private data directory, a test host on Android saves its screenshots: under cache, which Android clears on its own and run-as can read and remove between runs.
+const androidScreenshotDir = "cache/nsgo-screenshots"
+
+var androidCopyRetryDelay = time.Second
+
+func newAndroidTestRunner(ctx context.Context, d device, id string, timeout time.Duration) targetRunner {
+	stop := func(ctx context.Context) { d.run(ctx, "shell", "am", "force-stop", id) }
 	return targetRunner{
 		run: func(ctx context.Context, args, env []string, out io.Writer) (int, error) {
 			runCtx, cancel := context.WithCancelCause(ctx)
@@ -493,16 +533,13 @@ func androidTestRunner(ctx context.Context, p *project, dir string, opts testOpt
 				return -1, deviceLaunchError(runCtx, "Android test app", err)
 			}
 			stop(runCtx)
+			// Clear screenshots left by an earlier test or crashed run before starting this test; the current test's files stay until targetResult copies them after run returns.
+			_ = clearAndroidScreenshots(runCtx, d, id)
 			if err := d.run(runCtx, "logcat", "-c"); err != nil {
 				return -1, deviceLaunchError(runCtx, "Android test app", err)
 			}
 			token := strconv.FormatInt(time.Now().UnixNano(), 36)
-			envMap := map[string]string{"NSGO_TEST_RUN": token}
-			for _, kv := range env {
-				k, v, _ := strings.Cut(kv, "=")
-				envMap[k] = v
-			}
-			payload, _ := json.Marshal(map[string]any{"args": args, "env": envMap})
+			payload, _ := json.Marshal(map[string]any{"args": args, "env": androidTestEnv(token, env)})
 			cmd := exec.CommandContext(runCtx, d.adb, "-s", d.serial, "logcat", "-v", "raw", "-s", "nsgo:I")
 			logs, err := cmd.StdoutPipe()
 			if err != nil {
@@ -517,7 +554,7 @@ func androidTestRunner(ctx context.Context, p *project, dir string, opts testOpt
 				cmd.Wait()
 				stop(context.Background())
 			}()
-			if err := d.run(runCtx, "shell", "am", "start", "-S", "-n", test.ID+androidComponent,
+			if err := d.run(runCtx, "shell", "am", "start", "-S", "-n", id+androidComponent,
 				"--es", "nsgo.test", base64.StdEncoding.EncodeToString(payload)); err != nil {
 				if runCtx.Err() != nil {
 					cmd.Process.Kill()
@@ -534,8 +571,8 @@ func androidTestRunner(ctx context.Context, p *project, dir string, opts testOpt
 				return errors.New("the device's log ended")
 			}, func() {
 				launchTimer.Stop()
-				if opts.timeout > 0 {
-					testTimer = time.AfterFunc(opts.timeout, func() { cancel(errDeviceTestTimeout) })
+				if timeout > 0 {
+					testTimer = time.AfterFunc(timeout, func() { cancel(errDeviceTestTimeout) })
 				}
 			}, func() {
 				cmd.Process.Kill()
@@ -557,21 +594,104 @@ func androidTestRunner(ctx context.Context, p *project, dir string, opts testOpt
 				}
 				switch cause := context.Cause(runCtx); {
 				case errors.Is(cause, errDeviceTestTimeout):
-					return -1, timeoutError(opts.timeout)
+					return -1, timeoutError(timeout)
 				case errors.Is(cause, errDeviceLaunchTimeout):
 					return -1, fmt.Errorf("launch Android test app: the test host did not start within %v", simulatorLaunchTimeout)
 				}
-				return -1, testContextError(ctx, opts.timeout)
+				return -1, testContextError(ctx, timeout)
 			}
 			return -1, readErr
 		},
 		timesFromStart: true,
+		fetch:          func(file string) ([]byte, error) { return copyFromAndroidContainer(ctx, d, id, file) },
 		// Each test stops the app before and after it runs; the test build stays installed until the last test ends, then goes so it does not sit beside the app.
 		close: func() {
 			stop(context.Background())
-			d.run(context.Background(), "uninstall", test.ID)
+			d.run(context.Background(), "uninstall", id)
 		},
-	}, nil
+	}
+}
+
+// androidTestEnv builds the environment map for an Android test intent, setting NSGO_TEST_RUN and NSGO_TEST_SCREENSHOT_DIR so screenshots avoid logcat burst drops.
+func androidTestEnv(token string, env []string) map[string]string {
+	envMap := map[string]string{"NSGO_TEST_RUN": token}
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		envMap[k] = v
+	}
+	// Android's logd drops chunks from a large screenshot burst, so the test host saves each to a file in its container, which fetch copies back.
+	envMap[screenshotFileDirEnv] = androidScreenshotDir
+	return envMap
+}
+
+// clearAndroidScreenshots removes temporary screenshots from the test app's private cache directory before a test run.
+func clearAndroidScreenshots(ctx context.Context, d device, id string) error {
+	return d.run(ctx, "shell", "run-as", id, "rm", "-rf", androidScreenshotDir)
+}
+
+// isSafeAndroidContainerPath reports whether file is a local relative path safe to pass to adb exec-out run-as cat.
+func isSafeAndroidContainerPath(file string) bool {
+	if !filepath.IsLocal(file) || strings.HasPrefix(file, "-") {
+		return false
+	}
+	return !strings.ContainsAny(file, "\\ \t\r\n'\"$`|&;<>()[]{}!*?~#")
+}
+
+// androidExecOutError detects remote command failures that adb exec-out writes onto stdout while exiting with code 0.
+func androidExecOutError(out []byte) error {
+	if len(out) == 0 {
+		return errors.New("empty response from adb exec-out")
+	}
+	for _, prefix := range [][]byte{
+		[]byte("run-as:"),
+		[]byte("cat:"),
+		[]byte("/system/bin/sh:"),
+		[]byte("sh:"),
+	} {
+		if bytes.HasPrefix(out, prefix) {
+			return errors.New(strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+// copyFromAndroidContainer reads file, a path relative to the debuggable app id's data directory on the device, with adb exec-out run-as.
+func copyFromAndroidContainer(ctx context.Context, d device, id, file string) ([]byte, error) {
+	if !isSafeAndroidContainerPath(file) {
+		return nil, fmt.Errorf("%q is not a path inside the app's container", file)
+	}
+	var err error
+	for attempt := range 3 {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(androidCopyRetryDelay):
+			}
+		}
+		cmd := exec.CommandContext(ctx, d.adb, "-s", d.serial, "exec-out", "run-as", id, "cat", file)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, runErr := cmd.Output()
+		if runErr == nil {
+			if outErr := androidExecOutError(out); outErr == nil {
+				return out, nil
+			} else {
+				err = outErr
+				continue
+			}
+		}
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(string(out))
+		}
+		if detail != "" {
+			err = fmt.Errorf("%w: %s", runErr, detail)
+		} else {
+			err = runErr
+		}
+	}
+	return nil, err
 }
 
 const androidTimeoutLogTail = 128 << 10

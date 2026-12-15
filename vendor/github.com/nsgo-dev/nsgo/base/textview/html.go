@@ -25,8 +25,9 @@ import (
 )
 
 const (
-	// maxDepth bounds the elements read: the tree is walked recursively,
-	// and malformed or hostile input may nest without bound.
+	// maxDepth bounds block and element nesting: the Markdown and HTML
+	// readers walk trees recursively, and malformed or hostile input may
+	// nest without bound.
 	maxDepth = 256
 	// maxColSpan bounds the columns a cell spans.
 	maxColSpan = 64
@@ -91,7 +92,11 @@ func ParseHTML(source string, extensions ...Extension) Document {
 
 // htmlBlocks reads an HTML fragment as blocks, patterns applied.
 func htmlBlocks(source string, ext []Extension) []Block {
-	return newHTMLReader(ext).blocksOf(htmlBody(source, ext), 0, nil)
+	return htmlBlocksAt(source, ext, 0)
+}
+
+func htmlBlocksAt(source string, ext []Extension, depth int) []Block {
+	return newHTMLReader(ext).blocksOf(htmlBody(source, ext), depth, nil)
 }
 
 // htmlInlines reads an HTML fragment as inline content, part of a longer
@@ -173,6 +178,7 @@ var (
 	anySelfClosingVal  *regexp.Regexp
 )
 
+// getAnySelfClosing stays a function, not a sync.OnceValue variable, whose initializer would keep regexp in every binary that links this package, mini programs and mini games included (#4212).
 func getAnySelfClosing() *regexp.Regexp {
 	anySelfClosingOnce.Do(func() {
 		anySelfClosingVal = regexp.MustCompile(`<([A-Za-z][\w.:-]*)((?:\s[^<>]*?)?)\s*/>`)

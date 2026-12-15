@@ -78,9 +78,14 @@ func menuScroll(popup func() core.Style, height core.Points, children []core.Nod
 
 // menuSurface is the popup, or the sheet and its backdrop.
 func menuSurface(cx *core.Scope, sheet bool) (popup func() core.Style, backdrop core.Style) {
+	return popupSurface(cx, sheet, core.Pt(180))
+}
+
+// popupSurface is a popup's panel (with optional minWidth), or a sheet's with its backdrop.
+func popupSurface(cx *core.Scope, sheet bool, minWidth core.Length) (popup func() core.Style, backdrop core.Style) {
 	if !sheet {
 		return func() core.Style {
-			return FinOf(cx).Menu().Over(core.Style{Padding: core.All(menuPadding), MinWidth: core.Pt(180), CornerRadius: RadiusControl + 2,
+			return FinOf(cx).Menu().Over(core.Style{Padding: core.All(menuPadding), MinWidth: minWidth, CornerRadius: RadiusControl + 2,
 				BorderWidth: 1, Color: ColorsOf(cx).Text(), Transition: popupPop})
 		}, core.Style{}
 	}
@@ -108,7 +113,8 @@ type MenuItem struct {
 	TextFunc func() string
 	Icon     func() *core.SVG
 	// Shortcut is the keys that choose it, such as "mod+c", shown at its
-	// end in a popup as the platform writes them.
+	// end in a popup as the platform writes them when a hardware keyboard
+	// is connected.
 	Shortcut string
 	// Leading goes before its text, after its check and icon, and Trailing
 	// at its end, where a button's presses stay its own.
@@ -141,8 +147,13 @@ func (i MenuItem) Render(cx *core.Scope) core.Node {
 	children = append(children, core.Text{Content: text, ContentFunc: i.TextFunc, MaxLines: 1, Style: TypeBody.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}),
 		StyleFunc: Colored(fg)})
 	if i.Shortcut != "" && !base.OnSheet(cx) {
-		children = append(children, core.Text{Content: cx.KeyLabel(i.Shortcut), MaxLines: 1,
-			Style: TypeCaption.Merge(core.Style{Margin: core.Edges{Left: 16}}), StyleFunc: Colored(colors.Muted)})
+		children = append(children, core.Show{
+			When: func() bool { return showShortcuts(cx) },
+			Then: func(cx *core.Scope) core.Node {
+				return core.Text{ContentFunc: func() string { return cx.KeyLabel(i.Shortcut) }, MaxLines: 1,
+					Style: TypeCaption.Merge(core.Style{Margin: core.Edges{Left: 16}}), StyleFunc: Colored(colors.Muted)}
+			},
+		})
 	}
 	if i.Trailing != nil {
 		children = append(children, i.Trailing)

@@ -3,6 +3,7 @@
 package windows
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -76,6 +77,7 @@ var (
 	_ testhost.PinchSurface   = (*testSurface)(nil)
 	_ testhost.WindowSurfaces = (*testSurface)(nil)
 	_ testhost.CloseWindow    = (*testSurface)(nil)
+	_ testhost.TraySurface    = (*testSurface)(nil)
 )
 
 var (
@@ -161,6 +163,14 @@ func (t *testSurface) send(message, wParam uintptr, at driver.Point) {
 }
 
 func (t *testSurface) Press(at driver.Point, hold time.Duration, mods driver.Modifiers) error {
+	return t.press(at, hold, mods, nil)
+}
+
+func (t *testSurface) PressWhile(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error {
+	return t.press(at, hold, mods, during)
+}
+
+func (t *testSurface) press(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error {
 	var buttons uintptr
 	if mods.Shift {
 		buttons |= 0x0004 // MK_SHIFT
@@ -192,7 +202,14 @@ func (t *testSurface) Press(at driver.Point, hold time.Duration, mods driver.Mod
 	}
 	send(wmMouseMove, buttons)
 	send(wmLButtonDown, buttons|mkLButton)
-	time.Sleep(max(hold+50*time.Millisecond, 50*time.Millisecond))
+	downAt := time.Now()
+	if during != nil {
+		t.Sync()
+		during()
+	}
+	if rem := max(hold+50*time.Millisecond, 50*time.Millisecond) - time.Since(downAt); rem > 0 {
+		time.Sleep(rem)
+	}
 	send(hostLButtonUp, buttons)
 	return nil
 }
@@ -430,11 +447,22 @@ var (
 	immSetCompositionStringW = imm32.NewProc("ImmSetCompositionStringW")
 	immSetOpenStatus         = imm32.NewProc("ImmSetOpenStatus")
 	immGetOpenStatus         = imm32.NewProc("ImmGetOpenStatus")
+	immIsIME                 = imm32.NewProc("ImmIsIME")
 )
 
 const scsSetStr = 0x0009 // SCS_SETSTR: GCS_COMPREAD | GCS_COMPSTR
 
-// Compose has the window's IME compose text, through IMM as the IME's own composition goes: the IME answers with WM_IME_COMPOSITION. A machine whose input language has no IME composes nothing.
+func installedKeyboardLayouts() []uintptr {
+	n, _, _ := getKeyboardLayoutList.Call(0, 0)
+	if n == 0 {
+		return nil
+	}
+	layouts := make([]uintptr, n)
+	got, _, _ := getKeyboardLayoutList.Call(n, uintptr(unsafe.Pointer(&layouts[0])))
+	return layouts[:got]
+}
+
+// Compose has the window's IME compose text, through IMM as the IME's own composition goes: the IME answers with WM_IME_COMPOSITION. When the window's active keyboard layout has no IME, it tries any installed IME layout on the window's thread alone. A machine whose installed input languages have no IME returns testhost.ErrNoInputMethod.
 func (t *testSurface) Compose(text string) error {
 	var err error
 	t.onMain(func() {
@@ -442,19 +470,43 @@ func (t *testSurface) Compose(text string) error {
 			err = errors.New("no field has the keyboard")
 			return
 		}
-		t.w.withContext(func(himc uintptr) {
-			if text == "" {
+		if text == "" {
+			t.w.withContext(func(himc uintptr) {
 				immNotifyIME.Call(himc, niCompositionStr, cpsCancel, 0)
+			})
+			return
+		}
+		u := utf16.Encode([]rune(text))
+		trySet := func() bool {
+			var composed bool
+			t.w.withContext(func(himc uintptr) {
+				if open, _, _ := immGetOpenStatus.Call(himc); open == 0 {
+					immSetOpenStatus.Call(himc, 1)
+				}
+				if ok, _, _ := immSetCompositionStringW.Call(himc, scsSetStr, uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)*2), 0, 0); ok != 0 {
+					composed = true
+				}
+			})
+			return composed
+		}
+		if trySet() {
+			return
+		}
+		cur, _, _ := activeKeyboardLayout.Call(0)
+		candidates := selectCandidateIMELayouts(installedKeyboardLayouts(), cur, 0, func(hkl uintptr) bool {
+			r, _, _ := immIsIME.Call(hkl)
+			return r != 0
+		})
+		for _, cand := range candidates {
+			activateKeyboardLayout.Call(cand, 0)
+			if trySet() {
 				return
 			}
-			if open, _, _ := immGetOpenStatus.Call(himc); open == 0 {
-				immSetOpenStatus.Call(himc, 1)
-			}
-			u := utf16.Encode([]rune(text))
-			if ok, _, _ := immSetCompositionStringW.Call(himc, scsSetStr, uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)*2), 0, 0); ok == 0 {
-				err = testhost.ErrNoInputMethod
-			}
-		})
+		}
+		if cur != 0 {
+			activateKeyboardLayout.Call(cur, 0)
+		}
+		err = testhost.ErrNoInputMethod
 	})
 	time.Sleep(30 * time.Millisecond)
 	return err
@@ -772,9 +824,19 @@ func (t *testSurface) PointerDelta(dx, dy float64) {
 
 // Sync returns once the window's engine has handed its commits to the platform.
 func (t *testSurface) Sync() {
-	if t.w.engine != nil {
-		t.w.engine.Sync()
+	if eng := t.w.surfaceEngine(); eng != nil {
+		eng.Sync()
 	}
+}
+
+func (t *testSurface) WaitApplied(ctx context.Context) error {
+	eng := t.w.surfaceEngine()
+	return eng.WaitApplied(ctx, eng.SurfaceID())
+}
+
+func (t *testSurface) WaitPresented(ctx context.Context) error {
+	eng := t.w.surfaceEngine()
+	return eng.WaitPresented(ctx, eng.SurfaceID())
 }
 
 // Animating counts transitions, layout animations and animated values that end.
@@ -838,26 +900,63 @@ func (t *testSurface) ChooseDockMenu(id uint32) error {
 	return err
 }
 
+// ClickTray implements testhost.TraySurface: sends the shell's version-4 tray
+// callback message to the root window owning icon id.
+func (t *testSurface) ClickTray(id uint32, button driver.MouseButton) error {
+	var msg uint32
+	switch button {
+	case driver.MouseButtonLeft:
+		msg = ninSelect
+	case driver.MouseButtonRight:
+		msg = wmContextMenu
+	default:
+		return fmt.Errorf("unsupported tray click button %s", button)
+	}
+	var err error
+	t.onMain(func() {
+		root := t.w
+		if root.hostWindow != nil {
+			root = root.hostWindow
+		}
+		tr := root.trays[id]
+		if tr == nil {
+			err = fmt.Errorf("no tray icon %d", id)
+			return
+		}
+		tr.blurred = time.Time{}
+		lParam := uintptr(id)<<16 | uintptr(msg)
+		hostSendMessage.Call(root.hwnd, trayCallbackMessage, 0, lParam)
+	})
+	return err
+}
+
 // ChoosePopup implements testhost.Surface: the context menu tracking ends, and its item id is carried out after, as a click on it would. For 0 the menu tracking and those queued to show are cancelled, and it returns once the tracking has ended, so the next input reaches a window; with none showing it does nothing.
 func (t *testSurface) ChoosePopup(id uint32) error {
+	cancelWindow := func(w *window) bool {
+		// Queued menus would track once the one tracking returns; they close unshown, as one replaced before it showed does.
+		for _, p := range w.popups {
+			w.engine.Dispatch(driver.Event{Kind: driver.EventMenuClosed, Count: p.id})
+		}
+		w.popups = nil
+		if w.popupTracking {
+			w.popupChoice = &id
+			endMenu.Call()
+		}
+		return w.popupTracking
+	}
 	if id == 0 {
 		tracking := true
 		t.onMain(func() {
-			w := t.w
-			// Queued menus would track once the one tracking returns; they close unshown, as one replaced before it showed does.
-			for _, p := range w.popups {
-				w.engine.Dispatch(driver.Event{Kind: driver.EventMenuClosed, Count: p.id})
+			tracking = cancelWindow(t.w)
+			if h := t.w.hostWindow; h != nil && h != t.w {
+				tracking = cancelWindow(h) || tracking
 			}
-			w.popups = nil
-			if w.popupTracking {
-				w.popupChoice = &id
-				endMenu.Call()
-			}
-			tracking = w.popupTracking
 		})
 		for deadline := time.Now().Add(3 * time.Second); tracking && time.Now().Before(deadline); {
 			time.Sleep(10 * time.Millisecond)
-			t.onMain(func() { tracking = t.w.popupTracking })
+			t.onMain(func() {
+				tracking = t.w.popupTracking || (t.w.hostWindow != nil && t.w.hostWindow != t.w && t.w.hostWindow.popupTracking)
+			})
 		}
 		if tracking {
 			return errors.New("the context menu kept tracking after it was cancelled")
@@ -868,8 +967,12 @@ func (t *testSurface) ChoosePopup(id uint32) error {
 	for {
 		tracking := false
 		t.onMain(func() {
-			if tracking = t.w.popupTracking; tracking {
-				t.w.popupChoice = &id
+			w := t.w
+			if !w.popupTracking && w.hostWindow != nil && w.hostWindow != w && w.hostWindow.popupTracking {
+				w = w.hostWindow
+			}
+			if tracking = w.popupTracking; tracking {
+				w.popupChoice = &id
 				endMenu.Call()
 			}
 		})

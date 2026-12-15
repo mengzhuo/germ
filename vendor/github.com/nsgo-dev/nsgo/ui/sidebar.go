@@ -14,14 +14,19 @@ type SidebarItem struct {
 	// ID is what Selected and OnSelect name the item by.
 	ID string
 	// Text labels it, shown after Icon unless Content replaces both.
-	Text    string
-	Icon    func() *core.SVG
-	Content core.Node
+	// TextFunc replaces Text and may change while the sidebar shows.
+	Text     string
+	TextFunc func() string
+	Icon     func() *core.SVG
+	Content  core.Node
 	// Expanded marks an item disclosing nested items, which the app lists
 	// after it while it returns true.
 	Expanded func() bool
 	// Menu is its context menu's items.
-	Menu   []core.Node
+	Menu []core.Node
+	// Dimmed fades the icon and text while it returns true, for a
+	// destination that is turned off; it can still be selected.
+	Dimmed func() bool
 	TestID string
 }
 
@@ -147,13 +152,14 @@ func (s Sidebar) Render(cx *core.Scope) core.Node {
 		ref := &core.Ref{}
 		shown[it.ID], refs[it.ID] = open, ref
 		on := func() bool { return selected() == it.ID }
+		labelText, labelFunc := textPair(it.Text, it.TextFunc)
 		children := []core.Node{it.Content}
 		if it.Content == nil {
-			label := Text(it.Text, 13, Regular, colors.Text)
+			label := textNode(labelText, labelFunc, 13, Regular, colors.Text)
 			label.MaxLines, label.Style.FlexGrow, label.Style.FlexShrink = 1, 1, core.Shrink(1)
-			children = []core.Node{Icon(it.Icon, 16, colors.Accent), label}
+			children = dimmed(it.Dimmed, Icon(it.Icon, 16, colors.Accent).(core.Icon), label)
 		}
-		row := core.View{Ref: ref, Role: core.RoleButton, Label: it.Text, Selected: on, Expanded: it.Expanded, NoFocus: true, TestID: it.TestID,
+		row := core.View{Ref: ref, Role: core.RoleButton, Label: labelText, LabelFunc: labelFunc, Selected: on, Expanded: it.Expanded, NoFocus: true, TestID: it.TestID,
 			OnPress: func(core.PressEvent) {
 				take()
 				choose(it.ID)
@@ -216,7 +222,7 @@ func (s Sidebar) Render(cx *core.Scope) core.Node {
 					delete(shown, id)
 					delete(refs, id)
 				}
-				var list []string
+				list := make([]string, 0, len(sec.Items))
 				for _, it := range sec.Items {
 					list = append(list, it.ID)
 					nodes = append(nodes, item(it, open))
@@ -243,9 +249,10 @@ func (s Sidebar) Render(cx *core.Scope) core.Node {
 		list = s.SectionsFunc
 	}
 	body := core.Each(func() []keyedSection {
-		var all []keyedSection
-		var next []string
-		for i, sec := range list() {
+		sections := list()
+		all := make([]keyedSection, 0, len(sections))
+		next := make([]string, 0, len(sections))
+		for i, sec := range sections {
 			k := sec.key(i)
 			all, next = append(all, keyedSection{k, sec}), append(next, k)
 		}
@@ -317,12 +324,11 @@ func sidebarFade(delay time.Duration) core.Transition {
 
 // sidebarArrow is a collapsible title's arrow, over the title's end so it
 // takes no room, showing while the pointer or the focus is on the title or
-// it is held, and always on touch screens, which have no pointer to bring
-// it.
+// it is held when a fine pointer is present, and always otherwise.
 func sidebarArrow(cx *core.Scope, open, held func() bool) core.Node {
 	// The title's padding sits it a point low.
 	s := core.Style{Position: core.Absolute, Top: core.Pt(2), Bottom: core.Pt(0), Right: core.Pt(8), JustifyContent: core.JustifyCenter, PointerEvents: core.PointerEventsNone}
-	if !Touch(cx) {
+	if finePointer(cx) {
 		s.Opacity = core.Alpha(0)
 		s.Transition = sidebarFade(sidebarLinger)
 		shown := &core.Style{Opacity: core.Alpha(1), Transition: sidebarFade(0)}
@@ -333,14 +339,14 @@ func sidebarArrow(cx *core.Scope, open, held func() bool) core.Node {
 
 // sidebarTrailing is a title's Trailing, at its end. Under a collapsible
 // title's arrow, held being its, it is at least as wide and fades as the
-// arrow shows, or, on touch screens, where the arrow always shows, stands
-// before it.
+// arrow shows when a fine pointer is present, or stands before it where
+// the arrow always shows.
 func sidebarTrailing(cx *core.Scope, node core.Node, held func() bool) core.Node {
 	s := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyEnd, FlexShrink: core.NoShrink, Padding: core.Edges{Top: 2, Right: 8}, PointerEvents: core.PointerEventsNone}
 	var style func() core.Style
 	if held != nil {
 		s.MinWidth = core.Pt(8 + iconSize)
-		if Touch(cx) {
+		if !finePointer(cx) {
 			s.Padding.Right = 8 + iconSize + 4
 		} else {
 			s.Transition = sidebarFade(sidebarLinger)

@@ -56,13 +56,13 @@ func trayRenderer() uintptr {
 
 // queueTrayDraw has a tray icon's surface draw its icon once the main loop is idle, coalescing the changes made before then. It does nothing for other surfaces, or a nil w.
 func (w *window) queueTrayDraw() {
-	if w == nil || w.kind != driver.SurfaceTrayIcon || w.trayDrawPending || w.closing {
+	if w == nil || w.kind != driver.SurfaceTrayIcon || w.trayDrawPending || w.closing.Load() {
 		return
 	}
 	w.trayDrawPending = true
 	w.post(func() {
 		w.trayDrawPending = false
-		if !w.closing {
+		if !w.closing.Load() {
 			w.drawTray()
 		}
 	})
@@ -71,7 +71,7 @@ func (w *window) queueTrayDraw() {
 // drawTray rasterizes the tree into its tray's pixmaps, and tells hosts when they changed.
 func (w *window) drawTray() {
 	app := w.opener
-	if app == nil || app.closing || w.trayID == 0 {
+	if app == nil || app.closing.Load() || w.trayID == 0 {
 		return
 	}
 	tr := app.trays[w.trayID]
@@ -88,17 +88,20 @@ func (w *window) drawTray() {
 		return
 	}
 	bindEffects()
-	snap := gtkSnapshotNew()
-	w.trayWalk = true
-	w.walkView(root, root.placement(0, 0), snap)
-	w.trayWalk = false
-	node := gtkSnapshotFreeToNode(snap)
-	if node != 0 {
-		defer gskRenderNodeUnref(node)
-	}
 	scale := float64(w.env.PixelRatio)
 	if scale <= 0 {
 		scale = 1
+	}
+	maxPH := max(1, int(math.Round(float64(trayIconSizes[len(trayIconSizes)-1])*scale)))
+	snap := gtkSnapshotNew()
+	w.trayWalk = true
+	w.trayScale = float64(maxPH) / float64(size.Height)
+	w.walkView(root, root.placement(0, 0), snap)
+	w.trayWalk = false
+	w.trayScale = 0
+	node := gtkSnapshotFreeToNode(snap)
+	if node != 0 {
+		defer gskRenderNodeUnref(node)
 	}
 	drawn := make([]trayPixmap, 0, len(trayIconSizes))
 	for _, side := range trayIconSizes {

@@ -12,6 +12,8 @@ import (
 // queued VideoContext commands.
 type videoState struct {
 	src          string
+	gen          uint32
+	config       *driver.VideoConfig
 	paused       bool
 	made         bool
 	repeat       bool
@@ -54,9 +56,27 @@ func (m *mounter) setVideo(v *view, c *driver.VideoConfig) {
 		v.video = &videoState{}
 	}
 	vd := v.video
+	vd.gen++
+	vd.config = c
+	gen := vd.gen
 	url := ""
 	if c.Source != "" {
-		url = m.h.imageURL(driver.ImageSource{URI: c.Source})
+		src := driver.ImageSource{URI: c.Source}
+		if !m.h.loadAsset(src, func(err error) {
+			if m.view(v.id) != v || v.video != vd || vd.gen != gen {
+				return
+			}
+			if err != nil {
+				m.videoError(v.id, err.Error())
+				return
+			}
+			m.setVideo(v, vd.config)
+			m.flushVideos()
+			m.flush()
+		}) {
+			return
+		}
+		url = m.h.imageURL(src)
 	}
 	sourceChanged := url != vd.src
 	playChanged := !vd.made || sourceChanged || c.Paused != vd.paused
@@ -79,18 +99,22 @@ func (m *mounter) setVideo(v *view, c *driver.VideoConfig) {
 		}
 	}
 
-	muted := c.Muted || c.Volume <= 0
-	var cfg object
-	cfg.str("src", url).
-		boolean("ap", !c.Paused && url != "").
-		boolean("loop", c.Repeat).
-		boolean("muted", muted).
-		boolean("ctrl", c.Controls).
-		str("fit", videoObjectFit(c.ResizeMode))
-	raw := cfg.bytes()
-	if s := string(raw); s != vd.configJSON {
-		vd.configJSON = s
-		m.o.op("vd", v.id).raw(raw)
+	if m.emitOps {
+		muted := c.Muted || c.Volume <= 0
+		var cfg object
+		cfg.str("src", url).
+			boolean("ap", !c.Paused && url != "").
+			boolean("loop", c.Repeat).
+			boolean("muted", muted).
+			boolean("ctrl", c.Controls).
+			str("fit", videoObjectFit(c.ResizeMode))
+		raw := cfg.bytes()
+		if s := string(raw); s != vd.configJSON {
+			vd.configJSON = s
+			m.o.op("vd", v.id).raw(raw)
+		}
+	} else {
+		m.dirty = true
 	}
 
 	rate := c.Rate
@@ -146,6 +170,9 @@ func (m *mounter) seekVideo(v *view, t time.Duration) {
 // per video view so multiple commands in the same batch do not overwrite each
 // other in setData.
 func (m *mounter) flushVideos() {
+	if !m.emitOps {
+		return
+	}
 	for _, v := range m.views {
 		if v == nil || v.video == nil || len(v.video.pending) == 0 {
 			continue

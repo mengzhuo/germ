@@ -3,7 +3,6 @@
 package web
 
 import (
-	"strings"
 	"syscall/js"
 	"time"
 
@@ -36,6 +35,26 @@ func (s *surface) setClipboard(text string) {
 		return
 	}
 	s.copyByCommand(text)
+}
+
+// clearClipboard answers an ItemClearClipboard as far as a page can: browsers have no expiry and let a page read the clipboard only with the user's leave, so it reads only where the clipboard-read permission is already granted, never asking for it, and empties the clipboard if it still holds text. Elsewhere, Safari's and Firefox's among them, the text stays.
+func (s *surface) clearClipboard(text string) {
+	nav := js.Global().Get("navigator")
+	c, permissions := nav.Get("clipboard"), nav.Get("permissions")
+	if text == "" || !c.Truthy() || !c.Get("readText").Truthy() || !permissions.Truthy() {
+		return
+	}
+	ignore := func(js.Value) {}
+	then(permissions.Call("query", map[string]any{"name": "clipboard-read"}), func(status js.Value) {
+		if !status.Truthy() || status.Get("state").String() != "granted" {
+			return
+		}
+		then(c.Call("readText"), func(v js.Value) {
+			if v.Type() == js.TypeString && v.String() == text {
+				then(c.Call("writeText", ""), ignore, ignore)
+			}
+		}, ignore)
+	}, ignore)
 }
 
 // copyByCommand copies text through a selected text area, for pages
@@ -149,18 +168,22 @@ func blobOf(data []byte, mime string) js.Value {
 // other link to the app that handles it. The browser tells only whether
 // a tab opened, and a popup blocker answers no.
 func (s *surface) openURL(u string, id uint32) {
+	openURLWith(s.doc, u, id, s.engine.Dispatch)
+}
+
+func openURLWith(doc js.Value, u string, id uint32, dispatch func(driver.Event)) {
 	opened := true
-	if scheme, _, _ := strings.Cut(u, ":"); scheme == "http" || scheme == "https" {
+	if opensInNewTab(u) {
 		w := js.Global().Call("open", u, "_blank")
 		if opened = w.Truthy(); opened {
 			w.Set("opener", js.Null())
 		}
 	} else {
-		a := s.doc.Call("createElement", "a")
+		a := doc.Call("createElement", "a")
 		a.Set("href", u)
 		a.Call("click")
 	}
-	s.engine.Dispatch(driver.Event{Kind: driver.EventOpenURL, Count: id, Finished: opened})
+	dispatch(driver.Event{Kind: driver.EventOpenURL, Count: id, Finished: opened})
 }
 
 // pickImages shows the browser's file chooser for images and prepares
@@ -258,6 +281,9 @@ func (s *surface) setAppearance(a driver.Appearance) {
 
 // setHostEnvironment follows the appearance the page's host sets.
 func (s *surface) setHostEnvironment(env engine.HostEnvironment) {
+	if s.closed {
+		return
+	}
 	s.hosted = env.Appearance
 	s.setAppearance(s.forced)
 }

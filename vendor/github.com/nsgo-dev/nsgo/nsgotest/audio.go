@@ -1,6 +1,7 @@
 package nsgotest
 
 import (
+	"cmp"
 	"slices"
 	"time"
 
@@ -24,15 +25,17 @@ type Sound struct {
 
 // AudioPlayback is one play of a Sound in the headless audio model.
 type AudioPlayback struct {
-	// Volume and Rate are its current settings and Loop whether it repeats until stopped. Ended reports all ways it stopped. Restricted says a restricted scope's sound played it, which the platform holds to the restricted playbacks' share of the output's voices.
+	// Volume, Rate and Pan are its current settings, Loop whether it repeats until stopped, and Paused whether it is suspended. Ended reports all ways it stopped. Restricted says a restricted scope's sound played it, which the platform holds to the restricted playbacks' share of the output's voices.
 	Volume, Rate, Pan float32
 	Loop              bool
+	Paused            bool
 	Ended             bool
 	Restricted        bool
 	id                uint32
 	sound             *Sound
 	remaining         time.Duration
 	startAt           time.Time
+	pausedAt          time.Time
 }
 
 // AudioPlayer is a player the app opened.
@@ -68,6 +71,11 @@ func (a *App) audio(id uint32, r driver.AudioRequest) {
 		report(driver.AudioEvent{Phase: driver.AudioFailure, Error: code, Message: message})
 	}
 	switch r.Command {
+	case driver.AudioSetMono:
+		a.AudioMono = r.Mono
+		return
+	case driver.AudioObserve:
+		return
 	case driver.AudioReadLatency:
 		report(driver.AudioEvent{Phase: driver.AudioLatency, Latency: a.AudioOutputLatency})
 		return
@@ -88,7 +96,7 @@ func (a *App) audio(id uint32, r driver.AudioRequest) {
 		a.Sounds = append(a.Sounds, &Sound{Source: core.AudioSource{URI: r.Source.URI, Data: r.Source.Data}, Duration: d, id: id, tree: a.responseTree})
 		report(driver.AudioEvent{Phase: driver.AudioLoaded, Duration: d, Bytes: int64(d.Seconds() * decodedRate), Cut: cut})
 		return
-	case driver.AudioPlay, driver.AudioStop, driver.AudioUnload, driver.AudioPlaybackSet, driver.AudioPlaybackStop:
+	case driver.AudioPlay, driver.AudioStop, driver.AudioUnload, driver.AudioPlaybackSet, driver.AudioPlaybackStop, driver.AudioPlaybackPause, driver.AudioPlaybackResume:
 		i := slices.IndexFunc(a.Sounds, func(s *Sound) bool { return s.id == id })
 		if i < 0 {
 			return
@@ -110,6 +118,24 @@ func (a *App) audio(id uint32, r driver.AudioRequest) {
 			for _, p := range a.audioPlaybacks {
 				if p.id == r.Playback && p.sound == s {
 					p.Volume, p.Rate, p.Pan = r.Volume, r.Rate, r.Pan
+					break
+				}
+			}
+		case driver.AudioPlaybackPause:
+			for _, p := range a.audioPlaybacks {
+				if p.id == r.Playback && p.sound == s && !p.Paused {
+					p.Paused = true
+					p.pausedAt = a.Clock.Now()
+					break
+				}
+			}
+		case driver.AudioPlaybackResume:
+			for _, p := range a.audioPlaybacks {
+				if p.id == r.Playback && p.sound == s && p.Paused {
+					if p.startAt.After(p.pausedAt) {
+						p.startAt = p.startAt.Add(a.Clock.Now().Sub(p.pausedAt))
+					}
+					p.Paused = false
 					break
 				}
 			}
@@ -165,7 +191,7 @@ func (a *App) audio(id uint32, r driver.AudioRequest) {
 	case driver.AudioPause:
 		if p.Playing {
 			p.Playing = false
-			progress(driver.AudioPaused)
+			report(driver.AudioEvent{Phase: driver.AudioPaused, PauseReason: driver.AudioPauseApp, Position: p.Position, Duration: p.Duration, Seeks: p.seeks, Laps: p.laps})
 		}
 	case driver.AudioSeek:
 		p.seeks++
@@ -184,18 +210,51 @@ func (a *App) audio(id uint32, r driver.AudioRequest) {
 }
 
 func (a *App) startPlayback(s *Sound, r driver.AudioRequest) {
-	oldest, active := -1, 0
-	for i, p := range a.audioPlaybacks {
-		if p.sound.tree == s.tree {
-			if oldest < 0 {
-				oldest = i
+	limit := max(1, cmp.Or(r.MaxPlaybacks, driver.MaxSoundVoices))
+	for {
+		oldestPlaying, oldestPaused, active := -1, -1, 0
+		oldestRestrictedPlaying, oldestRestrictedPaused, restrictedActive := -1, -1, 0
+		for i, p := range a.audioPlaybacks {
+			if p.sound.tree != s.tree {
+				continue
 			}
 			active++
+			if p.Paused {
+				if oldestPaused < 0 {
+					oldestPaused = i
+				}
+			} else if oldestPlaying < 0 {
+				oldestPlaying = i
+			}
+			if p.Restricted {
+				restrictedActive++
+				if p.Paused {
+					if oldestRestrictedPaused < 0 {
+						oldestRestrictedPaused = i
+					}
+				} else if oldestRestrictedPlaying < 0 {
+					oldestRestrictedPlaying = i
+				}
+			}
 		}
-	}
-	if active >= driver.MaxSoundVoices {
-		a.endPlayback(a.audioPlaybacks[oldest])
-		a.audioPlaybacks = slices.Delete(a.audioPlaybacks, oldest, oldest+1)
+		evict := -1
+		switch {
+		case r.Restricted && restrictedActive >= driver.MaxSoundVoices:
+			evict = oldestRestrictedPlaying
+			if evict < 0 {
+				evict = oldestRestrictedPaused
+			}
+		case active >= limit:
+			evict = oldestPlaying
+			if evict < 0 {
+				evict = oldestPaused
+			}
+		}
+		if evict < 0 {
+			break
+		}
+		a.endPlayback(a.audioPlaybacks[evict])
+		a.audioPlaybacks = slices.Delete(a.audioPlaybacks, evict, evict+1)
 	}
 	p := &AudioPlayback{Volume: r.Volume, Rate: r.Rate, Pan: r.Pan, Loop: r.Loop, Restricted: r.Restricted, id: r.Playback, sound: s, remaining: s.Duration, startAt: r.StartAt}
 	s.Playbacks = append(s.Playbacks, p)
@@ -203,6 +262,7 @@ func (a *App) startPlayback(s *Sound, r driver.AudioRequest) {
 }
 
 func (a *App) endPlayback(p *AudioPlayback) {
+	p.Paused = false
 	p.Ended = true
 	a.postTo(p.sound.tree, driver.Event{Kind: driver.EventAudio, Count: p.sound.id,
 		Data: &driver.AudioEvent{Phase: driver.AudioPlaybackEnded, Playback: p.id}})
@@ -231,6 +291,9 @@ func (a *App) audioDuration(src core.AudioSource) (time.Duration, bool) {
 // playAudio moves the players playing on by d of the clock's time, reporting their progress and ends.
 func (a *App) playAudio(d time.Duration) {
 	a.audioPlaybacks = slices.DeleteFunc(a.audioPlaybacks, func(p *AudioPlayback) bool {
+		if p.Paused {
+			return false
+		}
 		elapsed := d
 		if sinceStart := a.Clock.Now().Sub(p.startAt); sinceStart < elapsed {
 			elapsed = max(0, sinceStart)
@@ -271,4 +334,57 @@ func (a *App) playAudio(d time.Duration) {
 			report(driver.AudioProgress)
 		}
 	}
+}
+
+// InterruptAudio simulates a system audio interruption (Began or Ended with ShouldResume) and settles. On Began, playing players pause with core.AudioPauseSystem and active sound playbacks end.
+func (a *App) InterruptAudio(ev core.AudioInterruption) {
+	a.t.Helper()
+	if ev.Kind == core.AudioInterruptionBegan {
+		for _, p := range a.audioPlaybacks {
+			a.endPlayback(p)
+		}
+		a.audioPlaybacks = nil
+		for _, p := range a.Players {
+			if !p.Playing {
+				continue
+			}
+			p.Playing = false
+			a.post(driver.Event{Kind: driver.EventAudio, Count: p.id, Data: &driver.AudioEvent{
+				Phase: driver.AudioPaused, PauseReason: driver.AudioPauseSystem,
+				Position: p.Position, Duration: p.Duration, Seeks: p.seeks, Laps: p.laps,
+			}})
+		}
+	}
+	a.post(driver.Event{Kind: driver.EventAudio, Data: &driver.AudioEvent{
+		Phase:        driver.AudioInterrupted,
+		Interruption: driver.AudioInterruption{Kind: driver.AudioInterruptionKind(ev.Kind), ShouldResume: ev.ShouldResume},
+	}})
+	a.Settle()
+}
+
+// ChangeAudioRoute simulates an audio output route change (DeviceUnavailable or NewDevice) and settles.
+func (a *App) ChangeAudioRoute(change core.AudioRouteChange) {
+	a.t.Helper()
+	a.post(driver.Event{Kind: driver.EventAudio, Data: &driver.AudioEvent{Phase: driver.AudioRouteChanged, RouteChange: driver.AudioRouteChange(change)}})
+	a.Settle()
+}
+
+// SetOtherAudioPlaying simulates another app starting or stopping background audio (iOS secondaryAudioShouldBeSilencedHint, Android AudioManager.isMusicActive) and settles.
+func (a *App) SetOtherAudioPlaying(playing bool) {
+	a.t.Helper()
+	if a.env != nil {
+		a.env.OtherAudioPlaying = playing
+	}
+	a.post(driver.Event{Kind: driver.EventAudio, Data: &driver.AudioEvent{Phase: driver.AudioOtherAudio, OtherAudio: playing}})
+	a.Settle()
+}
+
+// AllowAudio simulates the web's first trusted user gesture unlocking audio output and settles.
+func (a *App) AllowAudio() {
+	a.t.Helper()
+	if a.env != nil {
+		a.env.AudioRequiresGesture = false
+	}
+	a.post(driver.Event{Kind: driver.EventAudio, Data: &driver.AudioEvent{Phase: driver.AudioAllowed}})
+	a.Settle()
 }

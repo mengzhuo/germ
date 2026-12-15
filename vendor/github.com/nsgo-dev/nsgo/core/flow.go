@@ -22,6 +22,12 @@ type Show struct {
 func (s Show) Render(*Scope) Node { return s }
 
 // Catch builds Try and, when it or anything under it panics, Fallback instead, disposing what failed before its bindings can run again. Calling reset builds Try again.
+//
+// Catch isolates the failed subtree and disposes its scope (running its
+// cleanups), but does not roll back Signal.Set calls already made to signals
+// outside Try before the panic. Keep boundary-local state inside Try so
+// disposal discards it on failure, or reset shared signals in Fallback before
+// calling reset.
 type Catch struct {
 	Try      func(cx *Scope) Node
 	Fallback func(cx *Scope, err error, reset func()) Node
@@ -54,7 +60,7 @@ type afterRows interface {
 	withAfter(func(cx *Scope, row Node) Node) Node
 }
 
-// WrapRegion returns a copy of node, a region that builds its nodes as it runs (Show, Dynamic, Catch, Presence, PresenceOf, Suspense or Each), that builds wrap's node in place of each node it builds: a branch, a fallback or a row, under the scope that node is built in, so what wrap adds comes, goes and moves with it. For any other node, Group included, it returns node and false. ui.FormSection hangs a hairline below each row the regions among its children render with it, and none for a branch that renders nothing.
+// WrapRegion returns a copy of node, a region that builds its nodes as it runs (Show, Dynamic, Catch, Deferred, Presence, PresenceOf, Suspense or Each), that builds wrap's node in place of each node it builds: a branch, a fallback or a row, under the scope that node is built in, so what wrap adds comes, goes and moves with it. For any other node, Group included, it returns node and false. ui.FormSection hangs a hairline below each row the regions among its children render with it, and none for a branch that renders nothing.
 func WrapRegion(node Node, wrap func(cx *Scope, built Node) Node) (Node, bool) {
 	if r, ok := node.(wrapsBuilt); ok {
 		return r.wrapBuilt(wrap), true

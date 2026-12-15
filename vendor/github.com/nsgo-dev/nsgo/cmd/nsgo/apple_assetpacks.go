@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 )
 
@@ -52,7 +53,8 @@ func addIOSAssetDownloader(ctx context.Context, p *project, app string, simulato
 	if err != nil {
 		return err
 	}
-	triple := "arm64-apple-ios26.0"
+	_, clangArch := appleArch(runtime.GOARCH, simulator)
+	triple := clangArch + "-apple-ios26.0"
 	if simulator {
 		triple += "-simulator"
 	}
@@ -107,7 +109,10 @@ func signIOSAssetDownloader(ctx context.Context, p *project, app, identity strin
 	if err != nil {
 		return err
 	}
-	entitlements, _ := profile["Entitlements"].(map[string]any)
+	entitlements, ok := profile["Entitlements"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("%s has no entitlements", rel(p.Sign.AssetPacksProfile))
+	}
 	appID, _ := entitlements["application-identifier"].(string)
 	if !profileAllows(appID, id) {
 		return fmt.Errorf("sign.asset_packs_profile is for %s, not %s", appID, id)
@@ -118,6 +123,9 @@ func signIOSAssetDownloader(ctx context.Context, p *project, app, identity strin
 	}
 	entitlements["application-identifier"] = signedAppID(appID, id)
 	entitlements["com.apple.security.application-groups"] = []any{p.appGroup()}
+	if err := p.claimKeychainAccessGroups(entitlements, entitlements, id, "sign.asset_packs_profile"); err != nil {
+		return err
+	}
 	if err := os.WriteFile(filepath.Join(appex, "embedded.mobileprovision"), data, 0o644); err != nil {
 		return err
 	}

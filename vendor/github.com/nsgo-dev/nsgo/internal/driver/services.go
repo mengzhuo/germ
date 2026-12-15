@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
+	"strings"
 )
 
 // Update is what a platform's updater with no windows of its own found
@@ -33,7 +35,29 @@ type UpdateDownloadProgress struct{ Loaded, Total int64 }
 // client. The download runs independently of the app's surfaces.
 var UpdateDownload func(context.Context, Update, string, func(UpdateDownloadProgress)) (string, error)
 
+// AlertDismissLabel is the dismissal button of an alert with no actions in lang, a BCP 47 tag, where desktop/locales, whose catalog needs CLDR's tables, is not linked, as in mini programs. It says what desktop/locales' ok message says in its languages: 好 in Simplified Chinese, OK in English, Japanese and the rest.
+func AlertDismissLabel(lang string) string {
+	tag := strings.FieldsFunc(strings.ToLower(lang), func(r rune) bool { return r == '-' || r == '_' })
+	if len(tag) == 0 || tag[0] != "zh" {
+		return "OK"
+	}
+	for _, sub := range tag[1:] {
+		switch sub {
+		case "hans":
+			return "好"
+		case "hant", "tw", "hk", "mo":
+			return "OK"
+		}
+	}
+	return "好"
+}
+
 // AlertConfig is a native alert: a title, a message and its buttons.
+// When an app passes no Actions to core.Scope.ShowAlert, the core supplies
+// one localized dismissal action (in the app's language), sets Cancelable,
+// and maps choosing that synthetic action back to -1. Backends that receive
+// an empty Actions slice directly must still present a localized dismissal
+// action (never a hard-coded English literal or an undismissable dialog).
 type AlertConfig struct {
 	Title   string
 	Message string
@@ -98,7 +122,9 @@ const (
 // WindowMaterial is a translucent material behind a desktop window's
 // content, where the app draws nothing opaque. macOS shows a system
 // vibrancy material; Windows 11 22H2 and later shows Mica, Acrylic or Mica
-// Alt, choosing the closest backdrop for the other names. Other platforms
+// Alt, choosing the closest backdrop for the other names; composited Linux
+// displays show a matching translucent tier (with CSS backdrop blur on GTK
+// 4.22 or later), degrading to opaque without a compositor. Other platforms
 // keep the window opaque.
 //
 // The window starts with nsgo.WindowMaterial's and changes it with
@@ -238,7 +264,8 @@ type SurfaceConfig struct {
 	// platform's default.
 	Width, Height Points
 	// Frame, when it moves, places a window instead of centering it,
-	// kept on a screen (WindowFrame.OnScreen).
+	// kept on a screen (WindowFrame.OnScreen), or places a panel at that
+	// exact screen rectangle without clamping into the visible frame.
 	Frame WindowFrame
 	// Hidden opens it without showing it, as panels open.
 	Hidden bool
@@ -253,6 +280,8 @@ type SurfaceConfig struct {
 	HideOnBlur bool
 	// NoActivate keeps a panel from ever taking the keyboard or activating the app, shown, focused or clicked.
 	NoActivate bool
+	// NoAnimation turns off the platform's show and hide transition for a panel (NSWindowAnimationBehaviorNone on macOS, DWMWA_TRANSITIONS_FORCEDISABLED on Windows).
+	NoAnimation bool
 	// Dock attaches a panel to a display's usable edge instead of an anchor rectangle.
 	Dock PanelDock
 	// PointerEvents is where a window or a panel takes the pointer (WindowSetPointerEvents).
@@ -270,6 +299,8 @@ type SurfaceConfig struct {
 	// TitleBar and TitleBarHeight open a window with its title bar so, applied before it first shows, as WindowSetTitleBar's TitleBar and Height set it later, so a hidden title bar never shows the system's first; the platform reports the area its controls keep in Environment.TitleBar from its first report.
 	TitleBar       TitleBarStyle
 	TitleBarHeight Points
+	// NativeInactiveAppearance lets macOS draw inactive chrome and Liquid Glass normally.
+	NativeInactiveAppearance bool
 	// Tray is the tray icon a SurfaceTrayIcon draws.
 	Tray uint32
 	// Scene is the platform's number for the scene a SurfaceScene shows in, EventOpenScene's Count.
@@ -314,9 +345,12 @@ type WindowCommand struct {
 	Constraints WindowConstraints
 	// Anchor is the tray icon WindowShow shows a panel under.
 	Anchor uint32
-	// AnchorBounds is the rectangle, in the screen coordinates of DisplayInfo, that WindowShow and WindowSetAnchor place a panel beside, on Placement's side; WindowPlaceDefault places none.
+	// BlurTray is the tray icon whose click showed a panel (WindowShow or WindowOrderFront), so a HideOnBlur panel that hides when that icon is clicked does not let the same click show it again; zero falls back to Anchor.
+	BlurTray uint32
+	// AnchorBounds is the rectangle, in the screen coordinates of DisplayInfo, that WindowShow and WindowSetAnchor place a panel beside, on Placement's side aligned by Align; WindowPlaceDefault places none.
 	AnchorBounds Bounds
 	Placement    WindowPlacement
+	Align        WindowAlign
 	// Workspaces are what WindowSetWorkspaces sets.
 	Workspaces WindowWorkspaces
 	// PointerEvents is what WindowSetPointerEvents sets.
@@ -933,6 +967,10 @@ type MemoryClipboard struct {
 	Files       []string
 	Items       []ClipboardItem
 	ChangeCount int64
+	// Sensitive says the app marked the text it last set a secret (ItemSetClipboard's On).
+	Sensitive bool
+	// Written is the ChangeCount the last ItemSetClipboard left, which an ItemClearClipboard needs the clipboard still at, as a platform records its own last write: a host that applies the user's copy through Take sets it back to 0, so an expiry never takes the user's copy of the same text.
+	Written int64
 }
 
 // Take applies it when it is a clipboard item and reports whether it is:
@@ -943,11 +981,19 @@ func (c *MemoryClipboard) Take(it *MountItem) (ev Event, answer, taken bool) {
 	case ItemSetClipboard:
 		c.Text, c.Image, c.Files = it.Value, nil, nil
 		c.Items = []ClipboardItem{{Representations: []ClipboardRepresentation{{Type: "public.utf8-plain-text", Data: []byte(it.Value)}}}}
+		c.Sensitive = it.On
 		c.ChangeCount++
+		c.Written = c.ChangeCount
+	case ItemClearClipboard:
+		// What was copied since, the same text included, stays.
+		if it.Value != "" && c.Text == it.Value && c.Written != 0 && c.Written == c.ChangeCount {
+			c.Text, c.Items, c.Sensitive, c.Written = "", nil, false, 0
+			c.ChangeCount++
+		}
 	case ItemSetClipboardImage:
 		data, _ := it.Data().([]byte)
 		c.Text, c.Image, c.Files = "", data, nil
-		c.Items = nil
+		c.Items, c.Sensitive = nil, false
 		c.ChangeCount++
 	case ItemSetClipboardItems:
 		items, _ := it.Data().([]ClipboardItem)
@@ -957,7 +1003,7 @@ func (c *MemoryClipboard) Take(it *MountItem) (ev Event, answer, taken bool) {
 		}
 	case ItemSetClipboardFiles:
 		paths, _ := it.Data().([]string)
-		c.Text, c.Image, c.Items, c.Files = "", nil, nil, nil
+		c.Text, c.Image, c.Items, c.Files, c.Sensitive = "", nil, nil, nil, false
 		for _, path := range paths {
 			c.Files = append(c.Files, FilePathURL(path))
 		}
@@ -979,7 +1025,7 @@ func (c *MemoryClipboard) Take(it *MountItem) (ev Event, answer, taken bool) {
 		case ClipboardReadHasImage:
 			ev.Finished = len(c.Image) > 0
 		case ClipboardReadFiles:
-			ev.URIs = append([]string(nil), c.Files...)
+			ev.URIs = slices.Clone(c.Files)
 		case ClipboardReadItems:
 			items := c.snapshot()
 			err := ValidateClipboardItems(items)

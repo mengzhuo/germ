@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"math"
 	"net/url"
 	"os"
@@ -24,6 +23,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/audiosession"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 	"github.com/nsgo-dev/nsgo/internal/platform/objcblock"
 )
@@ -52,8 +52,11 @@ type Audio struct {
 	idle          *time.Timer
 	idleAt        time.Time
 	unwatchEngine func()
-	// interruptions is the observer of AVAudioSessionInterruptionNotification, 0 until AVFoundation loaded.
-	interruptions objc.ID
+	// mono mixes sounds and players down to mono (main thread); engineMono tracks the main mixer's current output format (sound queue).
+	mono, engineMono bool
+	// observing says system audio observers (iOS session notifications or macOS CoreAudio default-device listener) are installed; stopObservers tears them down on Close.
+	observing     bool
+	stopObservers []func()
 	closed        bool
 }
 
@@ -68,6 +71,7 @@ type soundVoice struct {
 	// player, varispeed, mixer, mainBus, epoch, the engine's start it last played in, and played, the generation it last played, are the sound queue's, 0 until it attached them.
 	player, varispeed, mixer objc.ID
 	mainBus                  uint
+	busFormat                objc.ID // retained source format last connected on mixer -> mainMixerNode, on the sound queue
 	epoch, played            uint64
 	// format is the one it is connected with, or is to be once the queue gets to it, retained; the main thread's.
 	format objc.ID
@@ -75,7 +79,9 @@ type soundVoice struct {
 	sound, playback uint32
 	generation, seq uint64
 	started         time.Time
+	pan             float32
 	restricted      bool
+	paused          bool
 	drained         bool
 }
 
@@ -174,6 +180,10 @@ func (a *Audio) Handle(id uint32, r *driver.AudioRequest) {
 	if a.closed || r == nil {
 		return
 	}
+	if r.Command == driver.AudioSetMono {
+		a.setMono(r.Mono)
+		return
+	}
 	if !loadAudio() {
 		switch r.Command {
 		case driver.AudioLoad, driver.AudioOpen:
@@ -196,13 +206,17 @@ func (a *Audio) Handle(id uint32, r *driver.AudioRequest) {
 		})
 		return
 	}
-	a.watchInterruptions()
+	if r.Command == driver.AudioObserve {
+		a.watchSystemEvents()
+		return
+	}
+	a.watchSystemEvents()
 	switch r.Command {
 	case driver.AudioLoad:
 		a.load(id, *r)
 	case driver.AudioPlay:
 		a.play(id, r)
-	case driver.AudioPlaybackSet, driver.AudioPlaybackStop:
+	case driver.AudioPlaybackSet, driver.AudioPlaybackStop, driver.AudioPlaybackPause, driver.AudioPlaybackResume:
 		a.controlPlayback(id, r)
 	case driver.AudioStop:
 		a.stop(id)
@@ -226,22 +240,72 @@ func (a *Audio) Handle(id uint32, r *driver.AudioRequest) {
 	}
 }
 
-// watchInterruptions has an interruption of the audio session pause the players as it begins, once. Only iOS posts AVAudioSessionInterruptionNotification. The players stay paused as the interruption ends, even when its options say they may resume: the core has them paused by the system, as for a call, and the app's Play resumes them, as after the app left the foreground (docs/architecture/audio.md).
-func (a *Audio) watchInterruptions() {
-	if a.interruptions != 0 {
+// notificationUint reads an unsigned integer value from a notification's userInfo dictionary.
+func notificationUint(note objc.ID, key string) (uint, bool) {
+	info := note.Send(sel("userInfo"))
+	if info == 0 {
+		return 0, false
+	}
+	number := info.Send(selObjectForKey, avName(key))
+	if number == 0 {
+		return 0, false
+	}
+	return objc.Send[uint](number, sel("unsignedIntegerValue")), true
+}
+
+// watchSystemEvents observes AVAudioSession interruptions, route changes and secondary-audio silence hints on the main queue (posted by iOS, and exercisable by macOS tests via NSNotificationCenter), plus platform-specific watchers (CoreAudio default output device on macOS, initial secondary-audio hint on iOS).
+func (a *Audio) watchSystemEvents() {
+	if a.observing {
 		return
 	}
+	a.observing = true
 	center := objc.ID(Class("NSNotificationCenter")).Send(sel("defaultCenter"))
-	queue := objc.ID(Class("NSOperationQueue")).Send(selMainQueue)
-	block := objcblock.New(func(_ objc.Block, note objc.ID) {
-		if !a.closed && interruptionBegan(note) {
-			a.endSoundVoices()
-			a.PausePlayers()
-		}
-	})
-	// A nil object observes the shared AVAudioSession's.
-	a.interruptions = center.Send(selAddObserver, avName("AVAudioSessionInterruptionNotification"), objc.ID(0), queue, block).Send(sel("retain"))
-	block.Release()
+	a.stopObservers = append(a.stopObservers,
+		Observe(center, avName("AVAudioSessionInterruptionNotification"), func(note objc.ID) {
+			if a.closed {
+				return
+			}
+			kind, ok := notificationUint(note, "AVAudioSessionInterruptionTypeKey")
+			if !ok {
+				return
+			}
+			opts, _ := notificationUint(note, "AVAudioSessionInterruptionOptionKey")
+			ev, valid := parseAudioInterruption(kind, opts)
+			if !valid {
+				return
+			}
+			if ev.Kind == driver.AudioInterruptionBegan {
+				a.endSoundVoices()
+				a.PausePlayers()
+			}
+			a.report(0, driver.AudioEvent{Phase: driver.AudioInterrupted, Interruption: ev})
+		}),
+		Observe(center, avName("AVAudioSessionRouteChangeNotification"), func(note objc.ID) {
+			if a.closed {
+				return
+			}
+			reason, ok := notificationUint(note, "AVAudioSessionRouteChangeReasonKey")
+			if !ok {
+				return
+			}
+			if change, valid := parseAudioRouteReason(reason); valid {
+				a.report(0, driver.AudioEvent{Phase: driver.AudioRouteChanged, RouteChange: change})
+			}
+		}),
+		Observe(center, avName("AVAudioSessionSilenceSecondaryAudioHintNotification"), func(note objc.ID) {
+			if a.closed {
+				return
+			}
+			hint, ok := notificationUint(note, "AVAudioSessionSilenceSecondaryAudioHintTypeKey")
+			if !ok {
+				return
+			}
+			if playing, valid := parseSecondaryAudioHint(hint); valid {
+				a.report(0, driver.AudioEvent{Phase: driver.AudioOtherAudio, OtherAudio: playing})
+			}
+		}),
+	)
+	a.watchPlatformEvents()
 }
 
 // interruptionBegan reports whether note, an AVAudioSessionInterruptionNotification, says the interruption began rather than ended.
@@ -255,16 +319,62 @@ func interruptionBegan(note objc.ID) bool {
 	return kind != 0 && objc.Send[uint](kind, sel("unsignedIntegerValue")) == began
 }
 
+// parseAudioInterruption maps AVAudioSessionInterruptionTypeKey and AVAudioSessionInterruptionOptionKey values to a driver.AudioInterruption.
+func parseAudioInterruption(kind, options uint) (driver.AudioInterruption, bool) {
+	const (
+		ended        = 0 // AVAudioSessionInterruptionTypeEnded
+		began        = 1 // AVAudioSessionInterruptionTypeBegan
+		shouldResume = 1 // AVAudioSessionInterruptionOptionShouldResume
+	)
+	switch kind {
+	case began:
+		return driver.AudioInterruption{Kind: driver.AudioInterruptionBegan}, true
+	case ended:
+		return driver.AudioInterruption{Kind: driver.AudioInterruptionEnded, ShouldResume: options&shouldResume != 0}, true
+	}
+	return driver.AudioInterruption{}, false
+}
+
+// parseAudioRouteReason maps an AVAudioSessionRouteChangeReasonKey value to a driver.AudioRouteChange.
+func parseAudioRouteReason(reason uint) (driver.AudioRouteChange, bool) {
+	const (
+		newDeviceAvailable   = 1 // AVAudioSessionRouteChangeReasonNewDeviceAvailable
+		oldDeviceUnavailable = 2 // AVAudioSessionRouteChangeReasonOldDeviceUnavailable
+	)
+	switch reason {
+	case newDeviceAvailable:
+		return driver.AudioRouteNewDevice, true
+	case oldDeviceUnavailable:
+		return driver.AudioRouteDeviceUnavailable, true
+	}
+	return 0, false
+}
+
+// parseSecondaryAudioHint maps an AVAudioSessionSilenceSecondaryAudioHintTypeKey value to whether other audio is playing.
+func parseSecondaryAudioHint(hint uint) (bool, bool) {
+	const (
+		end   = 0 // AVAudioSessionSilenceSecondaryAudioHintTypeEnd
+		begin = 1 // AVAudioSessionSilenceSecondaryAudioHintTypeBegin
+	)
+	switch hint {
+	case begin:
+		return true, true
+	case end:
+		return false, true
+	}
+	return false, false
+}
+
 // PausePlayers pauses the players playing, as the system would: what an iOS app does as it leaves the foreground, as NSH's do, and as an interruption begins.
 func (a *Audio) PausePlayers() {
 	for _, p := range a.players {
 		switch {
 		case p.playing:
-			p.pause()
+			p.pauseWith(driver.AudioPauseSystem)
 		case p.wantsPlay:
 			// A play waiting for the load waits no more.
 			p.wantsPlay = false
-			p.report(driver.AudioEvent{Phase: driver.AudioPaused, Position: p.position, Seeks: p.seeks, Laps: p.laps})
+			p.report(driver.AudioEvent{Phase: driver.AudioPaused, PauseReason: driver.AudioPauseSystem, Position: p.position, Seeks: p.seeks, Laps: p.laps})
 		}
 	}
 }
@@ -308,11 +418,10 @@ func (a *Audio) Close() {
 		v.format.Send(sel("release"))
 	}
 	a.letSoundsGo()
-	if a.interruptions != 0 {
-		objc.ID(Class("NSNotificationCenter")).Send(sel("defaultCenter")).Send(sel("removeObserver:"), a.interruptions)
-		a.interruptions.Send(sel("release"))
-		a.interruptions = 0
+	for _, stop := range a.stopObservers {
+		stop()
 	}
+	a.stopObservers = nil
 }
 
 // --- Sounds ------------------------------------------------------------------
@@ -551,6 +660,65 @@ func (a *Audio) audioEngine() objc.ID {
 	return a.engine
 }
 
+// connectVoiceToMain connects v.mixer to mainMixerNode on v.mainBus, using a 1-channel mono format at format's sample rate when a.engineMono is true so v.mixer sums stereo to mono and mainMixerNode distributes it equally to both output channels.
+func (a *Audio) connectVoiceToMain(engine objc.ID, v *soundVoice, format objc.ID) {
+	if engine == 0 || v.mixer == 0 || format == 0 {
+		return
+	}
+	main := engine.Send(sel("mainMixerNode"))
+	connectFmt := format
+	var monoFmt objc.ID
+	if a.engineMono && objc.Send[uint32](format, sel("channelCount")) != 1 {
+		rate := objc.Send[float64](format, sel("sampleRate"))
+		if rate <= 0 {
+			rate = 48000
+		}
+		monoFmt = objc.ID(Class("AVAudioFormat")).Send(sel("alloc")).Send(sel("initStandardFormatWithSampleRate:channels:"), rate, uint32(1))
+		if monoFmt != 0 {
+			connectFmt = monoFmt
+			defer monoFmt.Send(sel("release"))
+		}
+	}
+	engine.Send(sel("connect:to:fromBus:toBus:format:"), v.mixer, main, uint(0), v.mainBus, connectFmt)
+}
+
+// setMono switches mono output on or off without opening the audio engine if none is open.
+func (a *Audio) setMono(on bool) {
+	if a.mono == on {
+		return
+	}
+	a.mono = on
+	type voiceUpdate struct {
+		v   *soundVoice
+		gen uint64
+		pan float32
+	}
+	var updates []voiceUpdate
+	for _, v := range a.voices {
+		pan := v.pan
+		if on {
+			pan = 0
+		}
+		updates = append(updates, voiceUpdate{v: v, gen: v.generation, pan: pan})
+	}
+	a.queue.push(func() {
+		a.engineMono = on
+		for _, u := range updates {
+			if u.v.mixer != 0 && u.v.busFormat != 0 {
+				a.connectVoiceToMain(a.engine, u.v, u.v.busFormat)
+			}
+			if u.v.played == u.gen && u.v.mixer != 0 {
+				u.v.mixer.Send(sel("setPan:"), u.pan)
+			}
+		}
+	})
+	for _, p := range a.players {
+		if p.loaded {
+			p.applyMono()
+		}
+	}
+}
+
 // startEngine starts the graph if needed, including after a system stop, on the sound queue: the playbacks it started before then end, as their nodes no longer play.
 func (a *Audio) startEngine() objc.ID {
 	if a.audioEngine() == 0 {
@@ -561,7 +729,7 @@ func (a *Audio) startEngine() objc.ID {
 		a.epoch++
 		var nsErr objc.ID
 		if !objc.Send[bool](a.engine, sel("startAndReturnError:"), unsafe.Pointer(&nsErr)) {
-			log.Print("nsgo: " + describeError(nsErr, "the audio engine did not start"))
+			logging.Errorf("nsgo: %s", describeError(nsErr, "the audio engine did not start"))
 			return 0
 		}
 	}
@@ -617,7 +785,7 @@ func (a *Audio) readyVoice(engine objc.ID, v *soundVoice, format objc.ID, connec
 		v.mainBus = objc.Send[uint](engine.Send(sel("mainMixerNode")), sel("nextAvailableInputBus"))
 	}
 	if connect || v.player == 0 {
-		return v.connectSource(engine, format)
+		return a.connectSource(engine, v, format)
 	}
 	if drained && (scheduled || v.epoch != a.epoch) {
 		v.player.Send(sel("stop"))
@@ -626,7 +794,7 @@ func (a *Audio) readyVoice(engine objc.ID, v *soundVoice, format objc.ID, connec
 }
 
 // connectSource connects new nodes upstream of the voice mixer, on the sound queue. A varispeed node keeps its input format, and removing a mixer from a running AVAudioEngine can break the graph.
-func (v *soundVoice) connectSource(engine, format objc.ID) bool {
+func (a *Audio) connectSource(engine objc.ID, v *soundVoice, format objc.ID) bool {
 	if v.player != 0 {
 		v.dropSource(engine)
 	}
@@ -637,14 +805,17 @@ func (v *soundVoice) connectSource(engine, format objc.ID) bool {
 		varispeed.Send(sel("release"))
 		return false
 	}
-	main := engine.Send(sel("mainMixerNode"))
 	engine.Send(sel("attachNode:"), player)
 	engine.Send(sel("attachNode:"), varispeed)
 	engine.Send(sel("connect:to:format:"), player, varispeed, format)
 	engine.Send(sel("connect:to:format:"), varispeed, v.mixer, format)
-	// Keep the existing main mixer bus and send it the source format so the
+	if v.busFormat != 0 {
+		v.busFormat.Send(sel("release"))
+	}
+	v.busFormat = format.Send(sel("retain"))
+	// Keep the existing main mixer bus and send it the source format (or mono when mono output is on) so the
 	// main mixer can adapt that audio to the current output device.
-	engine.Send(sel("connect:to:fromBus:toBus:format:"), v.mixer, main, uint(0), v.mainBus, format)
+	a.connectVoiceToMain(engine, v, format)
 	v.player, v.varispeed = player, varispeed
 	return true
 }
@@ -670,12 +841,18 @@ func (v *soundVoice) drop(engine objc.ID) {
 		v.mixer.Send(sel("release"))
 		v.mixer = 0
 	}
+	if v.busFormat != 0 {
+		v.busFormat.Send(sel("release"))
+		v.busFormat = 0
+	}
 }
 
-// voiceFor takes a free voice of the sound's format or makes one up to limit, on the main thread, which the sound queue then attaches. Past limit playing voices, or past MaxSoundVoices restricted ones for a restricted playback, it takes the oldest of those, ending its playback; otherwise it reuses a free voice of another format, to be connected to the sound's.
+// voiceFor takes a free voice of the sound's format or makes one up to limit, on the main thread, which the sound queue then attaches. Past limit playing voices, or past MaxSoundVoices restricted ones for a restricted playback, it takes the oldest playing voice (or oldest paused voice when all eligible voices are paused), ending its playback; otherwise it reuses a free voice of another format, to be connected to the sound's.
 func (a *Audio) voiceFor(s *decodedSound, limit int, restricted bool) *soundVoice {
 	same := func(v *soundVoice) bool { return v.format != 0 && objc.Send[bool](v.format, sel("isEqual:"), s.format) }
-	var free, matching, oldest, oldestRestricted *soundVoice
+	var free, matching *soundVoice
+	var oldestPlaying, oldestPaused *soundVoice
+	var oldestRestrictedPlaying, oldestRestrictedPaused *soundVoice
 	active, restrictedActive := 0, 0
 	for _, v := range a.voices {
 		if v.sound == 0 {
@@ -686,23 +863,33 @@ func (a *Audio) voiceFor(s *decodedSound, limit int, restricted bool) *soundVoic
 			continue
 		}
 		active++
-		if oldest == nil || v.started.Before(oldest.started) {
-			oldest = v
+		if v.paused {
+			if oldestPaused == nil || v.started.Before(oldestPaused.started) {
+				oldestPaused = v
+			}
+		} else if oldestPlaying == nil || v.started.Before(oldestPlaying.started) {
+			oldestPlaying = v
 		}
 		if v.restricted {
 			restrictedActive++
-			if oldestRestricted == nil || v.started.Before(oldestRestricted.started) {
-				oldestRestricted = v
+			if v.paused {
+				if oldestRestrictedPaused == nil || v.started.Before(oldestRestrictedPaused.started) {
+					oldestRestrictedPaused = v
+				}
+			} else if oldestRestrictedPlaying == nil || v.started.Before(oldestRestrictedPlaying.started) {
+				oldestRestrictedPlaying = v
 			}
 		}
 	}
 	switch {
 	case restricted && restrictedActive >= driver.MaxSoundVoices:
-		a.finishVoice(oldestRestricted, false)
-		return oldestRestricted
+		victim := cmp.Or(oldestRestrictedPlaying, oldestRestrictedPaused)
+		a.finishVoice(victim, false)
+		return victim
 	case active >= limit:
-		a.finishVoice(oldest, false)
-		return oldest
+		victim := cmp.Or(oldestPlaying, oldestPaused)
+		a.finishVoice(victim, false)
+		return victim
 	case matching != nil:
 		return matching
 	case len(a.voices) < limit:
@@ -729,7 +916,7 @@ func (a *Audio) play(id uint32, r *driver.AudioRequest) {
 	a.plays++
 	v.generation++
 	gen, seq, drained := v.generation, a.plays, v.drained
-	v.sound, v.playback, v.started, v.restricted, v.seq, v.drained = id, r.Playback, time.Now(), r.Restricted, seq, false
+	v.sound, v.playback, v.started, v.pan, v.restricted, v.paused, v.seq, v.drained = id, r.Playback, time.Now(), r.Pan, r.Restricted, false, seq, false
 	connect := v.format == 0 || !objc.Send[bool](v.format, sel("isEqual:"), s.format)
 	if connect {
 		v.format.Send(sel("release"))
@@ -737,6 +924,9 @@ func (a *Audio) play(id uint32, r *driver.AudioRequest) {
 	}
 	buffer, format := s.buffer, s.format
 	rate, volume, pan, loop, startAt := r.Rate, r.Volume, r.Pan, r.Loop, r.StartAt
+	if a.mono {
+		pan = 0
+	}
 	failed := func() {
 		OnMain(func() {
 			if !a.closed && v.generation == gen && v.sound != 0 {
@@ -786,20 +976,57 @@ func (a *Audio) controlPlayback(id uint32, r *driver.AudioRequest) {
 	}
 	for _, v := range a.voices {
 		if v.sound == id && v.playback == r.Playback {
-			if r.Command == driver.AudioPlaybackStop {
+			switch r.Command {
+			case driver.AudioPlaybackStop:
 				a.finishVoice(v, false)
-				return
-			}
-			gen, rate, volume, pan := v.generation, r.Rate, r.Volume, r.Pan
-			a.queue.push(func() {
-				// A play that failed left its settings unset.
-				if v.played != gen {
+			case driver.AudioPlaybackPause:
+				if v.paused {
 					return
 				}
-				v.varispeed.Send(sel("setRate:"), rate)
-				v.mixer.Send(sel("setOutputVolume:"), volume)
-				v.mixer.Send(sel("setPan:"), pan)
-			})
+				v.paused = true
+				gen := v.generation
+				a.queue.push(func() {
+					if v.played != gen || v.player == 0 {
+						return
+					}
+					v.player.Send(sel("pause"))
+				})
+			case driver.AudioPlaybackResume:
+				if !v.paused {
+					return
+				}
+				v.paused = false
+				gen := v.generation
+				a.queue.push(func() {
+					if v.played != gen || v.player == 0 {
+						return
+					}
+					if a.engine != 0 && objc.Send[bool](a.engine, sel("isRunning")) {
+						v.player.Send(sel("play"))
+						return
+					}
+					OnMain(func() {
+						if !a.closed && v.generation == gen && v.sound != 0 {
+							a.finishVoice(v, false)
+						}
+					})
+				})
+			default:
+				v.pan = r.Pan
+				gen, rate, volume, pan := v.generation, r.Rate, r.Volume, r.Pan
+				if a.mono {
+					pan = 0
+				}
+				a.queue.push(func() {
+					// A play that failed left its settings unset.
+					if v.played != gen {
+						return
+					}
+					v.varispeed.Send(sel("setRate:"), rate)
+					v.mixer.Send(sel("setOutputVolume:"), volume)
+					v.mixer.Send(sel("setPan:"), pan)
+				})
+			}
 			return
 		}
 	}
@@ -815,6 +1042,7 @@ func (a *Audio) playbackEnded(sound, playback uint32) {
 func (a *Audio) finishVoice(v *soundVoice, played bool) {
 	sound, playback := v.sound, v.playback
 	v.sound, v.playback = 0, 0
+	v.paused = false
 	v.drained = played
 	if !played {
 		a.queue.push(func() {
@@ -851,7 +1079,7 @@ func (a *Audio) holdForSounds() {
 	}
 	release, err := audiosession.Hold(audiosession.Ambient)
 	if err != nil {
-		log.Print("nsgo: cannot set and activate the audio session for a sound")
+		logging.Errorf("nsgo: cannot set and activate the audio session for a sound")
 		return
 	}
 	a.soundsHeld = release
@@ -981,7 +1209,7 @@ func (p *audioPlayer) apply(r *driver.AudioRequest) {
 			p.wantsPlay = true
 		}
 	case driver.AudioPause:
-		p.pause()
+		p.pauseWith(driver.AudioPauseApp)
 	case driver.AudioSeek:
 		p.seeks++
 		p.ended = false
@@ -1075,8 +1303,12 @@ func resolvePlayerSource(src driver.ImageSource) (path string, temp bool, code, 
 		return path, true, "", ""
 	}
 	switch {
-	case strings.HasPrefix(uri, "asset:"):
-		_, path, _ = locate(uri, imageload.ResourceRoot)
+	case driver.HasSchemePrefix(uri, "asset"):
+		var ok bool
+		_, path, ok = locate(uri, imageload.ResourceRoot)
+		if !ok {
+			return "", false, driver.AudioNotSupported, "cannot read " + uri + ": invalid asset path"
+		}
 	case strings.HasPrefix(strings.ToLower(uri), "file:"):
 		u, err := url.Parse(uri)
 		if err != nil {
@@ -1239,6 +1471,9 @@ func (p *audioPlayer) check() {
 		}
 		p.loaded = true
 		d := p.duration()
+		if p.audio.mono {
+			p.applyMono()
+		}
 		p.prepareNativeLoop()
 		if p.position > 0 {
 			if d > 0 {
@@ -1330,23 +1565,25 @@ func (p *audioPlayer) start() {
 	p.report(driver.AudioEvent{Phase: driver.AudioPlaying})
 }
 
-// pause pauses the player, reporting where it stopped.
-func (p *audioPlayer) pause() {
-	p.wantsPlay, p.endedDuringSeek = false, false
+// pauseWith pauses the player, reporting where it stopped and why.
+func (p *audioPlayer) pauseWith(reason driver.AudioPauseReason) {
+	wasPlaying := p.playing
+	p.playing, p.wantsPlay, p.endedDuringSeek = false, false, false
 	if p.player != 0 {
 		p.player.Send(sel("pause"))
 	}
-	if p.playing {
-		p.paused()
+	if wasPlaying {
+		p.paused(reason)
 	}
 }
 
 // paused reports that the player stopped playing, the app's pause or the system's.
-func (p *audioPlayer) paused() {
+func (p *audioPlayer) paused(reason driver.AudioPauseReason) {
 	p.playing = false
 	p.letGo()
 	e := p.progress(p.now())
 	e.Phase = driver.AudioPaused
+	e.PauseReason = reason
 	p.report(e)
 }
 
@@ -1380,13 +1617,13 @@ func (p *audioPlayer) stopped() {
 						p.reachedEnd()
 						return
 					}
-					p.paused()
+					p.paused(driver.AudioPauseSystem)
 				}
 			})
 		})
 		return
 	}
-	p.paused()
+	p.paused(driver.AudioPauseSystem)
 }
 
 // reachedEnd reports the end, with a seek for streams or systems where the native queue could not be prepared.
@@ -1426,7 +1663,7 @@ func (p *audioPlayer) hold() {
 	}
 	release, err := audiosession.Hold(level)
 	if err != nil {
-		log.Print("nsgo: cannot set and activate the audio session for a player")
+		logging.Errorf("nsgo: cannot set and activate the audio session for a player")
 		return
 	}
 	p.release = release

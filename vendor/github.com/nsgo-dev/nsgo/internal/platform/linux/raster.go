@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"container/list"
 	"math"
 	"unsafe"
 
@@ -73,8 +74,16 @@ const maxStretched = 4096
 // canvas wider or taller is not drawn.
 const maxRaster = 32767
 
+// Bounds for the per-window static canvas raster cache.
+const (
+	maxCachedRasters      = 256
+	maxCachedRasterPixels = 16 * 1024 * 1024
+	maxCachedRasterEntry  = maxCachedRasterPixels / 4
+)
+
 // canvasRaster is a canvas's pixels.
 type canvasRaster struct {
+	refs    int
 	surface uintptr // ARGB32 at scale
 	pw, ph  int
 	scale   float64
@@ -85,6 +94,116 @@ type canvasRaster struct {
 	tiles []uintptr
 	// static is what the ops before the split painted, or 0.
 	static uintptr
+}
+
+type canvasRasterKey struct {
+	drawing *driver.Drawing
+	pw, ph  int
+	scale   float64
+}
+
+type canvasRasterEntry struct {
+	key    canvasRasterKey
+	raster *canvasRaster
+	pixels int
+}
+
+// canvasRasterCache retains recently rasterized static drawings so repeated
+// instances and remounted virtual-list rows reuse GPU textures without
+// re-running Cairo on the main thread.
+type canvasRasterCache struct {
+	order   list.List
+	entries map[canvasRasterKey]*list.Element
+	pixels  int
+	fontGen uint64
+}
+
+// cacheableStaticDrawing reports whether d is an immutable static drawing
+// whose raster can safely be shared across views and remounts by pointer
+// identity. Pooled drawings may be reset in place once released, and drawings
+// with bound slots, view paints, or mutable offscreen sources are not static.
+func cacheableStaticDrawing(d *driver.Drawing) bool {
+	if d == nil || d.Pooled() || len(d.Slots) > 0 || len(d.ViewPaints) > 0 {
+		return false
+	}
+	for i := range d.Images {
+		if d.Images[i].Offscreen != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *window) cachedRaster(d *driver.Drawing, pw, ph int, scale float64) *canvasRaster {
+	rc := w.rasterCache
+	if rc == nil || !cacheableStaticDrawing(d) {
+		return nil
+	}
+	if rc.fontGen != fontGeneration.Load() {
+		w.releaseRasterCache()
+		return nil
+	}
+	el, ok := rc.entries[canvasRasterKey{drawing: d, pw: pw, ph: ph, scale: scale}]
+	if !ok {
+		return nil
+	}
+	rc.order.MoveToFront(el)
+	return el.Value.(*canvasRasterEntry).raster
+}
+
+func (w *window) cacheRaster(d *driver.Drawing, r *canvasRaster) {
+	if !cacheableStaticDrawing(d) || r == nil || r.pw <= 0 || r.ph <= 0 {
+		return
+	}
+	pixels := r.pw * r.ph
+	if pixels > maxCachedRasterEntry {
+		return
+	}
+	gen := fontGeneration.Load()
+	if w.rasterCache != nil && w.rasterCache.fontGen != gen {
+		w.releaseRasterCache()
+	}
+	if w.rasterCache == nil {
+		w.rasterCache = &canvasRasterCache{
+			entries: make(map[canvasRasterKey]*list.Element),
+			fontGen: gen,
+		}
+	}
+	rc := w.rasterCache
+	key := canvasRasterKey{drawing: d, pw: r.pw, ph: r.ph, scale: r.scale}
+	if el, ok := rc.entries[key]; ok {
+		ent := el.Value.(*canvasRasterEntry)
+		if ent.raster != r {
+			ent.raster.release()
+			ent.raster = r.retain()
+		}
+		rc.order.MoveToFront(el)
+		return
+	}
+	el := rc.order.PushFront(&canvasRasterEntry{key: key, raster: r.retain(), pixels: pixels})
+	rc.entries[key] = el
+	rc.pixels += pixels
+	for rc.order.Len() > maxCachedRasters || rc.pixels > maxCachedRasterPixels {
+		back := rc.order.Back()
+		if back == nil {
+			break
+		}
+		ent := rc.order.Remove(back).(*canvasRasterEntry)
+		delete(rc.entries, ent.key)
+		rc.pixels -= ent.pixels
+		ent.raster.release()
+	}
+}
+
+func (w *window) releaseRasterCache() {
+	rc := w.rasterCache
+	if rc == nil {
+		return
+	}
+	for el := rc.order.Front(); el != nil; el = el.Next() {
+		el.Value.(*canvasRasterEntry).raster.release()
+	}
+	w.rasterCache = nil
 }
 
 // canvasDraw is what of a canvas must be drawn again.
@@ -165,6 +284,9 @@ func union(a, b driver.Bounds) driver.Bounds {
 func (w *window) canvasRasterScale(v *view, width, height float64) float64 {
 	base := max(float64(w.env.PixelRatio), 1)
 	zoom := 1.0
+	if w.trayWalk && w.trayScale > base {
+		zoom = min(w.trayScale/base, 4)
+	}
 	for cur := v; cur != nil; cur = cur.parent {
 		s := cur.shownStyle().Transform.RasterScale()
 		if k, ok := cur.keyframe(); ok && k.Scale > 0 {
@@ -212,20 +334,94 @@ func (w *window) snapshotCanvas(v *view, snap uintptr, width, height float64) {
 		return
 	}
 	if !fits || dirty {
-		if !fits {
-			c.whole = true
-		}
-		w.rasterize(v, pw, ph, scale)
-		c.whole, c.area = false, driver.Bounds{}
-		if len(c.last) == 0 {
-			c.last = append(c.last, w.animator.CanvasOps(v.id, v.drawing)...)
+		if cached := w.cachedRaster(v.drawing, pw, ph, scale); cached != nil {
+			if c.raster != cached {
+				c.raster.release()
+				c.raster = cached.retain()
+			}
+			c.whole, c.area = false, driver.Bounds{}
+		} else {
+			if !fits {
+				c.whole = true
+			}
+			w.rasterize(v, pw, ph, scale)
+			c.whole, c.area = false, driver.Bounds{}
+			if len(c.last) == 0 {
+				c.last = append(c.last, w.animator.CanvasOps(v.id, v.drawing)...)
+			}
 		}
 	}
 	r = c.raster
 	if r == nil || len(r.tiles) != tiles(pw, ph, r.textureSide()) {
 		return
 	}
-	appendTiles(snap, r, scale, v.drawing.ResolutionScale() < 1, v.drawing.Smooth())
+	stretched := v.drawing.ResolutionScale() < 1
+	dx, dy, snapped := w.canvasSnap(v, scale, stretched)
+	if snapped && snap != 0 {
+		gtkSnapshotSave(snap)
+		gtkSnapshotTranslate(snap, &graphenePoint{dx, dy})
+	}
+	appendTiles(snap, r, scale, stretched, v.drawing.Smooth())
+	if snapped && snap != 0 {
+		gtkSnapshotRestore(snap)
+	}
+}
+
+// canvasSnap returns the subpixel translation in logical points that aligns v's
+// canvas raster onto the nearest integer device pixel at scale, avoiding GSK
+// bilinear resampling under fractional scaling. It returns snapped == false
+// when the raster is stretched, zoomed past the display's pixel ratio, drawn
+// for a tray icon or backdrop, or affected by any non-translation transform.
+func (w *window) canvasSnap(v *view, scale float64, stretched bool) (dx, dy float32, snapped bool) {
+	if stretched || w.trayWalk || w.backdropStop != nil {
+		return 0, 0, false
+	}
+	pixelRatio := max(float64(w.env.PixelRatio), 1)
+	if math.Abs(scale-pixelRatio) > 1e-6 {
+		return 0, 0, false
+	}
+	var buf [16]canvasOriginStep
+	steps := buf[:0]
+	for cur := v; cur != nil; cur = cur.parent {
+		step := canvasOriginStep{}
+		if p := cur.parent; p != nil {
+			if p.kind == driver.KindScroll {
+				step.scrollZoom = p.zoomScale()
+			}
+			step.scrollX = float64(p.offset.X)
+			step.scrollY = float64(p.offset.Y)
+		}
+		if cur.hasTransform() {
+			ox := float32(math.Round(step.scrollX))
+			oy := float32(math.Round(step.scrollY))
+			step.hasTransform = true
+			step.matrix = cur.placement(ox, oy)
+		} else {
+			f := cur.shownFrame()
+			step.frameX = float64(f.Origin.X)
+			step.frameY = float64(f.Origin.Y)
+		}
+		steps = append(steps, step)
+	}
+	originX, originY, ok := accumulateCanvasOrigin(steps)
+	if !ok {
+		return 0, 0, false
+	}
+	if v.widget != 0 && gtkWidgetGetNative != nil && gtkWidgetComputePoint != nil && gtkNativeGetSurfaceTransform != nil {
+		if native := gtkWidgetGetNative(v.widget); native != 0 {
+			var pt graphenePoint
+			if gtkWidgetComputePoint(v.widget, native, &graphenePoint{}, &pt) != 0 {
+				var sx, sy float64
+				gtkNativeGetSurfaceTransform(native, &sx, &sy)
+				originX, originY = float64(pt.x)+sx, float64(pt.y)+sy
+			}
+		}
+	}
+	sx, sy, ok := canvasSnapOffset(originX, originY, scale)
+	if !ok {
+		return 0, 0, false
+	}
+	return float32(sx), float32(sy), true
 }
 
 // canvasPixels returns the pixels a side canvas view v, width × height
@@ -254,8 +450,8 @@ func appendTiles(snap uintptr, r *canvasRaster, scale float64, stretched, smooth
 	for y := 0; y < ph; y += side {
 		for x := 0; x < pw; x += side {
 			tw, th := min(side, pw-x), min(side, ph-y)
-			at := grapheneRect{float32(float64(x) / scale), float32(float64(y) / scale),
-				float32(float64(tw) / scale), float32(float64(th) / scale)}
+			rx, ry, rw, rh := canvasTileBounds(x, y, tw, th, scale)
+			at := grapheneRect{rx, ry, rw, rh}
 			if stretched {
 				gtkSnapshotAppendScaledTexture(snap, r.tiles[i], filter, &at)
 			} else {
@@ -272,7 +468,7 @@ func appendTiles(snap uintptr, r *canvasRaster, scale float64, stretched, smooth
 func (w *window) rasterize(v *view, pw, ph int, scale float64) {
 	c := &v.canvas
 	r := c.raster
-	if r == nil || r.scale != scale || r.pw != pw || r.ph != ph {
+	if r == nil || r.refs > 1 || r.scale != scale || r.pw != pw || r.ph != ph {
 		r.release()
 		c.raster = nil
 		if pw <= 0 || ph <= 0 || pw > maxRaster || ph > maxRaster {
@@ -287,7 +483,7 @@ func (w *window) rasterize(v *view, pw, ph int, scale float64) {
 			return
 		}
 		cairoSurfaceSetDeviceScale(surf, scale, scale)
-		r = &canvasRaster{surface: surf, pw: pw, ph: ph, scale: scale,
+		r = &canvasRaster{refs: 1, surface: surf, pw: pw, ph: ph, scale: scale,
 			side: tileSide(pw, ph, v.drawing.ResolutionScale() < 1)}
 		c.raster = r
 		c.whole = true
@@ -329,22 +525,26 @@ func (w *window) rasterize(v *view, pw, ph int, scale float64) {
 	}
 	ops := w.animator.CanvasOps(v.id, v.drawing)
 	size := rect{w: float64(pw) / scale, h: float64(ph) / scale}
+	var waited bool
 	switch {
 	case over:
-		w.playCanvasFrom(v, cr, size, ops, split, nil)
+		waited = w.playCanvasFrom(v, cr, size, ops, split, nil)
 	case c.whole && split.At > 0:
 		// A full play keeps what the static part painted.
-		w.playCanvasFrom(v, cr, size, ops, driver.CanvasSplit{}, func(at int) {
+		waited = w.playCanvasFrom(v, cr, size, ops, driver.CanvasSplit{}, func(at int) {
 			if at == split.At {
 				r.keepStatic()
 			}
 		})
 	default:
-		w.playCanvasFrom(v, cr, size, ops, driver.CanvasSplit{}, nil)
+		waited = w.playCanvasFrom(v, cr, size, ops, driver.CanvasSplit{}, nil)
 	}
 	cairoDestroy(cr)
 	cairoSurfaceFlush(r.surface)
 	r.texture(x0, y0, x1, y1)
+	if c.whole && cacheableStaticDrawing(v.drawing) && !waited && len(r.tiles) == tiles(pw, ph, r.textureSide()) {
+		w.cacheRaster(v.drawing, r)
+	}
 }
 
 // tiles is how many textures show pw × ph pixels.
@@ -439,11 +639,28 @@ func (r *canvasRaster) texture(x0, y0, x1, y1 int) {
 	}
 }
 
-// release lets r's surfaces and textures go; r may be nil.
+// retain increments r's reference count; r may be nil.
+func (r *canvasRaster) retain() *canvasRaster {
+	if r != nil {
+		if r.refs <= 0 {
+			r.refs = 1
+		}
+		r.refs++
+	}
+	return r
+}
+
+// release drops one reference to r and frees its surfaces and textures when
+// the last owner releases it; r may be nil.
 func (r *canvasRaster) release() {
 	if r == nil {
 		return
 	}
+	if r.refs > 1 {
+		r.refs--
+		return
+	}
+	r.refs = 0
 	for _, t := range r.tiles {
 		if t != 0 {
 			gObjectUnref(t)
@@ -461,8 +678,13 @@ func (r *canvasRaster) release() {
 }
 
 // inSight reports whether some of v may show: false only when it lies
-// wholly outside a clipping ancestor or the window.
+// wholly outside a clipping ancestor or the window. A tray icon's tree lives
+// in an unmapped GtkWindow walked directly by drawTray, so it is always in
+// sight while trayWalk is active.
 func (w *window) inSight(v *view) bool {
+	if w.trayWalk {
+		return true
+	}
 	if v.widget == 0 || gtkWidgetGetMapped(v.widget) == 0 {
 		return false
 	}
@@ -514,7 +736,7 @@ func (w *window) watchRevealClock() {
 
 func revealLayoutCallback(clock, data uintptr) {
 	w := windowOf(data)
-	if w == nil || w.closing || clock != w.revealClock || !w.revealDue {
+	if w == nil || w.closing.Load() || clock != w.revealClock || !w.revealDue {
 		return
 	}
 	w.revealDue = false

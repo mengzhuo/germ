@@ -4,16 +4,17 @@ package macos
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"image"
 	"image/png"
-	"log"
 	"math"
 	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -22,6 +23,7 @@ import (
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
 	"github.com/nsgo-dev/nsgo/internal/platform/objcblock"
 	"github.com/nsgo-dev/nsgo/internal/testhost"
@@ -76,6 +78,7 @@ type testSurface struct {
 	test    *testWindow
 	fixed   bool // act on s even when another window is main
 	hovered []objc.ID
+	pressed *view // native responder for the current offscreen mouse sequence
 	clicks  testhost.Clicks
 	pressID int // the last press's marker, read and written on the main thread
 	// heldFlags are the flags of the modifiers KeyDown and KeyCodeDown hold, which every key after them carries until their up (holdModifier).
@@ -134,7 +137,7 @@ func (t *testSurface) windowPoint(p driver.Point) apple.CGPoint {
 	return objc.Send[apple.CGPoint](t.s.native, sel("convertPoint:toView:"), apple.CGPoint{X: float64(p.X), Y: float64(p.Y)}, objc.ID(0))
 }
 
-// mouse posts a mouse event of kind at p to the application's queue.
+// mouse sends a mouse event of kind at p to the test window.
 func (t *testSurface) mouse(kind uint, p driver.Point, clicks int) {
 	t.mouseWith(kind, p, clicks, driver.Modifiers{})
 }
@@ -142,6 +145,8 @@ func (t *testSurface) mouse(kind uint, p driver.Point, clicks int) {
 func (t *testSurface) mouseWith(kind uint, p driver.Point, clicks int, mods driver.Modifiers) {
 	onMainSync(func() { t.postMouse(kind, p, clicks, mods) })
 }
+
+func (t *testSurface) offscreen() bool { return t.test != nil && t.test.offscreen != nil }
 
 func (t *testSurface) postMouse(kind uint, p driver.Point, clicks int, mods driver.Modifiers) {
 	if t.s.closed {
@@ -170,10 +175,53 @@ func (t *testSurface) postMouse(kind uint, p driver.Point, clicks int, mods driv
 		sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
 		kind, at, flags, uptime(), objc.Send[int](window, sel("windowNumber")), objc.ID(0), 0, clicks, float32(1))
 	rememberTestInput(ev)
+	if t.offscreen() {
+		// AppKit drops mouse events for unordered windows. Run the surface's monitor and the window's click counting, as NSApp and NsgoWindow's sendEvent: do, then deliver the NSEvent to the native responder found by the window's hit test.
+		if ev = t.s.filter(ev); ev == 0 {
+			if kind == evLeftDown || kind == evLeftUp {
+				t.pressed = nil
+			}
+			return
+		}
+		ev = t.s.restartClicks(ev)
+		switch kind {
+		case evMoved:
+			// An unordered window has no AppKit tracking-area delivery.
+			for _, n := range t.hoverPath(t.s.hitAt(at)) {
+				n.Send(sel("mouseMoved:"), ev)
+			}
+		case evLeftDown:
+			t.pressed = views[t.hit(p)]
+			if t.pressed != nil {
+				t.pressed.native.Send(sel("mouseDown:"), ev)
+			}
+		case evLeftDragged:
+			if v := t.pressed; v != nil && views[v.native] == v {
+				v.native.Send(sel("mouseDragged:"), ev)
+			}
+		case evLeftUp:
+			if v := t.pressed; v != nil && views[v.native] == v {
+				v.native.Send(sel("mouseUp:"), ev)
+			}
+			t.pressed = nil
+		}
+		return
+	}
 	nsApp().Send(sel("postEvent:atStart:"), ev, false)
 }
 
 func (t *testSurface) Press(at driver.Point, hold time.Duration, mods driver.Modifiers) error {
+	return t.press(at, hold, mods, nil)
+}
+
+func (t *testSurface) PressWhile(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error {
+	return t.press(at, hold, mods, during)
+}
+
+func (t *testSurface) press(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error {
+	if t.offscreen() && mods.Control {
+		return errors.New("macOS control-click is unavailable with -offscreen")
+	}
 	t.follow()
 	// The view the window's hit testing finds there: a press of another one starts a new click sequence.
 	var target any
@@ -189,9 +237,26 @@ func (t *testSurface) Press(at driver.Point, hold time.Duration, mods driver.Mod
 	interval := time.Duration(objc.Send[float64](objc.ID(apple.Class("NSEvent")), sel("doubleClickInterval")) * float64(time.Second))
 	clicks := t.clicks.Press(at, target, time.Now(), interval)
 	t.mouseWith(evMoved, at, 0, mods)
-	t.mouseWith(evLeftDown, at, clicks, mods)
+	var downMarker int64
+	onMainSync(func() {
+		t.postMouse(evLeftDown, at, clicks, mods)
+		if during != nil && !t.s.closed {
+			t.markPress()
+			downMarker = int64(t.pressID)
+		}
+	})
+	downAt := time.Now()
+	if during != nil {
+		if downMarker != 0 {
+			t.waitPressMarker(downMarker)
+		}
+		t.Sync()
+		during()
+	}
 	if hold > 0 {
-		time.Sleep(hold + 50*time.Millisecond)
+		if rem := hold + 50*time.Millisecond - time.Since(downAt); rem > 0 {
+			time.Sleep(rem)
+		}
 	}
 	onMainSync(func() {
 		t.postMouse(evLeftUp, at, clicks, mods)
@@ -202,10 +267,24 @@ func (t *testSurface) Press(at driver.Point, hold time.Duration, mods driver.Mod
 	return nil
 }
 
+func (t *testSurface) waitPressMarker(id int64) {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if pressHandled.Load() >= id {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 const pressMarker int16 = 0x4e53
 
-// These serials belong to AppKit's main thread and follow its shared event queue across windows.
-var pressPosted, pressHandled int
+// pressPosted belongs to AppKit's main thread; pressHandled is written on the
+// main thread and read atomically by PressWhile while waiting for press-down.
+var (
+	pressPosted  int
+	pressHandled atomic.Int64
+)
 
 // markPress posts an event behind the press. The engine can reach its barrier before AppKit delivers the mouse events, so the step also checks this marker when deciding whether the app is quiet.
 func (t *testSurface) markPress() {
@@ -216,7 +295,12 @@ func (t *testSurface) markPress() {
 			if objc.Send[int16](event, sel("subtype")) != pressMarker {
 				return event
 			}
-			pressHandled = max(pressHandled, objc.Send[int](event, sel("data1")))
+			id := int64(objc.Send[int](event, sel("data1")))
+			for cur := pressHandled.Load(); id > cur; cur = pressHandled.Load() {
+				if pressHandled.CompareAndSwap(cur, id) {
+					break
+				}
+			}
 			return 0
 		})
 		nsEvent.Send(sel("addLocalMonitorForEventsMatchingMask:handler:"), uint64(1<<applicationDefined), handler)
@@ -230,6 +314,9 @@ func (t *testSurface) markPress() {
 }
 
 func (t *testSurface) RightClick(at driver.Point) error {
+	if t.offscreen() {
+		return errors.New("macOS secondary clicks are unavailable with -offscreen")
+	}
 	t.follow()
 	t.mouse(evRightDown, at, 1)
 	t.mouse(evRightUp, at, 1)
@@ -247,6 +334,9 @@ func (t *testSurface) MouseUp(at driver.Point, button driver.MouseButton, mods d
 }
 
 func (t *testSurface) mouseButtonStep(at driver.Point, button driver.MouseButton, mods driver.Modifiers, down bool) error {
+	if t.offscreen() && (button != driver.MouseButtonLeft || mods.Control) {
+		return errors.New("macOS -offscreen supports only primary clicks")
+	}
 	t.follow()
 	const evRightUp, evOtherDown, evOtherUp = 4, 25, 26
 	switch button {
@@ -531,23 +621,29 @@ func (t *testSurface) hit(at driver.Point) objc.ID {
 	return t.s.hitTestAt(t.windowPoint(at), false)
 }
 
-// Hover moves the mouse over at: posted moves reach only the first responder, so the views under it hear what their tracking areas would report. Tracking areas fire whatever a press would hit, so the views under it are found from the deepest one that takes the pointer (hitAt), not from the pressable ancestor hitTest: gives a press: a view inside a button is entered with the button (#3039).
-func (t *testSurface) Hover(at driver.Point) error {
-	t.follow()
-	onMainSync(func() {
-		if t.s.testPointer != nil {
-			*t.s.testPointer = t.windowPoint(at)
+// hoverPath lists native views in tracking order, innermost first.
+func (t *testSurface) hoverPath(hit objc.ID) []objc.ID {
+	var under []objc.ID
+	for n := hit; n != 0 && n != t.s.native; n = n.Send(selSuperview) {
+		if v := views[n]; v != nil && v.native == n {
+			under = append(under, n)
 		}
-		t.s.commitPending()
-		var under []objc.ID
-		root := t.s.native
-		if at.X >= 0 && at.Y >= 0 {
-			for n := t.s.hitAt(t.windowPoint(at)); n != 0 && n != root; n = n.Send(selSuperview) {
-				if v := views[n]; v != nil && v.native == n {
-					under = append(under, n)
-				}
-			}
-		}
+	}
+	return under
+}
+
+func (t *testSurface) trackHover(at driver.Point) []objc.ID {
+	loc := t.windowPoint(at)
+	var hit objc.ID
+	if at.X >= 0 && at.Y >= 0 {
+		hit = t.s.hitAt(loc)
+	}
+	under := t.hoverPath(hit)
+	if t.offscreen() {
+		// Press and Drag already update the surface's hover state.
+		// HoverOut must leave those views too, even on its first step.
+		t.s.pickHit(hit, t.s.native.Send(selSuperview), loc, false, false)
+	} else {
 		in := func(list []objc.ID, n objc.ID) bool {
 			return slices.Contains(list, n)
 		}
@@ -558,11 +654,25 @@ func (t *testSurface) Hover(at driver.Point) error {
 			}
 		}
 		for _, u := range slices.Backward(under) {
-			if !in(t.hovered, u) {
+			// A view this test hovered last may have been left since: a press elsewhere moves the test's pointer, and the window picks again from it when its content moves. The pointer coming back enters it again, as its tracking area would.
+			if !in(t.hovered, u) || !views[u].over {
 				u.Send(sel("mouseEntered:"), objc.ID(0))
 			}
 		}
 		t.hovered = under
+	}
+	return under
+}
+
+// Hover moves the mouse over at: posted moves reach only the first responder, so the views under it hear what their tracking areas would report. Tracking areas fire whatever a press would hit, so the views under it are found from the deepest one that takes the pointer (hitAt), not from the pressable ancestor hitTest: gives a press: a view inside a button is entered with the button (#3039).
+func (t *testSurface) Hover(at driver.Point) error {
+	t.follow()
+	onMainSync(func() {
+		if t.s.testPointer != nil {
+			*t.s.testPointer = t.windowPoint(at)
+		}
+		t.s.commitPending()
+		under := t.trackHover(at)
 		if len(under) > 0 {
 			window, loc := t.s.windowAt(t.windowPoint(at))
 			ev := objc.ID(apple.Class("NSEvent")).Send(
@@ -695,6 +805,9 @@ func (t *testSurface) activates() bool {
 
 // keyboard readies the window for a key step. A live surface's window becomes key within the app, without activating it, as the test host gives a test's window as it opens. A test's window is activated only with the run's opt-in; otherwise key delivers to it in the background.
 func (t *testSurface) keyboard() error {
+	if t.offscreen() {
+		return errors.New("macOS keyboard input is unavailable with -offscreen")
+	}
 	if t.test != nil && (!t.fixed || t.s.kind == driver.SurfacePanel || t.activates()) {
 		return t.PrepareKeyboard()
 	}
@@ -1066,7 +1179,7 @@ func (t *testSurface) Answer(id uint32, index int) error {
 // compositing a full frame yet. Must be called on the main thread.
 func (s *surface) compositedAttempt(bounds apple.CGRect) (data []byte, retry bool) {
 	v, w := s.native, s.window
-	if s.closed || !screenshotWindowVisible(w, bounds) {
+	if s.closed || !screenshotWindowShareable(w, bounds) {
 		return nil, false
 	}
 	// Display and layer commits can call back into AppKit and close the
@@ -1138,6 +1251,14 @@ func screenshotWindowVisible(w objc.ID, bounds apple.CGRect) bool {
 		objc.Send[bool](w, sel("isVisible")) && !objc.Send[bool](w, sel("isMiniaturized"))
 }
 
+// screenshotWindowShareable reports whether WindowServer and ScreenCaptureKit
+// can read w's composited frame. A window with NSWindowSharingNone produces a
+// blank WindowServer capture (for example a live app window excluded from
+// capture under nsgo dev -automation) and must fall back to the view redraw.
+func screenshotWindowShareable(w objc.ID, bounds apple.CGRect) bool {
+	return screenshotWindowVisible(w, bounds) && objc.Send[uint](w, sel("sharingType")) != windowSharingNone
+}
+
 // bitmapRepIsAllZero reports whether rep is an alpha-bearing interleaved bitmap
 // whose pixels are all zero (fully transparent). Any composited opaque window
 // has non-zero alpha on its very first pixel and returns false immediately.
@@ -1178,7 +1299,7 @@ func (s *surface) compositedSC() []byte {
 			return
 		}
 		bounds := objc.Send[apple.CGRect](v, selBounds)
-		if !screenshotWindowVisible(w, bounds) {
+		if !screenshotWindowShareable(w, bounds) {
 			return
 		}
 		number := objc.Send[int](w, sel("windowNumber"))
@@ -1360,7 +1481,7 @@ func (t *testSurface) ScreenshotDetailed() (testhost.ScreenshotResult, error) {
 	var pngData []byte
 	var trySC bool
 	deadline := time.Now().Add(compositeWait)
-	for {
+	for !t.offscreen() {
 		var retry bool
 		if err := s.screenshotOnMain(func() {
 			v := s.native
@@ -1370,7 +1491,7 @@ func (t *testSurface) ScreenshotDetailed() (testhost.ScreenshotResult, error) {
 			bounds := objc.Send[apple.CGRect](v, selBounds)
 			pngData, retry = s.compositedAttempt(bounds)
 			if pngData == nil && !s.closed {
-				trySC = screenshotWindowVisible(s.window, bounds)
+				trySC = screenshotWindowShareable(s.window, bounds)
 			}
 		}); err != nil {
 			return testhost.ScreenshotResult{}, err
@@ -1415,9 +1536,13 @@ func (s *surface) fallbackScreenshot() []byte {
 		w.Send(sel("retain"))
 		defer w.Send(selRelease)
 	}
+	s.commitPending()
+	if s.closed {
+		return nil
+	}
 	bounds := objc.Send[apple.CGRect](v, selBounds)
 	screenshotFallbackOnce.Do(func() {
-		log.Printf("nsgo: macOS composited screenshot unavailable; falling back to cacheDisplayInRect: (shadows, animations and visual effects may be missing)")
+		logging.Warnf("nsgo: macOS composited screenshot unavailable; falling back to cacheDisplayInRect: (shadows, animations and visual effects may be missing)")
 	})
 	rep := v.Send(sel("bitmapImageRepForCachingDisplayInRect:"), bounds)
 	if s.closed || rep == 0 {
@@ -1433,6 +1558,16 @@ func (s *surface) fallbackScreenshot() []byte {
 
 func (t *testSurface) Sync() { t.s.engine.Sync() }
 
+func (t *testSurface) WaitApplied(ctx context.Context) error {
+	t.follow()
+	return t.s.surfaceEngine().WaitApplied(ctx, t.s.id)
+}
+
+func (t *testSurface) WaitPresented(ctx context.Context) error {
+	t.follow()
+	return t.s.surfaceEngine().WaitPresented(ctx, t.s.id)
+}
+
 func (t *testSurface) Animating() bool {
 	t.follow()
 	var busy bool
@@ -1444,7 +1579,7 @@ func (t *testSurface) Animating() bool {
 		if t.s.tracking {
 			t.pressID = 0
 		}
-		busy = busy || t.pressID > pressHandled
+		busy = busy || int64(t.pressID) > pressHandled.Load()
 	})
 	return busy
 }
@@ -1498,6 +1633,9 @@ func menuItem(menu objc.ID, id uint32) (item, in objc.ID) {
 
 // ChooseMenu implements testhost.Surface: the item of the surface's menu sends its action, as a click on it does. Each surface numbers its menu's items itself, so the menu bar must show the surface's menu, or the default one where the surface set none.
 func (t *testSurface) ChooseMenu(id uint32) error {
+	if t.offscreen() {
+		return errors.New("macOS menus are unavailable with -offscreen")
+	}
 	t.follow()
 	var err error
 	onMainSync(func() {
@@ -1536,6 +1674,46 @@ func (t *testSurface) ChooseDockMenu(id uint32) error {
 	return err
 }
 
+var _ testhost.TraySurface = (*testSurface)(nil)
+var _ testhost.WebProcessSurface = (*testSurface)(nil)
+
+// ClickTray implements testhost.TraySurface: the status item's button performs
+// its action on the main thread, as a primary or secondary click does.
+func (t *testSurface) ClickTray(id uint32, button driver.MouseButton) error {
+	var click int
+	switch button {
+	case driver.MouseButtonLeft:
+		click = 1
+	case driver.MouseButtonRight:
+		click = 2
+	default:
+		return fmt.Errorf("unsupported tray click button %s", button)
+	}
+	var err error
+	onMainSync(func() {
+		tr := trays[id]
+		if tr == nil || tr.item == 0 || (t.own != nil && tr.owner != t.own) {
+			err = fmt.Errorf("no tray icon %d", id)
+			return
+		}
+		buttonView := tr.item.Send(sel("button"))
+		if buttonView == 0 {
+			err = fmt.Errorf("tray icon %d has no status bar button", id)
+			return
+		}
+		action := objc.Send[objc.SEL](buttonView, sel("action"))
+		target := buttonView.Send(sel("target"))
+		if action == 0 || target == 0 {
+			err = fmt.Errorf("tray icon %d has no click action", id)
+			return
+		}
+		trayClickButton = click
+		defer func() { trayClickButton = 0 }()
+		buttonView.Send(sel("sendAction:to:"), action, target)
+	})
+	return err
+}
+
 // ChoosePopup implements testhost.Surface: the tracking context menu's item sends its action and the menu closes, as a click on it does. For 0 the menu showing or about to show is cancelled, and it returns once AppKit's tracking loop has ended, so the next input reaches a window; with none showing it does nothing.
 func (t *testSurface) ChoosePopup(id uint32) error {
 	t.follow()
@@ -1544,10 +1722,16 @@ func (t *testSurface) ChoosePopup(id uint32) error {
 		onMainSync(func() {
 			t.s.closePopup()
 			tracking = t.s.tracking
+			if t.own != nil && t.own != t.s {
+				t.own.closePopup()
+				tracking = tracking || t.own.tracking
+			}
 		})
 		for deadline := time.Now().Add(3 * time.Second); tracking && time.Now().Before(deadline); {
 			time.Sleep(10 * time.Millisecond)
-			onMainSync(func() { tracking = t.s.tracking })
+			onMainSync(func() {
+				tracking = t.s.tracking || (t.own != nil && t.own != t.s && t.own.tracking)
+			})
 		}
 		if tracking {
 			return errors.New("the context menu kept tracking after it was cancelled")
@@ -1560,6 +1744,9 @@ func (t *testSurface) ChoosePopup(id uint32) error {
 		shown := false
 		onMainSync(func() {
 			s := t.s
+			if !(s.popup != 0 && s.tracking) && t.own != nil && t.own != s && t.own.popup != 0 && t.own.tracking {
+				s = t.own
+			}
 			if shown = s.popup != 0 && s.tracking; !shown {
 				return
 			}
@@ -1580,4 +1767,19 @@ func (t *testSurface) ChoosePopup(id uint32) error {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// EndWebProcess ends WebKit's content process showing the page of the web view id, as the system does to reclaim memory.
+func (t *testSurface) EndWebProcess(id driver.NodeID) error {
+	t.follow()
+	var err error
+	onMainSync(func() {
+		t.s.commitPending()
+		if int(id) >= len(t.s.views) || t.s.views[id] == nil || t.s.views[id].web == nil {
+			err = fmt.Errorf("no web view has ID %d", id)
+			return
+		}
+		err = t.s.views[id].web.EndProcess()
+	})
+	return err
 }

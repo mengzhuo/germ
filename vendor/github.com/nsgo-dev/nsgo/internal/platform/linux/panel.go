@@ -86,9 +86,14 @@ func (w *window) x11Window() (display, xid uintptr, ok bool) {
 	return display, xid, true
 }
 
-// nativeWindow is the surface's own GtkWindow's identity (core.Window.NativeHandle), the primary's too where it is the main window (Options.PlatformMain): its XID where GDK draws on X11, once GTK realized the window, as it does when the window first maps, whose handler reads the environment again, so a window opened hidden has none until it first shows. Wayland gives a toplevel no global ID, only an xdg-foreign handle exported on request, so it has none there; neither has the hidden primary of an app that opens its windows itself, a view a host embeds, in the host's window, or a tray icon's surface.
+// hasOwnPortalWindow reports whether w is an open window or panel of its own that exposes a native handle or portal parent identifier (not the hidden primary of an app that opens its windows itself, an embedded view in a host's window, or a tray icon's surface).
+func (w *window) hasOwnPortalWindow() bool {
+	return !w.embedded && !w.closing.Load() && w.win != 0 && !(w.primary && w.opts.Hidden) && (w.kind == driver.SurfaceWindow || w.kind == driver.SurfacePanel)
+}
+
+// nativeWindow is the surface's own GtkWindow's identity (core.Window.NativeHandle), the primary's too where it is the main window (Options.PlatformMain): its XID where GDK draws on X11, once GTK realized the window, as it does when the window first maps, whose handler reads the environment again, so a window opened hidden has none until it first shows. Wayland gives a toplevel no global ID, only an xdg-foreign handle exported on request (portalParent), so NativeHandle has none there; neither has the hidden primary of an app that opens its windows itself, a view a host embeds, in the host's window, or a tray icon's surface.
 func (w *window) nativeWindow() driver.NativeHandle {
-	if w.embedded || w.win == 0 || (w.primary && w.opts.Hidden) || (w.kind != driver.SurfaceWindow && w.kind != driver.SurfacePanel) {
+	if !w.hasOwnPortalWindow() {
 		return driver.NativeHandle{}
 	}
 	if bindX11Panels(); !x11PanelsReady {
@@ -107,6 +112,17 @@ func (w *window) nativeWindow() driver.NativeHandle {
 		return driver.NativeHandle{}
 	}
 	return driver.NativeHandle{Kind: driver.NativeHandleX11, Handle: xid}
+}
+
+// portalParent is the surface's own window's XDG desktop portal parent_window identifier (core.Window.PortalParent): "x11:<xid>" on X11 once realized, or "wayland:<handle>" on Wayland once the compositor has exported the mapped toplevel through xdg-foreign; "" where neither applies.
+func (w *window) portalParent(native driver.NativeHandle) string {
+	if !w.hasOwnPortalWindow() {
+		return ""
+	}
+	if native.Kind == driver.NativeHandleX11 {
+		return formatX11ParentWindow(uint64(native.Handle))
+	}
+	return w.waylandParent()
 }
 
 // leaveUnmanaged makes a panel's X window override-redirect before it first maps, so that no window manager ever manages it; false where GDK does not draw on X11, as on Wayland, whose compositor focuses the panel as it shows.
@@ -130,13 +146,16 @@ func (w *window) panelSize() (int32, int32) {
 	return width, height
 }
 
-// showPanel shows a panel beside at on side when side is set (core.Window.ShowAt), presenting it for the keyboard unless it never takes it. Where the panel cannot be placed it stays hidden and the app hears why. An unmanaged panel goes where it is placed before it maps, so it never shows elsewhere first, and to the upper middle of the primary display when unplaced, where no window manager places it.
-func (w *window) showPanel(at driver.Bounds, side driver.WindowPlacement) {
+// showPanel shows a panel beside at on side aligned by align when side is set (core.Window.ShowAt), presenting it for the keyboard unless it never takes it. Where the panel cannot be placed it stays hidden and the app hears why. An unmanaged panel goes where it is placed before it maps, so it never shows elsewhere first, and to the upper middle of the primary display when unplaced, where no window manager places it.
+func (w *window) showPanel(at driver.Bounds, side driver.WindowPlacement, align driver.WindowAlign) {
 	if w.dock.Edge != driver.WindowPlaceDefault {
 		w.showDockedPanel()
 		return
 	}
-	w.anchorBounds, w.panelSide = at, side
+	w.anchorBounds, w.panelSide, w.panelAlign = at, side, align
+	if side != driver.WindowPlaceDefault {
+		w.panelFramed = false
+	}
 	w.applyFit()
 	if (w.unmanaged || side != driver.WindowPlaceDefault && w.noActivate) && !w.placePanel() {
 		w.placementFailed()
@@ -149,38 +168,46 @@ func (w *window) showPanel(at driver.Bounds, side driver.WindowPlacement) {
 	}
 	gtkWindowPresent(w.win)
 	// A window manager places a window it manages as it maps, so this one moves once it shows.
-	if side != driver.WindowPlaceDefault && !w.placePanel() {
-		w.placementFailed()
+	if side != driver.WindowPlaceDefault {
+		if !w.placePanel() {
+			w.placementFailed()
+		}
+	} else if w.panelFramed {
+		w.placePanel()
 	}
 }
 
-// placePanel moves the panel's X window beside w.anchorBounds on w.panelSide's side, inside the visible frame of the display that holds the rectangle's center, else to the upper middle of the primary display; false where GDK does not draw on X11.
+// placePanel moves the panel's X window beside w.anchorBounds on w.panelSide's side aligned by w.panelAlign, inside the visible frame of the display that holds the rectangle's center, else to w.panelOrigin when placed by PanelOptions.Frame or SetWindowFrame, else to the upper middle of the primary display; false where GDK does not draw on X11.
 func (w *window) placePanel() bool {
 	display, xid, ok := w.x11Window()
 	if !ok {
 		return false
 	}
-	all := displays()
-	if len(all) == 0 {
-		return false
-	}
-	width, height := w.panelSize()
-	size := driver.Size{Width: driver.Points(width), Height: driver.Points(height)}
 	var p driver.Point
-	if w.panelSide == driver.WindowPlaceDefault {
-		f := all[0].Frame
-		p = driver.Point{X: f.Origin.X + (f.Size.Width-size.Width)/2, Y: f.Origin.Y + f.Size.Height/3 - size.Height/2}
+	if w.panelSide == driver.WindowPlaceDefault && w.panelFramed {
+		p = w.panelOrigin
 	} else {
-		at := w.anchorBounds
-		center := driver.Point{X: at.Origin.X + at.Size.Width/2, Y: at.Origin.Y + at.Size.Height/2}
-		area := all[0].VisibleFrame
-		for _, d := range all {
-			if d.Frame.Contains(center) {
-				area = d.VisibleFrame
-				break
-			}
+		all := displays()
+		if len(all) == 0 {
+			return false
 		}
-		p, _ = driver.PlaceWindow(at, size, area, w.panelSide)
+		width, height := w.panelSize()
+		size := driver.Size{Width: driver.Points(width), Height: driver.Points(height)}
+		if w.panelSide == driver.WindowPlaceDefault {
+			f := all[0].Frame
+			p = driver.Point{X: f.Origin.X + (f.Size.Width-size.Width)/2, Y: f.Origin.Y + f.Size.Height/3 - size.Height/2}
+		} else {
+			at := w.anchorBounds
+			center := driver.Point{X: at.Origin.X + at.Size.Width/2, Y: at.Origin.Y + at.Size.Height/2}
+			area := all[0].VisibleFrame
+			for _, d := range all {
+				if d.Frame.Contains(center) {
+					area = d.VisibleFrame
+					break
+				}
+			}
+			p, _ = driver.PlaceWindow(at, size, area, w.panelSide, w.panelAlign)
+		}
 	}
 	// GDK's displays and sizes are in its logical pixels, X's in the device pixels of GDK's whole scale.
 	// A fitted panel moves and resizes in one XConfigureWindow request so a window manager cannot reply with a ConfigureNotify at the old size before GTK's frame clock applies gtk_window_set_default_size.
@@ -193,6 +220,10 @@ func (w *window) placePanel() bool {
 		x11MoveWindow(display, xid, x, y)
 	}
 	x11Flush(display)
+	if w.canPlace() {
+		watchX11Frames()
+	}
+	w.updateEnvironment()
 	return true
 }
 

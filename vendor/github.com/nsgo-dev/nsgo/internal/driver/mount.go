@@ -3,6 +3,7 @@ package driver
 import (
 	"fmt"
 	"image"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -100,7 +101,7 @@ const (
 	// ItemCanvas replaces a canvas's drawing (Drawing), in the view's
 	// coordinates.
 	ItemCanvas
-	// ItemSetClipboard puts Value on the clipboard.
+	// ItemSetClipboard puts Value on the clipboard. On marks it sensitive, a secret the platform keeps out of clipboard history, managers, other devices and its own previews where it can; Time, when positive, is how long until it expires, which platforms with a native expiration (iOS) set as well, while core sends ItemClearClipboard after it on every platform.
 	ItemSetClipboard
 	// ItemReadClipboard asks for what Clipboard names; the platform
 	// answers with EventClipboard carrying Count.
@@ -318,11 +319,12 @@ const (
 	// ItemBadge shows Count on the app's icon; 0 clears it.
 	ItemBadge
 	// ItemBiometricAvailability asks whether an enrolled biometric can be
-	// used; the platform answers with EventBiometric and its kind in Index.
+	// used (On false), or whether a device credential is configured (On true);
+	// the platform answers with EventBiometric and its kind (or 1/0) in Index.
 	ItemBiometricAvailability
 	// ItemBiometricAuthenticate asks the user to authenticate with the
-	// reason in Value; the platform answers with EventBiometric and its
-	// result in Index.
+	// reason in Value, allowing device credential fallback when On is true;
+	// the platform answers with EventBiometric and its result in Index.
 	ItemBiometricAuthenticate
 	// ItemQuitResponse answers EventQuitRequest Count, after the kinds Android's Protocol.java mirrors so that they keep their values. On permits the platform's pending termination request; false cancels it.
 	ItemQuitResponse
@@ -386,7 +388,8 @@ const (
 	// ItemGPU configures a KindGPU view's swapchain color/depth formats and sample count (GPU).
 	ItemGPU
 	// ItemSavePreflightAnswer answers EventSavePreflight Count. On permits
-	// the write and Value holds the reason for a refusal.
+	// the write, Value holds the reason for a refusal, and Data carries an
+	// optional uint32 attempt number when non-zero.
 	ItemSavePreflightAnswer
 	// ItemSaveFilePreflight is ItemSaveFile with preflight on Android's pipe.
 	// It keeps the existing save item's wire format unchanged.
@@ -421,13 +424,9 @@ const (
 	ItemNowPlaying
 	// ItemCapture requests a PNG of ID, or of the surface for zero. EventFiles answers Count with the bytes.
 	ItemCapture
-	// ItemOpenDirectory reopens a persisted directory grant named by Value
-	// (Directory.Token). EventFiles answers Count with Data (a Directory)
-	// or Text explaining why reopening failed.
+	// ItemOpenDirectory reopens a persisted directory grant named by Value (Directory.Token as the platform made it, ParseDirectoryToken's), On saying the grant was made for writing. EventFiles answers Count with Data (a Directory) or Text explaining why reopening failed.
 	ItemOpenDirectory
-	// ItemReleaseDirectory releases a persisted directory grant named by
-	// Value (Directory.Token). EventFiles answers Count with Text empty on
-	// success or the reason for failure.
+	// ItemReleaseDirectory releases a persisted directory grant named by Value and On as ItemOpenDirectory has them. EventFiles answers Count with Text empty on success or the reason for failure.
 	ItemReleaseDirectory
 	// ItemRenderDrawing plays RenderDrawing into an offscreen bitmap. EventFiles answers Count with *image.RGBA in Data.
 	ItemRenderDrawing
@@ -437,6 +436,16 @@ const (
 	ItemSetClipboardFiles
 	// ItemIdleTime asks for the time since the user's last input in any app and receives EventIdleTime with the same Count.
 	ItemIdleTime
+	// ItemAgeRange asks the platform for the user's age range and verification or supervision status (AgeRange); the platform answers with EventAgeRange carrying Count and Data an *AgeRangeAnswer. Sent only where the environment says AgeRange.
+	ItemAgeRange
+	// ItemWatchPointer starts (On) or stops observing global pointer events outside the app's windows; the platform reports them with EventPointerWatch. Sent only where Environment.CanWatchPointer is set.
+	ItemWatchPointer
+	// ItemTrimMemory asks the platform to drop its rebuildable unkept caches (encoded/decoded image caches and canvas images) after memory pressure handlers return. Count carries the MemoryPressure level.
+	ItemTrimMemory
+	// ItemClearTextSelection clears any active selectable-text highlight and cancels an in-progress text-selection drag.
+	ItemClearTextSelection
+	// ItemClearClipboard empties the clipboard if it still holds the text Value that this platform's last ItemSetClipboard put there, unchanged since; anything copied after it, by this app or another, stays. Core sends it when an ItemSetClipboard's Time runs out.
+	ItemClearClipboard
 )
 
 // EditAction is an editing action of an input's touch edit menu (ItemEditMenu, EventEditAction).
@@ -519,6 +528,7 @@ const (
 	BiometricFailure
 	BiometricCancelled
 	BiometricUnavailable
+	BiometricLockedOut
 )
 
 // NoBiometric is how a platform without biometric authentication answers a biometric request: no kind for availability, unavailable for authentication.
@@ -643,7 +653,7 @@ type MountItem struct {
 	BackTaken        bool          // ItemHistory
 	HeldKeys         bool          // ItemKeymap
 	HeldMouseButtons bool          // ItemKeymap
-	On               bool          // ItemDock, ItemSetLaunchAtLogin, ItemCheckForUpdates
+	On               bool          // ItemDock, ItemSetLaunchAtLogin, ItemCheckForUpdates, ItemOpenDirectory, ItemReleaseDirectory
 }
 
 func (m MountItem) Head() *PageHead               { v, _ := m.Payload.(*PageHead); return v }
@@ -703,6 +713,7 @@ func (m MountItem) AppleSignIn() *AppleSignInRequest {
 }
 func (m MountItem) Speak() *SpeakRequest           { v, _ := m.Payload.(*SpeakRequest); return v }
 func (m MountItem) Purchase() *PurchaseRequest     { v, _ := m.Payload.(*PurchaseRequest); return v }
+func (m MountItem) AgeRange() *AgeRangeRequest     { v, _ := m.Payload.(*AgeRangeRequest); return v }
 func (m MountItem) Notification() *Notification    { v, _ := m.Payload.(*Notification); return v }
 func (m MountItem) Permission() *PermissionRequest { v, _ := m.Payload.(*PermissionRequest); return v }
 func (m MountItem) Awake() *KeepAwake              { v, _ := m.Payload.(*KeepAwake); return v }
@@ -791,6 +802,8 @@ type MountBatch struct {
 	Sent time.Time
 	// Causes are what the commit followed from, recorded while TraceCauses is set; nil otherwise.
 	Causes *Causes
+	// DevOnly is true when every item in the batch belongs to DevTools' own overlay (core.UpdateHighlights), so in-process DevTools profilers skip their own UI updates.
+	DevOnly bool
 }
 
 // ViewStyle is everything a platform draws for a view itself.
@@ -1026,6 +1039,33 @@ const (
 	ImageSamplingNearest
 )
 
+// ImageColorSpace selects the color space of an image source's pixels or a
+// canvas image draw. The zero value is sRGB.
+type ImageColorSpace uint8
+
+const (
+	// ImageColorSpaceSRGB is standard sRGB (the zero value).
+	ImageColorSpaceSRGB ImageColorSpace = iota
+	// ImageColorSpaceDisplayP3 is Display P3 primaries with the sRGB transfer function.
+	ImageColorSpaceDisplayP3
+	// ImageColorSpaceExtendedLinearSRGB is linear-light extended-range sRGB (scRGB).
+	ImageColorSpaceExtendedLinearSRGB
+)
+
+// String returns a human-readable identifier for c.
+func (c ImageColorSpace) String() string {
+	switch c {
+	case ImageColorSpaceSRGB:
+		return "sRGB"
+	case ImageColorSpaceDisplayP3:
+		return "DisplayP3"
+	case ImageColorSpaceExtendedLinearSRGB:
+		return "ExtendedLinearSRGB"
+	default:
+		return "Unknown"
+	}
+}
+
 // ImageConfig is an image view's source and look.
 type ImageConfig struct {
 	Source       ImageSource
@@ -1035,6 +1075,8 @@ type ImageConfig struct {
 	BlurRadius   Points
 	FadeDuration time.Duration
 	MaxPixels    int
+	// Still decodes only the first frame of animated images and plays no frame animation.
+	Still        bool
 	HitTestAlpha float32
 	// Position is the style's ObjectPosition: where the fitted image sits
 	// (ResizeMode.Fit). It travels with the image, not the ViewStyle.
@@ -1105,6 +1147,37 @@ type ScreenConfig struct {
 	HeaderHeight Points
 	// Animation is how the screen enters and leaves.
 	Animation ScreenAnimation
+	// Search, when non-nil, configures a native search field hosted in the
+	// screen's header (UISearchController on iOS, NSSearchToolbarItem on macOS,
+	// expandable SearchView in Android's top app bar).
+	Search *ScreenSearchConfig
+}
+
+// ScreenSearchConfig configures a native search field hosted in a screen's
+// navigation header (core.HeaderSearch).
+type ScreenSearchConfig struct {
+	Text              string
+	Placeholder       string
+	HideWhenScrolling bool
+	Scopes            []string
+	SelectedScope     int
+	TestID            string
+}
+
+// Equal reports whether a and b describe the same header search configuration.
+func (a *ScreenSearchConfig) Equal(b *ScreenSearchConfig) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Text == b.Text &&
+		a.Placeholder == b.Placeholder &&
+		a.HideWhenScrolling == b.HideWhenScrolling &&
+		a.SelectedScope == b.SelectedScope &&
+		a.TestID == b.TestID &&
+		slices.Equal(a.Scopes, b.Scopes)
 }
 
 // Equal reports whether a and b describe the same screen header configuration.
@@ -1120,7 +1193,8 @@ func (a ScreenConfig) Equal(b ScreenConfig) bool {
 		a.Left == b.Left && a.Right == b.Right && a.TitleView == b.TitleView &&
 		a.TitleFills == b.TitleFills && a.Header == b.Header &&
 		a.RightSystemItem == b.RightSystemItem && a.RightSymbols == b.RightSymbols &&
-		a.HeaderHeight == b.HeaderHeight && a.Animation == b.Animation
+		a.HeaderHeight == b.HeaderHeight && a.Animation == b.Animation &&
+		a.Search.Equal(b.Search)
 }
 
 // HeaderSystemItem is a button iOS draws in a navigation bar in UIKit's
@@ -1208,6 +1282,9 @@ type InputConfig struct {
 	// commands (such as macOS Cocoa doCommandBySelector: actions) via
 	// EventTextCommand rather than applying them to the native field's own buffer.
 	ReportTextCommands bool
+	// ReportCaretDrag asks the backend to report a keyboard's caret
+	// control via EventCaretDrag rather than moving the field's selection.
+	ReportCaretDrag bool
 }
 
 // Equal reports whether a and b describe the same input configuration.
@@ -1224,7 +1301,7 @@ func (a InputConfig) Equal(b InputConfig) bool {
 		a.SelectionColor == b.SelectionColor && a.CaretColor == b.CaretColor &&
 		a.AccentColor == b.AccentColor && a.HideCaret == b.HideCaret &&
 		a.HideIndicator == b.HideIndicator && a.PasteBehavior == b.PasteBehavior &&
-		a.ReportTextCommands == b.ReportTextCommands
+		a.ReportTextCommands == b.ReportTextCommands && a.ReportCaretDrag == b.ReportCaretDrag
 }
 
 // KeyboardType picks a software keyboard.
@@ -1303,6 +1380,9 @@ type ViewProps struct {
 	// PanScrollHandoff: the view's pan shares a drag with the scroll view
 	// inside it where the drag starts, on iOS (View.PanScrollHandoff).
 	PanScrollHandoff bool
+	// ScrollTarget, when non-zero, names the scroll view that scrolls starting
+	// on this view go to (View.ScrollTarget).
+	ScrollTarget NodeID
 	// SelectionArea is a view's, Selectable and SelectionColor a text's.
 	SelectionArea  bool
 	Selectable     Selectable
@@ -1500,6 +1580,11 @@ type ScrollConfig struct {
 	// Edges are the effects at its sides, in the order of Edges: top,
 	// right, bottom, left.
 	Edges [4]ScrollEdge
+	// VirtualTotal, when greater than 0, maps the scroll bar onto the
+	// logical range [0, VirtualTotal] with Offset 0 at VirtualOrigin,
+	// while the scroll view itself scrolls 1:1 within its own content size.
+	VirtualTotal  float64
+	VirtualOrigin float64
 }
 
 // TextEngine prepares text for layout. The engine calls it on its own
@@ -1583,12 +1668,22 @@ const (
 	SelectableOff
 )
 
-// ImageSource is where an image comes from: a URI (https, file path, file:, data:), bytes, such as a file embedded with go:embed, pixels the app draws, or a retained offscreen canvas drawing.
+// Image load error kinds, mirroring core.ImageError.
+const (
+	ImageNetwork = "network"
+	ImageDecode  = "decode"
+)
+
+// ImageSource is where an image comes from: a URI (https, file path, file:, data:), bytes, such as a file embedded with go:embed (including KTX2), a GPU block-compressed texture (Compressed), pixels the app draws (Pixels), or a retained offscreen canvas drawing (Offscreen).
 type ImageSource struct {
 	URI  string
 	Data []byte
+	// Compressed, when set, holds a GPU block-compressed 2D texture (BC1/BC3/BC7, ETC2, or ASTC 4x4). Backends that draw images on the GPU upload it natively when the device supports Format; other backends and devices without Format decode level 0 to premultiplied RGBA once and cache it.
+	Compressed *CompressedImage
 	// Pixels, when set, is the image itself, premultiplied as image.RGBA is: nothing loads or decodes, and the view fires no load events and fades nothing in. The core copies it when the commit that carries a new Pixels or Version runs, so the app may write the next frame into the same buffer from then on, from its next RequestAnimationFrame callback for one. Without Size it measures its pixels in points. An Image's Source, a canvas's images and a Shader's Images take pixels; a Placeholder, which shows while a source loads, ignores them.
 	Pixels *image.RGBA
+	// Frozen promises the app never writes Pixels again, as for a decoded image it caches: the core then sends the buffer itself instead of a copy each time a view mounts it, unless its rows need packing at the origin.
+	Frozen bool
 	// Offscreen, when set, is a recorded 2D drawing that platforms render once into a retained offscreen surface keyed by (ID, Version) and reuse across frames without re-executing its drawing operations. Like Pixels, it loads nothing and fires no load events.
 	Offscreen *OffscreenCanvas
 	// Version tells frames written into the same Pixels apart: the same Pixels with another Version is shown again in place, the previous frame staying until the new one is drawn. For Offscreen it mirrors Offscreen.Version.
@@ -1602,11 +1697,22 @@ type ImageSource struct {
 	// Variants, for a source whose variants are not asset: files (a TSX
 	// bundle's data: URLs), are the URIs of the scales past 1x by scale.
 	Variants map[float32]string
+	// ColorSpace declares the color space of this image source's pixels (zero value is ImageColorSpaceSRGB).
+	// For Pixels buffers and canvas image draws, backends that support wide color tag the image with
+	// this space; Linux (Cairo) draws sRGB only.
+	ColorSpace ImageColorSpace
 	// sourceCheck, when non-nil, validates HTTP redirect hops and local file
 	// re-checks in imageload. Core sets it for restricted scopes via
 	// SetImageSourceCheck.
 	sourceCheck func(url string) error
+	// svgKey identifies a normalized SVG document produced by driver.SVG on
+	// js/wasm so web backends can cache it separately and skip byte hashing.
+	svgKey string
 }
+
+// IsSVGSource reports whether s is a browser-rendered SVG document produced by
+// driver.SVG on js/wasm.
+func IsSVGSource(s ImageSource) bool { return s.svgKey != "" }
 
 // Density returns the pixels a point of the image s names has: an
 // offscreen canvas's backing scale, the density an "asset:" file's name
@@ -1633,30 +1739,41 @@ func (s ImageSource) Density() float32 {
 	return float32(d)
 }
 
-// Key returns a string naming the image s loads, for caches: its URI, a digest of its bytes, an offscreen canvas's ID and version, or where its pixels are and their version. Bytes are named by what they hold, not where: a collected buffer's address can come back in a new buffer of the same length, which must not be handed the image cached for the old one (#738).
+// Key returns a string naming the image s loads, for caches: its URI, a digest of its bytes or compressed blocks, an offscreen canvas's ID and version, or where its pixels are and their version. Bytes are named by what they hold, not where: a collected buffer's address can come back in a new buffer of the same length, which must not be handed the image cached for the old one (#738).
 func (s ImageSource) Key() string {
-	if s.Offscreen != nil {
-		return fmt.Sprintf("offscreen:%d:%d", s.Offscreen.ID, s.Offscreen.Version)
+	var key string
+	switch {
+	case s.svgKey != "":
+		key = s.svgKey
+	case s.Offscreen != nil:
+		key = fmt.Sprintf("offscreen:%d:%d", s.Offscreen.ID, s.Offscreen.Version)
+	case s.Pixels != nil:
+		key = fmt.Sprintf("pixels:%p:%d", s.Pixels, s.Version)
+	case s.Compressed != nil:
+		key = s.Compressed.Key()
+	case len(s.Data) > 0:
+		key = fmt.Sprintf("data:%x", Sum256(s.Data))
+	default:
+		key = s.URI
 	}
-	if s.Pixels != nil {
-		return fmt.Sprintf("pixels:%p:%d", s.Pixels, s.Version)
+	if key != "" && s.ColorSpace != ImageColorSpaceSRGB {
+		return fmt.Sprintf("%s|cs:%d", key, s.ColorSpace)
 	}
-	if len(s.Data) > 0 {
-		return fmt.Sprintf("data:%x", Sum256(s.Data))
-	}
-	return s.URI
+	return key
 }
 
-// Same reports whether s and o load the same image: inline data must be the same bytes, not equal ones, pixels the same buffer at the same Version, and offscreen canvases the same ID and Version.
+// Same reports whether s and o load the same image: inline data must be the same bytes, not equal ones, compressed images the same descriptor and backing slices, pixels the same buffer at the same Version, and offscreen canvases the same ID and Version.
 func (s ImageSource) Same(o ImageSource) bool {
 	return s.URI == o.URI && s.Size == o.Size && s.Scales == o.Scales && len(s.Data) == len(o.Data) &&
-		(len(s.Data) == 0 || &s.Data[0] == &o.Data[0]) && s.Pixels == o.Pixels && s.Offscreen.Same(o.Offscreen) && s.Version == o.Version &&
-		(s.sourceCheck != nil) == (o.sourceCheck != nil)
+		(len(s.Data) == 0 || &s.Data[0] == &o.Data[0]) && s.Compressed.Same(o.Compressed) &&
+		s.Pixels == o.Pixels && s.Frozen == o.Frozen && s.Offscreen.Same(o.Offscreen) && s.Version == o.Version &&
+		s.ColorSpace == o.ColorSpace &&
+		(s.sourceCheck != nil) == (o.sourceCheck != nil) && s.svgKey == o.svgKey
 }
 
 // Empty reports whether s names no image.
 func (s ImageSource) Empty() bool {
-	return s.URI == "" && len(s.Data) == 0 && s.Pixels == nil && s.Offscreen == nil
+	return s.URI == "" && len(s.Data) == 0 && s.Compressed == nil && s.Pixels == nil && s.Offscreen == nil
 }
 
 // CopyPixels returns a copy of img's pixels in a buffer of its own, at the origin with rows of 4 bytes a pixel, as the core hands them to a platform; nil for nil.
@@ -1676,6 +1793,12 @@ func CopyPixels(img *image.RGBA) *image.RGBA {
 		copy(out.Pix[y*row:(y+1)*row], img.Pix[at:at+row])
 	}
 	return out
+}
+
+// Packed reports whether img already sits at the origin with rows of 4 bytes a pixel, as CopyPixels returns them.
+func Packed(img *image.RGBA) bool {
+	b := img.Rect
+	return b.Min == image.Point{} && img.Stride == 4*b.Dx() && len(img.Pix) >= img.Stride*b.Dy()
 }
 
 // ResizeMode fits an image or a video into its view. The zero value is
@@ -1711,17 +1834,82 @@ const (
 	ModalFormSheet
 )
 
-// Orientation is a set of interface orientations.
+// Orientation is a bitmask of interface orientations, named after UIKit's
+// UIInterfaceOrientation. In UIKit, interface orientation describes how the
+// interface is rotated relative to the device, which is opposite to
+// UIDeviceOrientation for landscape: OrientationLandscapeLeft has the device's
+// natural bottom (home edge) on the left and its natural top (camera/notch) on
+// the right (device turned 90° clockwise from portrait);
+// OrientationLandscapeRight has the natural bottom on the right and the natural
+// top on the left (device turned 90° counter-clockwise from portrait).
 type Orientation uint8
 
 const (
+	// OrientationPortrait is upright, with the device's natural top at the top
+	// and its natural bottom at the bottom.
 	OrientationPortrait Orientation = 1 << iota
+	// OrientationPortraitUpsideDown is rotated 180°, with the device's natural
+	// bottom at the top and its natural top at the bottom.
 	OrientationPortraitUpsideDown
+	// OrientationLandscapeLeft is landscape with the device's natural bottom
+	// (home edge) on the left and its natural top (camera/notch) on the right
+	// (UIKit UIInterfaceOrientationLandscapeLeft).
 	OrientationLandscapeLeft
+	// OrientationLandscapeRight is landscape with the device's natural bottom
+	// (home edge) on the right and its natural top (camera/notch) on the left
+	// (UIKit UIInterfaceOrientationLandscapeRight).
 	OrientationLandscapeRight
 
 	OrientationLandscape = OrientationLandscapeLeft | OrientationLandscapeRight
 )
+
+// SingleOrientation returns o if it names one of the four interface
+// orientations, or 0 otherwise.
+func SingleOrientation(o Orientation) Orientation {
+	switch o {
+	case OrientationPortrait, OrientationPortraitUpsideDown, OrientationLandscapeLeft, OrientationLandscapeRight:
+		return o
+	default:
+		return 0
+	}
+}
+
+// String returns the orientation's name, or "|" between names for a mask.
+func (o Orientation) String() string {
+	switch o {
+	case 0:
+		return "unknown"
+	case OrientationPortrait:
+		return "portrait"
+	case OrientationPortraitUpsideDown:
+		return "portrait-upside-down"
+	case OrientationLandscapeLeft:
+		return "landscape-left"
+	case OrientationLandscapeRight:
+		return "landscape-right"
+	}
+	var out string
+	for _, part := range []struct {
+		bit  Orientation
+		name string
+	}{
+		{OrientationPortrait, "portrait"},
+		{OrientationPortraitUpsideDown, "portrait-upside-down"},
+		{OrientationLandscapeLeft, "landscape-left"},
+		{OrientationLandscapeRight, "landscape-right"},
+	} {
+		if o&part.bit != 0 {
+			if out != "" {
+				out += "|"
+			}
+			out += part.name
+		}
+	}
+	if out == "" {
+		return "unknown"
+	}
+	return out
+}
 
 // ScreenAnimation is how a screen of a stack enters and leaves: a push
 // takes the pushed screen's, a pop the popped one's. ScreenDefault is the
@@ -1760,7 +1948,7 @@ func (a ModalAnimation) Duration() time.Duration {
 // Same reports whether a and b show the same image the same way.
 func (a ImageConfig) Same(b ImageConfig) bool {
 	return a.Source.Same(b.Source) && a.Placeholder.Same(b.Placeholder) && a.ResizeMode == b.ResizeMode && a.Sampling == b.Sampling &&
-		a.BlurRadius == b.BlurRadius && a.FadeDuration == b.FadeDuration && a.MaxPixels == b.MaxPixels && a.HitTestAlpha == b.HitTestAlpha && a.Position == b.Position
+		a.BlurRadius == b.BlurRadius && a.FadeDuration == b.FadeDuration && a.MaxPixels == b.MaxPixels && a.Still == b.Still && a.HitTestAlpha == b.HitTestAlpha && a.Position == b.Position
 }
 
 // ObjectPosition is where an image sits in its view once its ResizeMode
@@ -1895,6 +2083,8 @@ type VideoConfig struct {
 	ProgressInterval     time.Duration
 	AudioSource          string
 	AudioSession         AudioSession
+	// PreserveState opts into checkpointing and restoring playback position, rate and play state across native surface detach/reattach on Android.
+	PreserveState bool
 }
 
 // AudioSession is what a video's sound does to the rest of the device's

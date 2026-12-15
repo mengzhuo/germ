@@ -321,7 +321,7 @@ func trayMenuWaitCallback(data uintptr) int32 {
 
 func trayNameAcquired(bus, name, data uintptr) {
 	w := windowOf(data)
-	if w == nil || w.closing {
+	if w == nil || w.closing.Load() {
 		return
 	}
 	tr := w.trayOn(bus)
@@ -354,7 +354,7 @@ func (w *window) trayOn(bus uintptr) *linuxTray {
 func trayMethodCall(conn, sender, path, iface, method, params, invocation, data uintptr) {
 	w := windowOf(data)
 	var tr *linuxTray
-	if w != nil && w.engine != nil && !w.closing {
+	if w != nil && w.engine != nil && !w.closing.Load() {
 		tr = w.trayOn(conn)
 	}
 	if tr == nil {
@@ -367,11 +367,18 @@ func trayMethodCall(conn, sender, path, iface, method, params, invocation, data 
 	}
 	switch goString(method) {
 	case "Activate":
-		w.engine.Dispatch(driver.Event{Kind: driver.EventTray, Count: tr.cfg.ID, Index: 0})
+		w.clickTray(tr, 0)
 	case "SecondaryActivate", "ContextMenu":
-		w.engine.Dispatch(driver.Event{Kind: driver.EventTray, Count: tr.cfg.ID, Index: 1})
+		w.clickTray(tr, 1)
 	}
 	returnTray(invocation)
+}
+
+func (w *window) clickTray(tr *linuxTray, index int) {
+	if w.engine == nil || w.closing.Load() {
+		return
+	}
+	w.engine.Dispatch(driver.Event{Kind: driver.EventTray, Count: tr.cfg.ID, Index: index})
 }
 
 func trayGetProperty(conn, sender, path, iface, property uintptr, err, data uintptr) uintptr {

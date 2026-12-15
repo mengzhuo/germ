@@ -3,11 +3,10 @@
 package macos
 
 import (
-	"log"
-
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
 )
 
@@ -77,25 +76,55 @@ func (s *surface) setSkipTaskbar(on bool) {
 	w.Send(sel("setCollectionBehavior:"), behavior)
 }
 
-// setExcludedFromCapture sets the window's sharing type to none, which AppKit documents as keeping its contents from other processes, so screenshots, screen recordings and screen sharing leave it out, or back to read-only, AppKit's default. The window server may keep a window that already has its window-server window at none, as macOS 26 was seen to in a session without a display, so excludedFromCapture follows the sharing type the window reports afterwards, not the one asked for, and the app's log says when the two differ.
+// Window sharing types AppKit uses for setSharingType:/sharingType.
+const (
+	windowSharingNone     = 0
+	windowSharingReadOnly = 1
+)
+
+// setExcludedFromCapture sets the window's sharing type to none, which AppKit documents as keeping its contents from other processes, so screenshots, screen recordings and screen sharing leave it out, or back to read-only, AppKit's default. The window server may keep a window that already has its window-server window at none, as macOS 26 was seen to in a session without a display, so excludedFromCapture follows the sharing type the window reports afterwards, not the one asked for, and the app's log says when the two differ. On a test host window (s.test != nil), the window's sharing type stays readable so nsgotest screenshots capture WindowServer's composited pixels while excludedFromCapture still tracks the exclusion state for Scope.Capture.
 func (s *surface) setExcludedFromCapture(on bool) {
 	if s.window == 0 {
 		return
 	}
-	const sharingNone, sharingReadOnly = 0, 1
-	sharing := uint(sharingReadOnly)
+	if s.test != nil {
+		s.excludedFromCapture = on
+		return
+	}
+	sharing := uint(windowSharingReadOnly)
 	if on {
-		sharing = sharingNone
+		sharing = windowSharingNone
 	}
 	s.window.Send(sel("setSharingType:"), sharing)
 	got := objc.Send[uint](s.window, sel("sharingType"))
-	s.excludedFromCapture = got == sharingNone
+	s.excludedFromCapture = got == windowSharingNone
 	if got != sharing {
-		log.Printf("nsgo: the window reports sharing type %d after it was set to %d; excluded from capture: %t", got, sharing, s.excludedFromCapture)
+		logging.Warnf("nsgo: the window reports sharing type %d after it was set to %d; excluded from capture: %t", got, sharing, s.excludedFromCapture)
 	}
 }
 
 // ownWindow reports whether the surface shows in a window of its own, which turns transparent and leaves the Window menu: not a view a host embeds, the app's own surface or a tray icon's, which show in none, or a panel.
 func (s *surface) ownWindow() bool {
 	return !s.embedded && s.window != 0 && s.kind == driver.SurfaceWindow
+}
+
+// hostEmbedded reports whether the surface is a view embedded in another host's window (NewView), rather than a surface owned by an NSGo app (including a tray icon's view inside a status item button).
+func (s *surface) hostEmbedded() bool {
+	return s.embedded && s.kind != driver.SurfaceTrayIcon
+}
+
+// windowCapabilities reports what desktop windows and panels the app opens can do on macOS, known from startup even in the app's own scope or a tray icon's before any window opens; zero for a host-embedded view.
+func (s *surface) windowCapabilities() driver.WindowCapabilities {
+	if s.hostEmbedded() {
+		return driver.WindowCapabilities{}
+	}
+	return driver.WindowCapabilities{
+		Place:              true,
+		Level:              true,
+		Transparent:        true,
+		ExcludeFromCapture: true,
+		SkipTaskbar:        true,
+		Workspaces:         true,
+		DockPanels:         true,
+	}
 }

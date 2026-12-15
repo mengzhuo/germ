@@ -93,10 +93,15 @@ func (s *surface) redrawGradients(v *view) {
 // on the individual transform properties and an additive opacity, so it
 // goes on top of the view's own transform and opacity.
 func (s *surface) setKeyframes(v *view, a driver.KeyframeAnimation) {
-	if a == v.keyframes {
+	if s.motionReduced() {
+		a = driver.KeyframeAnimation{}
+	}
+	baseOpacity := v.viewStyle().Opacity
+	if a.Equal(v.keyframes) && (!a.Active() || baseOpacity == v.keyframeOpacity) {
 		return
 	}
 	v.keyframes = a
+	v.keyframeOpacity = baseOpacity
 	for _, anim := range v.running {
 		anim.Call("cancel")
 	}
@@ -119,8 +124,8 @@ func (s *surface) setKeyframes(v *view, a driver.KeyframeAnimation) {
 		}
 		moves = append(moves, map[string]any{"offset": k.Offset, "easing": ease,
 			"rotate": fmt.Sprintf("%gdeg", k.Rotate), "scale": fmt.Sprint(k.Scale),
-			"translate": fmt.Sprintf("0 %g%%", k.TranslateY*100)})
-		fades = append(fades, map[string]any{"offset": k.Offset, "easing": ease, "opacity": k.Opacity - 1})
+			"translate": fmt.Sprintf("%g%% %g%%", k.TranslateX*100, k.TranslateY*100)})
+		fades = append(fades, map[string]any{"offset": k.Offset, "easing": ease, "opacity": baseOpacity * (k.Opacity - 1)})
 	}
 	v.running = append(v.running, v.el.Call("animate", moves, timing))
 	fade := map[string]any{"composite": "add"}
@@ -135,4 +140,5 @@ func (v *view) stopKeyframes() {
 	}
 	v.running = nil
 	v.keyframes = driver.KeyframeAnimation{}
+	v.keyframeOpacity = 0
 }

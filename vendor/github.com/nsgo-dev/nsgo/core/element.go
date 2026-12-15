@@ -83,6 +83,10 @@ type View struct {
 	Responder      *Responder
 	// NoFocus keeps a view that takes presses out of the keyboard focus's Tab stops on desktops and the web: a backdrop that closes a popover, rows a list moves through with the arrow keys.
 	NoFocus bool
+	// NoScrollAnchor opts a view (and its subtree) out of being chosen as
+	// the anchor by an ancestor Scroll with AnchorContent, mirroring CSS
+	// overflow-anchor: none: a top loading header or virtual-list spacer.
+	NoScrollAnchor bool
 	// Focusable, when set, says whether the view is a Tab stop on desktops and the web, over NoFocus and whether it takes presses, following what it reads: a chart in a pressable card takes keys while focused without taking presses of its own, and a group of radios keeps one of them a stop. Return and Space press a stop only when it takes presses.
 	Focusable func() bool
 	// Follow names the view whose frame this absolutely positioned view
@@ -94,6 +98,13 @@ type View struct {
 	// when it moves to another view.
 	Follow           func() *Ref
 	FollowTransition *LayoutTransition
+	// ScrollTarget, when set, names the scroll view that scrolls over this
+	// view go to: a desktop's wheel and touchpad over the view go to it, and a
+	// drag on Android that starts on the view and goes along the target's
+	// axis drags it. On iOS, vertical drags move vertical targets with bounce
+	// and glide. Views inside that take the drag keep it. The function is
+	// reactive, so it may name the scroll view shown now.
+	ScrollTarget func() *Ref
 	// MatchID makes the view one with a view of the same ID that the
 	// commit inserting it removes, as SwiftUI's matchedGeometryEffect and
 	// Motion's layoutId: under Scope.AnimateLayout's Update, it moves and
@@ -400,13 +411,21 @@ type Span struct {
 	Class       string
 	Content     string
 	ContentFunc func() string
-	// Style's text fields merge over the Text's. Background and CornerRadius draw a box behind the span's characters on each line, and BackgroundInsetTop and BackgroundInsetBottom inset that box vertically. Cursor overrides the containing Text's cursor over these characters when it is not Auto. Opacity fades the span's characters, their decorations and background, as a reply's new words fade in, without laying the text out again.
+	// Style's text fields merge over the Text's. Background and CornerRadius draw a box behind the span's characters on each line, and BackgroundInsetTop and BackgroundInsetBottom inset that box vertically. Cursor overrides the containing Text's cursor over these characters when it is not Auto. Opacity fades the span's characters, their decorations and background, as a reply's new words fade in, without laying the text out again. Hover merges over the rest while the mouse is on the span's characters, on whichever of its lines.
 	Style     Style
 	StyleFunc func() Style
 	// OnPress and OnLongPress take the presses on the span's characters,
 	// over the Text's.
 	OnPress     func(PressEvent)
 	OnLongPress func(PressEvent)
+	// OnMouseEnter and OnMouseLeave follow the mouse onto the span's
+	// characters and off them, as one run across its lines.
+	OnMouseEnter, OnMouseLeave func(MouseEvent)
+	// Tooltip shows above the line of the span under the mouse, as a
+	// View's Tooltip does for the pointer: once it has rested on the
+	// span's characters for half a second on desktops, until it leaves
+	// them or presses.
+	Tooltip Node
 	// Attachment, when set, is a view in the text's lines in place of Content: laid out at its content size, it wraps with the words around it and takes its own presses. Style is then its view's style, and Style.VerticalAlign places it in its line, else the VerticalAlign of the one view Attachment makes; aligned to the baseline, the first text line inside the view supplies its baseline, and an Em canvas puts its own baseline on the line's (Canvas.Em). Content is then what copying text takes in its place, as a formula copies as its TeX, and without it a copy leaves the attachment out; screen readers read the attachment's labels instead. When a Text's SpansFunc runs again, each attachment the new spans hold again, with the same Class and Style, keeps its view, whatever text lies around it and wherever it moves among the others; only the new ones are made, and those the spans no longer hold go. An attachment is the same as the same pointer, or as an equal value of a type that compares; a Func, or a struct holding a func or a slice, as View does, is never the same, so a SpansFunc that should keep such an attachment's view gives a pointer to it, made once.
 	Attachment Node
 	// CopyItem supplies extra clipboard representations (such as application/mathml+xml and text/x-tex) when a selection copies this single attachment; Content still supplies its plain text.
@@ -502,7 +521,7 @@ type Input struct {
 	// OnCaretMove receives where the caret is while the input has the
 	// focus, whenever it moves: with the selection, and when the text
 	// scrolls or wraps again. Something that opens at the caret, such as
-	// an @-mention's suggestions, anchors to its PageBounds.
+	// an @-mention's suggestions, anchors to its Page.
 	OnCaretMove func(CaretEvent)
 	// OnPaste receives what the user pastes, before the text it inserts
 	// is reported; PasteBehavior PasteReport keeps the text out. Images
@@ -512,6 +531,13 @@ type Input struct {
 	OnEditAction func(EditAction)
 	// OnTextCommand, set, takes the editing commands the platform's key bindings give the input, so the field no longer runs them on its own text: an editor that draws its own text, behind a hidden sink, runs them on its document instead. macOS and iOS report them, named by Cocoa's NSResponder selectors ("moveToBeginningOfParagraph:", "deleteToEndOfParagraph:", "yank:"): macOS from Control and Emacs keys and ~/Library/KeyBindings alike, iOS from a hardware keyboard's standard Control and Emacs keys; neither while an input method composes.
 	OnTextCommand func(command string)
+	// OnCaretDrag, set, takes a keyboard's caret control, as iOS's
+	// trackpad on a held space bar, so the field no longer moves its own
+	// selection: an editor that draws its own text, behind a hidden sink,
+	// moves its caret through its own lines instead. It hears the drag
+	// begin, move and end, with its offset from where it began; iOS
+	// reports it, never while an input method composes.
+	OnCaretDrag   func(CaretDrag)
 	PasteBehavior PasteBehavior
 	// OnScroll receives a multiline field's scroll offset as its text scrolls.
 	OnScroll  func(ScrollEvent)
@@ -618,8 +644,15 @@ type Scroll struct {
 	// OffsetValues follow the offset on the platform's main thread, in
 	// the same frame as it scrolls.
 	OffsetValues AnimatedXY
-	OnLayout     func(Bounds)
-	Ref          *Ref
+	// VirtualRange, when Total exceeds the scroll view's content size,
+	// places and sizes the scroll bar within [0, Total] at Origin + Offset
+	// while the scroll view itself scrolls 1:1 over its own content.
+	// Dragging the scroll bar reports the requested logical offset to
+	// OnVirtualScroll.
+	VirtualRange    func() ScrollRange
+	OnVirtualScroll func(float64)
+	OnLayout        func(Bounds)
+	Ref             *Ref
 	// Role and Label are what it is for assistive technology, as a list
 	// box's, and Busy says it is still loading.
 	Role      Role
@@ -640,6 +673,10 @@ func (s Scroll) mountIn(t *Tree, cx *Scope, parent *node) { t.mountScroll(cx, pa
 type Ref struct {
 	t *Tree
 	n *node
+	// virtualBar marks the ref passed to a Scroll's own ScrollbarMaker so
+	// WatchScroll and ScrollTo map through VirtualRange while the app's
+	// own Ref keeps the scroll view's 1:1 window coordinates.
+	virtualBar bool
 }
 
 // placed reports whether a live element carries the ref in the tree.
@@ -733,13 +770,34 @@ func (r *Ref) Focus() {
 	}
 }
 
+// effectiveFocus returns the element that holds focus now, accounting for
+// pending ItemFocus or ItemBlur commands queued in the current turn before
+// they commit to the platform.
+func (t *Tree) effectiveFocus() *node {
+	for _, it := range slices.Backward(t.commands) {
+		switch it.Kind {
+		case driver.ItemFocus:
+			if n := t.nodes[it.ID]; n != nil && !n.deleted {
+				return n
+			}
+			return nil
+		case driver.ItemBlur:
+			if t.focus != nil && it.ID == t.focus.id {
+				return nil
+			}
+		}
+	}
+	return t.focus
+}
+
 // HoldsFocus reports whether the keyboard focus is on the element or
-// inside it, as the platform last reported it; it is not tracked.
+// inside it, as the platform last reported it or as pending focus commands
+// in this turn have moved it; it is not tracked.
 func (r *Ref) HoldsFocus() bool {
 	if r == nil || r.n == nil || r.n.deleted {
 		return false
 	}
-	for n := r.t.focus; n != nil; n = n.parent {
+	for n := r.t.effectiveFocus(); n != nil; n = n.parent {
 		if n == r.n {
 			return true
 		}
@@ -795,6 +853,10 @@ func (r *Ref) ScrollTo(at Point, animated bool) {
 		return
 	}
 	if r.n.scroll != nil {
+		if r.virtualBar && r.n.scroll.config.VirtualTotal > 0 {
+			r.t.virtualBarScrollTo(r.n, at)
+			return
+		}
 		r.t.scrollTo(r.n, at, animated)
 		return
 	}
@@ -848,6 +910,29 @@ func (r *Ref) dropScrollBy() {
 	}
 }
 
+// BeginScrollDrag reports that the user took hold of the element, a
+// Scroll or List, through a control drawn over it, such as
+// base.Scrollbar's thumb: its OnScrollDragStart runs, as for a finger or
+// the platform's scroll bar.
+func (r *Ref) BeginScrollDrag() { r.reportScrollDrag(driver.EventScrollDragStart) }
+
+// EndScrollDrag reports that the user let go of what BeginScrollDrag
+// took: OnScrollDragEnd runs, then OnScrollEnd, as for the platform's
+// scroll bar let go where nothing moves on.
+func (r *Ref) EndScrollDrag() {
+	r.reportScrollDrag(driver.EventScrollDragEnd)
+	r.reportScrollDrag(driver.EventScrollEnd)
+}
+
+func (r *Ref) reportScrollDrag(kind driver.EventKind) {
+	if !r.placed() {
+		return
+	}
+	if n := r.scroller(); n != nil {
+		r.t.dispatchScroll(n, driver.Event{Kind: kind, ID: n.id, Point: n.scroll.Offset})
+	}
+}
+
 // ScrollToEnd scrolls the element, a Scroll, List or multiline Input, to the end of its content. A list keeps following the end as the rows there are
 // measured, until the user scrolls away.
 func (r *Ref) ScrollToEnd(animated bool) {
@@ -869,7 +954,7 @@ func (r *Ref) ScrollToEnd(animated bool) {
 		return
 	}
 	if in := r.n.input; in != nil && in.config.Multiline {
-		content := r.t.inputScrollEvent(r.n, in.scroll.offset).ContentSize
+		content := r.t.inputScrollEvent(r.n, in.scroll.Offset).ContentSize
 		end := Point{Y: max(content.Height-r.n.frame.Size.Height, 0)}
 		r.t.scrollInputTo(r.n, end, animated)
 	}
@@ -935,6 +1020,9 @@ type Image struct {
 	// leaves it to the view's size. Only Apple targets apply it so far,
 	// and not to nearest sampling, Pixels or SVG sources.
 	MaxPixels int
+	// Still decodes only the first frame of animated images (GIF, WebP,
+	// APNG) and attaches no frame animation.
+	Still bool
 	// HitTestAlpha is the minimum picture opacity, from 0 to 1, at which
 	// a painted window takes the pointer on macOS and Windows. Zero
 	// counts the whole image view.
@@ -985,7 +1073,7 @@ type Overlay struct {
 	AnchorContent bool
 	// AnchorBounds, when set and Anchor is not, places the overlay beside
 	// the bounds it returns in the surface, again when they change: an
-	// input's caret (CaretEvent.PageBounds), or a point.
+	// input's caret (CaretEvent.Page), or a point.
 	AnchorBounds func() Bounds
 	// Centered centers an overlay with no anchor in its host along each
 	// axis its insets leave open, as a dialog that leaves the page usable.
@@ -1141,6 +1229,27 @@ func (s Stack) Render(*Scope) Node { return s }
 
 func (s Stack) mountIn(t *Tree, cx *Scope, parent *node) { t.mountStack(cx, parent, s) }
 
+// HeaderSearch configures a search field hosted in a Screen's navigation
+// header: a UISearchController on iOS, an NSSearchToolbarItem in the window
+// toolbar on macOS, an expandable search bar in Android's top app bar, and an
+// inline search input in ui.NavHeader elsewhere.
+type HeaderSearch struct {
+	Text              string
+	TextFunc          func() string
+	Placeholder       string
+	PlaceholderFunc   func() string
+	OnChange          func(string)
+	OnSubmit          func(string)
+	OnCancel          func()
+	HideWhenScrolling bool
+	Scopes            []string
+	ScopesFunc        func() []string
+	SelectedScope     int
+	SelectedScopeFunc func() int
+	OnScopeChange     func(int)
+	TestID            string
+}
+
 // Screen is one page of a Stack, filling it: the core's part of
 // base.NavPage, which apps use.
 //
@@ -1153,6 +1262,11 @@ type Screen struct {
 	Title     string
 	TitleFunc func() string
 	Header    Node
+	// Search puts a native search field in the page header: a
+	// UISearchController on iOS, an NSSearchToolbarItem in the window's
+	// toolbar on macOS, an expandable search field in Android's top app bar,
+	// and an inline search input in ui.NavHeader elsewhere.
+	Search *HeaderSearch
 	// HeaderLeft, HeaderRight and HeaderTitle are views the system header shows at its start, at its end and in place of the title. HeaderLeft and HeaderRight take their content's size; HeaderTitle fills the room the bar leaves between its ends when its views grow or take a percentage width, and otherwise takes its content's size bounded by that room.
 	HeaderLeft, HeaderRight, HeaderTitle Node
 	// IOS and Android hold what only their platform's header has.

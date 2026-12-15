@@ -74,12 +74,25 @@ func (a *App) Surface(selector string) *Surface {
 // Config returns the surface's opening configuration.
 func (s *Surface) Config() SurfaceConfig { return s.config }
 
+// Window returns the window commands this surface sent, oldest first.
+func (s *Surface) Window() []WindowRequest {
+	s.app.t.Helper()
+	s.app.Settle()
+	return slices.Clone(s.model.Window)
+}
+
 // SystemGestures returns this surface's combined system gesture request.
 func (s *Surface) SystemGestures() core.SystemGestureOptions {
 	s.app.t.Helper()
 	options := s.open().SystemGestures
 	options.AndroidRects = slices.Clone(options.AndroidRects)
 	return options
+}
+
+// PreferredFrameRate returns the frame rate range the app last requested for this surface, or the zero range when none was requested.
+func (s *Surface) PreferredFrameRate() core.FrameRateRange {
+	s.app.t.Helper()
+	return s.open().PreferredFrameRate()
 }
 
 // DragTo drags source onto target inside this surface.
@@ -182,6 +195,7 @@ func (a *App) closeSurface(id uint32) {
 		}
 		delete(a.surfaceModels, id)
 	}
+	delete(a.panels, id)
 }
 
 // surfaceWork reports whether any modeled headless surface needs another frame.

@@ -140,6 +140,10 @@ func (t *tree) apply(b *driver.MountBatch) {
 			if t.quit != nil {
 				t.quit()
 			}
+		case driver.ItemWindow:
+			if w := it.Window(); w != nil && w.Action == driver.WindowDestroy && t.quit != nil {
+				t.quit()
+			}
 		case driver.ItemAlert:
 			if it.Alert() != nil {
 				t.emit(driver.Event{Kind: driver.EventAlert, Count: it.Alert().ID, Index: -1})
@@ -150,22 +154,63 @@ func (t *tree) apply(b *driver.MountBatch) {
 			if it.WebCommand == driver.WebSnapshotPage {
 				t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoWebSnapshot})
 			}
-		case driver.ItemPickFiles, driver.ItemPickDirectories, driver.ItemSaveFile, driver.ItemShare:
+		case driver.ItemPickFiles:
 			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count})
+		case driver.ItemPickDirectories:
+			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDirectoryPicker})
+		case driver.ItemPickImages:
+			t.emit(driver.Event{Kind: driver.EventPick, Count: it.Count})
+		case driver.ItemSaveFile:
+			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoSaveDialog})
+		case driver.ItemShare:
+			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoShareSheet})
+		case driver.ItemOpenFile:
+			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoFileOpener})
+		case driver.ItemRevealFile:
+			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoFileRevealer})
+		case driver.ItemTrashFile:
+			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoTrash})
+		case driver.ItemInstallPackage:
+			t.emit(driver.NoPackageInstaller(it.Count))
 		case driver.ItemOpenDirectory, driver.ItemReleaseDirectory:
 			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDirectoryPersistence})
+		case driver.ItemDiskSpace:
+			t.emit(driver.DiskSpaceEvent(it.Count, driver.DiskSpace{}, driver.ErrDiskSpaceUnavailable))
+		case driver.ItemPermission:
+			if p := it.Permission(); p != nil {
+				driver.AnswerPermission(it.Count, *p, func(string) int { return driver.PermissionUnavailable }, t.emit)
+			}
+		case driver.ItemSensor:
+			if s := it.Sensor(); s != nil && s.Command != driver.SensorStop {
+				t.emit(driver.NoSensor(&it))
+			}
+		case driver.ItemAuthSession:
+			if ev, ok := driver.NoAuthSession(&it); ok {
+				t.emit(ev)
+			}
+		case driver.ItemWebCookies:
+			t.emit(driver.NoWebCookies(&it))
+		case driver.ItemPopupMenu, driver.ItemTrayMenu:
+			t.emit(driver.Event{Kind: driver.EventMenuClosed, Count: it.Count})
+		case driver.ItemCheckForUpdates:
+			if it.Count != 0 {
+				t.emit(driver.Event{Kind: driver.EventUpdate, Count: it.Count,
+					Data: &driver.Update{Err: "the terminal backend has no updater"}})
+			}
 		case driver.ItemOpenURL:
 			t.emit(driver.Event{Kind: driver.EventOpenURL, Count: it.Count})
 		case driver.ItemImageInfo:
 			t.emit(driver.Event{Kind: driver.EventImageInfo, Count: it.Count, Text: "images are not supported by the terminal backend"})
 		case driver.ItemDismissKeyboard:
 			t.setFocus(nil)
-		case driver.ItemSetClipboard, driver.ItemReadClipboard, driver.ItemSetClipboardImage:
+		case driver.ItemSetClipboard, driver.ItemClearClipboard, driver.ItemReadClipboard, driver.ItemSetClipboardImage:
 			if ev, answer, _ := t.clipboard.Take(&it); answer {
 				t.emit(ev)
 			}
 		case driver.ItemNotificationPermission, driver.ItemShowNotification:
 			t.emit(driver.NoNotification(&it))
+		case driver.ItemBiometricAvailability, driver.ItemBiometricAuthenticate:
+			t.emit(driver.NoBiometric(&it))
 		case driver.ItemAnimation:
 			// The terminal backend does not apply animated transforms, so
 			// every bound node evaluates to 0 in its layout coordinates.
@@ -382,10 +427,9 @@ func (t *tree) render(width, height int) *grid {
 				if !ok || !(driver.Bounds{Size: v.frame.Size}).Contains(q) {
 					continue
 				}
-				c := g.at(x, y)
 				if v.style.Background&255 != 0 {
 					g.put(x, y, " ", 1, driver.TextStyle{})
-					c = g.at(x, y)
+					c := g.at(x, y)
 					c.bg = v.style.Background.Over(c.bg)
 					c.text = " "
 					c.width = 1

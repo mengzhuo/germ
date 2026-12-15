@@ -85,11 +85,12 @@ github.com/modelcontextprotocol/go-sdk/internal/xcontext
 github.com/modelcontextprotocol/go-sdk/jsonrpc
 github.com/modelcontextprotocol/go-sdk/mcp
 github.com/modelcontextprotocol/go-sdk/oauthex
-# github.com/nsgo-dev/nsgo v0.5.1-nightly.20261208
-## explicit; go 1.27.4
+# github.com/nsgo-dev/nsgo v0.6.1-nightly.20261213
+## explicit; go 1.27.5
 github.com/nsgo-dev/nsgo
 github.com/nsgo-dev/nsgo/base
 github.com/nsgo-dev/nsgo/base/dock
+github.com/nsgo-dev/nsgo/base/internal/editsink
 github.com/nsgo-dev/nsgo/base/internal/emoji
 github.com/nsgo-dev/nsgo/base/internal/parts
 github.com/nsgo-dev/nsgo/base/internal/sheet
@@ -107,10 +108,16 @@ github.com/nsgo-dev/nsgo/cmd/nsgo/apk
 github.com/nsgo-dev/nsgo/cmd/nsgo/authenticode
 github.com/nsgo-dev/nsgo/cmd/nsgo/flatpak
 github.com/nsgo-dev/nsgo/cmd/nsgo/harmony
+github.com/nsgo-dev/nsgo/cmd/nsgo/internal/wasmsplit
+github.com/nsgo-dev/nsgo/cmd/nsgo/playpreflight
 github.com/nsgo-dev/nsgo/cmd/nsgo/pri
 github.com/nsgo-dev/nsgo/cmd/nsgo/shareextension
 github.com/nsgo-dev/nsgo/cmd/nsgo/windowsinstaller
 github.com/nsgo-dev/nsgo/core
+github.com/nsgo-dev/nsgo/core/internal/parse
+github.com/nsgo-dev/nsgo/core/internal/scheduler
+github.com/nsgo-dev/nsgo/core/internal/scroll
+github.com/nsgo-dev/nsgo/core/internal/text
 github.com/nsgo-dev/nsgo/desktop
 github.com/nsgo-dev/nsgo/desktop/locales
 github.com/nsgo-dev/nsgo/gamepad
@@ -127,8 +134,10 @@ github.com/nsgo-dev/nsgo/internal/dev/locales
 github.com/nsgo-dev/nsgo/internal/devtools
 github.com/nsgo-dev/nsgo/internal/driver
 github.com/nsgo-dev/nsgo/internal/engine
+github.com/nsgo-dev/nsgo/internal/filelock
 github.com/nsgo-dev/nsgo/internal/keystroke
 github.com/nsgo-dev/nsgo/internal/layout
+github.com/nsgo-dev/nsgo/internal/logging
 github.com/nsgo-dev/nsgo/internal/mimeinfo
 github.com/nsgo-dev/nsgo/internal/platform/android
 github.com/nsgo-dev/nsgo/internal/platform/android/runtime
@@ -146,6 +155,7 @@ github.com/nsgo-dev/nsgo/internal/platform/finger
 github.com/nsgo-dev/nsgo/internal/platform/fontfile
 github.com/nsgo-dev/nsgo/internal/platform/harmonyos
 github.com/nsgo-dev/nsgo/internal/platform/hover
+github.com/nsgo-dev/nsgo/internal/platform/icu
 github.com/nsgo-dev/nsgo/internal/platform/imagedecode
 github.com/nsgo-dev/nsgo/internal/platform/imageload
 github.com/nsgo-dev/nsgo/internal/platform/ios
@@ -170,6 +180,7 @@ github.com/nsgo-dev/nsgo/internal/platform/svgdecode
 github.com/nsgo-dev/nsgo/internal/platform/textruns
 github.com/nsgo-dev/nsgo/internal/platform/textselect
 github.com/nsgo-dev/nsgo/internal/platform/tui
+github.com/nsgo-dev/nsgo/internal/platform/unixinstance
 github.com/nsgo-dev/nsgo/internal/platform/updatedownload
 github.com/nsgo-dev/nsgo/internal/platform/updates
 github.com/nsgo-dev/nsgo/internal/platform/videoalpha
@@ -180,6 +191,7 @@ github.com/nsgo-dev/nsgo/internal/platform/watchos
 github.com/nsgo-dev/nsgo/internal/platform/web
 github.com/nsgo-dev/nsgo/internal/platform/webgl
 github.com/nsgo-dev/nsgo/internal/platform/webpcm
+github.com/nsgo-dev/nsgo/internal/platform/webstorage
 github.com/nsgo-dev/nsgo/internal/platform/webstyle
 github.com/nsgo-dev/nsgo/internal/platform/windows
 github.com/nsgo-dev/nsgo/internal/processstart
@@ -195,11 +207,13 @@ github.com/nsgo-dev/nsgo/internal/shaderir/hlsl
 github.com/nsgo-dev/nsgo/internal/shaderir/msl
 github.com/nsgo-dev/nsgo/internal/shaderir/wgsl
 github.com/nsgo-dev/nsgo/internal/testhost
+github.com/nsgo-dev/nsgo/keyboard
 github.com/nsgo-dev/nsgo/miniprogram
 github.com/nsgo-dev/nsgo/mobile
 github.com/nsgo-dev/nsgo/mobile/locales
 github.com/nsgo-dev/nsgo/nsgotest
 github.com/nsgo-dev/nsgo/project
+github.com/nsgo-dev/nsgo/screencapture
 github.com/nsgo-dev/nsgo/targets
 github.com/nsgo-dev/nsgo/toolplugin
 github.com/nsgo-dev/nsgo/ui
@@ -241,9 +255,10 @@ github.com/yuin/goldmark/util
 # go.yaml.in/yaml/v3 v3.0.6
 ## explicit; go 1.16
 go.yaml.in/yaml/v3
-# golang.org/x/crypto v0.59.0
+# golang.org/x/crypto v0.60.0
 ## explicit; go 1.26.0
 golang.org/x/crypto/md4
+golang.org/x/crypto/pbkdf2
 # golang.org/x/image v0.48.0
 ## explicit; go 1.26.0
 golang.org/x/image/bmp
@@ -274,7 +289,6 @@ golang.org/x/net/html
 golang.org/x/net/html/atom
 golang.org/x/net/http/httpguts
 golang.org/x/net/idna
-golang.org/x/net/websocket
 # golang.org/x/oauth2 v0.38.0
 ## explicit; go 1.26.0
 golang.org/x/oauth2
@@ -290,7 +304,7 @@ golang.org/x/oauth2/jwt
 # golang.org/x/sync v0.25.0
 ## explicit; go 1.26.0
 golang.org/x/sync/errgroup
-# golang.org/x/sys v0.50.0
+# golang.org/x/sys v0.51.0
 ## explicit; go 1.26.0
 golang.org/x/sys/cpu
 golang.org/x/sys/plan9

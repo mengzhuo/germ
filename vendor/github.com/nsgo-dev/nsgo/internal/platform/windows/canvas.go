@@ -5,7 +5,6 @@ package windows
 import (
 	"context"
 	"image"
-	"log"
 	"math"
 	"slices"
 	"strconv"
@@ -14,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
 
@@ -229,10 +229,45 @@ func (p *painter) canvasOffscreen(v *view, ops []driver.DrawOp, width, height, s
 	if failed(hr) {
 		return false
 	}
-	p.setTransform(p.m)
-	dst := rectF{0, 0, width, height}
+	drawM := p.m
+	snapped := false
+	if scale == p.scale {
+		drawM, snapped = snapOffscreenMatrix(p.m, scale)
+	}
+	p.setTransform(drawM)
+	dst := rectF{0, 0, float32(pw) / scale, float32(ph) / scale}
 	p.dc.callF(rtDrawBitmap, 0b100, off.ptr(), uintptr(unsafe.Pointer(&dst)), f32(1), d2dInterpolationLinear, 0)
+	if snapped {
+		p.setTransform(p.m)
+	}
 	return true
+}
+
+// snapOffscreenMatrix snaps a pure 2D translation matrix onto the nearest
+// device pixel at scale pixels per DIP so Direct2D maps an offscreen canvas
+// bitmap 1:1 without bilinear resampling under fractional DPI scaling.
+func snapOffscreenMatrix(m matrix, scale float32) (matrix, bool) {
+	s := float64(scale)
+	if !(s > 0) || math.IsNaN(s) || math.IsInf(s, 0) {
+		return m, false
+	}
+	const tol = 1e-6
+	if math.Abs(m.a-1) > tol || math.Abs(m.b) > tol || math.Abs(m.c) > tol || math.Abs(m.d-1) > tol {
+		return m, false
+	}
+	dpx := math.Round(m.e*s) - m.e*s
+	dpy := math.Round(m.f*s) - m.f*s
+	const eps = 1e-4
+	if math.Abs(dpx) < eps {
+		dpx = 0
+	}
+	if math.Abs(dpy) < eps {
+		dpy = 0
+	}
+	if dpx == 0 && dpy == 0 {
+		return m, false
+	}
+	return matrix{a: m.a, b: m.b, c: m.c, d: m.d, e: m.e + dpx/s, f: m.f + dpy/s}, true
 }
 
 func (c *canvasPlayer) play(op *driver.DrawOp) {
@@ -1108,7 +1143,9 @@ func (c *canvasPlayer) image(op *driver.DrawOp) {
 		})
 		return
 	}
-	s := c.p.canvasImage(*imgSrc)
+	effSrc := *imgSrc
+	effSrc.ColorSpace = c.drawing.ImageColorSpace(op)
+	s := c.p.canvasImage(effSrc)
 	if s == nil || s.pic == nil {
 		c.waited = c.waited || (s != nil && s.load != nil)
 		return
@@ -1160,7 +1197,7 @@ func (s *imageSlot) canvasBitmap(dc *comObject, op *driver.DrawOp) *comObject {
 	src := s.pic.frames[0].Pix
 	pix := make([]byte, len(src))
 	driver.TintImagePixels(pix, src, op.Color, true, true)
-	s.canvasTint = pictureBitmap(dc, s.pic, pix)
+	s.canvasTint = pictureBitmap(dc, s.pic, pix, s.src.ColorSpace)
 	s.canvasTintColor, s.canvasTintGeneration = op.Color, gfxGeneration
 	return s.canvasTint
 }
@@ -1198,10 +1235,19 @@ func (w *window) canvasImage(src driver.ImageSource) *imageSlot {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.load = &imageLoad{cancel: cancel}
 	go func() {
-		data, err := imageload.Load(ctx, src, nil)
 		var pic *picture
-		if err == nil {
-			pic, err = decode(ctx, data)
+		var nbytes int64
+		var err error
+		if src.Compressed != nil {
+			pic, err = decodeCompressedPicture(src.Compressed)
+			nbytes = src.Compressed.ByteSize()
+		} else {
+			var data []byte
+			data, err = imageload.Load(ctx, src, nil)
+			if err == nil {
+				pic, err = decode(ctx, data)
+				nbytes = int64(len(data))
+			}
 		}
 		if ctx.Err() != nil {
 			return
@@ -1213,11 +1259,11 @@ func (w *window) canvasImage(src driver.ImageSource) *imageSlot {
 			}
 			s.load = nil
 			if err != nil {
-				log.Printf("nsgo: canvas: image %s: %v", key, err)
+				logging.Errorf("nsgo: canvas: image %s: %v", key, err)
 				return
 			}
 			s.pic = pic
-			s.bytes = int64(len(data))
+			s.bytes = nbytes
 			// Shaders and canvases that may draw it draw again.
 			for _, v := range w.views {
 				if v != nil && v.shaderView != nil {
@@ -1266,6 +1312,24 @@ func (w *window) setCanvasImageCacheLimit(maxBytes int64) {
 		}
 		if v != nil && v.fx != nil && v.fx.sv != nil {
 			v.fx.sv.images.setLimit(maxBytes, w.isCanvasImageKept)
+		}
+	}
+}
+
+func (w *window) trimCanvasImages() {
+	w.canvasPass = w.canvasImageUse
+	for key, slot := range w.canvasImages {
+		if w.canvasKept[key] == 0 && slot.load == nil {
+			slot.reset(driver.ImageSource{})
+			delete(w.canvasImages, key)
+		}
+	}
+	for _, v := range w.views {
+		if v != nil && v.shaderView != nil {
+			v.shaderView.images.trimAllUnkept(w.isCanvasImageKept)
+		}
+		if v != nil && v.fx != nil && v.fx.sv != nil {
+			v.fx.sv.images.trimAllUnkept(w.isCanvasImageKept)
 		}
 	}
 }
@@ -1378,7 +1442,7 @@ func pixelCount(p *image.RGBA) int { return p.Rect.Dx() * p.Rect.Dy() }
 // canvasFrame returns the slot of src's pixels, made at once. The window keeps the latest few, by the core's copy, the most recently drawn last: a canvas that draws again at the same versions makes none anew, and the rest go, as each version is a copy of its own.
 func (w *window) canvasFrame(src driver.ImageSource) *imageSlot {
 	for i, s := range w.canvasFrames {
-		if s.src.Pixels == src.Pixels {
+		if s.src.Pixels == src.Pixels && s.src.ColorSpace == src.ColorSpace {
 			copy(w.canvasFrames[i:], w.canvasFrames[i+1:])
 			w.canvasFrames[len(w.canvasFrames)-1] = s
 			return s

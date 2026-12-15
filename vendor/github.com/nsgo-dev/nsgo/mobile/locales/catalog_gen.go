@@ -5,13 +5,16 @@ package locales
 import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/i18n"
+	"maps"
+	"sync"
+	"sync/atomic"
 )
 
 // Source is the language the messages are written in.
 const Source = "en"
 
-// Catalog holds the messages' languages: en, the source, zh-Hans, and those other packages supply.
-var Catalog = i18n.NewCatalog("en", "zh-Hans")
+// Catalog holds the messages' languages: en, the source, ja, zh-Hans, and those other packages supply.
+var Catalog = i18n.NewCatalog("en", "ja", "zh-Hans")
 
 // Messages say the messages in one language, their times in the hour
 // cycle hc the user set; with mark, the source's with their arguments
@@ -54,7 +57,9 @@ type Translation struct {
 	ShareFailed func(app string) string
 }
 
-var supplied = map[string]Translation{}
+var supplyMu sync.Mutex
+
+var supplied atomic.Pointer[map[string]Translation]
 
 // The indexes of the messages without arguments in the tables.
 const (
@@ -80,6 +85,12 @@ var textsEn = i18n.NewTexts("NewThis is too much to share at once. Share fewer o
 		3, 64, 4, 6,
 	})
 
+// textsJa are the messages without arguments in ja.
+var textsJa = i18n.NewTexts("新着一度に共有する内容が多すぎます。項目を減らすか、サイズを小さくして共有してください。完了キャンセル",
+	[]uint16{
+		6, 126, 6, 15,
+	})
+
 // textsZhHans are the messages without arguments in zh-Hans.
 var textsZhHans = i18n.NewTexts("有新内容一次分享的内容太多。请分享更少或更小的项目。完成取消",
 	[]uint16{
@@ -92,6 +103,8 @@ func texts(lang string) *i18n.Texts {
 	switch lang {
 	case "en":
 		return textsEn
+	case "ja":
+		return textsJa
 	case "zh-Hans":
 		return textsZhHans
 	}
@@ -100,7 +113,7 @@ func texts(lang string) *i18n.Texts {
 
 // suppliedTexts are the messages without arguments other packages
 // supply, by language and index.
-var suppliedTexts = map[string]*[numTexts]string{}
+var suppliedTexts atomic.Pointer[map[string]*[numTexts]string]
 
 // text says the message without arguments at i in the language of msgs,
 // else of the languages it falls back to, else of the source.
@@ -110,9 +123,12 @@ func (msgs Messages) text(i int) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, textsEn.At(i))
 	}
+	st := suppliedTexts.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if t := suppliedTexts[lang]; t != nil && t[i] != "" {
-			return t[i]
+		if st != nil {
+			if t := (*st)[lang]; t != nil && t[i] != "" {
+				return t[i]
+			}
 		}
 		if lang == "" {
 			return textsEn.At(i)
@@ -137,26 +153,40 @@ func textFor(cx *core.Scope, i int) string {
 // nsgo writes the calls, in the package that supplies them, which runs
 // them as it initializes.
 func Supply(lang string, t Translation) {
+	supplyMu.Lock()
+	defer supplyMu.Unlock()
 	if len(t.Texts) > 0 {
-		st := suppliedTexts[lang]
-		if st == nil {
-			st = new([numTexts]string)
-			suppliedTexts[lang] = st
+		next := map[string]*[numTexts]string{}
+		if old := suppliedTexts.Load(); old != nil {
+			next = make(map[string]*[numTexts]string, len(*old)+1)
+			maps.Copy(next, *old)
+		}
+		var st [numTexts]string
+		if prev := next[lang]; prev != nil {
+			st = *prev
 		}
 		for i, key := range keyOfText {
 			if s, ok := t.Texts[key]; ok {
 				st[i] = s
 			}
 		}
+		next[lang] = &st
+		suppliedTexts.Store(&next)
 	}
-	s := supplied[lang]
+	next := map[string]Translation{}
+	if old := supplied.Load(); old != nil {
+		next = make(map[string]Translation, len(*old)+1)
+		maps.Copy(next, *old)
+	}
+	s := next[lang]
 	if t.ShareSaved != nil {
 		s.ShareSaved = t.ShareSaved
 	}
 	if t.ShareFailed != nil {
 		s.ShareFailed = t.ShareFailed
 	}
-	supplied[lang] = s
+	next[lang] = s
+	supplied.Store(&next)
 	Catalog.Add(lang)
 }
 
@@ -189,13 +219,18 @@ func (msgs Messages) ShareSaved(app string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ShareSaved(app))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ShareSaved; f != nil {
-			return f(app)
+		if s != nil {
+			if f := (*s)[lang].ShareSaved; f != nil {
+				return f(app)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return "Saved. Open " + msgs.arg(app) + " to continue."
+		case "ja":
+			return "保存しました。続けるには" + app + "を開いてください。"
 		case "zh-Hans":
 			return "已保存。打开" + app + "即可继续。"
 		}
@@ -213,13 +248,18 @@ func (msgs Messages) ShareFailed(app string) string {
 	if i18n.IsPseudo(msgs.lang) {
 		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ShareFailed(app))
 	}
+	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if f := supplied[lang].ShareFailed; f != nil {
-			return f(app)
+		if s != nil {
+			if f := (*s)[lang].ShareFailed; f != nil {
+				return f(app)
+			}
 		}
 		switch lang {
 		case "", "en":
 			return msgs.arg(app) + " couldn't receive this. Try sharing it again."
+		case "ja":
+			return app + "で受け取れませんでした。もう一度共有してみてください。"
 		case "zh-Hans":
 			return app + "没能收到这些内容，请再分享一次。"
 		}

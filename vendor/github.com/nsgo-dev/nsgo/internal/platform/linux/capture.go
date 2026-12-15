@@ -21,7 +21,7 @@ func (w *window) capture(id driver.NodeID, count uint32) {
 	var take func(bool)
 	take = func(retry bool) {
 		img, err := w.capturePixels(id)
-		if err == captureNeedsFrame && retry {
+		if errors.Is(err, captureNeedsFrame) && retry {
 			// A batch that changes an image can invalidate the widget's
 			// render node until GTK has painted its next frame.
 			time.AfterFunc(50*time.Millisecond, func() { w.post(func() { take(false) }) })
@@ -69,7 +69,7 @@ func (w *window) capturePixels(id driver.NodeID) (*image.RGBA, error) {
 // and shader widgets, and crops to the requested widget's presentation bounds.
 func (w *window) captureTexture(id driver.NodeID) (uintptr, error) {
 	failure := errors.New("linux: cannot capture the surface")
-	if w.surface == 0 {
+	if w.surface == 0 || w.closing.Load() {
 		return 0, failure
 	}
 	bindEffects()
@@ -82,7 +82,7 @@ func (w *window) captureTexture(id driver.NodeID) (uintptr, error) {
 		}
 	}
 	r := &region
-	scale := float64(max(gtkWidgetGetScaleFactorG(w.surface), 1))
+	scale := float64(max(gtkWidgetGetScaleFactor(w.surface), 1))
 	left := math.Floor(max(float64(r.x), 0) * scale)
 	top := math.Floor(max(float64(r.y), 0) * scale)
 	right := math.Ceil(min(float64(r.x+r.w), width) * scale)
