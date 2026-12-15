@@ -105,6 +105,11 @@ type SettingsText struct {
 	Scrollback            string
 	FrameRate             string
 	FrameRateNote         string
+	WheelSpeed            string
+	WheelSpeedNote        string
+	WheelDirection        string
+	WheelNormal           string
+	WheelInverted         string
 	RestartNote           string
 	ScrollbackNote        string
 	HideScrollbar         string
@@ -225,6 +230,11 @@ var english = Messages{
 		MoveDown:              "Move down",
 		FrameRate:             "Frame rate",
 		FrameRateNote:         "Frames drawn a second: 30, 60 or 120. The display caps it.",
+		WheelSpeed:            "Wheel speed",
+		WheelSpeedNote:        "Scrolling multiplier for the mouse wheel and touchpad; 1 is the normal speed.",
+		WheelDirection:        "Wheel direction",
+		WheelNormal:           "Normal",
+		WheelInverted:         "Inverted",
 		RestartNote:           "Takes effect on the next start.",
 		Scrollback:            "Scrollback",
 		ScrollbackNote:        "Output kept above the screen, in thousands of lines.",
@@ -344,6 +354,11 @@ var chinese = Messages{
 		MoveDown:              "下移",
 		FrameRate:             "渲染帧率",
 		FrameRateNote:         "每秒绘制的帧数：30 / 60 / 120，超过显示器刷新率不会有额外效果。",
+		WheelSpeed:            "滚轮速度",
+		WheelSpeedNote:        "鼠标滚轮与触控板滚动的倍率；1 为正常速度。",
+		WheelDirection:        "滚轮方向",
+		WheelNormal:           "正常",
+		WheelInverted:         "反转",
 		RestartNote:           "下次启动生效。",
 		Scrollback:            "回滚缓冲",
 		ScrollbackNote:        "屏幕上方保留的输出行数，单位千行。",

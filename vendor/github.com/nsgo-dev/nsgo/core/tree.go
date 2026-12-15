@@ -2889,7 +2889,7 @@ func (t *Tree) mountScroll(cx *Scope, parent *node, v Scroll) {
 		t.bindBool(cx, n, v.Busy, &n.ownProps().Busy)
 	}
 	t.setRef(n, v.Ref)
-	n.ownExtra().scroll = &scrollNode{config: driver.ScrollConfig{Horizontal: v.Horizontal, HideIndicator: v.HideIndicator}, effects: v.EdgeEffects,
+	n.ownExtra().scroll = &scrollNode{config: driver.ScrollConfig{Horizontal: v.Horizontal, HideIndicator: v.HideIndicator, WheelSpeed: v.WheelSpeed, WheelInvert: v.WheelInvert}, effects: v.EdgeEffects,
 		ownBar: v.Bar, hideIndicator: v.HideIndicator}
 	t.bindScrollSpec(cx, n, scrollSpec{behavior: v.Behavior, behaviorFunc: v.BehaviorFunc, offset: v.ContentOffset,
 		refreshing: v.Refreshing, onRefresh: v.OnRefresh, onScroll: v.OnScroll, throttle: v.ScrollEventThrottle,

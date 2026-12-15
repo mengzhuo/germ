@@ -156,7 +156,7 @@ switch close it and return focus to the terminal.
 ## Settings panel
 
 The gear at the tab strip's right edge, the menu's Settings or `Ctrl+,` opens it: General / Appearance / Font /
-Terminal / Shell / About, with a name search on top. Every setting in the file has a control, changes save at
+Terminal / Shell / About, with a name search on top; the Terminal page includes wheel speed and direction. Every setting in the file has a control, changes save at
 once, and editing here is the same as editing the JSON — including the self-healing rules. **About** lists the
 Germ version, the Go runtime version and the open-source components as a table — name, version, licence and site — and
 folds each licence's own text open; the same texts ship as `THIRD_PARTY_NOTICES.txt` beside `germ.exe`.
@@ -195,7 +195,7 @@ The default file is `%APPDATA%/germ/config.json` (override with `GERM_CONFIG`; `
 defaults, `-dump-config` prints what is in effect). The fields are `lang`, `appearance`, `theme.{name,light,dark,
 palette}`, `font.{family,size,italic,letterSpacing,lineSpacing}`, `cursor`, `cursorBlink`, `cursorImage`, `rightClick`, `copyOnSelect`, `clipboardWrite`,
 `middleClick`, `menuStyle`, `menuItems`, `radialSize`, `radialPadding`, `padding.{x,y}`, `hideScrollbar`,
-`minimumContrast`, `glow`, `scrollback`, `frameRate`, `mcpEnabled`, `mcpAddress`, `mcpToken` and `window.{width,height}`; the table with values and ranges is in the
+`minimumContrast`, `glow`, `scrollback`, `frameRate`, `wheelSpeed`, `wheelDirection`, `mcpEnabled`, `mcpAddress`, `mcpToken` and `window.{width,height}`; the table with values and ranges is in the
 [Chinese edition](README.zh-CN.md#配置). A broken file does not stop the window: unknown enums fall back to their
 defaults, numbers clamp into range, and invalid JSON only reports.
 

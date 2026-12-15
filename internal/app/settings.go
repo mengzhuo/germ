@@ -422,6 +422,22 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 								option("paste", m.MiddleClickPaste), option("ignore", m.MiddleClickIgnore)),
 						},
 						{
+							ID: "wheel-speed", Title: m.WheelSpeed, Description: m.WheelSpeedNote,
+							Keywords: []string{"wheel", "scroll", "speed", "滚轮", "速度"},
+							Control: number("wheel-speed", m.WheelSpeed, config.WheelSpeedMin, config.WheelSpeedMax, 0.1,
+								func() float64 { return a.configLive().WheelSpeed },
+								func(c *config.Config, v float64) { c.WheelSpeed = v }),
+						},
+						{
+							ID: "wheel-direction", Title: m.WheelDirection,
+							Keywords: []string{"wheel", "scroll", "direction", "invert", "滚轮", "方向"},
+							Control: choose("wheel-direction", m.WheelDirection,
+								func() string { return a.configLive().WheelDirection },
+								func(c *config.Config, v string) { c.WheelDirection = v },
+								option(config.WheelDirectionNormal, m.WheelNormal),
+								option(config.WheelDirectionInverted, m.WheelInverted)),
+						},
+						{
 							ID: "scrollbar", Title: m.HideScrollbar,
 							Keywords: []string{"scroll", "bar", "滚动条"},
 							Control: toggle("hide-scrollbar", m.HideScrollbar,

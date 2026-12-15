@@ -210,6 +210,27 @@ func TestMiddleClickMapping(t *testing.T) {
 	}
 }
 
+func TestWheelMapping(t *testing.T) {
+	for _, tc := range []struct {
+		rate float64
+		want float64
+	}{
+		{0, 1}, {-1, 1}, {0.5, 0.5}, {2.5, 2.5},
+	} {
+		if got := wheelSpeed(tc.rate); got != tc.want {
+			t.Errorf("wheelSpeed(%v) = %v, want %v", tc.rate, got, tc.want)
+		}
+	}
+	if !wheelInvert(config.WheelDirectionInverted) {
+		t.Error("inverted did not invert")
+	}
+	for _, direction := range []string{"", config.WheelDirectionNormal, "sideways"} {
+		if wheelInvert(direction) {
+			t.Errorf("wheelInvert(%q) = true", direction)
+		}
+	}
+}
+
 func TestThemesPaletteOverridesOnlyANSI(t *testing.T) {
 	cfg := config.Default()
 	cfg.Theme.Palette = make([]string, 16)

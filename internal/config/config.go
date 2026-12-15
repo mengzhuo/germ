@@ -40,6 +40,15 @@ const (
 	FrameRateMin = 15
 	FrameRateMax = 240
 
+	// WheelSpeedDefault is the multiplier for wheel and touchpad scrolling;
+	// WheelSpeedMin and WheelSpeedMax bound it.
+	WheelSpeedDefault = 1.0
+	WheelSpeedMin     = 0.1
+	WheelSpeedMax     = 10.0
+
+	WheelDirectionNormal   = "normal"
+	WheelDirectionInverted = "inverted"
+
 	// ScrollbackLinesDefault is how many lines above the screen a session
 	// keeps by default.
 	ScrollbackLinesDefault = 10000
@@ -50,7 +59,7 @@ const (
 	scrollbackLegacyBytes = 1 << 20
 	// scrollbackLegacyDefault is that old byte default.
 	scrollbackLegacyDefault = 16 << 20
-	RadialPaddingMax     = 64.0
+	RadialPaddingMax        = 64.0
 )
 
 var menuItemIDs = []string{
@@ -146,6 +155,10 @@ type Config struct {
 	Scrollback int `json:"scrollback,omitempty"`
 	// FrameRate caps the frames drawn a second; the display caps it too.
 	FrameRate int `json:"frameRate,omitempty"`
+	// WheelSpeed scales wheel and touchpad scrolling; 1 is the normal rate.
+	WheelSpeed float64 `json:"wheelSpeed,omitempty"`
+	// WheelDirection is "normal" or "inverted".
+	WheelDirection string `json:"wheelDirection,omitempty"`
 	// MCPEnabled serves external control to MCP clients.
 	MCPEnabled bool `json:"mcpEnabled"`
 	// MCPAddress is the address external control listens on; a port of 0
@@ -214,13 +227,16 @@ type Window struct {
 	Height float64 `json:"height,omitempty"`
 }
 
-// The values Appearance, Cursor, RightClick, MiddleClick and Lang take.
+// The values Appearance, Cursor, RightClick, MiddleClick, Lang and
+// WheelDirection take.
 var (
 	Appearances  = []string{"auto", "light", "dark"}
 	Cursors      = []string{"block", "bar", "underline"}
 	RightClicks  = []string{"menu", "paste", "copy", "copy-or-paste", "ignore"}
 	MiddleClicks = []string{"paste", "ignore"}
 	Langs        = []string{"en", "zh"}
+
+	WheelDirections = []string{WheelDirectionNormal, WheelDirectionInverted}
 )
 
 // Default is what Germ runs with before the user changes anything.
@@ -241,6 +257,8 @@ func Default() Config {
 		Padding:         Padding{X: 6, Y: 4},
 		Scrollback:      ScrollbackLinesDefault,
 		FrameRate:       FrameRateDefault,
+		WheelSpeed:      WheelSpeedDefault,
+		WheelDirection:  WheelDirectionNormal,
 		MCPEnabled:      true,
 		MCPAddress:      MCPAddressDefault,
 		MinimumContrast: 4.5,
@@ -346,6 +364,11 @@ func (c *Config) Normalize() {
 		c.FrameRate = def.FrameRate
 	}
 	c.FrameRate = min(max(c.FrameRate, FrameRateMin), FrameRateMax)
+	if c.WheelSpeed <= 0 || math.IsNaN(c.WheelSpeed) || math.IsInf(c.WheelSpeed, 0) {
+		c.WheelSpeed = def.WheelSpeed
+	}
+	c.WheelSpeed = min(max(c.WheelSpeed, WheelSpeedMin), WheelSpeedMax)
+	c.WheelDirection = oneOf(c.WheelDirection, WheelDirections, def.WheelDirection)
 	c.CursorImage = strings.TrimSpace(c.CursorImage)
 	c.MCPAddress = strings.TrimSpace(c.MCPAddress)
 	c.MCPToken = strings.TrimSpace(c.MCPToken)

@@ -1558,6 +1558,10 @@ type ScrollConfig struct {
 	// HideIndicator hides the scroll bar.
 	HideIndicator bool
 	Behavior      ScrollBehavior
+	// WheelSpeed scales wheel and touchpad scrolling; zero uses 1.
+	WheelSpeed float64
+	// WheelInvert reverses the wheel and touchpad direction.
+	WheelInvert bool
 	// HeaderInset is the part of Behavior.ContentInset's top that a
 	// transparent or large system header covers, which a large title
 	// collapses into as the content scrolls under it.

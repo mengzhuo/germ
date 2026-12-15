@@ -133,6 +133,7 @@ func scrollCandidateOffset(c scrollCandidate, delta driver.Point, horizontalFall
 	if c.scroll.Behavior.NoScroll {
 		return c.offset, false
 	}
+	delta = c.wheelDelta(delta)
 	offset := c.offset
 	if c.scroll.Zooms() {
 		if delta == (driver.Point{}) {
@@ -160,6 +161,20 @@ func scrollCandidateOffset(c scrollCandidate, delta driver.Point, horizontalFall
 	}
 	to := scrollbar.Clamp(&c.scroll, c.frame, c.content, offset)
 	return to, to != c.offset
+}
+
+// wheelDelta applies the view's wheel speed and direction to a scroll offset
+// delta. A zero speed is the platform's ordinary one, as it is for a view
+// that predates the setting.
+func (c scrollCandidate) wheelDelta(delta driver.Point) driver.Point {
+	if c.scroll.WheelInvert {
+		delta.X, delta.Y = -delta.X, -delta.Y
+	}
+	if speed := c.scroll.WheelSpeed; speed > 0 && !math.IsNaN(speed) && !math.IsInf(speed, 0) {
+		delta.X = driver.Points(float64(delta.X) * speed)
+		delta.Y = driver.Points(float64(delta.Y) * speed)
+	}
+	return delta
 }
 
 func hasScrollOnAxis(under []scrollCandidate, horizontal bool) bool {

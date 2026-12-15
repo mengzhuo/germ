@@ -115,6 +115,9 @@ type View struct {
 	MouseReporting func() bool
 	// MouseScrollMultiplier scales wheel reports and alternate-screen arrow keys, separately for touchpads and discrete wheels. It does not change the platform's ordinary scrollback scrolling.
 	MouseScrollMultiplier MouseScrollMultiplier
+	// WheelSpeed scales wheel and touchpad scrolling, both scrollback and program reports. Zero uses 1. WheelInvert reverses the wheel's direction.
+	WheelSpeed  float64
+	WheelInvert bool
 	// Class is Tailwind CSS classes, as core.View's, under Style.
 	Class string
 	Style core.Style
@@ -235,7 +238,8 @@ func (p View) Render(cx *core.Scope) core.Node {
 					core.Scroll{
 						Ref: v.scrollRef, Style: fill, TestID: v.testID("scroll"), OnScroll: v.scrolled, Behavior: keepKeyboard,
 						HideIndicator: p.HideIndicator,
-						Children:      []core.Node{v.hitView()},
+						WheelSpeed:    p.WheelSpeed, WheelInvert: p.WheelInvert,
+						Children: []core.Node{v.hitView()},
 					},
 					v.sinkView(),
 				}},

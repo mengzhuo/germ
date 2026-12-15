@@ -1,6 +1,8 @@
 package app
 
 import (
+	"math"
+
 	"github.com/nsgo-dev/nsgo/base/terminal"
 	"github.com/nsgo-dev/nsgo/core"
 
@@ -67,6 +69,20 @@ func middleClick(name string) terminal.MiddleClickAction {
 		return terminal.MiddleClickIgnore
 	}
 	return terminal.MiddleClickPaste
+}
+
+// wheelSpeed maps the setting to the terminal view's scrolling multiplier.
+// A zero or invalid value leaves the engine's normal speed.
+func wheelSpeed(rate float64) float64 {
+	if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return 1
+	}
+	return rate
+}
+
+// wheelInvert reports whether the setting asks for reversed scrolling.
+func wheelInvert(direction string) bool {
+	return direction == config.WheelDirectionInverted
 }
 
 // themes loads the colors the settings name, for both appearances, and

@@ -579,6 +579,10 @@ type Scroll struct {
 	// Class is Tailwind CSS classes, as View's.
 	Class      string
 	Horizontal bool
+	// WheelSpeed scales wheel and touchpad scrolling; zero uses 1.
+	WheelSpeed float64
+	// WheelInvert reverses the wheel and touchpad direction.
+	WheelInvert bool
 	// NoShrink keeps the scroll view from shrinking below its requested size.
 	NoShrink      bool
 	HideIndicator bool

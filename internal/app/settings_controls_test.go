@@ -118,7 +118,7 @@ func TestEverySettingsControl(t *testing.T) {
 	app.Press("id:set-font-italic")
 	app.WaitUntil(5*time.Second, func() bool { return a.config().Font.Italic })
 
-	// Terminal: cursor, blink, right click, scrollbar, scrollback,
+	// Terminal: cursor, blink, right click, wheel, scrollbar, scrollback,
 	// contrast and both paddings.
 	page(app, "terminal")
 	choose(t, app, "set-cursor", 1) // bar
@@ -165,7 +165,17 @@ func TestEverySettingsControl(t *testing.T) {
 	if got := a.config().MiddleClick; got != "ignore" {
 		t.Errorf("middle click = %q, want ignore", got)
 	}
-	choose(t, app, "set-middle-click", 0) // paste
+	choose(t, app, "set-middle-click", 0)    // paste
+	choose(t, app, "set-wheel-direction", 1) // inverted
+	if got := a.config().WheelDirection; got != "inverted" {
+		t.Errorf("wheel direction = %q, want inverted", got)
+	}
+	app.Clear("id:set-wheel-speed")
+	app.Type("id:set-wheel-speed", "2.5")
+	app.Submit("id:set-wheel-speed")
+	if got := a.config().WheelSpeed; got != 2.5 {
+		t.Errorf("wheel speed = %v, want 2.5", got)
+	}
 	app.Press("id:set-copy-on-select")
 	app.WaitUntil(5*time.Second, func() bool { return a.config().CopyOnSelect })
 	choose(t, app, "set-menu-style", 1) // radial
@@ -273,6 +283,8 @@ func TestEverySettingsControl(t *testing.T) {
 		{"hide scrollbar", loaded.HideScrollbar, true},
 		{"scrollback", loaded.Scrollback, 32000},
 		{"frame rate", loaded.FrameRate, 120},
+		{"wheel speed", loaded.WheelSpeed, 2.5},
+		{"wheel direction", loaded.WheelDirection, "inverted"},
 		{"cursor image", loaded.CursorImage, ""},
 		{"glow", loaded.Glow, 0},
 		{"letter spacing", loaded.Font.LetterSpacing, 2.0},

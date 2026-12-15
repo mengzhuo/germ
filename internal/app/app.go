@@ -326,6 +326,8 @@ func (a *App) terminalView(tb *tab, term *terminal.Terminal) core.Node {
 		// OSC 52 lets tmux, vim and remote programs copy through Germ.
 		AllowClipboardWrite: cfg.ClipboardWrite,
 		MiddleClickAction:   middleClick(cfg.MiddleClick),
+		WheelSpeed:          wheelSpeed(cfg.WheelSpeed),
+		WheelInvert:         wheelInvert(cfg.WheelDirection),
 		CursorImage:         a.cursorImage(cfg.CursorImage),
 		// Germ is a desktop window: the touch key bar belongs to phones.
 		NoKeyBar: true,
