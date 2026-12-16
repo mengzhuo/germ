@@ -21,7 +21,23 @@ import (
 // RenderDrawing, zero-value &window{} unit tests), headlessPangoMu serializes
 // all offscreen callers.
 
-const gPriorityHigh = -100 // G_PRIORITY_HIGH
+const (
+	gPriorityHigh        = -100 // G_PRIORITY_HIGH
+	gPriorityHighIdle    = 100  // G_PRIORITY_HIGH_IDLE, before the frame clock's redraw
+	gPriorityDefaultIdle = 200  // G_PRIORITY_DEFAULT_IDLE
+	gPriorityPostDraw    = 121  // after GDK_PRIORITY_REDRAW (120)
+)
+
+// gIdleApply schedules an apply cb(handle) on the main loop; the callback
+// returns G_SOURCE_REMOVE.
+func gIdleApply(cb uintptr, handle uintptr) {
+	// At the default idle priority, after GDK's redraw (G_PRIORITY_HIGH_IDLE+20):
+	// an apply above it runs before the frame that acknowledges a toplevel
+	// configure, and a GTK popover opened before that commit waits in
+	// gdk_popup_present's dispatch of the popup queue, which never gets its
+	// configure, while the loop that would commit stays blocked.
+	gIdleAdd(cb, handle)
+}
 
 var (
 	// gtkThreadID records the Linux TID of the locked OS thread running GTK.
@@ -31,6 +47,11 @@ var (
 	// pangoDispatchTimeout optionally bounds Direction 1 (engine->GTK) waits
 	// when injected by stress tests; zero uses window-close cancellation alone.
 	pangoDispatchTimeout time.Duration
+	// pangoBatchMaxOps and pangoBatchTimeBudget bound each GTK main-thread
+	// dispatch slice for MeasureBatch and LayoutBatch so large updates yield
+	// regularly to input events and frame clock ticks.
+	pangoBatchMaxOps     = defaultTextBatchMaxOps
+	pangoBatchTimeBudget = defaultTextBatchTimeBudget
 )
 
 func markGtkThread() {

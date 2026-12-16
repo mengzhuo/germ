@@ -13,8 +13,8 @@ import (
 // Source is the language the messages are written in.
 const Source = "en"
 
-// Catalog holds the messages' languages: en, the source, ja, zh-Hans, and those other packages supply.
-var Catalog = i18n.NewCatalog("en", "ja", "zh-Hans")
+// Catalog holds the messages' languages: en, the source, ja, zh-Hans, zh-Hant, and those other packages supply.
+var Catalog = i18n.NewCatalog("en", "ja", "zh-Hans", "zh-Hant")
 
 // Messages say the messages in one language, their times in the hour
 // cycle hc the user set; with mark, the source's with their arguments
@@ -22,11 +22,19 @@ var Catalog = i18n.NewCatalog("en", "ja", "zh-Hans")
 type Messages struct {
 	lang, hc string
 	mark     bool
+	overlay  *i18n.Overlay
 }
 
 // In returns the messages in the catalog's language that suits locale
 // best, as zh-Hant suits zh-TW, else in the source language.
 func In(locale string) Messages { return Messages{lang: Catalog.Match(locale)} }
+
+// In returns the messages in the catalog's language that suits locale
+// best, keeping msgs's surface overrides and hour cycle.
+func (msgs Messages) In(locale string) Messages {
+	msgs.lang = Catalog.MatchOverlay(msgs.overlay, locale)
+	return msgs
+}
 
 // For returns the messages in the language the app shows under cx
 // (i18n.Language), their times as the user reads them; a binding that
@@ -34,9 +42,12 @@ func In(locale string) Messages { return Messages{lang: Catalog.Match(locale)} }
 //
 //go:noinline
 func For(cx *core.Scope) Messages {
-	msgs := In(i18n.Language(cx))
-	msgs.hc = cx.Env().LocaleSettings().HourCycle
-	return msgs
+	overlay := Catalog.Overlay(cx)
+	return Messages{
+		lang:    Catalog.MatchFor(cx, i18n.Language(cx)),
+		hc:      cx.Env().LocaleSettings().HourCycle,
+		overlay: overlay,
+	}
 }
 
 // Parameters names the parameters of each message that has some, by
@@ -92,6 +103,12 @@ var textsZhHans = i18n.NewTexts("备注提示重要警告注意",
 		6, 6, 6, 6, 6,
 	})
 
+// textsZhHant are the messages without arguments in zh-Hant.
+var textsZhHant = i18n.NewTexts("備註提示重要警告注意",
+	[]uint16{
+		6, 6, 6, 6, 6,
+	})
+
 // texts returns the messages without arguments in lang, nil for a
 // language the catalog lacks.
 func texts(lang string) *i18n.Texts {
@@ -102,6 +119,8 @@ func texts(lang string) *i18n.Texts {
 		return textsJa
 	case "zh-Hans":
 		return textsZhHans
+	case "zh-Hant":
+		return textsZhHant
 	}
 	return nil
 }
@@ -120,12 +139,28 @@ func (msgs Messages) text(i int) string {
 	}
 	st := suppliedTexts.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if st != nil {
-			if t := (*st)[lang]; t != nil && t[i] != "" {
-				return t[i]
+		if lang != "" {
+			if msgs.overlay != nil {
+				if s, ok := msgs.overlay.Text(lang, keyOfText[i]); ok {
+					return s
+				}
 			}
-		}
-		if lang == "" {
+			if st != nil {
+				if t := (*st)[lang]; t != nil && t[i] != "" {
+					return t[i]
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if s, ok := msgs.overlay.Text(Source, keyOfText[i]); ok {
+					return s
+				}
+			}
+			if st != nil {
+				if t := (*st)[Source]; t != nil && t[i] != "" {
+					return t[i]
+				}
+			}
 			return textsEn.At(i)
 		}
 		if t := texts(lang); t != nil {
@@ -141,7 +176,13 @@ func (msgs Messages) text(i int) string {
 //
 //go:noinline
 func textFor(cx *core.Scope, i int) string {
-	return In(i18n.Language(cx)).text(i)
+	overlay := Catalog.Overlay(cx)
+	return Messages{lang: Catalog.MatchFor(cx, i18n.Language(cx)), overlay: overlay}.text(i)
+}
+
+// Register the catalog's message schema for runtime partial merges.
+func init() {
+	Catalog.Define(keyOfText[:])
 }
 
 // Supply adds the messages t has in lang to the catalog, over its own.

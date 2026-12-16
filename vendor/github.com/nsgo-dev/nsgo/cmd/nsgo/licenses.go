@@ -11,12 +11,15 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	licenseclassifier "github.com/google/licenseclassifier/v2"
@@ -58,6 +61,12 @@ type licenseFile struct {
 	primary bool
 }
 
+type licenseInput struct {
+	filename string
+	primary  bool
+	data     []byte
+}
+
 type licenseClassification struct {
 	types    []string
 	copyleft []string
@@ -91,6 +100,19 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 `
 
+// sqlitePublicDomainLicense is SQLite's public-domain dedication from
+// sqlite.org/copyright.html (SPDX blessing), which licenseclassifier/v2's
+// embedded corpus omits alongside the older blessing and SQLite notices.
+const sqlitePublicDomainLicense = `All of the code and documentation in SQLite has been dedicated to the public
+domain by the authors. All code authors, and representatives of the companies
+they work for, have signed affidavits dedicating their contributions to the
+public domain and originals of those signed affidavits are stored in a firesafe
+at the main offices of Hwaci. Anyone is free to copy, modify, publish, use,
+compile, sell, or distribute the original SQLite code, either in source code
+form or as a compiled binary, for any purpose, commercial or non-commercial,
+and by any means.
+`
+
 var licenseClassifier = sync.OnceValues(newLicenseClassifier)
 
 func newLicenseClassifier() (*licenseclassifier.Classifier, error) {
@@ -99,10 +121,11 @@ func newLicenseClassifier() (*licenseclassifier.Classifier, error) {
 		return nil, err
 	}
 	c.AddContent("License", "MIT-0", "pristine.txt", []byte(spdxMIT0License))
+	c.AddContent("License", "blessing", "sqlite-public-domain.txt", []byte(sqlitePublicDomainLicense))
 	return c, nil
 }
 
-const licenseCacheVersion = "v2"
+const licenseCacheVersion = "v3"
 
 type licenseCacheEntry struct {
 	once  sync.Once
@@ -292,7 +315,7 @@ func (p *project) listLicenseSources(ctx context.Context, target string, env, ta
 func (p *project) applyLicensePackages(target string, pkgs []licensePackage, sources map[string]*licenseSource) (bool, error) {
 	var hasCore bool
 	for _, pkg := range pkgs {
-		if pkg.Standard && pkg.Root != "" {
+		if pkg.Standard {
 			addGoLicensePackage(sources, pkg)
 			continue
 		}
@@ -302,7 +325,19 @@ func (p *project) applyLicensePackages(target string, pkgs []licensePackage, sou
 		if pkg.ImportPath == nsgoModule+"/core" {
 			hasCore = true
 		}
-		addLicensePackage(sources, pkg)
+		var vendorDir string
+		var vendor *vendorRecord
+		if pkg.Module.Main {
+			var err error
+			if vendorDir, vendor, err = findEnclosingVendor(pkg.Module.Dir, pkg.Dir); err != nil {
+				return false, err
+			}
+		}
+		if vendor != nil {
+			addVendoredLicensePackage(sources, pkg, vendorDir, vendor)
+		} else {
+			addLicensePackage(sources, pkg)
+		}
 		if err := p.addPackageNatives(pkg, nativeTarget(target), sources); err != nil {
 			return false, err
 		}
@@ -311,9 +346,22 @@ func (p *project) applyLicensePackages(target string, pkgs []licensePackage, sou
 }
 
 func addGoLicensePackage(sources map[string]*licenseSource, pkg licensePackage) {
+	root := pkg.Root
+	vendored := strings.HasPrefix(pkg.ImportPath, "vendor/")
+	if vendored {
+		// go list reports a vendored standard package's Root as empty under
+		// -mod=vendor, and otherwise as the app's own copy of its module.
+		if r, ok := strings.CutSuffix(pkg.Dir, filepath.FromSlash("/src/"+pkg.ImportPath)); ok {
+			root = r
+		} else {
+			root = ""
+		}
+	}
+	if root == "" {
+		return
+	}
 	source := sources["Go"]
 	if source == nil {
-		root := pkg.Root
 		label := "Go runtime and standard library"
 		if version, err := os.ReadFile(filepath.Join(root, "VERSION")); err == nil {
 			line, _, _ := strings.Cut(string(version), "\n")
@@ -330,7 +378,7 @@ func addGoLicensePackage(sources map[string]*licenseSource, pkg licensePackage) 
 		}
 		sources["Go"] = source
 	}
-	if strings.HasPrefix(pkg.ImportPath, "vendor/") {
+	if vendored {
 		source.addDirs(pkg.Dir)
 	}
 }
@@ -426,25 +474,49 @@ func classifyLicenseSource(source *licenseSource) (licenseClassification, error)
 	if err != nil {
 		return licenseClassification{}, fmt.Errorf("read licenses for %s: %w", source.name, err)
 	}
-	types := map[string]bool{}
-	var result licenseClassification
+	inputs := make([]licenseInput, 0, len(files))
 	for _, filename := range slices.Sorted(maps.Keys(files)) {
 		file := files[filename]
 		data, err := os.ReadFile(file.path)
 		if err != nil {
 			return licenseClassification{}, fmt.Errorf("read license for %s: %w", source.name, err)
 		}
-		matched, err := classifyLicenseData(data)
+		inputs = append(inputs, licenseInput{filename: filename, primary: file.primary, data: data})
+	}
+	return classifyLicenseInputs(inputs)
+}
+
+// classifyLicenseInputs classifies a module's collected license documents.
+// Hyphen-suffixed companion files such as LICENSE-LOGO that contain only a
+// short non-license attribution or asset URL are kept in the notices without
+// failing the module once at least one primary license file classifies.
+func classifyLicenseInputs(inputs []licenseInput) (licenseClassification, error) {
+	types := map[string]bool{}
+	var result licenseClassification
+	var hasClassifiedPrimary bool
+	var nonLicenseCompanions []string
+	for _, input := range inputs {
+		matched, err := classifyLicenseData(input.data)
 		if err != nil {
 			return licenseClassification{}, err
 		}
 		for _, name := range matched {
 			types[name] = true
 		}
-		if file.primary && len(matched) == 0 {
-			result.unknown = append(result.unknown, filename)
+		if input.primary {
+			if len(matched) > 0 {
+				hasClassifiedPrimary = true
+			} else if isCompanionLicenseDocument(path.Base(input.filename)) && isNonLicenseCompanionText(input.data) {
+				nonLicenseCompanions = append(nonLicenseCompanions, input.filename)
+			} else {
+				result.unknown = append(result.unknown, input.filename)
+			}
 		}
-		result.docs = append(result.docs, licenseDocument{filename: filename, data: data})
+		result.docs = append(result.docs, licenseDocument{filename: input.filename, data: input.data})
+	}
+	if !hasClassifiedPrimary && len(nonLicenseCompanions) > 0 {
+		result.unknown = append(result.unknown, nonLicenseCompanions...)
+		slices.Sort(result.unknown)
 	}
 	result.types = slices.Sorted(maps.Keys(types))
 	for _, id := range result.types {
@@ -661,6 +733,121 @@ func isLicenseDocument(name string) (primary, include bool) {
 		return false, true
 	}
 	return false, false
+}
+
+// isCompanionLicenseDocument reports whether name is a hyphen-suffixed
+// companion license filename (such as LICENSE-LOGO or COPYING-ICON.txt)
+// rather than a main LICENSE/COPYING file.
+func isCompanionLicenseDocument(name string) bool {
+	primary, include := isLicenseDocument(name)
+	if !primary || !include {
+		return false
+	}
+	stem, _, _ := strings.Cut(strings.ToUpper(name), ".")
+	_, suffix, hasDash := strings.Cut(stem, "-")
+	return hasDash && suffix != ""
+}
+
+// isNonLicenseCompanionText reports whether data is a short non-license
+// companion reference (such as a bare asset URL or brief attribution line like
+// modernc.org/memory's LICENSE-LOGO) rather than custom license text.
+func isNonLicenseCompanionText(data []byte) bool {
+	if !utf8.Valid(data) {
+		return false
+	}
+	text := strings.TrimSpace(string(data))
+	if text == "" || len(text) > 512 || containsLicenseKeyword(text) {
+		return false
+	}
+	nonEmpty := 0
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		nonEmpty++
+		if nonEmpty > 5 || !isNonLicenseAttributionLine(line) {
+			return false
+		}
+	}
+	return nonEmpty > 0
+}
+
+func isNonLicenseAttributionLine(line string) bool {
+	trimmed := strings.TrimPrefix(strings.TrimSuffix(line, ">"), "<")
+	if isHTTPURL(trimmed) {
+		return true
+	}
+	if strings.HasPrefix(line, "[") && strings.HasSuffix(line, ")") {
+		if mid := strings.Index(line, "]("); mid > 1 && isHTTPURL(line[mid+2:len(line)-1]) {
+			return true
+		}
+	}
+	if label, val, ok := strings.Cut(line, ":"); ok && strings.TrimSpace(val) != "" {
+		switch strings.ToLower(strings.TrimSpace(label)) {
+		case "logo", "icon", "image", "artwork", "banner", "favicon", "avatar",
+			"photo", "picture", "graphic", "asset",
+			"source", "url", "origin", "credit", "credits", "attribution",
+			"author", "authors", "creator", "designer", "artist",
+			"from", "via", "file",
+			"logo source", "image source", "icon source":
+			return len(strings.Fields(val)) <= 12
+		}
+	}
+	var hasURL, hasCreditPrep bool
+	nonURLWords := 0
+	for field := range strings.FieldsSeq(line) {
+		cand := strings.Trim(field, "()[]<>.,;\"'")
+		if isHTTPURL(cand) {
+			hasURL = true
+			continue
+		}
+		nonURLWords++
+		switch strings.ToLower(strings.Trim(field, ":,;")) {
+		case "by", "from", "via":
+			hasCreditPrep = true
+		}
+	}
+	return hasURL && hasCreditPrep && nonURLWords <= 8
+}
+
+func isHTTPURL(s string) bool {
+	if strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+func containsLicenseKeyword(text string) bool {
+	for _, token := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r)
+	}) {
+		switch token {
+		case "license", "licenses", "licensed", "licensing",
+			"licence", "licences", "licenced", "licencing",
+			"copyright", "copying", "copyleft",
+			"permission", "permissions", "permitted", "permit",
+			"prohibit", "prohibited", "prohibits",
+			"restrict", "restricted", "restriction", "restrictions",
+			"redistribute", "redistribution", "distribute", "distribution",
+			"modify", "modified", "modification", "modifications", "derivative",
+			"warranty", "warranties", "liability", "liable", "damages", "disclaimer", "disclaims",
+			"proprietary", "commercial", "noncommercial", "evaluation",
+			"rights", "reserved", "terms", "conditions", "agreement", "eula", "legal",
+			"patent", "patents", "trademark", "trademarks",
+			"grant", "granted", "grants", "waive", "waiver",
+			"gpl", "agpl", "lgpl", "mpl", "cddl", "epl", "sspl", "spdx",
+			"forbidden", "unauthorized", "royalty", "fee", "fees",
+			"software", "sell", "pay", "paying", "purchase",
+			"shall", "must", "without":
+			return true
+		}
+	}
+	return false
 }
 
 func copyleftLicense(id string) bool {

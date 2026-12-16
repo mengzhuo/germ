@@ -13,11 +13,11 @@ import (
 
 	projectcfg "github.com/nsgo-dev/nsgo/project"
 	"github.com/nsgo-dev/nsgo/toolplugin"
+	"github.com/nsgo-dev/nsgo/updater/updatekey"
 )
 
 // Type aliases for nsgo.yaml's nested config types, which live in package project.
 type (
-	widget           = projectcfg.Widget
 	licensePolicy    = projectcfg.LicensePolicy
 	licenseNotice    = projectcfg.LicenseNotice
 	launchScreen     = projectcfg.LaunchScreen
@@ -26,19 +26,14 @@ type (
 	androidIcon      = projectcfg.AndroidIcon
 	androidChannel   = projectcfg.AndroidChannel
 	cloudConfig      = projectcfg.CloudConfig
-	privacySettings  = projectcfg.PrivacySettings
 	fileType         = projectcfg.FileType
 	command          = projectcfg.Command
 	widgetKind       = projectcfg.WidgetKind
 	widgetParameter  = projectcfg.WidgetParameter
 	liveActivities   = projectcfg.LiveActivities
 	appClip          = projectcfg.AppClip
-	storeCompliance  = projectcfg.StoreCompliance
 	linuxDeps        = projectcfg.LinuxDeps
 	updatesConfig    = projectcfg.UpdatesConfig
-	steamConfig      = projectcfg.SteamConfig
-	storeConfig      = projectcfg.StoreConfig
-	itchConfig       = projectcfg.ItchConfig
 	assetPackConfig  = projectcfg.AssetPack
 	signing          = projectcfg.Signing
 	registryConfig   = projectcfg.Registry
@@ -87,6 +82,8 @@ type project struct {
 	// on buildDevice (-device), an iPhone signed for buildTeam (-team);
 	// buildEmbed packages the app for host apps of their own (-embed).
 	buildRun, buildEmbed bool
+	// testTags are the build tags nsgo test's -tags adds to the app's.
+	testTags []string
 	// buildReleaseTags selects the release source variant, independently of Release's packaging settings.
 	buildReleaseTags bool
 	// buildPanel embeds the in-app DevTools debug panel into nsgo build packages (-panel).
@@ -99,14 +96,19 @@ type project struct {
 	androidChannel string
 	// androidExtraExcludes adds per-channel exclude_resources during channel APK packaging.
 	androidExtraExcludes []string
-	// updatesPublic is Updates.Key's decoded public key, and updatesRepo the
-	// GitHub repository the feed is in without an explicit Updates.Feed.
+	// updatesKey is Updates.Key's decoded public key, updatesPublic the
+	// Ed25519 key, or a hybrid key's Ed25519 half, that the legacy appcasts'
+	// installers are verified with, and updatesRepo the GitHub repository the
+	// feed is in without an explicit Updates.Feed.
+	updatesKey    updatekey.PublicKey
 	updatesPublic ed25519.PublicKey
 	updatesRepo   string
 	// updatesNotes is build's -release-notes file, and updatesNotesHTML its
 	// Markdown as HTML for the appcasts.
 	updatesNotes     string
 	updatesNotesHTML string
+	// updatesNotesText is -release-notes' Markdown, which the update manifest carries.
+	updatesNotesText string
 	// releaseChannel is build's -release-channel, "" for the default stream, and phasedRollout its -phased-rollout, 0 for none.
 	releaseChannel string
 	phasedRollout  time.Duration
@@ -148,7 +150,9 @@ type project struct {
 	packageLicenses bool
 	// noticeArchitectures is set for a bundle with more than one Go binary.
 	noticeArchitectures []string
-	thirdPartyNotices   string
+	// updateTarget is the target whose packages the release manifest lists for this build, where it is not the one its Go environment builds for: macos_universal for each architecture of a universal app.
+	updateTarget      string
+	thirdPartyNotices string
 	// nativeLibraries are the declarations selected for each executable slice.
 	nativeLibraries map[string][]nativeLibrary
 	// nativeLinuxDeps are, for each Linux target, the linux entries of the selected packages, in the order go list gives the packages (linuxRequirements).
@@ -183,10 +187,6 @@ func (p *project) installers(target string) bool {
 	return desktop && !slices.Contains(p.Build.SkipInstallers, system)
 }
 
-func validateSkipInstallers(systems []string) error {
-	return projectcfg.ValidateSkipInstallers(systems)
-}
-
 // hotReload reports whether nsgo dev rebuilds the app on changes, unless
 // dev.hot_reload turns it off; without it, dev runs the app once and exits
 // when the app does.
@@ -210,11 +210,15 @@ func loadOrDir(dir string) (*project, error) {
 		return nil, fmt.Errorf("no directory %s", dir)
 	}
 	name := filepath.Base(abs)
-	return &project{
+	p = &project{
 		Dir: abs, Name: name, ID: generatedID(name),
 		idDefault: true,
 		bare:      true,
-	}, nil
+	}
+	if err := p.ValidateIdentity(); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 func load(dir string) (*project, error) {
@@ -300,6 +304,9 @@ func (p *project) ldflags(extra ...string) string {
 	}
 	if p.Appearance != "" {
 		flags += fmt.Sprintf(" -X %s.appearance=%s", pkg, p.Appearance)
+	}
+	if p.SingleInstance != "" {
+		flags += fmt.Sprintf(" -X %s/internal/backend.singleInstance=%s", pkg, p.SingleInstance)
 	}
 	if p.devURL != "" {
 		flags += fmt.Sprintf(" -X '%s.devServer=%s'", devPkg, p.devURL)

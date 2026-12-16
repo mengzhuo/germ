@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nsgo-dev/nsgo/internal/colorspace"
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 )
 
@@ -134,8 +135,10 @@ type softProgram struct {
 	hasWorkgroups bool
 	// hasBarrier reports whether the program calls workgroupBarrier() or storageBarrier().
 	hasBarrier bool
-	// derivatives reports whether the program takes screen-space derivatives, so its fragments are shaded a 2x2 quad at a time.
+	// derivatives reports whether the program takes explicit screen-space derivatives, so its fragments are shaded a 2x2 quad at a time.
 	derivatives bool
+	// implicitLOD reports whether the program calls textureSample or textureSampleBias, which shade 2x2 quads when a bound texture has mipmaps or a sampler has distinct min/mag filters.
+	implicitLOD bool
 }
 
 func newSoftProgram(p *shaderir.Program) *softProgram {
@@ -174,8 +177,12 @@ func newSoftProgram(p *shaderir.Program) *softProgram {
 		if e.Type == shaderir.BuiltinFuncExpr && (e.BuiltinFunc == shaderir.WorkgroupBarrier || e.BuiltinFunc == shaderir.StorageBarrier) {
 			sp.hasBarrier = true
 		}
-		if e.Type == shaderir.BuiltinFuncExpr && isSoftDerivative(e.BuiltinFunc) {
-			sp.derivatives = true
+		if e.Type == shaderir.BuiltinFuncExpr {
+			if isSoftDerivative(e.BuiltinFunc) {
+				sp.derivatives = true
+			} else if isSoftImplicitLOD(e.BuiltinFunc) {
+				sp.implicitLOD = true
+			}
 		}
 		for _, sub := range e.Exprs {
 			visit(sub)
@@ -209,6 +216,13 @@ type softWorkItem struct {
 	stop  bool
 }
 
+// A completion keeps only what the owner must deliver, never the submitted frame.
+type softCompletion struct {
+	readbacks []GPUSoftReadback
+	sources   []GPUSoftTextureSource
+	err       error
+}
+
 type softComputePipeline struct {
 	desc GPUComputePipelineDesc
 	prog *softProgram
@@ -234,6 +248,8 @@ type GPUSoftwareDevice struct {
 	bindGroups       map[GPUID]*softBindGroup
 	pipelines        map[GPUID]*softPipeline
 	computePipelines map[GPUID]*softComputePipeline
+	blases           map[GPUID]*softBLAS
+	tlases           map[GPUID]*softTLAS
 
 	// frameCount counts the frames submitted so far. The device keeps no submitted GPUFrame, whose ops hold every uploaded byte, so a long offscreen render does not grow memory with its frame count.
 	frameCount         uint64
@@ -245,15 +261,18 @@ type GPUSoftwareDevice struct {
 	labels      map[GPUID]string
 	lastErr     error
 
-	// Optional pipelined worker goroutine and frame lifecycle hooks.
-	pipelined        bool
-	queue            chan softWorkItem
-	workerDone       chan struct{}
-	inFlightWG       sync.WaitGroup
+	// queueMu orders sends, drains and shutdown. The worker never takes it:
+	// a sender may be waiting for space, or a drain for the worker itself.
+	queueMu    sync.Mutex
+	queue      chan softWorkItem
+	inFlightWG sync.WaitGroup
+	completed  []softCompletion // worker-owned until inFlightWG.Wait returns
+
 	beforePass       func(GPUFrame)
 	afterFrame       func(GPUFrame)
 	onReadbacks      func([]GPUSoftReadback, error)
 	onTextureSources func([]GPUSoftTextureSource)
+	onPassTimings    func([]GPUPassTiming)
 
 	// rasterWorkers is how many goroutines shade a draw's fragments, each owning interleaved bands of rows; zero means GOMAXPROCS. Tests set it to compare a parallel render with a serial one.
 	rasterWorkers int
@@ -294,6 +313,8 @@ func NewGPUSoftwareDevice(width, height int, cfg GPUViewConfig) *GPUSoftwareDevi
 		bindGroups:       map[GPUID]*softBindGroup{},
 		pipelines:        map[GPUID]*softPipeline{},
 		computePipelines: map[GPUID]*softComputePipeline{},
+		blases:           map[GPUID]*softBLAS{},
+		tlases:           map[GPUID]*softTLAS{},
 		labels:           map[GPUID]string{},
 	}
 	d.Resize(width, height)
@@ -310,32 +331,18 @@ func (d *GPUSoftwareDevice) FramesInFlight() int {
 // SetPipelined toggles background GPU-worker execution. When enabled, Submit
 // enqueues frames onto a dedicated GPU worker goroutine and returns immediately,
 // allowing the caller to overlap CPU frame N+1 ring-buffer writes with GPU frame N
-// rasterization while frame-slot fences guard slot reuse.
+// rasterization while frame-slot fences guard slot reuse. Disabling the worker
+// delivers any outstanding completions on the caller, as WaitIdle does.
 func (d *GPUSoftwareDevice) SetPipelined(enabled bool) {
-	d.mu.Lock()
-	if d.pipelined == enabled {
-		d.mu.Unlock()
+	if !enabled {
+		d.drain(true)
 		return
 	}
-	if enabled {
-		q := make(chan softWorkItem, 32)
-		done := make(chan struct{}, 1)
-		d.queue = q
-		d.workerDone = done
-		d.pipelined = true
-		d.mu.Unlock()
-		go d.workerLoop(q, done)
-		return
-	}
-	q := d.queue
-	done := d.workerDone
-	d.queue = nil
-	d.workerDone = nil
-	d.pipelined = false
-	d.mu.Unlock()
-	if q != nil {
-		q <- softWorkItem{stop: true}
-		<-done
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+	if d.queue == nil {
+		d.queue = make(chan softWorkItem, 32)
+		go d.workerLoop(d.queue)
 	}
 }
 
@@ -349,22 +356,61 @@ func (d *GPUSoftwareDevice) SetFrameHooks(beforePass, afterFrame func(GPUFrame))
 	d.mu.Unlock()
 }
 
-// SetReadbackHandler installs an optional callback invoked with completed
-// readbacks or execution errors when running in pipelined mode.
+// SetReadbackHandler installs the callback that receives readbacks and
+// execution errors when the owner drains the pipelined worker.
 func (d *GPUSoftwareDevice) SetReadbackHandler(fn func([]GPUSoftReadback, error)) {
 	d.mu.Lock()
 	d.onReadbacks = fn
 	d.mu.Unlock()
 }
 
-// WaitIdle waits until all in-flight frames submitted in pipelined mode complete.
+// SetPassTimingHandler installs the callback invoked on the GPU execution thread
+// when a frame completes, before afterFrame and frame.OnComplete, with an
+// independent snapshot of that frame's pass timings (empty when no pass was timed).
+func (d *GPUSoftwareDevice) SetPassTimingHandler(fn func([]GPUPassTiming)) {
+	d.mu.Lock()
+	d.onPassTimings = fn
+	d.mu.Unlock()
+}
+
+// WaitIdle waits for queued frames and delivers their results on the caller.
 func (d *GPUSoftwareDevice) WaitIdle() {
+	d.drain(false)
+}
+
+func (d *GPUSoftwareDevice) drain(stop bool) {
+	d.queueMu.Lock()
+	if stop && d.queue != nil {
+		// Count the stop itself so shutdown also waits for an idle worker.
+		d.inFlightWG.Add(1)
+		d.queue <- softWorkItem{stop: true}
+		d.queue = nil
+	}
 	d.inFlightWG.Wait()
+	completed := d.completed
+	d.completed = nil
+	d.queueMu.Unlock()
+
+	// Detach the entire batch before calling out: a callback can submit
+	// another readback, wait for it or close the renderer.
+	if len(completed) == 0 {
+		return
+	}
+	d.mu.Lock()
+	onRB, onTS := d.onReadbacks, d.onTextureSources
+	d.mu.Unlock()
+	for _, c := range completed {
+		if onTS != nil && len(c.sources) > 0 {
+			onTS(c.sources)
+		}
+		if onRB != nil && (len(c.readbacks) > 0 || c.err != nil) {
+			onRB(c.readbacks, c.err)
+		}
+	}
 }
 
 // Close flushes pending work and stops any pipelined and raster worker goroutines.
 func (d *GPUSoftwareDevice) Close() {
-	d.WaitIdle()
 	d.SetPipelined(false)
 	d.mu.Lock()
 	pool := d.rasterPool
@@ -385,25 +431,14 @@ func (d *GPUSoftwareDevice) LastError() error {
 	return d.lastErr
 }
 
-func (d *GPUSoftwareDevice) workerLoop(q chan softWorkItem, done chan struct{}) {
-	defer func() { done <- struct{}{} }()
+func (d *GPUSoftwareDevice) workerLoop(q <-chan softWorkItem) {
 	for item := range q {
 		if item.stop {
+			d.inFlightWG.Done()
 			return
 		}
 		frame := item.frame
-		rbs, err := d.execFrame(frame)
-		d.mu.Lock()
-		onRB := d.onReadbacks
-		onTS := d.onTextureSources
-		ts := slices.Clone(d.lastTextureSources)
-		d.mu.Unlock()
-		if onTS != nil && len(ts) > 0 {
-			onTS(ts)
-		}
-		if onRB != nil && (len(rbs) > 0 || err != nil) {
-			onRB(rbs, err)
-		}
+		d.execFrame(frame, true)
 		if frame.OnComplete != nil {
 			frame.OnComplete()
 		}
@@ -449,7 +484,7 @@ func (d *GPUSoftwareDevice) FrameCount() uint64 {
 	return d.frameCount
 }
 
-// LastPassTimings returns a copy of the pass timings measured during the most recent Submit call.
+// LastPassTimings returns a copy of the pass timings measured during the most recently completed frame.
 func (d *GPUSoftwareDevice) LastPassTimings() []GPUPassTiming {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -530,44 +565,58 @@ func (d *GPUSoftwareDevice) SurfaceImage() *image.RGBA {
 // When SetPipelined(true) is active, Submit enqueues frame onto the GPU worker
 // goroutine and returns immediately without blocking the caller.
 func (d *GPUSoftwareDevice) Submit(frame GPUFrame) ([]GPUSoftReadback, error) {
-	d.mu.Lock()
-	if d.pipelined && d.queue != nil {
-		q := d.queue
+	d.queueMu.Lock()
+	if d.queue != nil {
 		d.inFlightWG.Add(1)
-		d.mu.Unlock()
-		q <- softWorkItem{frame: frame}
+		d.queue <- softWorkItem{frame: frame}
+		d.queueMu.Unlock()
 		return nil, nil
 	}
-	d.mu.Unlock()
+	d.queueMu.Unlock()
 
-	rbs, err := d.execFrame(frame)
+	rbs, err := d.execFrame(frame, false)
 	if frame.OnComplete != nil {
 		frame.OnComplete()
 	}
 	return rbs, err
 }
 
-func (d *GPUSoftwareDevice) execFrame(frame GPUFrame) ([]GPUSoftReadback, error) {
+func (d *GPUSoftwareDevice) execFrame(frame GPUFrame, pipelined bool) ([]GPUSoftReadback, error) {
 	d.mu.Lock()
 	d.frameCount++
-	d.lastTimings = nil
-	d.lastTextureSources = nil
+	var sources []GPUSoftTextureSource
 	var readbacks []GPUSoftReadback
 	var err error
-	for _, op := range frame.Ops {
+	for i, op := range frame.Ops {
 		if op.Kind == GPUOpCreateTextureFromSource {
-			d.lastTextureSources = append(d.lastTextureSources, d.execCreateTextureFromSource(op))
+			sources = append(sources, d.execCreateTextureFromSource(op))
 			continue
 		}
 		var rb *GPUSoftReadback
 		rb, err = d.execOp(op)
 		if err != nil {
 			d.lastErr = err
+			// A failed upload must not strand later requests in the same batch.
+			for _, skipped := range frame.Ops[i+1:] {
+				switch skipped.Kind {
+				case GPUOpReadBuffer, GPUOpReadTexture:
+					readbacks = append(readbacks, GPUSoftReadback{ID: skipped.ReadbackID, Err: err.Error()})
+				case GPUOpCreateTextureFromSource:
+					if src := skipped.TextureSource; src != nil {
+						sources = append(sources, GPUSoftTextureSource{RequestID: src.RequestID, TextureID: skipped.ID, ErrorCode: GPUErrorFailed, Message: err.Error()})
+					}
+				}
+			}
 			break
 		}
 		if rb != nil {
 			readbacks = append(readbacks, *rb)
 		}
+	}
+	// Submit's synchronous caller must never pick up a worker's results.
+	d.lastTextureSources = nil
+	if !pipelined {
+		d.lastTextureSources = sources
 	}
 	beforeHook := d.beforePass
 	afterHook := d.afterFrame
@@ -577,19 +626,35 @@ func (d *GPUSoftwareDevice) execFrame(frame GPUFrame) ([]GPUSoftReadback, error)
 		beforeHook(frame)
 	}
 	d.mu.Lock()
+	var timings []GPUPassTiming
 	debugCursor := 0
 	copyCursor := 0
+	accelCursor := 0
+	runPendingBeforePass := func(passIdx int) error {
+		for {
+			nextCopy := copyCursor < len(frame.Copies) && (passIdx < 0 || frame.Copies[copyCursor].PassIndex <= passIdx)
+			nextAccel := accelCursor < len(frame.AccelOps) && (passIdx < 0 || frame.AccelOps[accelCursor].PassIndex <= passIdx)
+			if !nextCopy && !nextAccel {
+				return nil
+			}
+			if nextCopy && (!nextAccel || copyCursor < frame.AccelOps[accelCursor].AfterCopies) {
+				if e := d.execCopy(frame.Copies[copyCursor]); e != nil {
+					return e
+				}
+				copyCursor++
+			} else {
+				if e := d.execAccelOp(frame.AccelOps[accelCursor]); e != nil {
+					return e
+				}
+				accelCursor++
+			}
+		}
+	}
 	if err == nil {
 		for passIdx, pass := range frame.Passes {
 			d.applyEncoderDebugOps(frame.DebugOps, &debugCursor, passIdx)
-			for copyCursor < len(frame.Copies) && frame.Copies[copyCursor].PassIndex <= passIdx {
-				if err = d.execCopy(frame.Copies[copyCursor]); err != nil {
-					d.lastErr = err
-					break
-				}
-				copyCursor++
-			}
-			if err != nil {
+			if err = runPendingBeforePass(passIdx); err != nil {
+				d.lastErr = err
 				break
 			}
 			if pass.Label != "" {
@@ -605,7 +670,7 @@ func (d *GPUSoftwareDevice) execFrame(frame GPUFrame) ([]GPUSoftReadback, error)
 				break
 			}
 			if measure {
-				d.lastTimings = append(d.lastTimings, GPUPassTiming{
+				timings = append(timings, GPUPassTiming{
 					Label:     pass.TimingLabel,
 					PassIndex: passIdx,
 					QueryID:   pass.TimestampQueryID,
@@ -614,20 +679,29 @@ func (d *GPUSoftwareDevice) execFrame(frame GPUFrame) ([]GPUSoftReadback, error)
 			}
 		}
 		if err == nil {
-			for ; copyCursor < len(frame.Copies); copyCursor++ {
-				if err = d.execCopy(frame.Copies[copyCursor]); err != nil {
-					d.lastErr = err
-					break
-				}
+			if err = runPendingBeforePass(-1); err != nil {
+				d.lastErr = err
 			}
 		}
 		if err == nil {
 			d.applyEncoderDebugOps(frame.DebugOps, &debugCursor, len(frame.Passes)+1)
 		}
 	}
+	publishTimings := frame.Present || frame.FenceID != 0 || len(frame.Passes) > 0 || len(frame.Copies) > 0 || len(frame.AccelOps) > 0
+	var onPassTimings func([]GPUPassTiming)
+	if publishTimings {
+		d.lastTimings = timings
+		onPassTimings = d.onPassTimings
+	}
 	d.mu.Unlock()
+	if onPassTimings != nil {
+		onPassTimings(slices.Clone(timings))
+	}
 	if afterHook != nil && len(frame.Passes) > 0 {
 		afterHook(frame)
+	}
+	if pipelined && (len(readbacks) > 0 || len(sources) > 0 || err != nil) {
+		d.completed = append(d.completed, softCompletion{readbacks: readbacks, sources: sources, err: err})
 	}
 	return readbacks, err
 }
@@ -873,7 +947,7 @@ func (d *GPUSoftwareDevice) execOp(op GPUResourceOp) (*GPUSoftReadback, error) {
 				return nil, fmt.Errorf("gpu: the software device does not implement the %q builtin", b)
 			}
 		}
-		comb := mergeShaderPrograms(op.Pipeline.Vertex.IR, op.Pipeline.Fragment.IR)
+		comb := shaderir.MergeStages(op.Pipeline.Vertex.IR, op.Pipeline.Fragment.IR)
 		if op.Pipeline.Fragment.IR != nil && comb != nil && comb.FragmentVoid {
 			if len(op.Pipeline.Targets) > 0 {
 				return nil, fmt.Errorf("gpu: void @fragment entry point %q returns no color and cannot be used with color targets", comb.FragmentEntry)
@@ -936,6 +1010,25 @@ func (d *GPUSoftwareDevice) execOp(op GPUResourceOp) (*GPUSoftReadback, error) {
 		d.computePipelines[op.ID] = &softComputePipeline{desc: *op.ComputePipeline, prog: newSoftProgram(op.ComputePipeline.Compute.IR)}
 	case GPUOpDestroyComputePipeline:
 		delete(d.computePipelines, op.ID)
+	case GPUOpCreateBLAS:
+		if op.BLAS == nil {
+			return nil, fmt.Errorf("gpu: missing BLAS descriptor")
+		}
+		desc := *op.BLAS
+		desc.Geometries = slices.Clone(op.BLAS.Geometries)
+		d.blases[op.ID] = &softBLAS{desc: desc}
+		d.recordResourceLabel("blas", op.ID, desc.Label)
+	case GPUOpDestroyBLAS:
+		delete(d.blases, op.ID)
+	case GPUOpCreateTLAS:
+		if op.TLAS == nil {
+			return nil, fmt.Errorf("gpu: missing TLAS descriptor")
+		}
+		desc := *op.TLAS
+		d.tlases[op.ID] = &softTLAS{desc: desc}
+		d.recordResourceLabel("tlas", op.ID, desc.Label)
+	case GPUOpDestroyTLAS:
+		delete(d.tlases, op.ID)
 	case GPUOpReadBuffer:
 		b, ok := d.buffers[op.ID]
 		if !ok {
@@ -1269,10 +1362,6 @@ func copySoftTextureRegion(s, t *softTexture, cp GPUCopyOp) error {
 	return nil
 }
 
-func mergeShaderPrograms(vs, fs *shaderir.Program) *shaderir.Program {
-	return shaderir.MergeStages(vs, fs)
-}
-
 type softColorTarget struct {
 	color      []float32
 	format     GPUTextureFormat
@@ -1536,6 +1625,7 @@ func (d *GPUSoftwareDevice) execPass(pass GPUPass) error {
 			callStack:    s.callStack[:0],
 			localStorage: s.localStorage,
 		}
+		ctx.shadeQuads = ctx.needsQuads()
 		activeWorkers := d.beginRasterDraw(ctx, nb, nv, fLocalN)
 		// Also on an error return, so the triangles before it are drawn as a serial raster would have drawn them, and worker draw references are always cleared.
 		defer d.finishRasterDraw(ctx, activeWorkers)
@@ -2545,11 +2635,47 @@ type softDrawCtx struct {
 	bands, band int
 	// batch, when set, collects the draw's clipped triangles for the workers to rasterize instead of rasterizing them as they come.
 	batch *rasterBatch
-	// quad shades the draw's fragments a 2x2 quad at a time when its program takes derivatives; it is made on the first quad and stopped when the draw finishes.
+	// shadeQuads reports whether this draw shades 2x2 quads in lockstep for explicit derivatives or implicit texture LOD.
+	shadeQuads bool
+	// quad shades the draw's fragments a 2x2 quad at a time when shadeQuads is true; it is made on the first quad and stopped when the draw finishes.
 	quad *softQuad
 	// lane is set on the context of a quad's lane, which a derivative stops to wait for its neighbours; helper marks a lane outside the triangle, which shades only for its neighbours' derivatives.
 	lane   *softQuadLane
 	helper bool
+}
+
+// needsQuads reports whether the draw must shade 2x2 quads in lockstep: always for explicit derivatives, and for implicit-LOD texture sampling whenever a bound texture has mipmaps or a bound sampler distinguishes minification and magnification filters.
+func (c *softDrawCtx) needsQuads() bool {
+	if c.sp == nil {
+		return false
+	}
+	if c.sp.derivatives {
+		return true
+	}
+	if !c.sp.implicitLOD {
+		return false
+	}
+	for _, b := range c.prog.Bindings {
+		bound := c.bindGroups[b.Group]
+		if bound.bg == nil {
+			continue
+		}
+		e, ok := bound.bg.entries[b.Binding]
+		if !ok {
+			continue
+		}
+		if e.Texture != 0 {
+			if tex := c.dev.textures[e.Texture]; tex != nil && tex.mips > 1 {
+				return true
+			}
+		}
+		if e.Sampler != 0 {
+			if samp := c.dev.samplers[e.Sampler]; samp != nil && samp.desc.MinFilter != samp.desc.MagFilter {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // rasterBandRows is the height of the row bands the raster workers own in turn; the bands interleave so that a triangle covering a part of the target spreads across all workers.
@@ -3269,7 +3395,7 @@ func (c *softDrawCtx) rasterClippedTriangle(v0, v1, v2 shadedVertex) {
 		}
 	}
 
-	if c.sp != nil && c.sp.derivatives && !skipFragment {
+	if c.shadeQuads && !skipFragment {
 		// Shade 2x2 quads aligned to even pixels, as hardware does, so derivatives can take differences across them. The bands are a multiple of two rows, so a quad never straddles two workers.
 		q := c.readyQuad()
 		var (
@@ -3518,19 +3644,11 @@ func applyBlend(bs *GPUBlendState, src, dst, c [4]float32, clamp bool) (float32,
 // --- Format quantization, sRGB, float16, and RG11B10F conversion ---
 
 func srgbToLinear(c float32) float32 {
-	c = clamp01(c)
-	if c <= 0.04045 {
-		return c / 12.92
-	}
-	return float32(math.Pow(float64((c+0.055)/1.055), 2.4))
+	return float32(colorspace.Linearize(float64(clamp01(c))))
 }
 
 func linearToSRGB(c float32) float32 {
-	c = clamp01(c)
-	if c <= 0.0031308 {
-		return c * 12.92
-	}
-	return float32(1.055*math.Pow(float64(c), 1.0/2.4) - 0.055)
+	return float32(colorspace.Delinearize(float64(clamp01(c))))
 }
 
 func float32ToFloat16(f float32) uint16 {
@@ -3856,6 +3974,8 @@ type irVal struct {
 	b        bool
 	borrowed bool // aggregate fields refer to reusable local storage, directly or via a constructor
 	fields   []irVal
+	// rq is a ray_query's state, which rayQueryInitialize sets.
+	rq *GPURayQuery
 }
 
 func zeroIRVal(t shaderir.Type) irVal {
@@ -4131,6 +4251,7 @@ func encodeBytes(t shaderir.Type, data []byte, offset int, v irVal) {
 type irVM struct {
 	ctx           *softDrawCtx
 	locals        []irVal
+	localRefs     []*irVal
 	privates      []irVal
 	localFrame    irLocalFrame
 	localOffset   int
@@ -4438,9 +4559,16 @@ func (vm *irVM) assignExpr(lhs shaderir.Expr, val irVal) {
 		encodeBytes(addr.typ, slice, addr.offset, val)
 		return
 	}
+	if len(val.fields) > 0 {
+		val = cloneIRVal(val)
+	}
 	switch lhs.Type {
 	case shaderir.LocalVariable:
 		if lhs.Index >= 0 && lhs.Index < len(vm.locals) {
+			if lhs.Index < len(vm.localRefs) && vm.localRefs[lhs.Index] != nil {
+				*vm.localRefs[lhs.Index] = val
+				return
+			}
 			vm.locals[lhs.Index] = val
 		}
 	case shaderir.PrivateVariable:
@@ -4448,6 +4576,25 @@ func (vm *irVM) assignExpr(lhs shaderir.Expr, val irVal) {
 			vm.privates[lhs.Index] = val
 		}
 	case shaderir.FieldSelector:
+		if lhs.Exprs[1].Type == shaderir.SwizzlingExpr && lhs.Exprs[0].Type == shaderir.Index && len(lhs.Exprs[0].Exprs) >= 2 {
+			if mat := vm.evalPtr(lhs.Exprs[0].Exprs[0]); mat != nil && mat.typ.IsMatrix() {
+				idxVal := vm.evalExpr(lhs.Exprs[0].Exprs[1])
+				col := int(idxVal.i[0])
+				if idxVal.typ.Main == shaderir.Uint {
+					col = int(idxVal.u[0])
+				}
+				cols, rows := mat.typ.MatrixCols(), mat.typ.MatrixRows()
+				if col >= 0 && col < cols {
+					for i, ch := range lhs.Exprs[1].Swizzling {
+						ci := swizzleIdx(byte(ch))
+						if ci >= 0 && ci < rows {
+							mat.f[col*rows+ci] = val.f[i]
+						}
+					}
+				}
+				return
+			}
+		}
 		base := vm.evalPtr(lhs.Exprs[0])
 		if base == nil {
 			return
@@ -4468,6 +4615,25 @@ func (vm *irVM) assignExpr(lhs shaderir.Expr, val irVal) {
 			}
 		}
 	case shaderir.Index:
+		if lhs.Exprs[0].Type == shaderir.Index && len(lhs.Exprs[0].Exprs) >= 2 {
+			if mat := vm.evalPtr(lhs.Exprs[0].Exprs[0]); mat != nil && mat.typ.IsMatrix() {
+				cVal := vm.evalExpr(lhs.Exprs[0].Exprs[1])
+				col := int(cVal.i[0])
+				if cVal.typ.Main == shaderir.Uint {
+					col = int(cVal.u[0])
+				}
+				rVal := vm.evalExpr(lhs.Exprs[1])
+				row := int(rVal.i[0])
+				if rVal.typ.Main == shaderir.Uint {
+					row = int(rVal.u[0])
+				}
+				cols, rows := mat.typ.MatrixCols(), mat.typ.MatrixRows()
+				if col >= 0 && col < cols && row >= 0 && row < rows {
+					mat.f[col*rows+row] = val.f[0]
+				}
+				return
+			}
+		}
 		base := vm.evalPtr(lhs.Exprs[0])
 		if base == nil {
 			return
@@ -4479,6 +4645,13 @@ func (vm *irVM) assignExpr(lhs shaderir.Expr, val irVal) {
 		}
 		if base.typ.Main == shaderir.Array && idx >= 0 && idx < len(base.fields) {
 			base.fields[idx] = val
+		} else if base.typ.IsMatrix() {
+			cols, rows := base.typ.MatrixCols(), base.typ.MatrixRows()
+			if idx >= 0 && idx < cols {
+				for r := range rows {
+					base.f[idx*rows+r] = val.f[r]
+				}
+			}
 		} else if idx >= 0 && idx < 4 {
 			base.f[idx] = val.f[0]
 			base.i[idx] = val.i[0]
@@ -4491,6 +4664,9 @@ func (vm *irVM) evalPtr(e shaderir.Expr) *irVal {
 	switch e.Type {
 	case shaderir.LocalVariable:
 		if e.Index >= 0 && e.Index < len(vm.locals) {
+			if e.Index < len(vm.localRefs) && vm.localRefs[e.Index] != nil {
+				return vm.localRefs[e.Index]
+			}
 			return &vm.locals[e.Index]
 		}
 	case shaderir.PrivateVariable:
@@ -4508,7 +4684,11 @@ func (vm *irVM) evalPtr(e shaderir.Expr) *irVal {
 	case shaderir.Index:
 		base := vm.evalPtr(e.Exprs[0])
 		if base != nil && base.typ.Main == shaderir.Array {
-			idx := int(vm.evalExpr(e.Exprs[1]).i[0])
+			idxVal := vm.evalExpr(e.Exprs[1])
+			idx := int(idxVal.i[0])
+			if idxVal.typ.Main == shaderir.Uint {
+				idx = int(idxVal.u[0])
+			}
 			if idx >= 0 && idx < len(base.fields) {
 				return &base.fields[idx]
 			}
@@ -4541,6 +4721,9 @@ func (vm *irVM) evalExpr(e shaderir.Expr) irVal {
 		}
 	case shaderir.LocalVariable:
 		if e.Index >= 0 && e.Index < len(vm.locals) {
+			if e.Index < len(vm.localRefs) && vm.localRefs[e.Index] != nil {
+				return *vm.localRefs[e.Index]
+			}
 			return vm.locals[e.Index]
 		}
 	case shaderir.BindingVariable:
@@ -4600,8 +4783,11 @@ func (vm *irVM) evalExpr(e shaderir.Expr) irVal {
 		v := zeroIRVal(*e.StructType)
 		for i, a := range e.Exprs {
 			if i < len(v.fields) {
-				v.fields[i] = vm.evalExpr(a)
-				v.borrowed = v.borrowed || v.fields[i].borrowed
+				f := vm.evalExpr(a)
+				if len(f.fields) > 0 {
+					f = cloneIRVal(f)
+				}
+				v.fields[i] = f
 			}
 		}
 		return v
@@ -4743,6 +4929,9 @@ func (vm *irVM) evalBinding(idx int) irVal {
 			// Read/write storage changes while the shader runs, so it is never cached.
 			return val
 		}
+	case shaderir.BindingAccelerationStructure:
+		// The value names its binding, through which rayQueryInitialize finds the TLAS bound when it runs.
+		val = irVal{typ: b.Type, u: [4]uint32{uint32(idx) + 1}}
 	default:
 		val = zeroIRVal(b.Type)
 	}
@@ -5056,6 +5245,9 @@ var softBuiltins = map[shaderir.BuiltinFunc]bool{
 	shaderir.AtomicLoad: true, shaderir.AtomicStore: true, shaderir.AtomicAdd: true, shaderir.AtomicSub: true,
 	shaderir.AtomicMax: true, shaderir.AtomicMin: true, shaderir.AtomicAnd: true, shaderir.AtomicOr: true,
 	shaderir.AtomicXor: true, shaderir.AtomicExchange: true, shaderir.AtomicCompareExchangeWeak: true,
+	// Ray queries, against the software device's BVH.
+	shaderir.RayQueryInitialize: true, shaderir.RayQueryProceed: true, shaderir.RayQueryConfirmIntersection: true,
+	shaderir.RayQueryTerminate: true, shaderir.RayQueryGetCommittedIntersection: true, shaderir.RayQueryGetCandidateIntersection: true,
 }
 
 // unsupportedSoftBuiltin returns the first builtin a program calls that the interpreter does not evaluate, or "".
@@ -5267,14 +5459,53 @@ func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 		vm.ctx.callStack = slices.Grow(vm.ctx.callStack, n)[:base+n]
 		locals := vm.ctx.callStack[base : base+n : base+n]
 		clear(locals)
+		var localRefs []*irVal
+		type matColWriteback struct {
+			mat *irVal
+			col int
+			val *irVal
+		}
+		var writebacks []matColWriteback
 		for i, a := range e.Exprs[1:] {
-			if i < len(fn.InParams) {
-				locals[i] = vm.evalExpr(a)
+			if i >= len(fn.InParams) {
+				break
 			}
+			if fn.InParams[i].IsPtr() {
+				if localRefs == nil {
+					localRefs = make([]*irVal, len(fn.InParams))
+				}
+				if ptr := vm.evalPtr(a); ptr != nil {
+					localRefs[i] = ptr
+				} else if a.Type == shaderir.Index && len(a.Exprs) >= 2 {
+					if mat := vm.evalPtr(a.Exprs[0]); mat != nil && mat.typ.IsMatrix() {
+						idxVal := vm.evalExpr(a.Exprs[1])
+						col := int(idxVal.i[0])
+						if idxVal.typ.Main == shaderir.Uint {
+							col = int(idxVal.u[0])
+						}
+						rows := mat.typ.MatrixRows()
+						tmp := irVal{typ: shaderir.Type{Main: shaderir.VectorOf(shaderir.Float, rows)}}
+						if col >= 0 && col < mat.typ.MatrixCols() {
+							for r := range rows {
+								tmp.f[r] = mat.f[col*rows+r]
+							}
+						}
+						localRefs[i] = &tmp
+						writebacks = append(writebacks, matColWriteback{mat: mat, col: col, val: &tmp})
+					}
+				}
+				continue
+			}
+			arg := vm.evalExpr(a)
+			if len(arg.fields) > 0 {
+				arg = cloneIRVal(arg)
+			}
+			locals[i] = arg
 		}
 		sub := irVM{
 			ctx:           vm.ctx,
 			locals:        locals,
+			localRefs:     localRefs,
 			privates:      vm.privates,
 			vertID:        vm.vertID,
 			instID:        vm.instID,
@@ -5288,13 +5519,21 @@ func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 		}
 		sub.initLocals(fn.Block, len(fn.InParams), base)
 		sub.execBlock(fn.Block)
+		for _, wb := range writebacks {
+			cols, rows := wb.mat.typ.MatrixCols(), wb.mat.typ.MatrixRows()
+			if wb.col >= 0 && wb.col < cols {
+				for r := range rows {
+					wb.mat.f[wb.col*rows+r] = wb.val.f[r]
+				}
+			}
+		}
 		vm.ctx.callStack = vm.ctx.callStack[:base]
 		if sub.discarded {
 			vm.discarded = true
 		}
 		// Calls may reuse this frame while an earlier result is still being
 		// evaluated by the caller (e.g. the first argument of another call).
-		if sub.retVal.borrowed {
+		if sub.retVal.borrowed || (localRefs != nil && len(sub.retVal.fields) > 0) {
 			return cloneIRVal(sub.retVal)
 		}
 		return sub.retVal
@@ -5353,6 +5592,9 @@ func (vm *irVM) evalCall(e shaderir.Expr) irVal {
 		shaderir.AtomicMax, shaderir.AtomicMin, shaderir.AtomicAnd, shaderir.AtomicOr,
 		shaderir.AtomicXor, shaderir.AtomicExchange, shaderir.AtomicCompareExchangeWeak:
 		return vm.evalAtomicCall(e, callee.BuiltinFunc)
+	case shaderir.RayQueryInitialize, shaderir.RayQueryProceed, shaderir.RayQueryConfirmIntersection,
+		shaderir.RayQueryTerminate, shaderir.RayQueryGetCommittedIntersection, shaderir.RayQueryGetCandidateIntersection:
+		return vm.evalRayQueryCall(e, callee.BuiltinFunc)
 	}
 
 	var argBuf [8]irVal
@@ -5756,7 +5998,71 @@ func cubeDirToFaceUV(x, y, z float32) (face uint32, u, v float32) {
 	return face, 0.5 * (sc/ma + 1.0), 0.5 * (tc/ma + 1.0)
 }
 
-// evalTextureSampleCall evaluates textureSample, textureSampleLevel, textureSampleBias and textureSampleGrad. Arguments follow the IR order (texture, sampler, coords[, layer for 2D arrays], level/bias/gradients[, offset]). The software device takes the implicit LOD as 0 rather than from the quad's derivatives, so textureSample reads the base level clamped by the sampler's MinLOD/MaxLOD.
+// cubeFaceUVGrad projects a 3D direction derivative (dx, dy, dz) onto the tangent plane of face at (x, y, z), returning face-local (du, dv) derivatives without face-seam jumps across a quad.
+func cubeFaceUVGrad(face uint32, x, y, z, dx, dy, dz float32) (du, dv float64) {
+	var sc, tc, ma, dsc, dtc, dma float64
+	switch face {
+	case GPUCubeFacePosX:
+		ma, dma = float64(x), float64(dx)
+		sc, dsc = -float64(z), -float64(dz)
+		tc, dtc = -float64(y), -float64(dy)
+	case GPUCubeFaceNegX:
+		ma, dma = -float64(x), -float64(dx)
+		sc, dsc = float64(z), float64(dz)
+		tc, dtc = -float64(y), -float64(dy)
+	case GPUCubeFacePosY:
+		ma, dma = float64(y), float64(dy)
+		sc, dsc = float64(x), float64(dx)
+		tc, dtc = float64(z), float64(dz)
+	case GPUCubeFaceNegY:
+		ma, dma = -float64(y), -float64(dy)
+		sc, dsc = float64(x), float64(dx)
+		tc, dtc = -float64(z), -float64(dz)
+	case GPUCubeFacePosZ:
+		ma, dma = float64(z), float64(dz)
+		sc, dsc = float64(x), float64(dx)
+		tc, dtc = -float64(y), -float64(dy)
+	default: // GPUCubeFaceNegZ
+		ma, dma = -float64(z), -float64(dz)
+		sc, dsc = -float64(x), -float64(dx)
+		tc, dtc = -float64(y), -float64(dy)
+	}
+	if ma < 1e-12 {
+		return 0, 0
+	}
+	inv := 0.5 / (ma * ma)
+	return (dsc*ma - sc*dma) * inv, (dtc*ma - tc*dma) * inv
+}
+
+// softSampleLOD computes the unclamped mipmap level of detail from screen-space coordinate derivatives (ddx, ddy) as log2 of the larger texel-space footprint.
+func softSampleLOD(base *softTexture, coord irVal, face uint32, ddx, ddy [4]float32) float32 {
+	tw, th := float64(base.desc.Width), float64(base.desc.Height)
+	var rho float64
+	switch base.desc.Dimension {
+	case GPUDim3D:
+		td := float64(max(base.desc.Depth, 1))
+		dx0, dx1, dx2 := float64(ddx[0])*tw, float64(ddx[1])*th, float64(ddx[2])*td
+		dy0, dy1, dy2 := float64(ddy[0])*tw, float64(ddy[1])*th, float64(ddy[2])*td
+		rx := math.Sqrt(dx0*dx0 + dx1*dx1 + dx2*dx2)
+		ry := math.Sqrt(dy0*dy0 + dy1*dy1 + dy2*dy2)
+		rho = max(rx, ry)
+	case GPUDimCube:
+		dux, dvx := cubeFaceUVGrad(face, coord.f[0], coord.f[1], coord.f[2], ddx[0], ddx[1], ddx[2])
+		duy, dvy := cubeFaceUVGrad(face, coord.f[0], coord.f[1], coord.f[2], ddy[0], ddy[1], ddy[2])
+		rho = max(math.Hypot(dux*tw, dvx*th), math.Hypot(duy*tw, dvy*th))
+	default:
+		rho = max(math.Hypot(float64(ddx[0])*tw, float64(ddx[1])*th), math.Hypot(float64(ddy[0])*tw, float64(ddy[1])*th))
+	}
+	if math.IsNaN(rho) {
+		return 0
+	}
+	if rho <= 0 {
+		return float32(math.Inf(-1))
+	}
+	return float32(math.Log2(rho))
+}
+
+// evalTextureSampleCall evaluates textureSample, textureSampleLevel, textureSampleBias and textureSampleGrad. Arguments follow the IR order (texture, sampler, coords[, layer for 2D arrays], level/bias/gradients[, offset]). textureSample and textureSampleBias compute their implicit LOD from the 2x2 quad's coordinate derivatives (#4344), clamped to the sampler's MinLOD/MaxLOD and the texture's mip levels.
 func (vm *irVM) evalTextureSampleCall(e shaderir.Expr, fn shaderir.BuiltinFunc) irVal {
 	opaque := irVal{typ: shaderir.Type{Main: shaderir.Vec4}, f: [16]float32{0, 0, 0, 1}}
 	if len(e.Exprs) < 4 {
@@ -5793,28 +6099,32 @@ func (vm *irVM) evalTextureSampleCall(e shaderir.Expr, fn shaderir.BuiltinFunc) 
 		}
 	}
 	var lod float32
+	needLOD := base.mips > 1 || desc.MinFilter != desc.MagFilter
 	switch fn {
-	case shaderir.TextureSampleLevel, shaderir.TextureSampleBias:
+	case shaderir.TextureSample:
+		if needLOD && vm.ctx != nil && vm.ctx.lane != nil {
+			ddx, ddy := vm.ctx.lane.grad(coord)
+			lod = softSampleLOD(base, coord, layer, ddx, ddy)
+		}
+	case shaderir.TextureSampleLevel:
 		if l, ok := arg(); ok {
 			lod = irValFloat(l)
 		}
+	case shaderir.TextureSampleBias:
+		var bias float32
+		if l, ok := arg(); ok {
+			bias = clampRange(irValFloat(l), -16.0, 15.99)
+		}
+		if needLOD && vm.ctx != nil && vm.ctx.lane != nil {
+			ddx, ddy := vm.ctx.lane.grad(coord)
+			lod = softSampleLOD(base, coord, layer, ddx, ddy)
+		}
+		lod += bias
 	case shaderir.TextureSampleGrad:
 		ddx, ok1 := arg()
 		ddy, ok2 := arg()
 		if ok1 && ok2 {
-			tw, th := float64(base.desc.Width), float64(base.desc.Height)
-			var rho float64
-			if is3D {
-				td := float64(max(base.desc.Depth, 1))
-				rx := math.Sqrt(math.Pow(float64(ddx.f[0])*tw, 2) + math.Pow(float64(ddx.f[1])*th, 2) + math.Pow(float64(ddx.f[2])*td, 2))
-				ry := math.Sqrt(math.Pow(float64(ddy.f[0])*tw, 2) + math.Pow(float64(ddy.f[1])*th, 2) + math.Pow(float64(ddy.f[2])*td, 2))
-				rho = max(rx, ry)
-			} else {
-				rho = max(math.Hypot(float64(ddx.f[0])*tw, float64(ddx.f[1])*th), math.Hypot(float64(ddy.f[0])*tw, float64(ddy.f[1])*th))
-			}
-			if rho > 1e-8 {
-				lod = float32(math.Log2(rho))
-			}
+			lod = softSampleLOD(base, coord, layer, [4]float32(ddx.f[:4]), [4]float32(ddy.f[:4]))
 		}
 	}
 	var offX, offY, offZ int
@@ -5824,11 +6134,15 @@ func (vm *irVM) evalTextureSampleCall(e shaderir.Expr, fn shaderir.BuiltinFunc) 
 			offZ = int(off.i[2])
 		}
 	}
+	if math.IsNaN(float64(lod)) {
+		lod = 0
+	}
 	maxLOD := desc.MaxLOD
 	if maxLOD <= 0 {
 		maxLOD = 32
 	}
 	lod = min(max(lod, max(desc.MinLOD, 0)), maxLOD)
+	minified := lod > 0
 	mips := max(base.mips, 1)
 	lod = min(max(lod, 0), float32(mips-1))
 	if cube {
@@ -5837,9 +6151,9 @@ func (vm *irVM) evalTextureSampleCall(e shaderir.Expr, fn shaderir.BuiltinFunc) 
 	}
 	sampleAt := func(mip uint32) irVal {
 		if is3D {
-			return sampleSoftLevel3D(base.level(0, mip), desc, u, v, w, offX, offY, offZ, lod > 0)
+			return sampleSoftLevel3D(base.level(0, mip), desc, u, v, w, offX, offY, offZ, minified)
 		}
-		return sampleSoftLevel(base.level(layer, mip), desc, u, v, offX, offY, lod > 0)
+		return sampleSoftLevel(base.level(layer, mip), desc, u, v, offX, offY, minified)
 	}
 	if mips <= 1 || desc.MipmapFilter != GPUFilterLinear {
 		return sampleAt(uint32(math.Round(float64(lod))))

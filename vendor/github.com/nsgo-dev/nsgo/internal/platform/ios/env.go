@@ -27,6 +27,7 @@ func applyCapabilities(env *driver.Environment, idiom driver.Idiom, c capabiliti
 	env.Audio = !tv && c.audio // none on tvOS in the first stages (docs/architecture/audio.md)
 	env.AudioSchedule = !tv && c.audio
 	env.AudioPlaybackControls = !tv && c.audio
+	env.NowPlaying = true
 	env.GPU = !tv && c.gpu // tvOS waits for its own verification (docs/architecture/gpu.md)
 	env.Camera = !tv && c.camera
 	env.ScanCode = !tv && c.camera
@@ -58,6 +59,8 @@ func applyCapabilities(env *driver.Environment, idiom driver.Idiom, c capabiliti
 	env.NotificationActions = !tv && c.notifications
 	env.NotificationReply = !tv && c.notifications
 	env.NotificationSound = !tv && c.notifications
+	env.NotificationIcon = !tv && c.notifications
+	env.NotificationImage = !tv && c.notifications
 	env.CustomCursor = false
 	env.HardwareKeyboard = idiom == driver.IdiomMac || c.hardwareKeyboard
 }

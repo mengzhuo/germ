@@ -16,25 +16,27 @@ import (
 // clears it; a press anywhere else clears it, so the window shows one.
 // The model is driven in surface points.
 
-// defaultSelection is the highlight of a text without SelectionColor:
-// Adwaita's accent, as GTK's labels select.
-var defaultSelection = driver.RGBA(0x3584e4, 0.3)
-
 // areaAt returns the selection area a press at p goes to, unless a field,
-// a page, a pressable view or a pan inside it keeps the press.
-func (w *window) areaAt(p driver.Point) *view {
+// a page, a pressable view or a pan inside it keeps the press, and
+// whether the press is on a text with links, which it goes on to too.
+func (w *window) areaAt(p driver.Point) (area *view, onLink bool) {
 	root := w.view(w.root)
 	if root == nil {
-		return nil
+		return nil, false
 	}
 	under, _ := viewsAt(root, p, func(*view) bool { return true }, nil)
 	slices.Reverse(under)
-	area, _ := textselect.AreaAt(under, func(v *view) textselect.Taker {
+	area, _ = textselect.AreaAt(under, func(v *view) textselect.Taker {
 		switch {
 		case v.kind == driver.KindInput || v.kind == driver.KindWeb || v.native != nil:
 			return textselect.Keeps
+		case v.linkText():
+			if v.props.Selectable == driver.SelectableOn {
+				return textselect.SelectableText
+			}
+			return textselect.Passes
 		case v.events.Has(driver.EventPress) || v.events.Has(driver.EventLongPress) ||
-			v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPan) || v.dragsFiles():
+			v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPan) || v.dragsFiles() || v.dragsValue():
 			return textselect.Keeps
 		case v.props.SelectionArea:
 			return textselect.Area
@@ -43,7 +45,27 @@ func (w *window) areaAt(p driver.Point) *view {
 		}
 		return textselect.Passes
 	})
-	return area
+	return area, area != nil && len(under) > 0 && under[0].linkAt(p)
+}
+
+// linkText reports whether v is a text whose presses are its links', with
+// no gesture of its own that keeps a press from selecting.
+func (v *view) linkText() bool {
+	return v.kind == driver.KindText && textselect.LinkText(v.spans) &&
+		!v.events.Has(driver.EventPan) && !v.dragsFiles() && !v.dragsValue()
+}
+
+// linkAt reports whether p, in surface points, lands on a link span of v.
+func (v *view) linkAt(p driver.Point) bool {
+	if !v.linkText() {
+		return false
+	}
+	l, ok := v.text.(*textLayout)
+	if !ok || l == nil {
+		return false
+	}
+	local := v.surfacePoint(p)
+	return driver.PressesAt(v.spans, l.glyphAt(local.X-v.content.Origin.X, local.Y-v.content.Origin.Y))
 }
 
 // selects reports whether a press on text v selects, as areaAt finds:
@@ -51,13 +73,13 @@ func (w *window) areaAt(p driver.Point) *view {
 // ancestor between.
 func (v *view) selects() bool {
 	if v.kind != driver.KindText || v.props.Selectable == driver.SelectableOff ||
-		v.events.Has(driver.EventPan) || v.dragsFiles() {
+		v.events.Has(driver.EventPan) || v.dragsFiles() || v.dragsValue() {
 		return false
 	}
 	for n := v.parent; n != nil; n = n.parent {
 		if n.kind == driver.KindInput || n.kind == driver.KindWeb || n.native != nil ||
 			n.events.Has(driver.EventPress) || n.events.Has(driver.EventLongPress) ||
-			n.events.Has(driver.EventPressDown) || n.events.Has(driver.EventPan) || n.dragsFiles() {
+			n.events.Has(driver.EventPressDown) || n.events.Has(driver.EventPan) || n.dragsFiles() || n.dragsValue() {
 			return false
 		}
 		if n.props.SelectionArea {
@@ -133,44 +155,55 @@ func (w *window) tellSelection(sl *textselect.Selection, cleared bool) {
 }
 
 // selectPress starts or extends a selection on a press of the first
-// button at p, or clears the selection a press elsewhere leaves. It
-// reports whether it took the press.
-func (w *window) selectPress(p driver.Point, mods driver.Modifiers, clicks int) bool {
-	area := w.areaAt(p)
+// button at p, or clears the selection a press elsewhere leaves. took
+// reports whether it took the press; onLink that it started a selection
+// on a link, which the press goes on to as well.
+func (w *window) selectPress(p driver.Point, mods driver.Modifiers, clicks int) (took, onLink bool) {
+	area, onLink := w.areaAt(p)
 	if area == nil {
 		w.clearSelection()
-		return false
+		return false, false
 	}
 	if w.selecting == nil || w.selecting.Area != area.id {
 		w.clearSelection()
 		w.selecting = &textselect.Selection{Area: area.id}
 	}
 	w.listSelection()
-	w.selecting.Model.Press(w.selecting, p, clicks, mods.Shift)
-	w.selecting.Dragging = true
+	w.selecting.Press(p, clicks, mods.Shift, onLink)
 	w.showSelection()
-	return true
+	return !w.selecting.OnLink, w.selecting.OnLink
 }
 
-// selectDrag follows the drag of the press that started a selection.
+// selectDrag follows the drag of the press that started a selection. A
+// drag from a link that passes the slop selects, and the link's press is
+// no press.
 func (w *window) selectDrag(p driver.Point) bool {
 	sl := w.selecting
 	if sl == nil || !sl.Dragging {
 		return false
 	}
 	w.listSelection()
-	sl.Model.Drag(sl, p)
-	w.showSelection()
+	selects, endsPress := sl.Drag(p)
+	if endsPress {
+		w.pressConsumed = true
+		w.cancelLongPress()
+		if w.pressedDown {
+			w.pressedDown = false
+			w.pressEdge(driver.EventPressUp, p)
+		}
+	}
+	if selects {
+		w.showSelection()
+	}
 	return true
 }
 
-// selectUp ends a selection's drag, reporting whether there was one.
-func (w *window) selectUp() bool {
-	if w.selecting == nil || !w.selecting.Dragging {
-		return false
+// selectUp ends a selection's drag; the release of a press on a link that
+// never dragged goes on to the link.
+func (w *window) selectUp() {
+	if w.selecting != nil {
+		w.selecting.Release()
 	}
-	w.selecting.Dragging = false
-	return true
 }
 
 // selectKey answers a selection's keys: Ctrl+C, Ctrl+A and Escape.
@@ -251,13 +284,14 @@ func (w *window) clearSelection() {
 
 // snapshotSelection fills the highlight of text v's selection behind its
 // glyphs, its content box at x, y.
-func snapshotSelection(v *view, l *textLayout, snap uintptr, x, y driver.Points) {
+func snapshotSelection(w *window, v *view, l *textLayout, snap uintptr, x, y driver.Points) {
 	if v.selEnd <= v.selStart {
 		return
 	}
 	c := v.props.SelectionColor
 	if c == 0 {
-		c = defaultSelection
+		env := driver.Pinned(w.env, w.envPin)
+		c = defaultSelectionColor(env.AccentColor, env.Dark)
 	}
 	color := rgba(c)
 	for _, r := range l.RangeRects(v.selStart, v.selEnd, nil) {

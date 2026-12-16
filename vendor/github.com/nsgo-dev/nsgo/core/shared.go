@@ -146,6 +146,11 @@ type (
 	// CompositeOp is how drawing mixes with what a canvas holds, as the
 	// web's globalCompositeOperation.
 	CompositeOp = driver.CompositeOp
+	// CompositionClause is a part of a Composition that the input method
+	// styles on its own: the line under it and its colors.
+	CompositionClause = driver.CompositionClause
+	// CompositionUnderline is the line under a CompositionClause.
+	CompositionUnderline = driver.CompositionUnderline
 	// DrawArg is an argument of a DrawOp that Drawing.Bind binds to an
 	// animated node.
 	DrawArg = driver.DrawArg
@@ -235,7 +240,7 @@ type (
 	CompressedLevel = driver.CompressedLevel
 	// CompressedImage holds a GPU block-compressed 2D texture (BC1/BC3/BC7, ETC2, or ASTC 4x4) for ImageSource.Compressed.
 	CompressedImage = driver.CompressedImage
-	// ImageSource is where an image comes from: a URI (https, file path, file:, data:), bytes, such as a file embedded with go:embed (including KTX2), a GPU block-compressed texture (Compressed), pixels the app draws (Pixels and Version), or a retained offscreen canvas drawing (Offscreen).
+	// ImageSource is where an image comes from: a URI (https, file path, file:, data:), optional HTTP request Headers for remote URIs, bytes, such as a file embedded with go:embed (including KTX2), a GPU block-compressed texture (Compressed), pixels the app draws (Pixels and Version), or a retained offscreen canvas drawing (Offscreen).
 	ImageSource = driver.ImageSource
 	// OffscreenCanvas is a recorded 2D drawing snapshot attached to an ImageSource by OffscreenImage.Source.
 	OffscreenCanvas = driver.OffscreenCanvas
@@ -746,6 +751,14 @@ const (
 )
 
 const (
+	CompositionUnderlineSolid  = driver.CompositionUnderlineSolid
+	CompositionUnderlineDotted = driver.CompositionUnderlineDotted
+	CompositionUnderlineDashed = driver.CompositionUnderlineDashed
+	CompositionUnderlineWavy   = driver.CompositionUnderlineWavy
+	CompositionUnderlineNone   = driver.CompositionUnderlineNone
+)
+
+const (
 	CompositeSourceOver      = driver.CompositeSourceOver
 	CompositeSourceIn        = driver.CompositeSourceIn
 	CompositeSourceOut       = driver.CompositeSourceOut
@@ -1097,6 +1110,7 @@ const (
 	AudioSessionDefault       = driver.AudioSessionDefault
 	AudioSessionPlayback      = driver.AudioSessionPlayback
 	AudioSessionMixWithOthers = driver.AudioSessionMixWithOthers
+	AudioSessionVoiceChat     = driver.AudioSessionVoiceChat
 )
 
 const (
@@ -1282,6 +1296,9 @@ var (
 // PaintColor paints with c.
 func PaintColor(c Color) Paint { return driver.PaintColor(c) }
 
+// PaintDeferred paints with d, resolved against the view's text color.
+func PaintDeferred(d DeferredColor) Paint { return driver.PaintDeferred(d) }
+
 // UTF16Len is the length of s in UTF-16 units.
 func UTF16Len(s string) int { return driver.UTF16Len(s) }
 
@@ -1306,10 +1323,17 @@ func RGB(hex uint32) Color { return driver.RGB(hex) }
 // RGBA returns a color from 0xRRGGBB and an alpha from 0 to 1.
 func RGBA(hex uint32, alpha float32) Color { return driver.RGBA(hex, alpha) }
 
-// ParseColor reads a CSS color, as a host's Tokens give them: hex
-// ("#e11d48", "#fff8"), rgb(), rgba(), hsl(), hsla(), a color name or
-// transparent.
+// ParseColor reads a concrete CSS color into a literal 32-bit RGBA Color,
+// as a host's Tokens give them: hex ("#e11d48", "#fff8"), rgb(), rgba(),
+// hsl(), hsla(), oklab(), oklch(), a concrete color-mix(), a color name or
+// transparent. Colors that depend on currentColor return an error; use
+// ParseColorValue to read them as a DeferredColor.
 func ParseColor(s string) (Color, error) { return driver.ParseColor(s) }
+
+// ParseColorValue reads a CSS color, returning either a literal 32-bit
+// RGBA Color or a DeferredColor for currentColor and color-mix()
+// expressions referencing currentColor.
+func ParseColorValue(s string) (ColorValue, error) { return driver.ParseColorValue(s) }
 
 // AllColors returns edge colors of the same color on every side.
 func AllColors(c Color) EdgeColors { return driver.AllColors(c) }

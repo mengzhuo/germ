@@ -76,9 +76,15 @@ func (t *testSurface) WindowSurface(id uint32) testhost.Surface {
 	if test == nil {
 		return testhost.Live(t.w.engine.Graph(), id)
 	}
+	if id == 0 {
+		if t.w.closing.Load() {
+			return nil
+		}
+		return &testSurface{w: t.w}
+	}
 	var opened *window
 	t.onLoop(func() { opened = test.windows[id] })
-	if opened == nil {
+	if opened == nil || opened.closing.Load() {
 		return nil
 	}
 	return &testSurface{w: opened}
@@ -299,8 +305,7 @@ func absPoints(v driver.Points) driver.Points {
 // Scroll turns the wheel 20 points at a time, 16 ms apart.
 func (t *testSurface) Scroll(at driver.Point, delta driver.Point) error {
 	t.scripted(func() {
-		t.w.stopWheelGlide()
-		t.w.wheelTaker = nil
+		t.w.wheelBegin()
 	})
 	n := int(max(absPoints(delta.X), absPoints(delta.Y))/20) + 1
 	for range n {
@@ -308,6 +313,7 @@ func (t *testSurface) Scroll(at driver.Point, delta driver.Point) error {
 		time.Sleep(16 * time.Millisecond)
 	}
 	t.scripted(func() {
+		t.w.wheelEnd()
 		if v := t.w.wheelTaker; v != nil && !v.deleted {
 			ev := t.w.wheelEventAt(v, at, 0)
 			ev.Phase, ev.Precise = driver.GestureEnded, true
@@ -733,7 +739,7 @@ func (t *testSurface) Answer(id uint32, index int) error {
 
 func (t *testSurface) answer(id uint32, index int) (done bool, err error) {
 	t.scripted(func() {
-		if !t.w.alerting || t.w.alertingID != id {
+		if t.w.closing.Load() || !t.w.alerting || t.w.alertingID != id {
 			err = fmt.Errorf("no alert %d shows", id)
 			return
 		}
@@ -858,6 +864,9 @@ func (t *testSurface) Animating() bool {
 	var busy bool
 	t.onLoop(func() {
 		busy = t.w.batches.Len() > 0 || t.w.animator.Ending() || len(t.w.layouts) > 0
+		for _, f := range t.w.caption.fades {
+			busy = busy || f.active
+		}
 		for _, v := range t.w.views {
 			busy = busy || v != nil && v.transition != nil
 		}

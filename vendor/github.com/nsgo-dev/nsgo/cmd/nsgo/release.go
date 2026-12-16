@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	projectcfg "github.com/nsgo-dev/nsgo/project"
 )
 
 // nsgo build gathers everything it makes for others in build.output's
@@ -51,7 +53,7 @@ func githubFromRemote(url string) string {
 	for _, prefix := range []string{"https://github.com/", "http://github.com/", "ssh://git@github.com/", "git@github.com:"} {
 		if rest, ok := strings.CutPrefix(url, prefix); ok {
 			rest = strings.TrimSuffix(strings.TrimSuffix(rest, "/"), ".git")
-			if owner, name, ok := strings.Cut(rest, "/"); ok && owner != "" && name != "" && !strings.Contains(name, "/") {
+			if projectcfg.ValidGitHubRepo(rest) {
 				return rest
 			}
 		}

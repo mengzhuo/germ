@@ -136,6 +136,34 @@ func ValidTag(tag string) bool {
 	return true
 }
 
+// ValidGitHubRepo reports whether repo is a valid GitHub "owner/name"
+// repository slug. Both segments allow only ASCII letters, digits, dots,
+// hyphens and underscores, reject dot segments ("." and ".."), and owner
+// must start with a letter or digit so every URL, linker flag, install
+// script and AppImage update locator built from it stays free of breakout
+// characters.
+func ValidGitHubRepo(repo string) bool {
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || owner == "" || name == "" || name == "." || name == ".." || !isASCIIAlnum(owner[0]) {
+		return false
+	}
+	return validGitHubSegment(owner) && validGitHubSegment(name)
+}
+
+func isASCIIAlnum(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+}
+
+func validGitHubSegment(s string) bool {
+	for i := range len(s) {
+		b := s[i]
+		if !(isASCIIAlnum(b) || b == '.' || b == '-' || b == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 // Linux package formats, as linux.packages names them.
 const (
 	LinuxPackageDeb      = "deb"
@@ -604,6 +632,17 @@ func (c *Config) validateFileTypes() error {
 				return fmt.Errorf("%s.conforms: %q is not a type identifier, as public.data", key, conf)
 			}
 		}
+		if f.Platforms != nil && len(f.Platforms) == 0 {
+			return fmt.Errorf("%s.platforms: list at least one of %s, or omit it for all", key, strings.Join(FileTypePlatforms, ", "))
+		}
+		for j, platform := range f.Platforms {
+			if !slices.Contains(FileTypePlatforms, platform) {
+				return fmt.Errorf("%s.platforms: %q is not one of %s", key, platform, strings.Join(FileTypePlatforms, ", "))
+			}
+			if slices.Contains(f.Platforms[:j], platform) {
+				return fmt.Errorf("%s.platforms: %q is listed twice", key, platform)
+			}
+		}
 		if f.Icon != "" {
 			f.Icon = c.Resolve(f.Icon)
 			if ext := filepath.Ext(f.Icon); ext != ".icns" && ext != ".png" {
@@ -1007,6 +1046,48 @@ func (c *Config) validateKeychainAccessGroups() error {
 	return nil
 }
 
+// ValidateIdentity refuses identity values the build writes into file
+// names and -X linker flags in a form either sink breaks out of: package
+// directories join name and version into one path segment that build
+// deletes and recreates, release files join version into theirs, icon.go
+// joins id into file names, and the -X flags quote with ' or " and escape
+// nothing inside either. Empty id and version skip: Validate generates
+// both from safe inputs; an empty name is refused. Tools that replace
+// name, id, or version after
+// Load (nsgo's own -name/-id/-version flags) call it again before
+// building.
+func (c *Config) ValidateIdentity() error {
+	for _, field := range []struct {
+		key    string
+		value  string
+		spaces bool
+	}{
+		{"name", c.Name, false},
+		{"id", c.ID, true},
+		{"version", c.Version, true},
+	} {
+		if field.value == "" {
+			if field.key == "name" {
+				return fmt.Errorf("nsgo.yaml: name is required")
+			}
+			continue
+		}
+		if field.value == "." || field.value == ".." {
+			return fmt.Errorf("nsgo.yaml: %s %q is a dot segment, which the build writes into file paths; choose a different value", field.key, field.value)
+		}
+		if strings.ContainsAny(field.value, "/\\") || strings.IndexFunc(field.value, unicode.IsControl) >= 0 {
+			return fmt.Errorf("nsgo.yaml: %s %q contains a path separator or a control character, which the build writes into file names; write it without / or \\", field.key, field.value)
+		}
+		if field.spaces && strings.IndexFunc(field.value, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("nsgo.yaml: %s %q contains a space; a bundle ID and a version hold no spaces", field.key, field.value)
+		}
+		if strings.Contains(field.value, "'") && strings.Contains(field.value, "\"") {
+			return fmt.Errorf("nsgo.yaml: %s %q has both a single and a double quote, which go build cannot pass to the app; use one kind", field.key, field.value)
+		}
+	}
+	return nil
+}
+
 func (c *Config) validateAppClip() error {
 	clip := c.AppClip
 	if clip == nil {
@@ -1014,6 +1095,12 @@ func (c *Config) validateAppClip() error {
 	}
 	if clip.Name == "" {
 		clip.Name = c.Name + " Clip"
+	}
+	if strings.ContainsAny(clip.Name, "/\\") || strings.IndexFunc(clip.Name, unicode.IsControl) >= 0 || clip.Name == "." || clip.Name == ".." {
+		return fmt.Errorf("app_clip.name %q contains a path separator or a control character, or is a dot segment, which names the clip's bundle directory; write it without / or \\", clip.Name)
+	}
+	if strings.Contains(clip.Name, "'") && strings.Contains(clip.Name, "\"") {
+		return fmt.Errorf("app_clip.name %q has both a single and a double quote, which go build cannot pass to the app; use one kind", clip.Name)
 	}
 	if clip.ID == "" {
 		clip.ID = c.ID + ".Clip"
@@ -1085,8 +1172,11 @@ func (c *Config) validateKeyboard() error {
 	if kb.Name == "" {
 		kb.Name = c.Name
 	}
-	if strings.ContainsAny(kb.Name, "\r\n") {
-		return fmt.Errorf("keyboard.name %q must be a single line", kb.Name)
+	if strings.ContainsAny(kb.Name, "/\\") || strings.IndexFunc(kb.Name, unicode.IsControl) >= 0 {
+		return fmt.Errorf("keyboard.name %q contains a path separator or a control character; write it without / or \\", kb.Name)
+	}
+	if strings.Contains(kb.Name, "'") && strings.Contains(kb.Name, "\"") {
+		return fmt.Errorf("keyboard.name %q has both a single and a double quote, which go build cannot pass to the app; use one kind", kb.Name)
 	}
 	if kb.Language == "" {
 		kb.Language = "mul"
@@ -1129,7 +1219,7 @@ func (c *Config) validateQuickLookExtension(ql *QuickLook, key, suffix string) e
 	}
 	if len(ql.Types) == 0 {
 		for _, f := range c.FileTypes {
-			if f.Folders {
+			if f.Folders || !f.On("macos") {
 				continue
 			}
 			ql.Types = append(ql.Types, f.ID)
@@ -1222,13 +1312,19 @@ func (c *Config) validateUpdates() error {
 			return fmt.Errorf("updates: interval %q is not a duration of at least an hour, such as 6h", u.Interval)
 		}
 	}
+	for _, m := range u.Mirrors {
+		f, err := url.Parse(m)
+		if err != nil || f.Scheme != "https" || f.Host == "" || f.User != nil || strings.ContainsAny(m, "'\" \t\r\n") {
+			return fmt.Errorf("updates: mirrors: %q is not an https URL prefix, such as https://mirror.example/", m)
+		}
+	}
 	if u.Key == "" {
-		if u.Channel == "" && (u.Feed != "" || u.Automatic != nil || u.AutomaticDownloads || u.Interval != "") {
+		if u.Channel == "" && (u.Feed != "" || len(u.Mirrors) > 0 || u.Automatic != nil || u.AutomaticDownloads || u.Interval != "" || u.LegacyAppcasts != nil) {
 			return errors.New("updates: key holds no public key; make one with nsgo keygen, or set channel to store")
 		}
 		return nil
 	}
-	if _, err := updatekey.DecodePublic(u.Key); err != nil {
+	if _, err := updatekey.ParsePublic(u.Key); err != nil {
 		return fmt.Errorf("updates: key: %w; set it to the public key nsgo keygen prints", err)
 	}
 	if u.Feed == "" {

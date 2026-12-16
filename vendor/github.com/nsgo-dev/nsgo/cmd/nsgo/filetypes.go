@@ -24,7 +24,7 @@ func fileTypeIconName(f fileType) string {
 // resources.
 func (p *project) writeFileTypeIcons(resources string) error {
 	for _, f := range p.FileTypes {
-		if f.Icon == "" {
+		if f.Icon == "" || !f.On("macos") {
 			continue
 		}
 		var data []byte
@@ -49,7 +49,7 @@ func (p *project) writeFileTypeIcons(resources string) error {
 
 // fileTypesPlist is the Info.plist entries that register the file types:
 // the documents the app opens, and the types it declares or imports.
-func (p *project) fileTypesPlist() string { return p.documentTypesPlist(true) }
+func (p *project) fileTypesPlist() string { return p.documentTypesPlist("macos") }
 
 // iosFileTypesPlist registers documents for a full iOS app. The tool
 // leaves these declarations out of Apple TV and App Clip bundles.
@@ -58,7 +58,7 @@ func (p *project) iosFileTypesPlist(sys *appleOS) string {
 	if sys != iOS || p.clipParent != "" {
 		return ""
 	}
-	docs := p.documentTypesPlist(false)
+	docs := p.documentTypesPlist("ios")
 	if docs == "" {
 		return ""
 	}
@@ -66,13 +66,13 @@ func (p *project) iosFileTypesPlist(sys *appleOS) string {
 	return docs + "\n\t<key>LSSupportsOpeningDocumentsInPlace</key><false/>"
 }
 
-func (p *project) documentTypesPlist(macIcons bool) string {
-	if len(p.FileTypes) == 0 {
-		return ""
-	}
+// documentTypesPlist is the entries of the types platform, macos or ios,
+// registers.
+func (p *project) documentTypesPlist(platform string) string {
+	macIcons := platform == "macos"
 	var docs, exported, imported strings.Builder
 	for _, f := range p.FileTypes {
-		if f.Folders && !macIcons {
+		if !f.On(platform) || f.Folders && !macIcons {
 			continue
 		}
 		role, rank := "Editor", "Owner"

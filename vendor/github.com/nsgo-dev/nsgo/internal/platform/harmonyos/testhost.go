@@ -54,10 +54,11 @@ func (host) Open(app func(cx *core.Scope) core.Node, o testhost.Options) (testho
 		s.size0 = o.Size
 	}
 	engineOpts := engine.Options{
-		ReadAsset:    readAsset,
-		CheckCommits: o.CheckCommits,
-		TestCleanup:  o.Cleanup,
-		Size:         s.size0, Environment: s.env, Pin: t.pin.Apply, Clock: o.Clock, Storage: o.Storage,
+		ReadAsset:         readAsset,
+		ReadAssetProgress: readAssetProgress,
+		CheckCommits:      o.CheckCommits,
+		TestCleanup:       o.Cleanup,
+		Size:              s.size0, Environment: s.env, Pin: t.pin.Apply, Clock: o.Clock, Storage: o.Storage,
 		Observe: o.Observe, Event: o.Event, FrameRate: o.FrameRate, TransitionEnds: o.TransitionEnds, StepFrame: o.StepFrame,
 	}
 	if dir, err := os.MkdirTemp("", "nsgo-test-"); err == nil {
@@ -65,6 +66,7 @@ func (host) Open(app func(cx *core.Scope) core.Node, o testhost.Options) (testho
 		engineOpts.DataDir = filepath.Join(dir, "data")
 		engineOpts.CacheDir = filepath.Join(dir, "cache")
 		engineOpts.LogsDir = filepath.Join(dir, "logs")
+		engineOpts.ConfigDir = filepath.Join(dir, "config")
 		if o.Cleanup != nil {
 			o.Cleanup(func() { _ = os.RemoveAll(dir) })
 		}

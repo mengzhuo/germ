@@ -97,6 +97,7 @@ func (w *window) setEffect(v *view, sh *driver.Shader) {
 	if fx == nil {
 		fx = &effect{}
 		v.fx = fx
+		w.keyframeChanged(v)
 	}
 	if fx.gl == nil {
 		if !loadGL() {
@@ -160,17 +161,22 @@ func (w *window) attachEffect(v *view) {
 	if host == nil || host.widget == 0 || fx.gl == nil || fx.host == host {
 		return
 	}
-	if fx.host != nil {
-		if fx.host.fxArea == fx.gl.area {
-			fx.host.fxArea = 0
+	oldHost := fx.host
+	if oldHost != nil {
+		if oldHost.fxArea == fx.gl.area {
+			oldHost.fxArea = 0
+			w.keyframeChanged(oldHost)
 		}
 		if gtkWidgetGetParent(fx.gl.area) != 0 {
 			gtkWidgetUnparent(fx.gl.area)
 		}
+		w.syncScrollContent(oldHost)
 	}
-	gtkWidgetSetParent(fx.gl.area, host.widget)
 	fx.host = host
 	host.fxArea = fx.gl.area
+	w.keyframeChanged(host)
+	w.syncScrollContent(host)
+	gtkWidgetSetParent(fx.gl.area, host.widget)
 	w.queueAllocate(host.widget)
 }
 
@@ -215,6 +221,7 @@ func (w *window) staleEffects() {
 func (w *window) startTransition(v *view) {
 	if v.fx == nil {
 		v.fx = &effect{}
+		w.keyframeChanged(v)
 	}
 	fx := v.fx
 	host := w.effectHost(v)
@@ -277,12 +284,12 @@ func backdropPath(root, host *view) (map[*view]*view, driver.Matrix3D, bool) {
 		return nil, driver.Identity3D, false
 	}
 	path := make(map[*view]*view, len(chain)-1)
-	m := root.placement(0, 0)
+	m := root.placedMatrix(0, 0)
 	for i := len(chain) - 1; i > 0; i-- {
 		parent, child := chain[i], chain[i-1]
 		path[parent] = child
 		ox, oy := float32(math.Round(float64(parent.offset.X))), float32(math.Round(float64(parent.offset.Y)))
-		m = m.Mul(child.placement(ox, oy))
+		m = m.Mul(child.placedMatrix(ox, oy))
 	}
 	inv, ok := m.Invert()
 	if !ok {
@@ -451,15 +458,21 @@ func (w *window) endEffect(v *view) {
 			gSignalHandlerDisconnect(fx.gl.area, id)
 		}
 		delete(w.natives, fx.gl.area)
-		if fx.host != nil {
-			if fx.host.fxArea == fx.gl.area {
-				fx.host.fxArea = 0
+		host := fx.host
+		if host != nil {
+			if host.fxArea == fx.gl.area {
+				host.fxArea = 0
 			}
-			gtkWidgetQueueDraw(fx.host.widget)
+			gtkWidgetQueueDraw(host.widget)
 		}
 		if gtkWidgetGetParent(fx.gl.area) != 0 {
 			gtkWidgetUnparent(fx.gl.area)
 		}
 		gObjectUnref(fx.gl.area)
+		w.syncScrollContent(host)
+		// After the host's fxArea is gone: drawKeyframe reads it.
+		w.keyframeChanged(host)
 	}
+	w.syncScrollContent(v)
+	w.keyframeChanged(v)
 }

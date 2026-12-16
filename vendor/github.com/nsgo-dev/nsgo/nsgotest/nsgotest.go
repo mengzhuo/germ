@@ -33,6 +33,7 @@
 package nsgotest
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"io"
@@ -71,6 +72,16 @@ func Storage(entries map[string]string) Option {
 	return func(a *App) { a.store = core.NewStore(seed(entries)) }
 }
 
+// AssetReader replaces the bundled asset reader used by core.Scope.ReadAsset and
+// core.Scope.ReadAssetWith in headless tests (skipping under -target). The
+// function receives the validated slash-separated resource path and a progress
+// callback (nil when the caller did not pass OnProgress), and may call progress
+// incrementally before returning the asset's bytes or an error (fs.ErrNotExist
+// becomes core.ErrAssetNotFound).
+func AssetReader(read func(ctx context.Context, path string, progress func(loaded, total int64)) ([]byte, error)) Option {
+	return func(a *App) { a.readAsset = read }
+}
+
 // Clock runs the app on c instead of a new ManualClock, for a test that shares one clock with code of its own: App.Clock is c, and the app's timers and frames run as c moves. c must not be nil. Under Measure the app runs on the system's clock instead.
 func Clock(c *core.ManualClock) Option {
 	return func(a *App) { a.Clock = c }
@@ -100,8 +111,26 @@ func UserDirs(dirs map[core.StandardDir]string) Option {
 	return func(a *App) { a.userDirs = maps.Clone(dirs); a.userDirsPinned = true }
 }
 
-// UpdaterState supplies the updater snapshot before the first render.
+// UpdaterState supplies the updater snapshot before the first render, in place of the default: a build that updates itself and checks on its own, with the schedule the app's runtime configuration sets (updater.Configure).
 func UpdaterState(state core.UpdaterState) Option { return func(a *App) { a.updater = state } }
+
+// UpdaterMirrors starts the app as a build whose nsgo.yaml lists mirrors under updates.mirrors, which updater.Mirrors reports until the app replaces them, in place of those the app's runtime configuration lists (updater.Configure).
+func UpdaterMirrors(mirrors ...string) Option {
+	return func(a *App) { a.updaterMirrors = slices.Clone(mirrors) }
+}
+
+// UpdaterOrigin starts the app as a copy from origin, as a Linux backend finds one as the app starts: the app's update policy (updater.Config's Policy), configured before the app starts, chooses how it updates, and the updater's state reports origin and what the policy chose, as Managed and Store, as the backend does for a build of the direct channel. An action the copy cannot take offers the release's page.
+func UpdaterOrigin(origin core.UpdaterOrigin) Option {
+	return func(a *App) {
+		action := core.UpdaterActionFor(origin)
+		if !origin.Can(action) {
+			action = core.UpdaterActionPage
+		}
+		managed, store := driver.UpdateManagedFor(origin, action)
+		a.updater.Origin, a.updater.Managed, a.updater.Store = origin, core.UpdaterManaged(managed), store
+		a.updater.AutomaticChecks = a.updater.AutomaticChecks && (managed == driver.UpdateManagedSelf || managed == driver.UpdateManagedPage)
+	}
+}
 
 // Environment starts the app in env from its first frame. Under `nsgo test -target` it pins appearance, dynamic colors, reduced motion, increased contrast, captions, mono audio, differentiate without color, dim flashing lights, switch control, camera, code scanner, camera preview, timed haptic and hardware keyboard support, thermal state, low-power mode, battery, the login launch reason and frontmost app and its availability, even to zero values. It also pins locale, text size, device name and model, vertical bar edge, network, displays (with DisplayID) and cameras when set. Other fields, such as the OS, idiom, safe area and header heights, stay the platform's.
 func Environment(env driver.Environment) Option {
@@ -211,8 +240,22 @@ func Measure() Option {
 
 // Mark names what the performance monitor's readings measure from here
 // on, a line of nsgo test -fps's output among them ("perf mark name");
-// "-" ends it. It logs as the monitor does, so the two keep their order.
-func (a *App) Mark(name string) { logging.Infof("nsgo: perf mark %v", name) }
+// "-" ends it. On a target with a performance monitor it partitions the
+// monitor's rolling samples at the mark boundary and logs in order with
+// the monitor's snapshots.
+func (a *App) Mark(name string) {
+	if a.target != nil {
+		t := a.target.root()
+		t.mu.Lock()
+		mark := t.markPerf
+		t.mu.Unlock()
+		if mark != nil {
+			mark(name)
+			return
+		}
+	}
+	logging.Infof("nsgo: perf mark %v", name)
+}
 
 // Errors hands what the app reports failing to report instead of failing
 // the test, as a host's overlay shows it while the app runs on. It
@@ -357,8 +400,10 @@ type App struct {
 	// platform's updater for (updater.Check), oldest first, true for one
 	// in the background. Update answers each with what the updater found;
 	// with none the app is the newest. UpdateRequests are the same checks'
-	// release channel and rollout ID, which Background repeats.
+	// release channel, rollout ID, mirrors, remembered source and accepted
+	// manifests, which Background repeats.
 	updater        core.UpdaterState
+	updaterMirrors []string
 	UpdateChecks   []bool
 	UpdateRequests []core.UpdateRequest
 	Update         func(background bool) core.UpdateCheck
@@ -434,10 +479,11 @@ type App struct {
 	LookUps []LookUp
 	// ReviewRequests counts the in-app store rating prompts the app asked for (core.Scope.RequestReview), where the environment sets CanRequestReview.
 	ReviewRequests int
-	// Installs are the packages handed to Linux's or Android's installer,
-	// oldest first. InstallPackage can return the installation error. With
-	// no function, Linux installs the package and Android opens the
-	// installer. InstallAllowed is what Android's CanInstallPackages
+	// Installs are the packages handed to the installer of Linux, Windows,
+	// Android or a macOS build whose UpdaterState reads the release manifest,
+	// oldest first. InstallPackage can return the installation error. With no
+	// function, Linux and Windows install the package, macOS stages it and
+	// Android opens the installer. InstallAllowed is what Android's CanInstallPackages
 	// answers. InstallSettings counts the requests to open its setting.
 	Installs        []driver.SharedFile
 	InstallPackage  func(path string) error
@@ -519,11 +565,19 @@ type App struct {
 	// AudioOutputLatency is the test output's latency, zero when unknown.
 	AudioOutputLatency time.Duration
 	// AudioMono records whether audio.SetMonoOutput is currently enabled.
-	AudioMono      bool
-	RefusePlayback bool
-	Sounds         []*Sound
-	audioPlaybacks []*AudioPlayback
-	Players        []*AudioPlayer
+	AudioMono bool
+	// AudioOutputDevices are the output devices reported by audio.OutputDevices. SetAudioOutputDevices changes them while the app runs.
+	AudioOutputDevices []core.AudioOutputDevice
+	// AudioOutputDevice records the device ID last chosen via audio.SetOutputDevice.
+	AudioOutputDevice string
+	// AudioOutputRoute records the voice-call route last chosen via audio.SetOutputRoute.
+	AudioOutputRoute core.AudioOutputRoute
+	// AudioRouteUnsupported causes audio.SetOutputRoute to return audio.ErrRouteUnsupported.
+	AudioRouteUnsupported bool
+	RefusePlayback        bool
+	Sounds                []*Sound
+	audioPlaybacks        []*AudioPlayback
+	Players               []*AudioPlayer
 	// OnAlert answers each alert the app shows with the index of the
 	// button the user presses, or -1 to dismiss it, once the step that
 	// showed it ends. Without it Alerts lists them and Answer answers
@@ -536,6 +590,7 @@ type App struct {
 	Quits         int
 	Restarts      int
 	BackUnhandled int
+	backPreview   BackPreview
 	// PopupMenu is the context menu the app shows with PopupMenu, at PopupAt, or a tray icon's menu, with a zero PopupAt; nil once it closed.
 	PopupMenu []MenuItem
 	PopupAt   core.Point
@@ -582,7 +637,7 @@ type App struct {
 	// canvasImages models the 64-source and byte-bounded unkept canvas image cache by key.
 	canvasImages   map[string]imageCacheEntry
 	canvasImageUse uint64
-	// tree is the surface steps act on and the model shows: the app's only one, or with a desktop environment its main window (main) once it opened. appTree is the app's own surface with a desktop environment, which opens the windows, nil without one; surfaces are the windows that have opened, and clear the windows and panels that are transparent, opened so or made so by SetWindowTransparent, which report it as a compositing desktop does (surfaceEnv).
+	// tree is the surface steps act on and the model shows: the app's only one, or with a desktop environment its main window (main) once it opened. appTree is the app's own surface with a desktop environment, which opens the windows, nil without one; surfaces are the windows that have opened, clear the windows and panels that are transparent, opened so or made so by SetWindowTransparent, and maximized the windows opened maximized, which report it as desktops do (surfaceEnv).
 	// Secondary surface models share this app's graph and clock. owner is
 	// the app that settles the graph and possesses app-wide services.
 	owner         *App
@@ -593,6 +648,7 @@ type App struct {
 	main          *core.Tree
 	surfaces      map[uint32]bool
 	clear         map[uint32]bool
+	maximized     map[uint32]bool
 	panels        map[uint32]*panelModel
 	// own are the changes SetWindowEnvironment made to one window's environment, by surface, which surfaceEnv applies over the app's until SetEnvironment sets every window's again.
 	own     map[uint32][]func(*driver.Environment)
@@ -606,6 +662,7 @@ type App struct {
 	// Secrets is the app's secure store, in memory: what Scope.Secrets keeps, by item, for a test to read or change, so no test touches the machine's keychain, also on a target. seedSecrets are what the Secrets option starts it with.
 	Secrets     *core.MemorySecrets
 	seedSecrets map[string]string
+	readAsset   func(context.Context, string, func(loaded, total int64)) ([]byte, error)
 	// cloud is the app's isolated in-memory cloud store for package cloud; cloudInit is what CloudAvailable sets before Start.
 	cloud     *memoryCloudStore
 	cloudInit *bool
@@ -643,11 +700,13 @@ type App struct {
 	frameWanted bool
 
 	views map[driver.NodeID]*View
-	// alertTrees are the surfaces that showed alerts, alongside them.
+	// alertTrees are the headless surfaces that showed alerts, alongside them.
 	alertTrees []*core.Tree
-	anim       *driver.Animator
-	start      time.Time
-	alerts     []driver.AlertConfig
+	// alertSurfaces are the target surface IDs that showed alerts, alongside them.
+	alertSurfaces []uint32
+	anim          *driver.Animator
+	start         time.Time
+	alerts        []driver.AlertConfig
 	// alertsShown are when each alert showed, alongside them: alertCount's count then, which orders the alerts of separate apps, as an agent following several windows lists them.
 	alertsShown []uint64
 	// reported are the counts a live model's next batch gives the alerts it shows, taken as the surface reported the batch (target.observe) rather than as the model applies it, which the agent does surface by surface in no set order.
@@ -682,6 +741,10 @@ type App struct {
 	gamepads *fakeGamepads
 	// screenCapture is the per-app fake screen capture backend for headless tests (screencapture.go).
 	screenCapture *fakeScreenCapture
+	// camera is the per-app fake camera frame streaming backend for headless tests (camera.go).
+	camera *fakeCamera
+	// voice is the per-app fake full-duplex voice backend for headless tests (voice.go).
+	voice *fakeVoice
 
 	// blocked is set while the touch responder keeps native drags from
 	// starting (ItemBlockNative).
@@ -796,7 +859,17 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		diskSpace:         driver.DiskSpaceResult{Err: core.ErrDiskSpaceUnavailable},
 		gameServices:      newFakeGameServices(),
 		screenCapture:     newFakeScreenCapture(t),
+		voice:             newFakeVoice(),
 		attest:            newFakeAttest(),
+	}
+	if rc, ok := core.UpdaterConfigured(); ok {
+		// As a backend starts the app: the runtime configuration's schedule and mirrors in place of the build's, which options may set in turn.
+		if s := rc.Schedule; s != nil {
+			a.updater.AutomaticChecks, a.updater.AutomaticDownloads, a.updater.CheckInterval = s.Checks, s.Downloads, s.Interval
+		}
+		if rc.Mirrors != nil {
+			a.updaterMirrors = slices.Clone(rc.Mirrors)
+		}
 	}
 	for _, o := range opts {
 		o(a)
@@ -850,6 +923,9 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		}
 		if a.displayRateSet {
 			t.Skip("nsgotest: DisplayRate simulates a display refresh rate, which runs headless only")
+		}
+		if a.readAsset != nil {
+			t.Skip("nsgotest: AssetReader simulates bundled asset reads, which runs headless only")
 		}
 		a.startTarget(view, fn)
 		return a
@@ -922,7 +998,7 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		windows = &core.WindowOptions{Width: a.size.Width, Height: a.size.Height}
 	}
 	// A library may run headless inside a browser, whose runtime has no filesystem. Its app directories are empty, as on the web backend.
-	var data, cache, logs string
+	var data, cache, logs, config string
 	var userDirFn func(core.StandardDir) string
 	if runtime.GOOS != "js" {
 		dir := t.TempDir()
@@ -937,8 +1013,8 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 				return userDirs[d]
 			}
 		}
-		data, cache, logs = filepath.Join(dir, "data"), filepath.Join(dir, "cache"), filepath.Join(dir, "logs")
-		for _, path := range []string{data, cache, logs} {
+		data, cache, logs, config = filepath.Join(dir, "data"), filepath.Join(dir, "cache"), filepath.Join(dir, "logs"), filepath.Join(dir, "config")
+		for _, path := range []string{data, cache, logs, config} {
 			if err := os.MkdirAll(path, 0o755); err != nil {
 				t.Fatalf("nsgotest: cannot create app directory: %v", err)
 			}
@@ -946,6 +1022,15 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	} else {
 		pinned := a.userDirs
 		userDirFn = func(d core.StandardDir) string { return pinned[d] }
+	}
+	readAsset := assetReader()
+	readAssetProgress := assetReaderProgress()
+	if a.readAsset != nil {
+		custom := a.readAsset
+		readAsset = func(ctx context.Context, path string) ([]byte, error) {
+			return custom(ctx, path, nil)
+		}
+		readAssetProgress = custom
 	}
 	a.dataDir = data
 	a.root = core.NewRoot(core.RootOptions{
@@ -966,22 +1051,27 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 			a.frameWanted = true
 			a.mu.Unlock()
 		},
-		Storage:   a.store,
-		ReadAsset: assetReader(),
-		DataDir:   data, CacheDir: cache, LogsDir: logs,
-		UserDir:      userDirFn,
-		Secrets:      a.Secrets,
-		Cloud:        a.cloud,
-		GameServices: a.gameServices,
-		Attest:       a.attest,
-		Updater:      a.updater,
-		Host:         a.host,
-		HotKeys:      true,
-		Windows:      windows,
+		Storage:           a.store,
+		ReadAsset:         readAsset,
+		ReadAssetProgress: readAssetProgress,
+		DataDir:           data, CacheDir: cache, LogsDir: logs, ConfigDir: config,
+		UserDir:        userDirFn,
+		Secrets:        a.Secrets,
+		Cloud:          a.cloud,
+		GameServices:   a.gameServices,
+		Attest:         a.attest,
+		Updater:        a.updater,
+		UpdaterMirrors: a.updaterMirrors,
+		Host:           a.host,
+		HotKeys:        true,
+		Windows:        windows,
 	})
+	a.camera = newFakeCamera(t, a)
 	a.gamepads = newFakeGamepads()
 	unbindGamepads := driver.BindGamepadSource(a.root, a.gamepads)
 	unbindScreenCapture := driver.BindScreenCapture(a.root, a.screenCapture.host())
+	unbindCamera := driver.BindCamera(a.root, a.camera.host())
+	unbindVoice := driver.BindVoice(a.root, a.voice.host())
 	unbindMiniProgramPayment := driver.BindMiniProgramPayment(a.root, a.requestMiniProgramPayment)
 	t.Cleanup(func() {
 		// Keys KeyDown and buttons MouseDown still hold go with the app; on a target they come up through the platform (target.releaseHeld).
@@ -992,6 +1082,8 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		a.releaseSurfaceDrawings()
 		unbindGamepads()
 		unbindScreenCapture()
+		unbindCamera()
+		unbindVoice()
 		unbindMiniProgramPayment()
 	})
 	a.seed()
@@ -1003,7 +1095,7 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	if a.textEngine != nil {
 		engine = a.textEngine
 	}
-	a.tree = core.NewTree(a.root, engine)
+	a.tree = core.NewTree(a.root, testAudioEngine{TextEngine: engine, app: a})
 	a.tree.SetGPUSubmitter(a.submitGPU)
 	// Steps reach every view, not only those in sight.
 	a.tree.SetViewPacing(false)
@@ -1683,10 +1775,10 @@ func (a *App) WaitFor(selector string, timeout time.Duration) *View {
 	a.t.Helper()
 	if !a.waitUntil(timeout, func() bool { return len(a.Query(selector)) == 1 }) {
 		if n := len(a.Query(selector)); n > 1 {
-			a.t.Fatalf("nsgotest: %q still matches %d views after %v: WaitFor waits for one, so say which (%q), or look inside a view around it (\"id:list >> %s\")\n%s",
-				selector, n, timeout, selector+" >> nth=0", selector, a.Dump())
+			a.failWithDumpf("nsgotest: %q still matches %d views after %v: WaitFor waits for one, so say which (%q), or look inside a view around it (\"id:list >> %s\")",
+				selector, n, timeout, selector+" >> nth=0", selector)
 		}
-		a.t.Fatalf("nsgotest: no view matches %q after %v\n%s", selector, timeout, a.Dump())
+		a.failWithDumpf("nsgotest: no view matches %q after %v", selector, timeout)
 	}
 	return a.Find(selector)
 }
@@ -1698,20 +1790,12 @@ func (a *App) WaitForGone(selector string, timeout time.Duration) {
 	a.WaitUntil(timeout, func() bool { return len(a.Query(selector)) == 0 })
 }
 
-// WaitUntil settles until cond holds, failing the test after timeout. Headless
-// it budgets up to timeout of virtual clock time independently of CPU speed
-// (unless ManualFrames was set) while also waiting up to timeout of real time
-// for work on other goroutines: active frames, posts, animations, audio,
-// notifications and surface work advance without waiting, while idle stretches
-// or pending future timers alone pace the virtual clock 1:1 with real time so
-// timers can pick up results from other goroutines before the budget runs out.
-// On a target it waits up to timeout of real time and takes a step's frames
-// between checks, moving the clock only while a style transition waits for its
-// OnTransitionEnd.
+// WaitUntil settles until cond holds, failing the test after timeout. Headless it budgets up to timeout of virtual time independently of CPU speed (unless ManualFrames was set) and waits up to timeout of real time for work on other goroutines. Frames, posts, finite animations, audio, notifications and surface work advance immediately. When only future timers or endless animations remain, the clock follows real time so a background result can still start a timer or transition.
+// On a target it waits up to timeout of real time and takes a step's frames between checks, moving the clock only while a style transition waits for its OnTransitionEnd.
 func (a *App) WaitUntil(timeout time.Duration, cond func() bool) {
 	a.t.Helper()
 	if !a.waitUntil(timeout, cond) {
-		a.t.Fatalf("nsgotest: the condition did not hold after %v\n%s", timeout, a.Dump())
+		a.failWithDumpf("nsgotest: the condition did not hold after %v", timeout)
 	}
 }
 
@@ -1750,11 +1834,7 @@ func (a *App) waitUntil(timeout time.Duration, cond func() bool) bool {
 				virtualElapsed += step
 				continue
 			}
-			// Only future timers (or no virtual work at all) remain: wait for
-			// external goroutines on real time, pacing the virtual clock 1:1
-			// with real elapsed time (up to timeout) so a periodic or unrelated
-			// timer does not burn the virtual budget before an async goroutine
-			// delivers a result or posts work that starts a timer or animation.
+			// Pace background loops and future timers so they leave time for work posted by other goroutines.
 			if now := time.Now(); now.Before(wallDeadline) {
 				if behind := min(now.Sub(start), timeout) - virtualElapsed; behind >= frame {
 					step := min(frame, timeout-virtualElapsed)
@@ -1781,7 +1861,7 @@ func (a *App) waitUntil(timeout time.Duration, cond func() bool) bool {
 }
 
 func (a *App) hasImmediateVirtualWork() bool {
-	return a.wantsFrame() || a.hasPendingPosts() || a.hasPlayingAudio() || len(a.PendingNotifications) > 0 || a.surfaceWork() || a.surfaceHasAnyAnimOrMotion()
+	return a.wantsFrame() || a.hasPendingPosts() || a.hasPlayingAudio() || len(a.PendingNotifications) > 0 || a.surfaceWork()
 }
 
 // surfaceEnv is the app's environment env as the platform reports it to surface: a window or a panel that is transparent reports it, as on a compositing desktop, and a window SetWindowEnvironment changed reports its own state. A native window handle and portal parent are each window's own, so the app's is not every window's: one only SetWindowEnvironment gives.
@@ -1789,6 +1869,9 @@ func (a *App) surfaceEnv(surface *core.Tree, env driver.Environment) driver.Envi
 	env.ClipboardItems = true
 	env.ClipboardFiles = true
 	env.WindowTransparent = a.clear[surface.ID()]
+	if a.maximized[surface.ID()] {
+		env.Maximized = true
+	}
 	env.NativeWindow = driver.NativeHandle{}
 	env.PortalParent = ""
 	if p := a.panels[surface.ID()]; p != nil && p.hasFrame {
@@ -2089,11 +2172,11 @@ func (a *App) FindMounted(selector string) *View {
 	vs := a.QueryMounted(selector)
 	switch len(vs) {
 	case 0:
-		a.t.Fatalf("nsgotest: no view matches %q\n%s", selector, a.Dump())
+		a.failWithDumpf("nsgotest: no view matches %q", selector)
 	case 1:
 		return vs[0]
 	default:
-		a.t.Fatalf("nsgotest: %d views match %q\n%s", len(vs), selector, a.Dump())
+		a.failWithDumpf("nsgotest: %d views match %q", len(vs), selector)
 	}
 	return nil
 }
@@ -2115,11 +2198,11 @@ func (a *App) Find(selector string) *View {
 	vs := a.Query(selector)
 	switch len(vs) {
 	case 0:
-		a.t.Fatalf("nsgotest: no view matches %q\n%s", selector, a.Dump())
+		a.failWithDumpf("nsgotest: no view matches %q", selector)
 	case 1:
 		return vs[0]
 	default:
-		a.t.Fatalf("nsgotest: %d views match %q\n%s", len(vs), selector, a.Dump())
+		a.failWithDumpf("nsgotest: %d views match %q", len(vs), selector)
 	}
 	return nil
 }
@@ -2146,6 +2229,40 @@ func (a *App) Query(selector string) []*View {
 		a.t.Fatalf("nsgotest: %v", err)
 	}
 	return a.resolve(sel)
+}
+
+// ActiveDescendant returns the mounted view referenced by selector's
+// ActiveDescendant prop, or nil when none is active.
+func (a *App) ActiveDescendant(selector string) *View {
+	a.t.Helper()
+	v := a.Find(selector)
+	id := v.Props.ActiveDescendant
+	if id == 0 {
+		return nil
+	}
+	target := a.views[id]
+	if target == nil || (target.ID != a.rootID && target.Parent == nil) {
+		return nil
+	}
+	return target
+}
+
+// Controls returns the mounted views referenced by selector's Controls prop,
+// in declared order, or nil when none are controlled.
+func (a *App) Controls(selector string) []*View {
+	a.t.Helper()
+	v := a.Find(selector)
+	ids := v.Props.ControlsList()
+	if len(ids) == 0 {
+		return nil
+	}
+	var out []*View
+	for _, id := range ids {
+		if target := a.views[id]; target != nil && (target.ID == a.rootID || target.Parent != nil) {
+			out = append(out, target)
+		}
+	}
+	return out
 }
 
 // Texts returns the texts shown, in the order Query finds them.
@@ -2216,16 +2333,17 @@ func (a *App) checkForUpdates(it *driver.MountItem) {
 			a.updater.Available = ""
 			a.updater.Notes = ""
 		}
-		state := driver.UpdaterState{Managed: driver.UpdateManaged(a.updater.Managed), Store: a.updater.Store, NativePreferences: a.updater.NativePreferences,
+		state := driver.UpdaterState{Managed: driver.UpdateManaged(a.updater.Managed), Store: a.updater.Store, NativePreferences: a.updater.NativePreferences, ReadsManifest: a.updater.ReadsManifest,
 			AutomaticChecks: a.updater.AutomaticChecks, AutomaticDownloads: a.updater.AutomaticDownloads, Channel: a.updater.Channel,
-			Available: a.updater.Available, Notes: a.updater.Notes, LastCheck: a.updater.LastCheck, CheckInterval: a.updater.CheckInterval}
+			Available: a.updater.Available, Notes: a.updater.Notes, LastCheck: a.updater.LastCheck, CheckInterval: a.updater.CheckInterval, Origin: a.updater.Origin, Legacy: (*driver.UpdatePreference)(a.updater.Legacy)}
 		a.post(driver.Event{Kind: driver.EventUpdate, Data: &state})
 		return
 	}
 	a.UpdateChecks = append(a.UpdateChecks, it.On)
 	r := core.UpdateRequest{Background: it.On}
 	if it.Update() != nil {
-		r.Channel, r.RolloutID = it.Update().Channel, it.Update().RolloutID
+		u := it.Update()
+		r.Channel, r.RolloutID, r.Mirrors, r.Source, r.Accepted = u.Channel, u.RolloutID, u.Mirrors, u.Source, u.Accepted
 	}
 	a.UpdateRequests = append(a.UpdateRequests, r)
 	var c core.UpdateCheck
@@ -2235,7 +2353,11 @@ func (a *App) checkForUpdates(it *driver.MountItem) {
 	ev := driver.Event{Kind: driver.EventUpdate, Count: it.Count, Finished: c.Shown}
 	if !c.Shown {
 		u := &driver.Update{Restart: c.Restart, App: c.App, Current: c.Current, Version: c.Version, URL: c.URL, Notes: c.Notes,
-			Download: c.Download, Signature: c.Signature, SHA256: c.SHA256, Key: c.Key, Size: c.Size, Managed: driver.UpdateManaged(c.Managed), Store: c.Store}
+			Download: c.Download, Sources: c.Sources, SHA256: c.SHA256, Size: c.Size, Managed: driver.UpdateManaged(c.Managed), Store: c.Store,
+			Source: c.Source, Accepted: c.Accepted}
+		for _, r := range c.Releases {
+			u.Releases = append(u.Releases, driver.UpdateRelease(r))
+		}
 		if c.Err != nil {
 			u.Err = c.Err.Error()
 		}
@@ -2267,18 +2389,48 @@ var alertCount atomic.Uint64
 func (a *App) removeAlert(i int) {
 	a.alerts = slices.Delete(slices.Clone(a.alerts), i, i+1)
 	a.alertsShown = slices.Delete(slices.Clone(a.alertsShown), i, i+1)
+	if i < len(a.alertSurfaces) {
+		a.alertSurfaces = slices.Delete(slices.Clone(a.alertSurfaces), i, i+1)
+	}
+	if i < len(a.alertTrees) {
+		a.alertTrees = slices.Delete(slices.Clone(a.alertTrees), i, i+1)
+	}
 }
 
-// answerAt chooses the button at index of the alert at i in Alerts, headless on the surface that showed it, as each numbers its alerts itself.
+// removeTargetAlert removes the pending target alert with id on surface.
+func (a *App) removeTargetAlert(surface, id uint32) {
+	for i, c := range a.alerts {
+		if c.ID == id && i < len(a.alertSurfaces) && a.alertSurfaces[i] == surface {
+			a.removeAlert(i)
+			return
+		}
+	}
+}
+
+// removeSurfaceAlerts removes every pending target alert shown by surface.
+func (a *App) removeSurfaceAlerts(surface uint32) {
+	for i := range slices.Backward(a.alerts) {
+		if i < len(a.alertSurfaces) && a.alertSurfaces[i] == surface {
+			a.removeAlert(i)
+		}
+	}
+}
+
+// answerAt chooses the button at index of the alert at i in Alerts on the surface that showed it, as each numbers its alerts itself.
 func (a *App) answerAt(i, index int) {
 	alert := a.alerts[i]
+	var surface uint32
+	var tree *core.Tree
+	if a.target != nil {
+		surface = a.alertSurfaces[i]
+	} else {
+		tree = a.alertTrees[i]
+	}
 	a.removeAlert(i)
 	if a.target != nil {
-		a.target.answer(alert, index)
+		a.target.answer(surface, alert, index)
 		return
 	}
-	tree := a.alertTrees[i]
-	a.alertTrees = slices.Delete(slices.Clone(a.alertTrees), i, i+1)
 	a.dispatchOn(tree, driver.Event{Kind: driver.EventAlert, Count: alert.ID, Index: index})
 }
 

@@ -31,7 +31,52 @@ type Terminal struct {
 	promptInput    bool
 	// oscPending holds an OSC 133 sequence split across writes.
 	oscPending []byte
+	// altScreen is whether the last write ended on the alternate screen;
+	// altMouse records that mouse reporting was turned on there, so leaving
+	// it can drop state the program did not restore.
+	altScreen bool
+	altMouse  bool
 }
+
+// GhosttyMouseShape values returned by Terminal.MouseShape. The pure-Go
+// backend does not interpret OSC 22 yet, so MouseShape always reports
+// MouseShapeDefault.
+const (
+	MouseShapeDefault = iota
+	MouseShapeContextMenu
+	MouseShapeHelp
+	MouseShapePointer
+	MouseShapeProgress
+	MouseShapeWait
+	MouseShapeCell
+	MouseShapeCrosshair
+	MouseShapeText
+	MouseShapeVerticalText
+	MouseShapeAlias
+	MouseShapeCopy
+	MouseShapeMove
+	MouseShapeNoDrop
+	MouseShapeNotAllowed
+	MouseShapeGrab
+	MouseShapeGrabbing
+	MouseShapeAllScroll
+	MouseShapeColResize
+	MouseShapeRowResize
+	MouseShapeNResize
+	MouseShapeEResize
+	MouseShapeSResize
+	MouseShapeWResize
+	MouseShapeNEResize
+	MouseShapeNWResize
+	MouseShapeSEResize
+	MouseShapeSWResize
+	MouseShapeEWResize
+	MouseShapeNSResize
+	MouseShapeNESWResize
+	MouseShapeNWSEResize
+	MouseShapeZoomIn
+	MouseShapeZoomOut
+)
 
 // ClipboardRead is a program's request to read the clipboard.
 type ClipboardRead struct {
@@ -195,9 +240,28 @@ func (t *Terminal) Write(p []byte) {
 	if t == nil || t.core == nil || len(p) == 0 {
 		return
 	}
+	wasAlt := t.altScreen
+	mouseWasOn := t.core.ModeState().MouseTracking != 0
 	t.modeVersion++
 	wasHeld := t.held
 	t.writeSemantic(p)
+	if alt := t.core.UsingAltScreen(); alt != wasAlt {
+		if alt {
+			t.altMouse = !mouseWasOn
+		} else {
+			if t.altMouse {
+				// Some full-screen programs enable mouse reporting and leave
+				// the alternate screen without turning it off. Dropping that
+				// state keeps a shell prompt from receiving SGR reports and
+				// echoing them as text. Reporting enabled before entering the
+				// alternate screen is left alone.
+				t.core.WriteString("\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l")
+				t.modeVersion++
+			}
+			t.altMouse = false
+		}
+		t.altScreen = alt
+	}
 	t.held = t.core.SynchronizedOutput()
 	if wasHeld != t.held && t.effects.RenderHold != nil {
 		t.effects.RenderHold(t.held)

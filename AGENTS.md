@@ -96,7 +96,7 @@ docs/                      architecture / gitbash / performance
   → 测试 → README 字段表。菜单相关新字段还必须覆盖 README 完整 JSON 示例、
   `menu_settings_test.go` 和 `remote_test.go`；菜单 ID 必须同时存在于 `config` 默认表和 `menuAction` 注册表。
 - 依赖政策：stdlib → `golang.org/x` → 第三方。新依赖要写清维护度、体积、是否需要 cgo、许可证。
-  能不加就不加。MCP 使用直接依赖 `github.com/modelcontextprotocol/go-sdk v1.9.0`：MCP 官方项目维护，
+  能不加就不加。MCP 使用直接依赖 `github.com/modelcontextprotocol/go-sdk v1.9.1`：MCP 官方项目维护，
   源码模块约 3 MB，纯 Go、不需要 cgo；许可证处于 MIT → Apache-2.0 过渡，以其模块内 `LICENSE` 为准。
 - 性能：**先测量再改**（[go-performance-skills](https://github.com/mengzhuo/go-performance-skills) 的三条铁律）。
   没有数字的"更快"不要提；基线、证据、改动、复测写进 `docs/performance.md`，未测项要标注"未测"。

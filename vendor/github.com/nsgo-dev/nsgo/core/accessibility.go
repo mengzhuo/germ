@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 
@@ -142,6 +143,25 @@ func (t *Tree) setDragFiles(n *node, files []string) {
 	t.touch(n)
 }
 
+// setDragValue publishes a stable snapshot of the application value a drag on n carries across desktop windows, nil for none.
+func (t *Tree) setDragValue(n *node, v DragValue) {
+	if v.Type == "" {
+		if n.props.DragValue == nil {
+			return
+		}
+		n.ownProps().DragValue = nil
+		t.touch(n)
+		return
+	}
+	dv := driver.DragValue{Type: v.Type, Data: v.Data}
+	if n.props.DragValue != nil && n.props.DragValue.Equal(dv) {
+		return
+	}
+	snapshot := driver.DragValue{Type: v.Type, Data: bytes.Clone(v.Data)}
+	n.ownProps().DragValue = &snapshot
+	t.touch(n)
+}
+
 // bindSelectionActions publishes a selection area's custom native menu actions, reactively when fn is set.
 func (t *Tree) bindSelectionActions(cx *Scope, n *node, actions []SelectionAction, fn func() []SelectionAction) {
 	switch {
@@ -229,6 +249,8 @@ func (n *node) sentPropsWith(hasTooltips bool) driver.ViewProps {
 				p.Description = l.description
 			}
 			p.LabelledBy = l.ids
+			p.ActiveDescendant = l.activeID
+			p.Controls = l.controlIDs
 			if target := n.labelTarget(); target != nil {
 				p.LabelFor = target.id
 				p.LabelPress = n.h.press == nil && n.h.longPress == nil && n.h.pressDown == nil && n.h.pressUp == nil

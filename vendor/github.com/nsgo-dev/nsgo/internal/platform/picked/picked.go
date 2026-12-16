@@ -11,15 +11,12 @@ package picked
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"image"
 	"image/draw"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
-	"os"
-	"path/filepath"
 
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/webp"
@@ -34,26 +31,33 @@ import (
 func Prepare(r driver.PickRequest, files []driver.PickedFile) []driver.PickedFile {
 	files = driver.FinishPick(r, files, nil)
 	for i := range files {
-		prepare(r, &files[i])
+		if files[i].TooLarge == 0 {
+			prepare(r, &files[i])
+		}
 	}
 	return files
 }
 
+// maxPickedFileBytes caps the bytes ReadFiles reads for one picked
+// file, as NSH's MAX_PICKED_FILE_BYTES does: a file larger answers
+// with its name and size only (TooLarge) instead of its bytes.
+const maxPickedFileBytes = driver.MaxPickedFileBytes
+
 // ReadFiles reads the files at paths as picked files, at most r.Limit,
-// leaving out those that cannot be read, and prepares them.
+// leaving out those that cannot be read or are not readable files
+// (devices, pipes, sockets, directories; Windows reparse placeholders
+// report ModeIrregular, are readable, and read under the cap like any
+// file). A file over maxPickedFileBytes answers with TooLarge set and
+// no Data, counted as a picked file like any other.
 func ReadFiles(r driver.PickRequest, paths []string) []driver.PickedFile {
 	var files []driver.PickedFile
 	for _, p := range paths {
 		if len(files) >= max(r.Limit, 1) {
 			break
 		}
-		data, err := os.ReadFile(p)
-		if err != nil {
+		f, ok := driver.ReadPickedFile(p)
+		if !ok {
 			continue
-		}
-		f := driver.PickedFile{Name: filepath.Base(p), Data: data}
-		if info, err := os.Stat(p); err == nil {
-			f.Modified = info.ModTime()
 		}
 		files = append(files, f)
 	}
@@ -124,7 +128,9 @@ func prepare(r driver.PickRequest, f *driver.PickedFile) {
 	if err != nil {
 		return
 	}
-	m = orient(m, turn)
+	if turn > 1 {
+		m = Orient(m, turn)
+	}
 	size := r.ScaledSize(driver.Size{Width: driver.Points(m.Bounds().Dx()), Height: driver.Points(m.Bounds().Dy())})
 	if w, h := int(size.Width), int(size.Height); w != m.Bounds().Dx() || h != m.Bounds().Dy() {
 		dst := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -177,98 +183,4 @@ func opaque(m image.Image) image.Image {
 	return dst
 }
 
-// orientation returns the EXIF orientation of a JPEG, 1 when it has
-// none.
-func orientation(b []byte) int {
-	if len(b) < 4 || b[0] != 0xFF || b[1] != 0xD8 {
-		return 1
-	}
-	for i := 2; i+4 <= len(b); {
-		if b[i] != 0xFF {
-			return 1
-		}
-		marker := b[i+1]
-		n := int(binary.BigEndian.Uint16(b[i+2:]))
-		if marker == 0xDA || n < 2 || n > len(b)-i-2 {
-			return 1
-		}
-		seg := b[i+4 : i+2+n]
-		if marker == 0xE1 && len(seg) > 14 && string(seg[:6]) == "Exif\x00\x00" {
-			return exifOrientation(seg[6:])
-		}
-		i += 2 + n
-	}
-	return 1
-}
-
-func exifOrientation(t []byte) int {
-	if len(t) < 8 {
-		return 1
-	}
-	var order binary.ByteOrder
-	switch string(t[:2]) {
-	case "II":
-		order = binary.LittleEndian
-	case "MM":
-		order = binary.BigEndian
-	default:
-		return 1
-	}
-	ifdOff := uint64(order.Uint32(t[4:]))
-	if ifdOff+2 > uint64(len(t)) {
-		return 1
-	}
-	ifd := int(ifdOff)
-	count := int(order.Uint16(t[ifd:]))
-	for k := range count {
-		eOff := ifdOff + 2 + uint64(k)*12
-		if eOff+12 > uint64(len(t)) {
-			return 1
-		}
-		e := int(eOff)
-		if order.Uint16(t[e:]) == 0x0112 {
-			if v := int(order.Uint16(t[e+8:])); v >= 1 && v <= 8 {
-				return v
-			}
-			return 1
-		}
-	}
-	return 1
-}
-
-// orient returns m turned and flipped upright for EXIF orientation turn.
-func orient(m image.Image, turn int) image.Image {
-	if turn <= 1 || turn > 8 {
-		return m
-	}
-	b := m.Bounds()
-	w, h := b.Dx(), b.Dy()
-	dw, dh := w, h
-	if turn >= 5 {
-		dw, dh = h, w
-	}
-	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	for y := range h {
-		for x := range w {
-			var dx, dy int
-			switch turn {
-			case 2:
-				dx, dy = w-1-x, y
-			case 3:
-				dx, dy = w-1-x, h-1-y
-			case 4:
-				dx, dy = x, h-1-y
-			case 5:
-				dx, dy = y, x
-			case 6:
-				dx, dy = h-1-y, x
-			case 7:
-				dx, dy = h-1-y, w-1-x
-			case 8:
-				dx, dy = y, w-1-x
-			}
-			dst.Set(dx, dy, m.At(b.Min.X+x, b.Min.Y+y))
-		}
-	}
-	return dst
-}
+func orientation(data []byte) int { return JPEGOrientation(bytes.NewReader(data)) }

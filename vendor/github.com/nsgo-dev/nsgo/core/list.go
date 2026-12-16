@@ -24,10 +24,9 @@ import (
 // which moves to other rows.
 type List struct {
 	Count func() int
-	// Key returns row i's identity, a comparable value such as an ID.
-	// With it, rows that stay keep their cells and sizes as rows come and
-	// go, and rows inserted or removed above the viewport keep the
-	// visible rows in place.
+	// Key returns row i's identity, a comparable value such as an ID. With it, rows that stay keep their cells and sizes as rows come and go, and rows inserted or removed above the viewport keep the visible rows in place.
+	//
+	// Past 4,096 rows, the list compares only the rows near its live cells, as NSH's key_at does: rows away from the viewport keep their sizes only where they stayed in place or moved with it, and the others are measured again. Only Count and Key(0) are tracked then, so Key should read its rows through one source that every change of them notifies, such as a signal holding the whole list, not state of each row: a sort that leaves row 0 and the count alone is otherwise not seen.
 	Key func(i int) any
 	// RowType returns row i's reusable cell kind, a comparable value such as
 	// a string or enum. When set, spare cells are pooled by type so lists
@@ -72,6 +71,13 @@ type List struct {
 	// that is not inverted while it is within AutoscrollToBottomThreshold
 	// of it, as content grows or the viewport shrinks.
 	MaintainVisibleContentPosition *VisibleContentPosition
+	// AnimateFollowEnd, when true, animates large jumps (at least a quarter
+	// of the viewport) when a non-inverted list follows its end through
+	// MaintainVisibleContentPosition or ListAlignEnd. Smaller increments
+	// follow immediately, growth arriving mid-animation updates the target,
+	// dragging away cancels the motion, and Env.ReduceMotion keeps
+	// following immediate.
+	AnimateFollowEnd bool
 	// Gap separates rows, ColumnGap columns; the style's padding is the
 	// content's.
 	Gap       Points
@@ -296,6 +302,10 @@ type listNode struct {
 	reusedInPass   int
 	newCellNodes   uint64
 	reuseWarned    bool
+	// followTo is the pending ItemScrollTo placed on view.scroll.to by
+	// anchorEndStep in the current commit, tracked by pointer so clearing or
+	// updating it never clobbers a child ListViewportParent list's outerTo.
+	followTo *driver.MountItem
 }
 
 // Paced binding, as NSH's: a fast scroll or a jump asks for a screen of
@@ -367,6 +377,10 @@ type listCell struct {
 	node    *node // the cell view
 	index   int
 	rowType any
+	// key is the key of the row the cell shows, for a list past
+	// indexedFullLimit: the live cells' keys are its old keys (syncKeys).
+	key    any
+	hasKey bool
 }
 
 // listCommand is a scroll a Ref asked a list for, resolved with the
@@ -411,6 +425,7 @@ func (t *Tree) mountList(cx *Scope, parent *node, l List) {
 			// At the end within a pixel's rounding, it follows.
 			st.followEnd = max(st.followEnd, pinSlack)
 		}
+		st.animateFollowEnd = l.AnimateFollowEnd && !st.inverted && st.followEnd >= 0
 	}
 
 	var v *node
@@ -485,14 +500,7 @@ func (t *Tree) mountList(cx *Scope, parent *node, l List) {
 	ln.guard.effect = func() {
 		n := max(l.Count(), 0)
 		if l.Key != nil {
-			keys := make([]any, n)
-			for i := range keys {
-				keys[i] = l.Key(i)
-			}
-			if at, removed, inserted, ok := listSplice(ln.keys, keys); ok && len(ln.keys) == st.count {
-				t.spliceList(ln, at, removed, inserted, listKept(ln.keys, keys, at, removed, inserted))
-			}
-			ln.keys = keys
+			ln.syncKeys(t, st.count, n, l.Key)
 		}
 		if n != st.count {
 			st.setCount(n)
@@ -527,6 +535,9 @@ func (t *Tree) spliceList(ln *listNode, at, removed, inserted int, kept map[int]
 			c.pos.index.Set(to)
 		}
 		ln.byIndex[to] = c
+		if ln.spec.Key != nil {
+			c.key, c.hasKey = Untracked(ln.owner, func() any { return ln.spec.Key(to) }), true
+		}
 	}
 	ln.loadAt = -1
 }
@@ -554,6 +565,7 @@ func (t *Tree) loadMore(ln *listNode, v *node) {
 
 // spare makes c a spare cell: what runs in it waits until it shows a row again.
 func (ln *listNode) spare(c *listCell) {
+	c.node.ownExtra().cellRecycle++
 	c.scope.Batch(func() {
 		c.scope.rt.park(c.scope.park)
 		c.scope.park.spare.Set(true)
@@ -593,6 +605,7 @@ func (ln *listNode) takeFree(rt any) *listCell {
 
 // reuse makes spare cell c show row i, running what waited in it with i in one batch.
 func (ln *listNode) reuse(c *listCell, i int) {
+	c.node.ownExtra().cellRecycle++
 	c.scope.Batch(func() {
 		c.scope.rt.unpark(c.scope.park)
 		c.scope.park.spare.Set(false)
@@ -784,13 +797,25 @@ func (t *Tree) updateList(v *node) bool {
 	}
 	cross := ln.cross(v.frame.Size) - ln.cross(Size{Width: b.Left + b.Right, Height: b.Top + b.Bottom})
 	anchor += st.takeSpliceAnchor()
-	anchor += st.anchorEnd()
+	beforeAnchor := anchor
+	reduceMotion := t.root.Env().reduce.GetUntracked()
+	endBy, endTo, endHasTo, endAnim := st.anchorEndStep(t.commits, beforeAnchor, !reduceMotion)
+	anchor += endBy
 	var retarget *Points
 	by, to, re := st.followPin(anchor)
 	anchor += by
 	if re {
 		// The new target is in the sizes just measured, so the anchoring scroll is already in it: sent too, it would move the target by as much, since a scroll by joins a scroll to sent in the same batch (emitScrollBy).
 		retarget, anchor = &to, 0
+		endHasTo, endAnim = false, false
+	}
+	clearFollowTo := func() {
+		if !st.parent && ln.followTo != nil {
+			if v.scroll.to == ln.followTo {
+				v.scroll.to = nil
+			}
+			ln.followTo = nil
+		}
 	}
 
 	// Scroll commands, now that sizes are known: the window follows a
@@ -807,6 +832,7 @@ func (t *Tree) updateList(v *node) bool {
 			}
 		}
 		st.pin = nil
+		st.cancelFollowAnim()
 		st.spliceRow = 0
 		// Where the app scrolled the list may be near its start.
 		st.moved = true
@@ -816,7 +842,8 @@ func (t *Tree) updateList(v *node) bool {
 			st.pin = &p
 		}
 		// The jump sets the offset outright: the anchoring scroll this update's changes asked for is already in it.
-		retarget, anchor = nil, 0
+		retarget, endHasTo, endAnim, anchor = nil, false, false, 0
+		clearFollowTo()
 		if !cmd.animated {
 			st.jump(offset)
 		}
@@ -831,10 +858,31 @@ func (t *Tree) updateList(v *node) bool {
 		changed = true
 	}
 	if retarget != nil {
+		st.cancelFollowAnim()
 		if st.parent {
 			outerTo = &driver.MountItem{Kind: driver.ItemScrollTo, ID: outer.view.id, Point: ln.along(outer.start + *retarget), Animated: true}
 		} else {
+			clearFollowTo()
 			t.scrollTo(v, ln.along(*retarget), true)
+		}
+	}
+	if !st.parent && ln.followTo != nil && v.scroll.to != ln.followTo {
+		ln.followTo = nil
+	}
+	if endHasTo && !st.parent {
+		if !endAnim {
+			anchor = 0
+		}
+		it := &driver.MountItem{Kind: driver.ItemScrollTo, ID: v.id, Point: ln.along(endTo), Animated: endAnim}
+		v.scroll.to = it
+		ln.followTo = it
+		t.mark(v)
+	} else if !st.parent && ln.followTo != nil {
+		if !st.followAnim && ln.followTo.Animated {
+			clearFollowTo()
+		} else if !ln.followTo.Animated && endBy != 0 {
+			ln.followTo.Point = ln.along(st.offset)
+			anchor -= endBy
 		}
 	}
 
@@ -875,6 +923,9 @@ func (t *Tree) updateList(v *node) bool {
 			ln.newCellNodes += t.nodesCreated - before
 		}
 		c.index = i
+		if ln.spec.Key != nil {
+			c.key, c.hasKey = Untracked(ln.owner, func() any { return ln.spec.Key(i) }), true
+		}
 		ln.byIndex[i] = c
 	}
 	// What shows binds now: the viewport, just ahead of it and the sticky
@@ -1132,6 +1183,8 @@ func (ln *listNode) viewableItems(now, before [2]int) ViewableItems {
 		tok := ViewToken{Index: i, IsViewable: viewable}
 		if i < len(ln.keys) {
 			tok.Key = ln.keys[i]
+		} else if ln.spec.Key != nil && i < ln.st.count {
+			tok.Key = ln.spec.Key(i)
 		}
 		return tok
 	}
@@ -1200,6 +1253,7 @@ func (t *Tree) newCell(ln *listNode, i int, rowType any) *listCell {
 	c.pos = ListRow{index: NewSignal(c.scope, i), count: NewSignal(c.scope, ln.count.GetUntracked()), rowType: rowType}
 	t.within(c.scope, func() {
 		c.node = t.newNode(driver.KindView, ln.cells, c.scope)
+		c.node.ownExtra().cellRecycle = 1
 		b := c.node.ownBase()
 		*b = Style{Position: Absolute}
 		if ln.spec.Horizontal {
@@ -1429,6 +1483,7 @@ func (t *Tree) listCommand(ln *listNode, c listCommand) {
 // scrollTo sends scroll view n to p, counting the scroll.
 func (t *Tree) scrollTo(n *node, p Point, animated bool) {
 	n.scroll.Issue(true, animated, p)
+	t.cull.dirty = true
 	if devtools.Available && t.devDrawn != nil {
 		t.devDrawnScroll(n, p)
 	}
@@ -1448,6 +1503,12 @@ func (t *Tree) scrolled(n *node, ev driver.Event) {
 	sc := n.scroll
 	if !sc.Report(ev.Point, ev.Count) {
 		return
+	}
+	t.cull.dirty = true
+	if !t.views.off && t.cullScope(n) == n {
+		// A native scroll moves the content without changing the tree; ask
+		// for the commit that redoes the cull window at the new offset.
+		t.changed = true
 	}
 	if ln := n.list; ln != nil && !ln.st.parent {
 		ln.st.movedTo(sc.main(sc.Offset), sc.settled())
@@ -1490,6 +1551,7 @@ func (t *Tree) emitScrollBy(n *node, before bool) {
 		}
 	}
 	sc.Issue(false, false, d)
+	t.cull.dirty = true
 	t.items = append(t.items, driver.MountItem{Kind: driver.ItemScrollBy, ID: n.id, Point: d})
 	if t.overlayOps != nil {
 		t.overlayOps.followAnchoredOverlays(t)

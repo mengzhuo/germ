@@ -106,6 +106,9 @@ func buildAll(ctx context.Context, p *project) error {
 			return err
 		}
 	}
+	if err := p.pruneUpdateManifest(buildTargets); err != nil {
+		return err
+	}
 	total, err := buildPackages(ctx, p, buildTargets, jobs)
 	if err != nil {
 		return err
@@ -117,6 +120,9 @@ func buildAll(ctx context.Context, p *project) error {
 		return err
 	}
 	if err := p.writePackageManifests(ctx, buildTargets); err != nil {
+		return err
+	}
+	if err := p.writeUpdateManifest(buildTargets); err != nil {
 		return err
 	}
 	buildSummary(p, len(buildTargets), total, time.Since(started))
@@ -457,7 +463,17 @@ func buildTarget(ctx context.Context, p *project, target, dir string) error {
 			}
 			detailIn(ctx, "signed %s", filepath.Base(setup))
 		}
-		return p.releaseInstaller(target, setup)
+		if err := p.releaseInstaller(target, setup); err != nil {
+			return err
+		}
+		if !p.Windows.Portable {
+			return nil
+		}
+		portable, err := releaseWindowsPortable(p, dir, arch)
+		if err == nil {
+			detailIn(ctx, "→ %s", rel(portable))
+		}
+		return err
 	case "watchos":
 		app, err := buildWatchApp(ctx, p, dir, false)
 		if err != nil {
@@ -567,11 +583,7 @@ func buildTarget(ctx context.Context, p *project, target, dir string) error {
 		if err != nil {
 			return err
 		}
-		name := p.releaseName(target, ".apk")
-		if err := p.releaseCopy(apk, name); err != nil {
-			return err
-		}
-		return p.writeAppcast(target, filepath.Join(p.releaseDir(), name))
+		return p.releaseAPK(target, apk)
 	}
 	if mp, ok := miniProgramPlatformOf(target); ok {
 		if err := buildMiniProgram(ctx, p, mp, dir); err != nil {
@@ -604,6 +616,8 @@ func buildMacUniversal(ctx context.Context, p *project, dir string) error {
 	}
 	armP, x64P := *p, *p
 	armP.buildParallel, x64P.buildParallel = perArchWorkers, perArchWorkers
+	// Both architectures' binaries install the universal app's packages.
+	armP.updateTarget, x64P.updateTarget = "macos_universal", "macos_universal"
 	var (
 		arm, x64       string
 		armErr, x64Err error
@@ -632,7 +646,7 @@ func buildMacUniversal(ctx context.Context, p *project, dir string) error {
 	if err := matchMacLibraries(arm, x64); err != nil {
 		return err
 	}
-	// Moving the arm64 bundle keeps its framework links, executable modes and the signatures of what lipo leaves alone, such as Sparkle's.
+	// Moving the arm64 bundle keeps its framework links, executable modes and the signatures of what lipo leaves alone.
 	app := filepath.Join(dir, p.Name+".app")
 	if err := os.Rename(arm, app); err != nil {
 		return err
@@ -646,11 +660,6 @@ func buildMacUniversal(ctx context.Context, p *project, dir string) error {
 			return err
 		}
 		return releaseMacStorePackage(ctx, p, app, dir, "universal")
-	}
-	if p.updates() {
-		if err := rewriteUniversalFeed(p, app); err != nil {
-			return err
-		}
 	}
 	if p.Sign.Identity != "" {
 		if err := signMacApp(ctx, p, app); err != nil {
@@ -674,7 +683,7 @@ func buildMacUniversal(ctx context.Context, p *project, dir string) error {
 	return p.releaseInstaller("macos_universal", dmg)
 }
 
-// lipoMacBinaries replaces every executable or dylib that differs between the two architecture bundles with a universal binary. One that is the same in both, such as Sparkle's helpers or a library already universal, stays as it is, signature included, as lipo refuses to join two files of the same architectures. Resource files remain those from the arm64 bundle, which are identical inputs from buildMacApp.
+// lipoMacBinaries replaces every executable or dylib that differs between the two architecture bundles with a universal binary. One that is the same in both, such as a library already universal, stays as it is, signature included, as lipo refuses to join two files of the same architectures. Resource files remain those from the arm64 bundle, which are identical inputs from buildMacApp.
 func lipoMacBinaries(ctx context.Context, app, other string) error {
 	return filepath.WalkDir(app, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil || entry.IsDir() {
@@ -701,23 +710,11 @@ func lipoMacBinaries(ctx context.Context, app, other string) error {
 	})
 }
 
-// rewriteUniversalFeed points the joined bundle's Sparkle feed, the arm64 build's, at macos_universal's appcast.
-func rewriteUniversalFeed(p *project, app string) error {
-	path := filepath.Join(app, "Contents", "Info.plist")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	for _, arch := range []string{"macos_arm64", "macos_x64"} {
-		if feed := p.appcastURL(arch); feed != "" {
-			data = bytes.ReplaceAll(data, []byte(feed), []byte(p.appcastURL("macos_universal")))
-		}
-	}
-	return os.WriteFile(path, data, 0o644)
-}
-
 // signUniversalAdHoc signs the joined bundle ad hoc again without sign.identity, as buildMacApp signed each architecture's, since lipo broke the signatures of what it joined.
 func signUniversalAdHoc(ctx context.Context, p *project, app string) error {
+	warnMacNonStoreFeatures(ctx, p)
+	_, skippedProfile, skippedAdHoc := p.macEntitlements("-")
+	warnSkippedMacEntitlements(ctx, skippedProfile, skippedAdHoc)
 	if appex := macWidgetsAppex(app); len(p.Widgets) > 0 {
 		if err := signMacWidgets(ctx, p, appex, "-"); err != nil {
 			return err
@@ -741,7 +738,7 @@ func signUniversalAdHoc(ctx context.Context, p *project, app string) error {
 	if err := p.signMacCommands(ctx, app, adHocSignArgs); err != nil {
 		return err
 	}
-	return run(ctx, "codesign", "--force", "--sign", "-", app)
+	return p.signMacAppBundleAdHoc(ctx, app)
 }
 
 // adHocSignArgs are codesign's arguments signing path ad hoc.
@@ -763,7 +760,7 @@ func goBuild(ctx context.Context, p *project, out string, env []string, ldflags 
 }
 
 // buildExtra is what a build adds to go build: flags, build tags and
-// files the overlay adds to the main package, by name.
+// files the overlay adds relative to the app directory.
 type buildExtra struct {
 	flags []string
 	tags  []string
@@ -1107,7 +1104,9 @@ func (p *project) buildOverlayWith(ctx context.Context, target string, env, tags
 	if !hasCore {
 		return overlay, nil, nil
 	}
-	if prelisted != nil && !listedPackagesUseThirdPartyNotices(prelisted, files) {
+	// A portable Windows executable has no THIRD_PARTY_NOTICES.txt beside it, so it carries them inside, where core.ThirdPartyNotices reads them.
+	portable := p.Windows.Portable && strings.HasPrefix(target, "windows")
+	if prelisted != nil && !portable && !listedPackagesUseThirdPartyNotices(prelisted, files) {
 		return overlay, nil, nil
 	}
 	return p.licenseOverlay(files)
@@ -1536,25 +1535,33 @@ func (p *project) licenseOverlay(files map[string]string) (overlay string, done 
 			cleanup()
 		}
 	}()
+	overlay, err = p.writeLicenseOverlayFiles(files, dir)
+	return overlay, cleanup, err
+}
+
+// writeLicenseOverlayFiles writes the notices source and overlay.json into dir,
+// the overlay mapping noticesSourceName in the app package to it. It returns
+// the overlay.json path.
+func (p *project) writeLicenseOverlayFiles(files map[string]string, dir string) (string, error) {
 	source := filepath.Join(dir, noticesSourceName)
 	data := fmt.Appendf(nil, "// Written by nsgo: the app's third-party notices.\n\npackage main\n\nimport %q\n\nfunc init() { core.SetBundledThirdPartyNotices(%q) }\n",
 		corePath, p.thirdPartyNotices)
 	if err := os.WriteFile(source, data, 0o600); err != nil {
-		return "", nil, err
+		return "", err
 	}
 	if files == nil {
 		files = map[string]string{}
 	}
 	files[noticesSourceName] = source
-	data, err = p.overlayJSON(files)
+	data, err := p.overlayJSON(files)
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
-	overlay = filepath.Join(dir, "overlay.json")
+	overlay := filepath.Join(dir, "overlay.json")
 	if err := os.WriteFile(overlay, data, 0o600); err != nil {
-		return "", nil, err
+		return "", err
 	}
-	return overlay, cleanup, nil
+	return overlay, nil
 }
 
 // devTokenFile writes the file a build for a target that passes the app no environment adds to its main package: it gives the app the run's token in NSGO_DEV_TOKEN as main initializes (devtools.Token). With -ldflags -X, the token would be on go build's command line and the linker's, which every user of the machine may read, and in the binary's build information; this file only its user reads, and goBuildCommand's done removes it.
@@ -1740,7 +1747,7 @@ func buildMacApp(ctx context.Context, p *project, dir, arch string) (string, err
 	if err := p.writeFileTypeIcons(resources); err != nil {
 		return "", err
 	}
-	extra := icon + "\n" + names + "\n" + p.fileTypesPlist() + "\n" + p.urlSchemesPlist() + "\n" + p.widgetPlist(false) + "\n" + p.sparklePlist("macos_"+goArchName(arch))
+	extra := icon + "\n" + names + "\n" + p.fileTypesPlist() + "\n" + p.urlSchemesPlist() + "\n" + p.widgetPlist(false)
 	if game := p.gamePlist(true, false); game != "" {
 		extra += "\n" + game
 	}
@@ -1762,9 +1769,6 @@ func buildMacApp(ctx context.Context, p *project, dir, arch string) (string, err
 	if err := addMacStoreKit(ctx, p, app, arch); err != nil {
 		return "", err
 	}
-	if err := addSparkle(ctx, p, app); err != nil {
-		return "", err
-	}
 	if err := p.addCommands(ctx, "macos_"+goArchName(arch), filepath.Join(app, "Contents", "MacOS")); err != nil {
 		return "", err
 	}
@@ -1775,18 +1779,29 @@ func buildMacApp(ctx context.Context, p *project, dir, arch string) (string, err
 	if err := p.signMacCommands(ctx, app, adHocSignArgs); err != nil {
 		return "", err
 	}
-	return app, run(ctx, "codesign", "--force", "--sign", "-", app)
+	return app, p.signMacAppBundleAdHoc(ctx, app)
 }
 
-// buildWindows writes <dir>/<name>.exe with the icon and version linked in, and the resources beside it with WinSparkle.dll where the app updates and the app's commands.
-func buildWindows(ctx context.Context, p *project, dir, arch string) error {
-	syso, removeResources, err := writeWindowsResources(ctx, p, arch)
-	defer removeResources()
+func compileWindowsExe(ctx context.Context, p *project, dir, arch string) ([]byte, error) {
+	syso, err := windowsAppObject(ctx, p, arch)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := goBuildWith(ctx, p, filepath.Join(dir, p.Name+".exe"),
-		[]string{"GOOS=windows", "GOARCH=" + arch, "CGO_ENABLED=0"}, buildExtra{target: "windows_" + goArchName(arch)}, "-H=windowsgui"); err != nil {
+	target := "windows_" + goArchName(arch)
+	files, err := windowsResourceOverlay(ctx, p, target, syso)
+	if err != nil {
+		return nil, err
+	}
+	err = goBuildWith(ctx, p, filepath.Join(dir, p.Name+".exe"),
+		[]string{"GOOS=windows", "GOARCH=" + arch, "CGO_ENABLED=0"},
+		buildExtra{target: target, files: files}, "-H=windowsgui")
+	return syso, err
+}
+
+// buildWindows writes <dir>/<name>.exe with the icon and version linked in, and the resources and the app's commands beside it.
+func buildWindows(ctx context.Context, p *project, dir, arch string) error {
+	syso, err := compileWindowsExe(ctx, p, dir, arch)
+	if err != nil {
 		return err
 	}
 	if p.windowsCommandLine() {
@@ -1799,9 +1814,6 @@ func buildWindows(ctx context.Context, p *project, dir, arch string) error {
 	}
 	stage(ctx, "copying resources")
 	if err := copyResources(p, dir); err != nil {
-		return err
-	}
-	if err := addWinSparkle(ctx, p, dir, arch); err != nil {
 		return err
 	}
 	if err := addDesktopLibraries(ctx, p, dir, "windows", arch); err != nil {
@@ -2560,7 +2572,7 @@ var indexHTML = template.Must(template.New("index").Parse(`<!doctype html>
 {{- end}}
 {{- end}}
 {{- if .WasmPreload}}
-<link rel="preload" href="{{.WasmPreload}}" as="fetch"{{if .WasmPreloadType}} type="{{.WasmPreloadType}}"{{end}} crossorigin>
+<link rel="preload" href="{{.WasmPreload}}" as="fetch"{{if .WasmPreloadType}} type="{{.WasmPreloadType}}"{{end}}>
 {{- end}}
 {{- if .Module}}
 <link rel="modulepreload" href="{{.Module}}">

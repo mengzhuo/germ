@@ -1,6 +1,7 @@
 package nsgotest
 
 import (
+	"bytes"
 	"slices"
 	"time"
 
@@ -24,6 +25,13 @@ type ViewProps struct {
 	// marks a press handler that forwards activation to that control.
 	LabelFor   core.NodeID
 	LabelPress bool
+	// ActiveDescendant is the live active item controlled by this view while
+	// keyboard focus stays here.
+	ActiveDescendant core.NodeID
+	// Controls lists the mounted elements this view controls, in declared
+	// order. The model owns a copy; a pointer keeps ViewProps comparable.
+	// Read it with ControlsList.
+	Controls *[]core.NodeID
 	// Description says more about the element, read after its name, as
 	// ARIA's aria-description; Hint says what activating it does.
 	Description string
@@ -65,16 +73,18 @@ type ViewProps struct {
 	WindowDrag    core.WindowDrag
 	PanActivation core.PanActivation
 	// PanScrollHandoff: the view's pan shares a drag with the scroll view
-	// inside it where the drag starts, on iOS (core.View.PanScrollHandoff).
+	// inside it where the drag starts, on iOS and Android (core.View.PanScrollHandoff).
 	PanScrollHandoff bool
 	// SelectionArea is a view's, Selectable and SelectionColor a text's.
 	SelectionArea    bool
 	Selectable       core.Selectable
 	SelectionColor   core.Color
 	SelectionActions *[]core.SelectionAction
-	// NoFocus keeps a pressable view out of the Tab stops, and Focusable
-	// makes a Tab stop of a view that takes no presses.
-	NoFocus, Focusable bool
+	// NoFocus keeps a pressable view out of the Tab stops, Focusable
+	// makes a Tab stop of a view that takes no presses, and FocusScope
+	// confines Tab and directional focus navigation to this view's subtree
+	// while focus is inside it.
+	NoFocus, Focusable, FocusScope bool
 	// TabAfter is a shown dialog overlay's place in the Tab order, the
 	// view it follows, before that view's children: the native view
 	// right before it where the app put it, as WAI-ARIA's non-modal
@@ -97,6 +107,12 @@ type ViewProps struct {
 	// DragFiles are the paths a drag on the view carries out of the app (core.DesktopViewProps.DragFiles), nil for none. The model owns a copy; read it with DragFileList. DragFilesMove lets the destination move them.
 	DragFiles     *[]string
 	DragFilesMove bool
+	// DragValue is the payload a drag on the view carries across desktop windows (core.DesktopViewProps.DragValue), nil for none. The model owns a copy. DragValueMove lets the destination move the value.
+	DragValue     *core.DragValue
+	DragValueMove bool
+	// AcceptsValueDrop reports whether the view accepts desktop value drops (core.DesktopViewProps.OnValueDrop != nil). DropValueTypes, when non-nil and non-empty, restricts accepted types; read it with DropValueTypeList.
+	AcceptsValueDrop bool
+	DropValueTypes   *[]string
 }
 
 // DragFileList returns the paths a drag on the view carries out of the app, or nil.
@@ -107,11 +123,24 @@ func (p ViewProps) DragFileList() []string {
 	return *p.DragFiles
 }
 
+// DropValueTypeList returns the DragValue.Type names the view accepts, or nil when any type is accepted.
+func (p ViewProps) DropValueTypeList() []string {
+	if p.DropValueTypes == nil {
+		return nil
+	}
+	return *p.DropValueTypes
+}
+
 func viewProps(p driver.ViewProps) ViewProps {
 	var labelledBy *[]core.NodeID
 	if p.LabelledBy != nil {
 		ids := slices.Clone(*p.LabelledBy)
 		labelledBy = &ids
+	}
+	var controls *[]core.NodeID
+	if p.Controls != nil {
+		ids := slices.Clone(*p.Controls)
+		controls = &ids
 	}
 	var actions *[]core.AccessibilityAction
 	if p.Actions != nil {
@@ -133,6 +162,16 @@ func viewProps(p driver.ViewProps) ViewProps {
 		files := slices.Clone(*p.DragFiles)
 		dragFiles = &files
 	}
+	var dragValue *core.DragValue
+	if p.DragValue != nil {
+		cp := core.DragValue{Type: p.DragValue.Type, Data: bytes.Clone(p.DragValue.Data)}
+		dragValue = &cp
+	}
+	var dropValueTypes *[]string
+	if p.DropValueTypes != nil {
+		types := slices.Clone(*p.DropValueTypes)
+		dropValueTypes = &types
+	}
 	return ViewProps{
 		Role:             p.Role,
 		Level:            p.Level,
@@ -141,6 +180,8 @@ func viewProps(p driver.ViewProps) ViewProps {
 		LabelledBy:       labelledBy,
 		LabelFor:         p.LabelFor,
 		LabelPress:       p.LabelPress,
+		ActiveDescendant: p.ActiveDescendant,
+		Controls:         controls,
 		Description:      p.Description,
 		Hint:             p.Hint,
 		Disabled:         p.Disabled,
@@ -170,6 +211,7 @@ func viewProps(p driver.ViewProps) ViewProps {
 		SelectionActions: selectionActions,
 		NoFocus:          p.NoFocus,
 		Focusable:        p.Focusable,
+		FocusScope:       p.FocusScope,
 		TabAfter:         p.TabAfter,
 		Topmost:          p.Topmost,
 		Appearance:       p.Appearance,
@@ -179,10 +221,19 @@ func viewProps(p driver.ViewProps) ViewProps {
 		Ripple:           ripple,
 		DragFiles:        dragFiles,
 		DragFilesMove:    p.DragFilesMove,
+		DragValue:        dragValue,
+		DragValueMove:    p.DragValueMove,
+		AcceptsValueDrop: p.AcceptsValueDrop,
+		DropValueTypes:   dropValueTypes,
 	}
 }
 
 func (p ViewProps) driverProps() driver.ViewProps {
+	var dragValue *driver.DragValue
+	if p.DragValue != nil {
+		dv := driver.DragValue{Type: p.DragValue.Type, Data: p.DragValue.Data}
+		dragValue = &dv
+	}
 	return driver.ViewProps{
 		Role:             p.Role,
 		Level:            p.Level,
@@ -191,6 +242,8 @@ func (p ViewProps) driverProps() driver.ViewProps {
 		LabelledBy:       p.LabelledBy,
 		LabelFor:         p.LabelFor,
 		LabelPress:       p.LabelPress,
+		ActiveDescendant: p.ActiveDescendant,
+		Controls:         p.Controls,
 		Description:      p.Description,
 		Hint:             p.Hint,
 		Disabled:         p.Disabled,
@@ -220,6 +273,7 @@ func (p ViewProps) driverProps() driver.ViewProps {
 		SelectionActions: p.SelectionActions,
 		NoFocus:          p.NoFocus,
 		Focusable:        p.Focusable,
+		FocusScope:       p.FocusScope,
 		TabAfter:         p.TabAfter,
 		Topmost:          p.Topmost,
 		Appearance:       p.Appearance,
@@ -229,6 +283,10 @@ func (p ViewProps) driverProps() driver.ViewProps {
 		Ripple:           p.Ripple,
 		DragFiles:        p.DragFiles,
 		DragFilesMove:    p.DragFilesMove,
+		DragValue:        dragValue,
+		DragValueMove:    p.DragValueMove,
+		AcceptsValueDrop: p.AcceptsValueDrop,
+		DropValueTypes:   p.DropValueTypes,
 	}
 }
 
@@ -248,6 +306,12 @@ func (p *ViewProps) HasAction(name string) bool {
 func (p *ViewProps) ActionList() []core.AccessibilityAction {
 	native := p.driverProps()
 	return native.ActionList()
+}
+
+// ControlsList returns the recorded controlled target node IDs, in declared order.
+func (p *ViewProps) ControlsList() []core.NodeID {
+	native := p.driverProps()
+	return native.ControlsList()
 }
 
 // SelectionActionList returns the recorded custom selection menu actions.

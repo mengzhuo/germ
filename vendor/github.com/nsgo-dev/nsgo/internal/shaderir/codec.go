@@ -249,6 +249,7 @@ const (
 	exprUnsigned
 	exprUntyped
 	exprHasStructType
+	exprHasCastType
 )
 
 type irEncoder struct {
@@ -388,6 +389,9 @@ func (e *irEncoder) expr(x Expr) error {
 	if x.StructType != nil {
 		flags |= exprHasStructType
 	}
+	if x.CastType != nil {
+		flags |= exprHasCastType
+	}
 	e.uvarint(flags)
 	if flags&exprHasExprs != 0 {
 		e.uvarint(uint64(len(x.Exprs)))
@@ -417,6 +421,9 @@ func (e *irEncoder) expr(x Expr) error {
 	}
 	if flags&exprHasStructType != 0 {
 		e.typ(*x.StructType)
+	}
+	if flags&exprHasCastType != 0 {
+		e.typ(*x.CastType)
 	}
 	return nil
 }
@@ -681,6 +688,9 @@ func (d *irDecoder) typ() (Type, error) {
 	if BasicType(main) == Array && (len(sub) != 1 || length < 0) {
 		return Type{}, fmt.Errorf("shaderir: invalid array type (sub=%d, length=%d)", len(sub), length)
 	}
+	if (BasicType(main) == PtrFunction || BasicType(main) == PtrPrivate) && len(sub) != 1 {
+		return Type{}, fmt.Errorf("shaderir: invalid pointer type (sub=%d)", len(sub))
+	}
 	return Type{
 		Main:       BasicType(main),
 		Length:     length,
@@ -931,6 +941,13 @@ func (d *irDecoder) expr() (Expr, error) {
 			return Expr{}, err
 		}
 		out.StructType = &st
+	}
+	if flags&exprHasCastType != 0 {
+		ct, err := d.typ()
+		if err != nil {
+			return Expr{}, err
+		}
+		out.CastType = &ct
 	}
 	return out, nil
 }

@@ -4,6 +4,7 @@ package web
 
 import (
 	"strconv"
+	"strings"
 	"syscall/js"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -56,6 +57,9 @@ type webInput struct {
 	scrollReported bool
 	// quiet is where scrollInputTo put the textarea.
 	quiet *[2]float64
+	// inserting suppresses the synchronous DOM input event during ItemInsertText
+	// so insertInput reports one change and selection update after any fallback.
+	inserting bool
 }
 
 // createInput puts an <input> in v's element.
@@ -88,6 +92,7 @@ func (s *surface) setFieldElement(v *view, tag string) {
 	in.scrollReported = false
 	el.Set("value", value)
 	v.inner = el
+	setAttr(el, "id", v.accessPrefix+strconv.FormatUint(uint64(v.id), 10))
 	// Keep the field beneath any overlay children such as a Scrollbar host.
 	v.el.Call("insertBefore", el, v.el.Get("firstChild"))
 	if v.border != (driver.Edges{}) {
@@ -98,6 +103,9 @@ func (s *surface) setFieldElement(v *view, tag string) {
 	}
 	on := func(name string, fn func(e js.Value)) { in.listeners.on(el, name, fn) }
 	on("input", func(js.Value) {
+		if in.inserting {
+			return
+		}
 		in.fs.Edited(el.Get("value").String())
 		s.fieldSelection(v)
 	})
@@ -132,10 +140,20 @@ func (s *surface) setFieldElement(v *view, tag string) {
 		}
 	})
 	for _, name := range []string{"select", "keyup", "pointerup"} {
-		on(name, func(js.Value) { s.fieldSelection(v) })
+		on(name, func(js.Value) {
+			if in.inserting {
+				return
+			}
+			s.fieldSelection(v)
+		})
 	}
 	for _, name := range []string{"select", "keyup", "pointerup", "input", "scroll", "focus"} {
-		on(name, func(js.Value) { s.caretMoved(v) })
+		on(name, func(js.Value) {
+			if in.inserting {
+				return
+			}
+			s.caretMoved(v)
+		})
 	}
 	if tag == "textarea" {
 		on("scroll", func(js.Value) {
@@ -160,7 +178,7 @@ func eventData(e js.Value) string {
 
 func (s *surface) compose(v *view, composing bool, text string) {
 	el := v.inner
-	if value, apply := v.input.fs.Compose(composing, text, el.Get("value").String()); apply && el.Get("value").String() != value {
+	if value, apply := v.input.fs.Compose(composing, text, nil, el.Get("value").String()); apply && el.Get("value").String() != value {
 		el.Set("value", value)
 	}
 }
@@ -189,6 +207,71 @@ func (s *surface) selectInput(v *view, r driver.TextRange) {
 	end := min(max(r.End, start), n)
 	v.input.fs.SetSelection(driver.TextRange{Start: start, End: end})
 	v.inner.Call("setSelectionRange", start, end)
+}
+
+// insertInput is ItemInsertText: replaces the current selection (or inserts at
+// a collapsed caret) with text as one edit obeying single-line, MaxLength,
+// Readonly and Disabled rules, preserving browser undo where supported and
+// never firing a paste event.
+func (s *surface) insertInput(v *view, text string) {
+	in := v.input
+	el := v.inner
+	if in == nil || el.IsUndefined() || el.IsNull() || in.fs.Config.Readonly || in.fs.Config.Disabled {
+		return
+	}
+	if in.fs.Composing() {
+		in.fs.Edited(el.Get("value").String())
+		s.compose(v, false, "")
+	}
+	current := el.Get("value").String()
+	selRange := in.fs.Selection()
+	if ss, se := el.Get("selectionStart"), el.Get("selectionEnd"); ss.Type() == js.TypeNumber && se.Type() == js.TypeNumber {
+		selRange = driver.TextRange{
+			Start: ss.Int(),
+			End:   se.Int(),
+		}
+	}
+	if in.fs.Config.Multiline {
+		// HTML <textarea> normalizes CRLF and CR to LF; match it so MaxLength,
+		// caret placement, and execCommand undo preservation stay exact.
+		text = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(text)
+	}
+	edit, ok := driver.ApplyInsert(current, selRange, text, in.fs.Config)
+	if !ok {
+		return
+	}
+	in.inserting = true
+	if ss, se := el.Get("selectionStart"), el.Get("selectionEnd"); ss.Type() != js.TypeNumber || se.Type() != js.TypeNumber || ss.Int() != edit.Start || se.Int() != edit.End {
+		el.Call("setSelectionRange", edit.Start, edit.End)
+	}
+	usedExec := false
+	if el.Equal(s.doc.Get("activeElement")) && s.doc.Get("execCommand").Type() == js.TypeFunction {
+		if edit.Text == "" {
+			usedExec = s.doc.Call("execCommand", "delete", false, nil).Bool()
+		} else {
+			usedExec = s.doc.Call("execCommand", "insertText", false, edit.Text).Bool()
+		}
+	}
+	if !usedExec || el.Get("value").String() != edit.Value {
+		if el.Get("value").String() == current && el.Get("setRangeText").Type() == js.TypeFunction {
+			el.Call("setRangeText", edit.Text, edit.Start, edit.End, "end")
+		}
+		if el.Get("value").String() != edit.Value {
+			el.Set("value", edit.Value)
+			el.Call("setSelectionRange", edit.Caret, edit.Caret)
+		}
+	}
+	if ss, se := el.Get("selectionStart"), el.Get("selectionEnd"); ss.Type() != js.TypeNumber || se.Type() != js.TypeNumber || ss.Int() != edit.Caret || se.Int() != edit.Caret {
+		el.Call("setSelectionRange", edit.Caret, edit.Caret)
+	}
+	in.inserting = false
+	in.fs.Edited(el.Get("value").String())
+	if in.fs.Events.Has(driver.EventSelectionChange) {
+		s.fieldSelection(v)
+	} else {
+		in.fs.SetSelection(driver.TextRange{Start: edit.Caret, End: edit.Caret})
+	}
+	s.caretMoved(v)
 }
 
 // fieldBox returns the box the field element fills: the padding box for a

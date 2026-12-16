@@ -1,5 +1,3 @@
-//go:build !(js && wasm) || nsgominiprogram || nsgoharmony
-
 package driver
 
 import (
@@ -217,6 +215,10 @@ func (p *svgParser) resolveTextPaint(paint svgPaint, style svgStyle, alpha float
 		var g *CanvasGradient
 		var isBBox bool
 		if paint.gradient != nil {
+			p.visits += len(paint.gradient.Stops)
+			if p.visits > maxSVGVisits {
+				return svgResolvedPaint{}
+			}
 			c := *paint.gradient
 			c.Stops = slices.Clone(c.Stops)
 			g = &c
@@ -357,7 +359,7 @@ func normalizeTextRuns(raw []svgTextRun) []svgTextRun {
 
 // drawTextOp lays out and emits one <text> element into d, measuring its spans
 // with d's platform TextEngine.
-func (s *SVG) drawTextOp(d *Drawing, t *svgTextOp, color Color) {
+func (s *svgVector) drawTextOp(d *Drawing, t *svgTextOp, color Color) {
 	if len(t.runs) == 0 {
 		return
 	}

@@ -4,6 +4,7 @@ package windows
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/png"
 	"math"
@@ -404,7 +405,22 @@ func (w *window) notify(it *driver.MountItem) {
 	case driver.ItemNotificationPermission:
 		e.Dispatch(driver.Event{Kind: driver.EventNotification, Count: id, Index: w.notificationSetting()})
 	case driver.ItemShowNotification:
-		e.Dispatch(driver.Event{Kind: driver.EventNotification, Count: id, Finished: w.showToast(*it.Notification())})
+		n := *it.Notification()
+		if n.Icon.Empty() && n.Image.Empty() {
+			e.Dispatch(driver.Event{Kind: driver.EventNotification, Count: id, Finished: w.showToast(n)})
+			return
+		}
+		dir := w.toastImageDir()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			n.Icon = stagedToastImage(ctx, dir, n.Icon)
+			n.Image = stagedToastImage(ctx, dir, n.Image)
+			cancel()
+			w.postToastTask(func() {
+				comApartment()
+				e.Dispatch(driver.Event{Kind: driver.EventNotification, Count: id, Finished: w.showToast(n)})
+			})
+		}()
 	case driver.ItemCloseNotification:
 		w.closeToast(it.Value)
 	case driver.ItemBadge:
@@ -544,6 +560,12 @@ func toastXML(n driver.Notification, launch string, packaged bool) string {
 	if n.Body != "" {
 		s.WriteString(`<text>` + esc(n.Body) + `</text>`)
 	}
+	if uri := toastXMLImageURI(n.Icon); uri != "" {
+		s.WriteString(`<image placement="appLogoOverride" src="` + esc(uri) + `"/>`)
+	}
+	if uri := toastXMLImageURI(n.Image); uri != "" {
+		s.WriteString(`<image src="` + esc(uri) + `"/>`)
+	}
 	s.WriteString(`</binding></visual>`)
 	if len(actions) > 0 {
 		s.WriteString(`<actions>`)
@@ -669,7 +691,9 @@ func (w *window) attachToastHandlers(toast *comObject, appID, launch string, pos
 	}
 	var e *engine.Engine
 	if w != nil {
-		e = w.engine
+		if root := w.rootWindow(); root != nil {
+			e = root.engine
+		}
 	}
 	st := &shownToast{toast: toast}
 	entry := newShownToastEntry(st.release)
@@ -681,15 +705,14 @@ func (w *window) attachToastHandlers(toast *comObject, appID, launch string, pos
 			press = launch
 		}
 		_, action, press := parseToastActivationArgs(press)
-		if toastPresses.first(press, time.Now()) && e != nil {
-			e.Dispatch(toastActivationEvent(appID, action, func(key string) string { return toastUserInput(args, key) }))
+		if e != nil && toastPresses.first(press, time.Now()) {
+			ev := toastActivationEvent(appID, action, func(key string) string { return toastUserInput(args, key) })
+			for _, ev := range toastActivationEvents(ev) {
+				e.Dispatch(ev)
+			}
 		}
 		post(func() {
 			toasts.shown.finish(appID, entry)
-			if action == "" && w != nil && !w.destroying && w.hwnd != 0 {
-				showWindow.Call(w.hwnd, swRestore)
-				setForegroundWindow.Call(w.hwnd)
-			}
 		})
 	})
 	pressed.agile = true
@@ -767,6 +790,15 @@ func (w *window) showToast(n driver.Notification) bool {
 	removeToastHistory(n.ID, true)
 	toasts.shown.put(n.ID, entry)
 	return true
+}
+
+// toastImageDir is where staged notification images live for Windows Toasts.
+func (w *window) toastImageDir() string {
+	_, dir, _ := engine.AppDirs(toastAppID(w.opts.ID))
+	if dir != "" {
+		return filepath.Join(dir, "notifications")
+	}
+	return ""
 }
 
 // toastSchedulePath is where repeating scheduled toasts are persisted between launches, or "" when the app has no data directory.

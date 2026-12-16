@@ -166,6 +166,12 @@ const (
 	msgBackgroundRefresh = 50
 	// msgAppShortcutsReply answers extAppShortcuts with JSON (shortcuts.go, Shortcuts.java).
 	msgAppShortcutsReply = 51
+	// msgCameraReport carries binary device lists, stream status and bounded camera frames for package camera (camera.go, CameraStream.java).
+	msgCameraReport = 52
+	// msgVoiceReport carries full-duplex voice I/O reports and captured PCM frames from VoiceSession.java (driver.ReportVoice).
+	msgVoiceReport = 53
+	// msgVideoFrameReply answers extVideoFrame: its request ID, an error ("" for none), the video's display size and length in milliseconds, then the frame as PNG (videoframe.go).
+	msgVideoFrameReply = 54
 )
 
 // Extended Go-to-Java message kinds, the sub-kind byte of a msgExtended message, kept in sync with Protocol.java's EXT_* constants (TestJavaExtendedKindsMatchGo). Each is extName = n, with n from 1 up: 0 is never a kind, so a msgExtended message whose sub-kind was left out is refused rather than read as one.
@@ -212,6 +218,14 @@ const (
 	extBackgroundRefresh = 24
 	// extAppShortcuts replaces the app's dynamic launcher shortcuts through ShortcutManager as JSON (shortcuts.go, Shortcuts.java), answered by msgAppShortcutsReply.
 	extAppShortcuts = 25
+	// extCamera sends binary device-list, stream-start, stream-stop and frame-credit commands for package camera (camera.go, CameraStream.java), answered by msgCameraReport.
+	extCamera = 26
+	// extNotification shows or schedules a notification carrying an optional encoded icon and image (notifications.go, NsgoView.java, Notifications.java), gated on capNotificationImage.
+	extNotification = 27
+	// extVoice carries full-duplex voice I/O control commands and playback PCM frames for package audio/voice (VoiceSession.java), answered by msgVoiceReport.
+	extVoice = 28
+	// extVideoFrame asks the runtime's MediaMetadataRetriever (VideoFrame.java) for a frame for core.ExtractVideoFrame: request ID, position in milliseconds, maximum edge and path, answered by msgVideoFrameReply (videoframe.go).
+	extVideoFrame = 29
 	// extDownload carries a process-wide background download command as JSON, which NsgoEngine hands to BackgroundDownloadService.
 	extDownload = 5
 	// extGPUFrame submits an off-commit 3D GPU frame to GpuView.java, gpu.go's encoding.
@@ -265,6 +279,7 @@ type surface struct {
 	protocolVer         atomic.Uint32
 	protocolFeatures    atomic.Uint64
 	handshakeDone       atomic.Bool
+	eventIDs            atomic.Pointer[eventIDs]
 	nativeCheckpointCap atomic.Bool
 	textBatchCap        atomic.Bool
 	// frameWanted is set while the app waits for a display frame, from
@@ -295,6 +310,8 @@ type surface struct {
 	folderPersist atomic.Bool
 	// folderWrite is set once the runtime's environment says it writes into picked document trees (capFolderWrite).
 	folderWrite atomic.Bool
+	// notificationImageCap is set once the runtime's environment says it reads extNotification with an optional image (capNotificationImage).
+	notificationImageCap atomic.Bool
 	// fetchNoRedirect is set once the runtime's environment says Downloads.java honors fetchNoRedirect (capFetchNoRedirect).
 	fetchNoRedirect atomic.Bool
 	// dataSync is set once the runtime's environment says it reads extDataSync and runs DataSyncService (capDataSync).
@@ -315,6 +332,7 @@ type surface struct {
 	compressedETC2      atomic.Bool
 	compressedASTC      atomic.Bool
 	scrollTargetCap     atomic.Bool
+	panScrollHandoffCap atomic.Bool
 	imageStillCap       atomic.Bool
 	deviceCredentialCap atomic.Bool
 	headerSearchCap     atomic.Bool
@@ -433,6 +451,13 @@ func connect(opts Options) *surface {
 	driver.ConnectRecordings(func(msg []byte) {
 		s.send(msgRecording, func(w *writer) { w.buf = append(w.buf, msg...) })
 	})
+	driver.ConnectVoice(func(msg []byte) {
+		if err := s.sendExtended(extVoice, func(w *writer) { w.buf = append(w.buf, msg...) }); err != nil {
+			if reply := voiceUnavailableReply(msg); reply != nil {
+				driver.ReportVoice(reply)
+			}
+		}
+	})
 	driver.ConnectGamepadRumble(func(id int, lowFreq, highFreq float32, duration time.Duration) {
 		var ms int32
 		if duration > 0 {
@@ -467,6 +492,7 @@ func connect(opts Options) *surface {
 			driver.ReportAttest(attestUnavailable(msg))
 		}
 	})
+	videoFrames.surface.Store(s)
 	driver.ConnectDownloads(func(command driver.DownloadCommand) error {
 		msg := marshalDownloadCommandJSON(command)
 		err := s.sendExtended(extDownload, func(w *writer) { w.buf = append(w.buf, msg...) })
@@ -489,6 +515,14 @@ func connect(opts Options) *surface {
 		// If the runtime reads no extended messages or writing fails, answer unavailable immediately rather than leaving package cloud waiting for a reply that never comes.
 		if err != nil {
 			driver.ReportCloudStorage(cloudStorageUnavailable(msg))
+		}
+	})
+	driver.ConnectCamera(func(msg []byte) {
+		err := s.sendExtended(extCamera, func(w *writer) { w.buf = append(w.buf, msg...) })
+		if err != nil {
+			if reply := cameraUnavailableReply(msg); len(reply) > 0 {
+				driver.ReportCamera(reply)
+			}
 		}
 	})
 	driver.ConnectDataSync(func(msg []byte) error {
@@ -541,6 +575,7 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			s.downloads.close()
 			s.secrets.close()
 			driver.ConnectCloudStorage(nil)
+			driver.ConnectCamera(nil)
 			if s.background != nil {
 				driver.ConnectBackgroundRefresh(nil)
 				s.background.close()
@@ -563,6 +598,7 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			}
 			s.closeNowPlaying()
 			s.audioFiles.close()
+			s.clearOutputDevices()
 			if nh := natives.Load(); nh != nil {
 				nh.closeAll(s)
 			}
@@ -662,7 +698,7 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 				s.invalidateTextSurface(0)
 			}
 		case msgEvent:
-			from, ev, data, gen := readEventWithGeneration(&r)
+			from, ev, data, gen := readEvent(&r, s.eventIDs.Load())
 			if !s.fence.permits(from, ev.ID, gen) {
 				break
 			}
@@ -763,6 +799,7 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 				s.protocolVer.Store(ver)
 			}
 			env, third, fourth := readEnvironmentCapabilities(&r)
+			s.eventIDs.Store(runtimeEventIDs(s.handshakeDone.Load(), r.buf))
 			fifth := readFifthCapabilities(&r)
 			env.InterfaceOrientation = readInterfaceOrientation(&r)
 			readAccessibilityFlags(&r, &env)
@@ -784,6 +821,9 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			s.folderHandles.Store(fourth&capFolderHandles != 0)
 			s.folderPersist.Store(fourth&capFolderPersist != 0)
 			s.folderWrite.Store(seventh&capFolderWrite != 0)
+			env.NotificationIcon = notificationImageSupported(third, seventh)
+			env.NotificationImage = env.NotificationIcon
+			s.notificationImageCap.Store(env.NotificationIcon)
 			s.fetchNoRedirect.Store(fourth&capFetchNoRedirect != 0)
 			s.dataSync.Store(fourth&capDataSync != 0)
 			env.NowPlaying = nowPlayingSupported(third, fifth)
@@ -798,6 +838,7 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			s.compressedETC2.Store(sixth&capCompressedETC2 != 0)
 			s.compressedASTC.Store(sixth&capCompressedASTC != 0)
 			s.scrollTargetCap.Store(sixth&capScrollTarget != 0)
+			s.panScrollHandoffCap.Store(seventh&capPanScrollHandoff != 0)
 			s.imageStillCap.Store(sixth&capImageStill != 0)
 			s.deviceCredentialCap.Store(sixth&capDeviceCredential != 0)
 			s.headerSearchCap.Store(sixth&capHeaderSearch != 0)
@@ -866,6 +907,8 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			time.Local = readTimeZone(&r)
 		case msgRecordingReport:
 			driver.ReportRecording(slices.Clone(payload))
+		case msgVoiceReport:
+			driver.ReportVoice(slices.Clone(payload))
 		case msgDownloadReport:
 			if progress, ok := unmarshalDownloadProgressJSON(payload); ok {
 				driver.ReportDownload(progress)
@@ -894,6 +937,8 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			driver.ReportGameServices(slices.Clone(payload))
 		case msgAttestReport:
 			driver.ReportAttest(slices.Clone(payload))
+		case msgVideoFrameReply:
+			videoFrames.deliver(slices.Clone(payload))
 		case msgGPUEvent:
 			s.gpuEvent(&r)
 		case msgAudioOutputReport:
@@ -913,6 +958,8 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			if s.shortcuts != nil {
 				s.shortcuts.report(payload)
 			}
+		case msgCameraReport:
+			driver.ReportCamera(slices.Clone(payload))
 		case msgNowPlayingCommand:
 			if fn, ok := andNowPlayingCmd.Get(); ok {
 				fn(s, &r)
@@ -955,7 +1002,7 @@ func (s *surface) startEngine(app engine.App, size driver.Size, g driver.Geometr
 	initialEnv := s.env
 	s.envMu.Unlock()
 	eopts := engine.Options{Updater: updateConfig.State(false), Size: size, Geometry: g, Environment: initialEnv, Appearance: opts.Appearance,
-		Host: s.hostOptions(), Secrets: keystore{s}, ReadAsset: s.readAsset}
+		Host: s.hostOptions(), Secrets: keystore{s}, ReadAsset: s.readAsset, ReadAssetProgress: s.readAssetProgress}
 	eopts.SetDirs(engine.AppDirs(""))
 	if test != nil {
 		eopts.UseTest(test.options, &test.pin)
@@ -2037,6 +2084,8 @@ func (s *surface) mount(v *treeView, b *driver.MountBatch) error {
 	}
 	// Disk space and discovery use messages of their own, disk space on a worker. Android has no file manager an app can reveal in or trash through, and keeps no local network from an app at the runtime's target SDK, so Go answers that permission. Go also loads images itself, so image size queries and encoded-byte cache limits stay in Go instead of reaching Java. A test's observer may hold the batch, so filter these items from a copy.
 	allItems := b.Items
+	notifyImgFn, notifyImgEnabled := andNotificationImage.Get()
+	notifyImgExt := notifyImgEnabled && s.notificationImageCap.Load()
 	outsideBatch := func(it driver.MountItem) bool {
 		return it.Kind == driver.ItemRevealFile || it.Kind == driver.ItemTrashFile ||
 			it.Kind == driver.ItemOpenDirectory || it.Kind == driver.ItemReleaseDirectory ||
@@ -2047,6 +2096,7 @@ func (s *surface) mount(v *treeView, b *driver.MountBatch) error {
 			it.Kind == driver.ItemClearTextSelection ||
 			it.Kind == driver.ItemImageInfo || it.Kind == driver.ItemImageCacheLimit ||
 			it.Kind == driver.ItemClearClipboard || it.Kind == driver.ItemSetClipboard && clipboardExt ||
+			it.Kind == driver.ItemShowNotification && notifyImgExt && hasNotificationImages(it.Notification()) ||
 			it.Kind == driver.ItemPermission && it.Permission().Name == driver.PermissionLocalNetwork
 	}
 	if slices.ContainsFunc(b.Items, outsideBatch) {
@@ -2075,6 +2125,11 @@ func (s *surface) mount(v *treeView, b *driver.MountBatch) error {
 			case driver.ItemNowPlaying:
 				if fn, ok := andNowPlaying.Get(); ok {
 					fn(s, it.Count, it.NowPlaying())
+				}
+			case driver.ItemShowNotification:
+				if notifyImgExt && hasNotificationImages(it.Notification()) {
+					n := *it.Notification()
+					go notifyImgFn(s, v.id, it.Count, n)
 				}
 			case driver.ItemAgeRange:
 				if fn, ok := andAgeSignals.Get(); ok {
@@ -2160,7 +2215,7 @@ func (s *surface) mount(v *treeView, b *driver.MountBatch) error {
 		}
 		err := s.sendBatch(frames, func(w *writer) {
 			w.u32(v.id)
-			encodeBatch(w, batch, first, s.scrollTargetCap.Load(), s.nativeCheckpointCap.Load(), s.imageStillCap.Load(), s.deviceCredentialCap.Load(), s.headerSearchCap.Load(), v.language, requests, nativeItems, shaderItems, canvasesMap)
+			encodeBatchWith(w, batch, first, s.scrollTargetCap.Load(), s.panScrollHandoffCap.Load(), s.nativeCheckpointCap.Load(), s.imageStillCap.Load(), s.deviceCredentialCap.Load(), s.headerSearchCap.Load(), s.eventIDs.Load(), v.language, requests, nativeItems, shaderItems, canvasesMap)
 		})
 		if err != nil {
 			sendErr = err
@@ -2363,7 +2418,7 @@ func (s *surface) trackImages(tv *treeView, b *driver.MountBatch, frames *[]pixe
 }
 
 func sameSource(a, b driver.ImageSource) bool {
-	return a.URI == b.URI && len(a.Data) == len(b.Data) && (len(a.Data) == 0 || &a.Data[0] == &b.Data[0]) &&
+	return a.URI == b.URI && driver.SameImageHeaders(a.Headers, b.Headers) && len(a.Data) == len(b.Data) && (len(a.Data) == 0 || &a.Data[0] == &b.Data[0]) &&
 		a.Compressed.Same(b.Compressed) && a.Pixels == b.Pixels && a.Offscreen.Same(b.Offscreen) && a.Version == b.Version
 }
 
@@ -2670,35 +2725,35 @@ func readMessageInto(r *bufio.Reader, scratch *[]byte) (byte, []byte, error) {
 }
 
 var (
-	defaultsOnce   sync.Once
-	defaultsVal    []byte
-	defaultsSTOnce sync.Once
-	defaultsSTVal  []byte
+	defaultsOnce [4]sync.Once
+	defaultsVal  [4][]byte
 )
 
 // defaults are a new view's style and props as writeViewStyle and
 // writeViewProps write them, which a surface's first batch carries:
 // NsgoView starts each view it creates in them, with no events, so the
 // core sends neither for a view that keeps them.
-func defaults(sendScrollTarget bool) []byte {
-	build := func() []byte {
+func defaults(sendScrollTarget, sendPanScrollHandoff bool) []byte {
+	idx := 0
+	if sendScrollTarget {
+		idx |= 1
+	}
+	if sendPanScrollHandoff {
+		idx |= 2
+	}
+	defaultsOnce[idx].Do(func() {
 		style, props := driver.DefaultViewStyle, driver.ViewProps{}
 		var sw, pw writer
 		writeViewStyle(&sw, &style)
-		writeViewPropsWith(&pw, &props, sendScrollTarget)
+		writeViewPropsCaps(&pw, &props, sendScrollTarget, sendPanScrollHandoff)
 		var w writer
 		w.u32(uint32(len(sw.buf)))
 		w.buf = append(w.buf, sw.buf...)
 		w.u32(uint32(len(pw.buf)))
 		w.buf = append(w.buf, pw.buf...)
-		return w.buf
-	}
-	if sendScrollTarget {
-		defaultsSTOnce.Do(func() { defaultsSTVal = build() })
-		return defaultsSTVal
-	}
-	defaultsOnce.Do(func() { defaultsVal = build() })
-	return defaultsVal
+		defaultsVal[idx] = w.buf
+	})
+	return defaultsVal[idx]
 }
 
 // encode writes a batch in the format NsgoView.mount reads, after the surface's ID mount writes: each item is its kind, its ID and the fields of that kind; requests numbers its ItemImage items in order, and natives says what its ItemNative items send. Kinds it does not know, ItemBackUnhandled and the desktop-only ItemMenu, which Java ignores, have no fields, and ItemWindow only an overlay's (writeWindow). The batch's layout animation comes before its items, and the first batch's defaults after it.
@@ -2711,11 +2766,15 @@ func encodeWith(w *writer, b *driver.MountBatch, first, sendScrollTarget, sendCh
 }
 
 func encodeBatch(w *writer, b *driver.MountBatch, first, sendScrollTarget, sendCheckpoint, sendImageStill, sendDeviceCredential, sendHeaderSearch bool, lang string, requests []uint32, nativeItems []nativeItem, shaderItems []shaderItem, canvasesMap map[int][]string) {
+	encodeBatchWith(w, b, first, sendScrollTarget, false, sendCheckpoint, sendImageStill, sendDeviceCredential, sendHeaderSearch, nil, lang, requests, nativeItems, shaderItems, canvasesMap)
+}
+
+func encodeBatchWith(w *writer, b *driver.MountBatch, first, sendScrollTarget, sendPanScrollHandoff, sendCheckpoint, sendImageStill, sendDeviceCredential, sendHeaderSearch bool, ids *eventIDs, lang string, requests []uint32, nativeItems []nativeItem, shaderItems []shaderItem, canvasesMap map[int][]string) {
 	w.u32(uint32(b.Root))
 	writeLayoutAnimation(w, b.LayoutAnimation)
 	w.flags(first)
 	if first {
-		w.buf = append(w.buf, defaults(sendScrollTarget)...)
+		w.buf = append(w.buf, defaults(sendScrollTarget, sendPanScrollHandoff)...)
 	}
 	w.u32(uint32(len(b.Items)))
 	for i := range b.Items {
@@ -2792,9 +2851,9 @@ func encodeBatch(w *writer, b *driver.MountBatch, first, sendScrollTarget, sendC
 				w.points(c.Inset)
 			}
 		case driver.ItemEvents:
-			w.u64(uint64(it.Events))
+			w.u64(ids.mask(it.Events))
 		case driver.ItemViewProps:
-			writeViewPropsWith(w, it.ViewProps, sendScrollTarget)
+			writeViewPropsCaps(w, it.ViewProps, sendScrollTarget, sendPanScrollHandoff)
 		case driver.ItemScrollConfig:
 			writeScrollConfig(w, it.Scroll())
 		case driver.ItemScrollContent:
@@ -3096,17 +3155,23 @@ func encodeBatch(w *writer, b *driver.MountBatch, first, sendScrollTarget, sendC
 
 // sendFonts tells Java the app's font files, paths in the APK's assets,
 // with their faces' families, which Java loads as Typefaces before it
-// prepares any text.
+// prepares any text. WOFF 1.0 and WOFF2 assets are decoded to SFNT and sent via
+// RegisterFont because Android's Typeface.createFromAsset reads SFNT only.
 func (s *surface) sendFonts(paths []string) {
 	type font struct {
 		path string
 		face fontfile.Face
 	}
 	var fonts []font
+	var woffFonts [][]byte
 	for _, p := range paths {
 		data, err := imageload.ReadResource(p)
 		if err != nil {
 			logging.Errorf("nsgo: font %s: %v", p, err)
+			continue
+		}
+		if driver.IsWOFF(data) {
+			woffFonts = append(woffFonts, data)
 			continue
 		}
 		faces, err := fontfile.Describe(data)
@@ -3117,24 +3182,32 @@ func (s *surface) sendFonts(paths []string) {
 		// Typeface reads a collection's first face.
 		fonts = append(fonts, font{p, faces[0]})
 	}
-	if len(fonts) == 0 {
-		return
+	if len(fonts) > 0 {
+		s.send(msgFonts, func(w *writer) {
+			w.u32(uint32(len(fonts)))
+			for _, f := range fonts {
+				w.str(f.path)
+				w.str(f.face.Family)
+				w.u16(uint16(f.face.Weight))
+				w.flags(f.face.Italic)
+			}
+		})
 	}
-	s.send(msgFonts, func(w *writer) {
-		w.u32(uint32(len(fonts)))
-		for _, f := range fonts {
-			w.str(f.path)
-			w.str(f.face.Family)
-			w.u16(uint16(f.face.Weight))
-			w.flags(f.face.Italic)
+	for _, data := range woffFonts {
+		if err := s.RegisterFont(data); err != nil {
+			logging.Errorf("nsgo: font: %v", err)
 		}
-	})
+	}
 }
 
 // RegisterFont implements driver.FontRegistrar: Java makes a Typeface of
 // it before it prepares the text sent after it.
 func (s *surface) RegisterFont(data []byte) error {
-	faces, err := fontfile.Describe(data)
+	sfnt, err := driver.NormalizeFontData(data)
+	if err != nil {
+		return err
+	}
+	faces, err := fontfile.Describe(sfnt)
 	if err != nil {
 		return err
 	}
@@ -3143,11 +3216,11 @@ func (s *surface) RegisterFont(data []byte) error {
 	}
 	// Typeface reads a collection's first face.
 	f := faces[0]
-	err = s.sendData(msgFontData, data, func(w *writer) {
+	err = s.sendData(msgFontData, sfnt, func(w *writer) {
 		w.str(f.Family)
 		w.u16(uint16(f.Weight))
 		w.flags(f.Italic)
-		w.u32(uint32(len(data)))
+		w.u32(uint32(len(sfnt)))
 	})
 	if err == nil {
 		s.invalidateTextFonts()
@@ -3436,4 +3509,17 @@ func (s *surface) connectAppShortcuts() {
 		return err
 	})
 	driver.ConnectAppShortcuts(s.shortcuts.host())
+}
+
+// showNotificationWithImage prepares n's icon and image off the engine goroutine and sends extNotification to the runtime, reporting shown=false if the pipe rejects it.
+func (s *surface) showNotificationWithImage(surfaceID, count uint32, n driver.Notification) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	icon, image := encodeNotificationImage(ctx, n.Icon), encodeNotificationImage(ctx, n.Image)
+	cancel()
+	err := s.sendExtended(extNotification, func(w *writer) {
+		writeNotificationExtended(w, surfaceID, count, n, icon, image)
+	})
+	if err != nil {
+		s.dispatchTo(surfaceID, driver.Event{Kind: driver.EventNotification, Count: count, Finished: false})
+	}
 }

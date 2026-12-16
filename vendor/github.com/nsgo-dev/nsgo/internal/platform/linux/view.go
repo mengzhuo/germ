@@ -20,7 +20,10 @@ import (
 // widget.
 type view struct {
 	win              *window
-	widget           uintptr // NsgoView
+	widget           uintptr // NsgoView, or NsgoPassView for a box-none view
+	passWidget       bool    // widget is NsgoPassView
+	role             int32   // GtkAccessibleRole the widget was made with
+	roleSet          bool
 	id               driver.NodeID
 	kind             driver.ViewKind
 	parent           *view
@@ -37,7 +40,8 @@ type view struct {
 	props            driver.ViewProps
 	overflow         driver.Bounds // where its children reach outside it (ItemOverflow)
 	deleted          bool
-	allocated        bool // true once place allocated v.widget with a non-empty size
+	allocated        bool         // true once place allocated v.widget with a non-empty size
+	allocOrigin      driver.Point // shownFrame().Origin when place last allocated v.widget
 	// transformedKids is ItemOverflow's Transformed: a child may be drawn transformed, outside overflow.
 	transformedKids bool
 
@@ -87,6 +91,7 @@ type view struct {
 	// of buffer; hint is a text view's placeholder label.
 	entry, textView, buffer, hint, vadj uintptr
 	langTag, keepAllTag                 uintptr
+	riseTags                            map[int32]uintptr
 	editorPlaceholder                   editorPlaceholderState
 	provider                            uintptr // the editor's CSS, for the display
 	editorNum                           uint64  // names the editor's widgets for its CSS (editorName)
@@ -128,6 +133,10 @@ type view struct {
 	transition *transition
 	// keyframeStart is when the keyframe animation of style began.
 	keyframeStart time.Time
+	// keyframeDrawn is the value of drawKeyframe last recorded by step, moved,
+	// reposition, changed or a change path: a change of it reallocates the
+	// parent once.
+	keyframeDrawn bool
 	scrolling     *scrollbar.OffsetAnimation
 	// wheeling is a mouse wheel's eased movement of a scroll view (wheelEase).
 	wheeling *scrollbar.OffsetAnimation
@@ -137,6 +146,17 @@ type view struct {
 	// layout is a running layout animation: the frame moving, the view
 	// appearing or leaving.
 	layout *layoutAnim
+	// scrollContent is an internal NsgoPassView child of a KindScroll's widget
+	// holding its non-sticky direct children so offset-only scrolls translate
+	// one container widget and reuse its cached GskRenderNode instead of
+	// re-allocating and re-snapshotting every direct child.
+	scrollContent                 uintptr
+	scrollContentSplit            int
+	scrollContentPlaced           bool
+	scrollContentAllocNeeded      bool
+	scrollContentChildAllocNeeded bool
+	// blendingChildren counts direct children in v.children with BlendMode != BlendNormal.
+	blendingChildren int
 	// dying views are deleted but still drawn while they leave; their
 	// IDs may belong to new views already. dyingChildren counts leaving
 	// child widgets still parented to v.widget while detached from v.children.
@@ -146,18 +166,35 @@ type view struct {
 }
 
 // plainChildren reports whether v.widget's GTK child list consists solely of
-// v.children's widgets in order, with no hosted native widgets, effect area,
-// canvas accessibility parts or dying children attached.
+// v.children's widgets in order, with no scroll content layer, hosted native
+// widgets, effect area, canvas accessibility parts or dying children attached.
 func (v *view) plainChildren() bool {
-	return v.entry == 0 && v.hint == 0 && v.fxArea == 0 && len(v.parts) == 0 &&
+	return v.scrollContent == 0 && v.entry == 0 && v.hint == 0 && v.fxArea == 0 && len(v.parts) == 0 &&
 		v.dyingChildren == 0 && v.web == nil && v.video == nil && v.native == nil &&
 		v.shader == nil && v.gpu == nil
 }
 
-// hasTransform reports whether placing v requires a general matrix transform
-// rather than a plain translation by (frame.Origin - scrollOffset).
-func (v *view) hasTransform() bool {
-	if v.transition != nil || styleHasTransform(&v.style) {
+// ownsChildWidget reports whether widget is currently parented to v.widget or
+// v.scrollContent.
+func (v *view) ownsChildWidget(widget uintptr) bool {
+	if widget == 0 {
+		return false
+	}
+	parent := gtkWidgetGetParent(widget)
+	return parent != 0 && (parent == v.widget || (v.scrollContent != 0 && parent == v.scrollContent))
+}
+
+// hasOwnTransform reports whether placing v requires a general matrix transform
+// beyond its parent's scroll zoom (which a scroll content layer applies once).
+func (v *view) hasOwnTransform() bool {
+	return v.hasOwnExtraTransform() || v.style.Animation.Active()
+}
+
+// hasOwnExtraTransform reports whether v has a transform of its own besides
+// its keyframe animation: a style transform, a running transition, animated
+// transform values, a layout animation's scale or the parent's perspective.
+func (v *view) hasOwnExtraTransform() bool {
+	if v.transition != nil || v.style.Transform != (driver.Transform{}) {
 		return true
 	}
 	if v.animated != nil && v.animated.Set&driver.AnimatedTransformMask != 0 {
@@ -170,9 +207,18 @@ func (v *view) hasTransform() bool {
 		if p.style.ChildPerspective > 0 || (p.transition != nil && p.transition.shown.ChildPerspective > 0) {
 			return true
 		}
-		if p.kind == driver.KindScroll && p.zoomScale() != 1 {
-			return true
-		}
+	}
+	return false
+}
+
+// hasTransform reports whether placing v requires a general matrix transform
+// rather than a plain translation by (frame.Origin - scrollOffset).
+func (v *view) hasTransform() bool {
+	if v.hasOwnTransform() {
+		return true
+	}
+	if p := v.parent; p != nil && p.kind == driver.KindScroll && p.zoomScale() != 1 {
+		return true
 	}
 	return false
 }
@@ -182,8 +228,20 @@ func (v *view) detach() {
 	if p := v.parent; p != nil {
 		if i := slices.Index(p.children, v); i >= 0 {
 			p.children = slices.Delete(p.children, i, i+1)
+			if p.scrollContent != 0 && i < p.scrollContentSplit {
+				p.scrollContentSplit--
+			}
+			if v.style.BlendMode != driver.BlendNormal {
+				p.blendingChildren--
+			}
+			if p.win != nil {
+				p.win.keyframeChanged(p)
+			}
 		}
 		v.parent = nil
+		if v.win != nil {
+			v.win.keyframeChanged(v)
+		}
 	}
 }
 
@@ -274,7 +332,7 @@ func (v *view) ScrollbarContains(local driver.Point) bool {
 }
 
 func (v *view) PointerModal() bool {
-	return v.kind == driver.KindModal || v.props.BeyondWindow || v.events.Has(driver.EventPressOutside)
+	return v.kind == driver.KindModal
 }
 
 func (v *view) PointerReach(p driver.Point) (local driver.Point, self, children bool) {
@@ -313,10 +371,17 @@ func viewsAt(v *view, p driver.Point, match func(*view) bool, out []*view) ([]*v
 	return viewtree.ViewsAt(v, p, match, out)
 }
 
+func viewAt(v *view, p driver.Point, match func(*view) bool) *view {
+	return viewtree.ViewAt(v, p, match)
+}
+
 // movePointer follows the pointer to surface point at, with modifiers
 // state.
 func (w *window) movePointer(at driver.Point, state uint32) {
 	w.lastPointer, w.pointerIn, w.pointerState = at, true, state
+	if w.barDrag != nil {
+		return
+	}
 	w.captionMotion(at)
 	w.hoverViews()
 	w.updatePointerCursor()
@@ -596,7 +661,7 @@ func (w *window) pressTarget(at driver.Point) *view {
 	if root == nil {
 		return nil
 	}
-	return hit(root, at, func(v *view) bool {
+	return viewAt(root, at, func(v *view) bool {
 		return v.events.Has(driver.EventPress) || v.kind == driver.KindInput || v.kind == driver.KindWeb
 	})
 }
@@ -620,17 +685,26 @@ func (w *window) pressOn(v *view, at driver.Point) {
 	ev.Kind, ev.ID, ev.Point, ev.Page = driver.EventPress, v.id, v.surfacePoint(at), at
 	if v.kind == driver.KindText {
 		if l, ok := v.text.(*textLayout); ok {
-			ev.Index = l.indexAt(ev.Point.X-v.content.Origin.X, ev.Point.Y-v.content.Origin.Y)
+			ev.Index = l.glyphAt(ev.Point.X-v.content.Origin.X, ev.Point.Y-v.content.Origin.Y)
 		}
 	}
 	w.engine.Dispatch(ev)
 }
 
-// pressOutside reports a press at p to each view that asks for presses
-// outside it and does not contain the point.
+// pressOutside reports a press at at to each shown view that asks for presses outside it and does not contain the point. It does not take the press: on desktops a press outside goes on to what is under the pointer.
 func (w *window) pressOutside(at driver.Point) {
 	for _, v := range w.views {
-		if v == nil || !v.events.Has(driver.EventPressOutside) {
+		if v == nil || v.deleted || !v.events.Has(driver.EventPressOutside) {
+			continue
+		}
+		hidden := false
+		for p := v; p != nil; p = p.parent {
+			if p.style.Hidden {
+				hidden = true
+				break
+			}
+		}
+		if hidden {
 			continue
 		}
 		if _, shown := w.surfaceBounds(v); shown && !(driver.Bounds{Size: v.frame.Size}).Contains(v.surfacePoint(at)) {
@@ -646,7 +720,7 @@ func (w *window) contextMenu(at driver.Point) {
 	if root == nil {
 		return
 	}
-	if v := hit(root, at, func(v *view) bool { return v.events.Has(driver.EventContextMenu) }); v != nil {
+	if v := viewAt(root, at, func(v *view) bool { return v.events.Has(driver.EventContextMenu) }); v != nil {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: v.id,
 			Point: v.surfacePoint(at), Page: at, Modifiers: w.down.Modifiers})
 	}

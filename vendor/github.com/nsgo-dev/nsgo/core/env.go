@@ -73,6 +73,7 @@ type Env struct {
 	notificationActions                            *Signal[bool]
 	notificationReply                              *Signal[bool]
 	notificationSound                              *Signal[bool]
+	notificationIcon, notificationImage            *Signal[bool]
 	transparent, taskbar                           *Signal[bool]
 	excludeCapture                                 *Signal[bool]
 	fontScale, ratio                               *Signal[float32]
@@ -91,6 +92,7 @@ type Env struct {
 	idiom          *Signal[Idiom]
 	pointer        *Signal[Pointer]
 	lifecycle      *Signal[Lifecycle]
+	systemWakes    *Signal[int]
 	thermal        *Signal[ThermalState]
 	lowPower       *Signal[LowPowerMode]
 	battery        *Signal[Battery]
@@ -98,6 +100,8 @@ type Env struct {
 	openedURL      *Signal[string]
 	installChannel *Signal[string]
 	appearance     *Signal[Appearance]
+	// accent is the system's accent color, 0 where the platform reports none.
+	accent *Signal[Color]
 	// dynamic is the system's dynamic colors, nil where it has none.
 	dynamic *Signal[*DynamicColors]
 
@@ -132,6 +136,8 @@ type Env struct {
 	headers [2]Points
 	// simulated is whether the OS is one the platform imitates (driver.Environment.Simulated), settled as the app starts.
 	simulated bool
+	// i18nState holds per-surface runtime translation overlays managed by package i18n.
+	i18nState any
 }
 
 type displayList struct{ values []DisplayInfo }
@@ -218,6 +224,8 @@ func newEnv(cx *Scope, app *Env) *Env {
 		notificationActions:       f(),
 		notificationReply:         f(),
 		notificationSound:         f(),
+		notificationIcon:          f(),
+		notificationImage:         f(),
 		transparent:               f(),
 		taskbar:                   f(),
 		excludeCapture:            f(),
@@ -250,6 +258,7 @@ func newEnv(cx *Scope, app *Env) *Env {
 		wideColor:                 f(),
 		secureRandom:              NewSignal(cx, true),
 		appearance:                NewSignal(cx, AppearanceSystem),
+		accent:                    NewSignal(cx, Color(0)),
 		dynamic:                   NewSignalFunc(cx, (*DynamicColors)(nil), sameDynamicColors),
 		appleKeys:                 f(),
 		hardwareKeyboard:          f(),
@@ -261,8 +270,10 @@ func newEnv(cx *Scope, app *Env) *Env {
 	if app != nil {
 		e.forced, e.appearance, e.tokens = app.forced, app.appearance, app.tokens
 		e.network = app.network
+		e.systemWakes = app.systemWakes
 	} else {
 		e.network = newNetworkState(cx)
+		e.systemWakes = NewSignal(cx, 0)
 	}
 	e.shown = NewMemoFunc(cx, func() Geometry {
 		g := e.geometry.Get().Clone()
@@ -274,6 +285,9 @@ func newEnv(cx *Scope, app *Env) *Env {
 	}, Geometry.Equal)
 	e.language = NewMemo(cx, func() string {
 		locale := e.Locale()
+		if match := surfaceLanguageMatch.Load(); match != nil {
+			return (*match)(e.owner, locale)
+		}
 		if match := languageMatch.Load(); match != nil {
 			return (*match)(locale)
 		}
@@ -340,6 +354,7 @@ func (e *Env) set(v Environment) {
 	e.keyboardDuration.Set(v.KeyboardDuration)
 	e.systemDark = v.Dark
 	e.dark.Set(e.shownDark())
+	e.accent.Set(v.AccentColor)
 	var dynamic *DynamicColors
 	if v.DynamicColors != nil {
 		d := *v.DynamicColors
@@ -528,6 +543,8 @@ func (e *Env) applyGroup(group driver.EnvLazy, v Environment, seed bool) {
 		setBool(e.notificationActions, v.NotificationActions)
 		setBool(e.notificationReply, v.NotificationReply)
 		setBool(e.notificationSound, v.NotificationSound)
+		setBool(e.notificationIcon, v.NotificationIcon)
+		setBool(e.notificationImage, v.NotificationImage)
 	}
 	if group&driver.EnvLazyBattery != 0 {
 		if seed {
@@ -696,6 +713,11 @@ func (e *Env) shownDark() bool {
 // Dark reports whether the app shows dark: the appearance Scope.SetAppearance
 // forces, else the system's.
 func (e *Env) Dark() bool { return e.dark.Get() }
+
+// AccentColor returns the system's accent color, or 0 where the platform
+// reports none. It follows live system changes; DefaultTheme adopts it when
+// an app sets no theme of its own.
+func (e *Env) AccentColor() Color { return e.accent.Get() }
 
 // DynamicColors returns the system's color scheme taken from the wallpaper, Material You's on Android 12 and later, in light and dark, and whether the device has one; elsewhere it has none. It follows a new wallpaper or system colors; a theme takes them with Theme.Dynamic.
 func (e *Env) DynamicColors() (DynamicColors, bool) {
@@ -926,6 +948,18 @@ func (e *Env) CanNotificationSound() bool {
 	return e.notificationSound.Get()
 }
 
+// CanNotificationIcon reports whether a Notification's Icon shows: on macOS, iOS and watchOS in an app bundle, as its attachment when Image is empty, Android where the runtime supports it, Windows, Linux and the web where Notification is available. Elsewhere (tvOS, HarmonyOS, mini programs and the terminal) a notification shows without it.
+func (e *Env) CanNotificationIcon() bool {
+	e.resolve(driver.EnvLazyNotifications)
+	return e.notificationIcon.Get()
+}
+
+// CanNotificationImage reports whether a Notification's Image shows: on macOS, iOS and watchOS in an app bundle, Android where the runtime supports it, Windows, and the web where the browser's Notification takes an image. Elsewhere (Linux, whose notifications have no place for one, tvOS, HarmonyOS, mini programs and the terminal) a notification shows without it.
+func (e *Env) CanNotificationImage() bool {
+	e.resolve(driver.EnvLazyNotifications)
+	return e.notificationImage.Get()
+}
+
 // CanMakeWindowsTransparent reports whether the scope's desktop window shows what is behind it while transparent (WindowOptions.Transparent, SetWindowTransparent): the core's part of desktop.CanMakeWindowsTransparent, which apps use.
 func (e *Env) CanMakeWindowsTransparent() bool { return e.transparent.Get() }
 
@@ -1024,17 +1058,65 @@ func (t *Tree) shownLanguage() string {
 	return e.locale.GetUntracked()
 }
 
-var languageMatch atomic.Pointer[func(locale string) string]
+var (
+	languageMatch        atomic.Pointer[func(locale string) string]
+	surfaceLanguageMatch atomic.Pointer[func(cx *Scope, locale string) string]
+)
 
 // SetLanguageMatch sets how the language the app shows follows its
 // locale: package i18n's SetApp sets its catalog's match, nil none. It is
 // set as the program initializes, for every app it runs.
 func SetLanguageMatch(match func(locale string) string) {
+	surfaceLanguageMatch.Store(nil)
 	if match == nil {
 		languageMatch.Store(nil)
 		return
 	}
 	languageMatch.Store(&match)
+}
+
+// SetSurfaceLanguageMatch sets how the language each surface shows follows
+// its locale: package i18n's SetApp sets its catalog's per-surface match,
+// nil none. The callback receives the surface's root scope so runtime
+// translations merged into one surface reactively update that surface's
+// matched language without affecting other surfaces.
+func SetSurfaceLanguageMatch(match func(cx *Scope, locale string) string) {
+	languageMatch.Store(nil)
+	if match == nil {
+		surfaceLanguageMatch.Store(nil)
+		return
+	}
+	surfaceLanguageMatch.Store(&match)
+}
+
+// I18nState returns the per-surface state stored on e by package i18n,
+// calling init with the surface's root scope on first use if non-nil.
+func (e *Env) I18nState(init func(owner *Scope) any) any {
+	if e == nil {
+		return nil
+	}
+	if e.i18nState == nil && init != nil {
+		if e.owner != nil && e.owner.rt != nil {
+			rt := e.owner.rt
+			prev := rt.owner
+			rt.owner = e.owner
+			defer func() { rt.owner = prev }()
+		}
+		e.i18nState = init(e.owner)
+	}
+	return e.i18nState
+}
+
+// NotifyLanguageChanged marks e's surface changed so the next commit
+// re-checks its shown language and layout direction. Package i18n calls it
+// after merging runtime translations into a surface.
+func (e *Env) NotifyLanguageChanged() {
+	if e == nil || e.owner == nil {
+		return
+	}
+	if t := e.owner.tree(); t != nil {
+		t.changed = true
+	}
 }
 
 // SetLocale makes the app run in locale, a BCP 47 tag, whatever the
@@ -1143,6 +1225,9 @@ func (e *Env) InstallChannel() string { return e.installChannel.Get() }
 
 // LaunchedAtLogin reports whether the system started this run as a login item: the core's part of desktop.LaunchedAtLogin, which apps use.
 func (e *Env) LaunchedAtLogin() bool { return e.launchedAtLogin.Get() }
+
+// SystemWakes returns the number of times the system has woken from sleep since this app started: the core's part of desktop.SystemWakes, which apps use.
+func (e *Env) SystemWakes() int { return e.systemWakes.Get() }
 
 // AppleKeys reports whether shortcuts follow Apple's conventions: "mod"
 // is Command and labels use ⌘.

@@ -13,6 +13,12 @@ import (
 // name and id are the app's name, "NSGo" where the tool set none, and ID.
 var name, id = appName(), core.App().ID
 
+// singleInstance is nsgo.yaml's single_instance, which the nsgo tool builds in with -ldflags -X.
+var singleInstance string
+
+// strictInstance is whether two of the app's processes must never run at once (single_instance: strict), dev builds included.
+func strictInstance() bool { return singleInstance == "strict" }
+
 func appName() string {
 	if n := core.App().Name; n != "" {
 		return n
@@ -86,6 +92,10 @@ func Run(root engine.App, app func(*core.Scope), o Options) {
 	// nsgo dev ends with the app it started, so a restart there only quits.
 	if core.Restarting() && !dev.Build {
 		startAgain()
+	}
+	// An update staged for the restart, or kept from it by a quit handler, replaces the app as it quits.
+	if err := restart.FinishUpdate(); err != nil {
+		logging.Errorf("nsgo: cannot apply the update: %v", err)
 	}
 	// A panic unwinding Run still needs the output file when the runtime prints it.
 	stopCrashReports()

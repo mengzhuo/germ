@@ -396,10 +396,14 @@ func writeStyle(w *writer, t *driver.TextStyle, prepareSurface bool) {
 
 // writeViewProps writes a view's props as NsgoView.props reads it.
 func writeViewProps(w *writer, p *driver.ViewProps) {
-	writeViewPropsWith(w, p, false)
+	writeViewPropsCaps(w, p, false, false)
 }
 
 func writeViewPropsWith(w *writer, p *driver.ViewProps, sendScrollTarget bool) {
+	writeViewPropsCaps(w, p, sendScrollTarget, false)
+}
+
+func writeViewPropsCaps(w *writer, p *driver.ViewProps, sendScrollTarget, sendPanScrollHandoff bool) {
 	role := p.Role
 	if role == driver.RoleAlertDialog {
 		// The runtime knows a dialog, which names its pane alike.
@@ -462,6 +466,9 @@ func writeViewPropsWith(w *writer, p *driver.ViewProps, sendScrollTarget bool) {
 	w.u32(uint32(max(p.Level, 0)))
 	if sendScrollTarget {
 		w.u32(uint32(p.ScrollTarget))
+	}
+	if sendPanScrollHandoff {
+		w.flags(p.PanScrollHandoff)
 	}
 }
 
@@ -825,12 +832,23 @@ func readSixthCapabilities(r *reader) byte {
 // capFolderWrite is the seventh capability byte's bit for a runtime that writes into picked document trees: folderCreate, folderOpenWrite, folderWrite, folderRename and folderDelete on msgFolder, pickDirWrite on ItemPickDirectories, and a picked or reopened folder's writable flag (Protocol.CAP_FOLDER_WRITE). One built before it would read those ops as stateless reads, so Go writes only when this bit is set.
 const capFolderWrite = 1
 
-// readSeventhCapabilities reads the seventh capability byte, which follows the sixth, whose bits are all taken, and comes before the dynamic colors (readDynamicColors); older runtimes leave it absent and read as 0. Its bits: capFolderWrite.
+// capNotificationImage is the seventh capability byte's bit for a runtime that reads extNotification with an optional encoded icon, shown with Notification.Builder.setLargeIcon, and image, shown with Notification.BigPictureStyle (Protocol.CAP_NOTIFICATION_IMAGE). Older prebuilt runtimes leave it clear, report Env.CanNotificationIcon and CanNotificationImage false, and keep receiving ITEM_SHOW_NOTIFICATION without either.
+const capNotificationImage = 2
+
+// capPanScrollHandoff is the seventh capability byte's bit for a runtime that reads ViewProps.PanScrollHandoff after ScrollTarget and shares vertical drags between an enclosing pan and an inner vertical Scroll or List (Protocol.CAP_PAN_SCROLL_HANDOFF).
+const capPanScrollHandoff = 4
+
+// readSeventhCapabilities reads the seventh capability byte, which follows the sixth, whose bits are all taken, and comes before the dynamic colors (readDynamicColors); older runtimes leave it absent and read as 0. Its bits: capFolderWrite, capNotificationImage, capPanScrollHandoff.
 func readSeventhCapabilities(r *reader) byte {
 	if len(r.buf) > 0 {
 		return r.byte()
 	}
 	return 0
+}
+
+// notificationImageSupported reports whether a runtime with these third and seventh capability bytes accepts extNotification with icon and image bytes.
+func notificationImageSupported(third, seventh byte) bool {
+	return seventh&capNotificationImage != 0 && third&capExtendedMessages != 0
 }
 
 // nowPlayingSupported reports whether a runtime with these third and fifth capability bytes publishes Now Playing: it reads extNowPlaying, an extended message, only when it also reads extended messages.
@@ -1088,12 +1106,17 @@ func cookiesOfHeader(rawURL, header string) []driver.WebCookie {
 	return cookies
 }
 
-// readEvent reads a msgEvent as NsgoView.event writes it: the target surface, the event and its trailing payload string.
-func readEvent(r *reader) (uint32, driver.Event, string) {
+// readEvent reads a msgEvent as NsgoView.event writes it: the target surface,
+// the event, its payload string and the optional v2 attachment generation.
+func readEvent(r *reader, ids *eventIDs) (uint32, driver.Event, string, uint64) {
 	// The surface the event is for: 0 for the activity's view, else an overlay's.
 	from := r.u32()
+	kind := driver.EventKind(r.byte())
+	if ids != nil {
+		kind = ids[kind]
+	}
 	ev := driver.Event{
-		Kind:  driver.EventKind(r.byte()),
+		Kind:  kind,
 		ID:    driver.NodeID(r.u32()),
 		Count: r.u32(),
 		Point: driver.Point{X: r.points(), Y: r.points()},
@@ -1151,13 +1174,6 @@ func readEvent(r *reader) (uint32, driver.Event, string) {
 		// A canvas node action carries its node ID in data and optional progress flag in finished.
 		ev.CanvasNode, ev.HasValue, ev.Finished, data = data, ev.Finished, false, ""
 	}
-	return from, ev, data
-}
-
-// readEventWithGeneration reads a msgEvent like readEvent and, when present,
-// the trailing 64-bit attachment generation written by protocol v2 runtimes.
-func readEventWithGeneration(r *reader) (uint32, driver.Event, string, uint64) {
-	from, ev, data := readEvent(r)
 	var gen uint64
 	if len(r.buf) >= 8 {
 		gen = r.u64()

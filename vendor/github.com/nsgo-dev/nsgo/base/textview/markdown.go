@@ -1242,17 +1242,26 @@ func normalizeLabel(s string) string {
 // --- Block-to-Document conversion ---
 
 func (p *mdParser) renderBlocks(blocks []mdBlock) []Block {
+	return p.renderBlocksRange(blocks, 0, len(blocks), nil)
+}
+
+func (p *mdParser) renderBlocksRange(blocks []mdBlock, start, end int, closers map[int]int) []Block {
 	var out []Block
-	for i := 0; i < len(blocks); i++ {
+	for i := start; i < end; i++ {
 		b := blocks[i]
 		if b.kind == mdKindHTML {
 			if p.opts.NoHTML {
 				out = append(out, Paragraph{Content: []Inline{Text{strings.TrimRight(b.text, "\n")}}})
 				continue
 			}
-			if closeIdx := p.renderHTMLElement(blocks, i, &out); closeIdx >= 0 {
-				i = closeIdx
-				continue
+			if p.depth < maxDepth {
+				if closers == nil {
+					closers = htmlBlockClosers(blocks)
+				}
+				if closeIdx := p.renderHTMLElement(blocks, i, end, &out, closers); closeIdx >= 0 {
+					i = closeIdx
+					continue
+				}
 			}
 			out = append(out, htmlBlocksAt(b.text, p.ext, p.depth)...)
 			continue
@@ -1264,41 +1273,47 @@ func (p *mdParser) renderBlocks(blocks []mdBlock) []Block {
 	return out
 }
 
-func (p *mdParser) renderHTMLElement(blocks []mdBlock, openIdx int, out *[]Block) int {
+// htmlBlockClosers pairs each HTML block opener with the closing
+// block a forward scan from it would find: the first same-name
+// closer after balancing nested openers of that name. One stack
+// pass per element name, so many unclosed openers cost one scan
+// total instead of one scan to end-of-text per opener (as
+// rawHTMLClosers does inline).
+func htmlBlockClosers(blocks []mdBlock) map[int]int {
+	closers := make(map[int]int)
+	stacks := make(map[string][]int)
+	for i, b := range blocks {
+		if b.kind != mdKindHTML {
+			continue
+		}
+		if name, ok := unclosedElement(b.text); ok {
+			key := strings.ToLower(name)
+			stacks[key] = append(stacks[key], i)
+		} else if key, ok := closingTagName(b.text); ok {
+			if stack := stacks[key]; len(stack) > 0 {
+				closers[stack[len(stack)-1]] = i
+				stacks[key] = stack[:len(stack)-1]
+			}
+		}
+	}
+	return closers
+}
+
+func (p *mdParser) renderHTMLElement(blocks []mdBlock, openIdx, end int, out *[]Block, closers map[int]int) int {
 	if p.depth >= maxDepth {
 		return -1
 	}
+	closeIdx, ok := closers[openIdx]
+	if !ok || closeIdx >= end {
+		return -1
+	}
 	source := blocks[openIdx].text
-	name, ok := unclosedElement(source)
-	if !ok {
-		return -1
-	}
-	depth := 0
-	closeIdx := -1
-	for j := openIdx + 1; j < len(blocks); j++ {
-		if blocks[j].kind != mdKindHTML {
-			continue
-		}
-		s := blocks[j].text
-		if inner, ok := unclosedElement(s); ok && strings.EqualFold(inner, name) {
-			depth++
-		} else if isClosingTag(s, name) {
-			if depth == 0 {
-				closeIdx = j
-				break
-			}
-			depth--
-		}
-	}
-	if closeIdx < 0 {
-		return -1
-	}
 	element := htmlBlocksAt(source+"\n"+strings.TrimSpace(blocks[closeIdx].text), p.ext, p.depth)
 	if len(element) == 0 {
 		return -1
 	}
 	p.depth++
-	inner := p.renderBlocks(blocks[openIdx+1 : closeIdx])
+	inner := p.renderBlocksRange(blocks, openIdx+1, closeIdx, closers)
 	p.depth--
 	switch b := element[len(element)-1].(type) {
 	case Details:
@@ -1337,7 +1352,10 @@ func (p *mdParser) renderBlock(b mdBlock) Block {
 		return CodeBlock{Code: b.text}
 	case mdKindFencedCode:
 		info := unescapeMarkdown(strings.TrimSpace(b.info))
-		lang, meta, _ := strings.Cut(info, " ")
+		lang, meta := info, ""
+		if i := strings.IndexAny(info, " \t"); i >= 0 {
+			lang, meta = info[:i], info[i+1:]
+		}
 		meta = strings.TrimSpace(meta)
 		for _, e := range p.ext {
 			if e.Language != "" && strings.EqualFold(e.Language, lang) {
@@ -1481,6 +1499,16 @@ func (p *mdParser) parseInlineText(src string) []Inline {
 
 func (p *mdParser) tokenizeInlines(src string) []inlineToken {
 	var toks []inlineToken
+	// Bracket matches for the whole text, built on the first link
+	// attempt: one pass, so a run of opens with no close costs one
+	// scan, not one scan per open.
+	var matches map[int]int
+	matchesFor := func(from int) map[int]int {
+		if matches == nil {
+			matches = p.bracketMatches(src, from)
+		}
+		return matches
+	}
 	flushText := func(s string, start, end int) {
 		if s == "" {
 			return
@@ -1597,7 +1625,7 @@ func (p *mdParser) tokenizeInlines(src string) []inlineToken {
 
 		// Image (![alt](...)) or link ([text](...)) or footnote reference ([^label]).
 		if c == '!' && i+1 < len(src) && src[i+1] == '[' {
-			if img, end, ok := p.parseImage(src, i); ok {
+			if img, end, ok := p.parseImage(src, i, matchesFor(i)); ok {
 				flush(i)
 				toks = append(toks, inlineToken{kind: tokInline, inline: img, start: i, end: end})
 				i = end
@@ -1615,7 +1643,7 @@ func (p *mdParser) tokenizeInlines(src string) []inlineToken {
 					continue
 				}
 			}
-			if link, end, ok := p.parseLink(src, i); ok {
+			if link, end, ok := p.parseLink(src, i, matchesFor(i)); ok {
 				flush(i)
 				toks = append(toks, inlineToken{kind: tokInline, inline: link, start: i, end: end})
 				i = end
@@ -1690,14 +1718,45 @@ func (p *mdParser) resolveDelimiters(toks []inlineToken) {
 	// Use a simple stack pass over tokDelim tokens matching CommonMark's process_emphasis.
 	type delimEntry struct{ idx int }
 	var stack []delimEntry
+	// next links each token to the next live one: a matched span
+	// collapses into its first slot, and walks over a span follow next
+	// past the blanked slots a collapse leaves, so wrapping nested
+	// emphasis costs the live tokens in the span, not its whole width.
+	next := make([]int, len(toks))
+	for i := range toks {
+		next[i] = i + 1
+	}
+	// floors is CommonMark's openers_bottom: for a closer no opener
+	// matched, openers below that closer's token index need not be
+	// searched again by a later closer of the same kind. Matching for
+	// a fixed key depends on the opener's character, canOpen, and
+	// origCount, none of which change; partial consumption lowers only
+	// count, which decides exhaustion, and for ~ equality with the
+	// closer's count, which matching a ~ opener always exhausts.
+	type floorKey struct {
+		ch      byte
+		canOpen bool
+		rem     int
+	}
+	var floors map[floorKey]int
 	for i := range toks {
 		if toks[i].kind != tokDelim {
 			continue
 		}
 		if toks[i].canClose {
+			// ~ matches on exact count, so its floor key carries the
+			// count itself rather than mod 3.
+			rem := toks[i].origCount % 3
+			if toks[i].ch == '~' {
+				rem = toks[i].origCount
+			}
+			key := floorKey{toks[i].ch, toks[i].canOpen, rem}
 			for toks[i].count > 0 {
 				matched := -1
 				for s, entry := range slices.Backward(stack) {
+					if entry.idx < floors[key] {
+						break
+					}
 					oi := entry.idx
 					o := &toks[oi]
 					if o.count == 0 || !o.canOpen || o.ch != toks[i].ch {
@@ -1715,6 +1774,10 @@ func (p *mdParser) resolveDelimiters(toks []inlineToken) {
 					break
 				}
 				if matched < 0 {
+					if floors == nil {
+						floors = map[floorKey]int{}
+					}
+					floors[key] = i
 					break
 				}
 				oi := stack[matched].idx
@@ -1731,9 +1794,15 @@ func (p *mdParser) resolveDelimiters(toks []inlineToken) {
 				if toks[oi].count == 0 {
 					stack = stack[:matched]
 				}
-				// Wrap tokens (oi+1 .. i-1) into Strong / Emphasis / Strikethrough and
-				// collapse them into slot oi+1.
-				inner := p.tokensToInlines(toks, oi+1, i, "")
+				// Wrap the live tokens between opener and closer into
+				// Strong / Emphasis / Strikethrough and collapse them
+				// into slot oi+1. Walking next visits each live token
+				// once; slots earlier collapses blanked stay skipped.
+				var sub []inlineToken
+				for k := next[oi]; k < i; k = next[k] {
+					sub = append(sub, toks[k])
+				}
+				inner := p.tokensToInlines(sub, 0, len(sub), "")
 				var wrapped Inline
 				switch toks[oi].ch {
 				case '~':
@@ -1745,11 +1814,16 @@ func (p *mdParser) resolveDelimiters(toks []inlineToken) {
 						wrapped = Emphasis{inner}
 					}
 				}
-				for k := oi + 1; k < i; k++ {
-					toks[k] = inlineToken{kind: tokText, text: ""}
+				for k := next[oi]; k < i; {
+					nk := next[k]
+					if k != oi+1 {
+						toks[k] = inlineToken{kind: tokText, text: ""}
+					}
+					k = nk
 				}
 				if oi+1 < i {
 					toks[oi+1] = inlineToken{kind: tokInline, inline: wrapped, start: toks[oi].start, end: toks[i].end}
+					next[oi+1] = i
 				} else {
 					// Empty emphasis (shouldn't happen for valid flanking, skip).
 					toks[oi].count += use
@@ -1852,6 +1926,10 @@ func (p *mdParser) formatting(openTag, name string, toks []inlineToken, innerSta
 		return Underline{content}, isSlot(in.Content)
 	case Mark:
 		return Mark{content, in.Color}, isSlot(in.Content)
+	case Span:
+		ok := isSlot(in.Content)
+		in.Content = content
+		return in, ok
 	case Superscript:
 		return Superscript{content}, isSlot(in.Content)
 	case Subscript:
@@ -1892,16 +1970,27 @@ func parseCodeSpan(src string, pos int) (code string, end int, ok bool) {
 	return "", 0, false
 }
 
-func (p *mdParser) parseFootnoteRef(src string, pos int) (FootnoteReference, int, bool) {
+// footnoteLabel reads the label of the footnote reference at pos,
+// without registering it: bracketMatches jumps such a reference whole,
+// as the tokenizer does, and must not register it twice.
+func (p *mdParser) footnoteLabel(src string, pos int) (label string, end int, ok bool) {
 	close := strings.IndexByte(src[pos+2:], ']')
 	if close <= 0 {
-		return FootnoteReference{}, 0, false
+		return "", 0, false
 	}
-	label := src[pos+2 : pos+2+close]
+	label = src[pos+2 : pos+2+close]
 	if strings.ContainsAny(label, " \t\n[") {
-		return FootnoteReference{}, 0, false
+		return "", 0, false
 	}
 	if _, defined := p.fnDefs[label]; !defined {
+		return "", 0, false
+	}
+	return label, pos + 2 + close + 1, true
+}
+
+func (p *mdParser) parseFootnoteRef(src string, pos int) (FootnoteReference, int, bool) {
+	label, end, ok := p.footnoteLabel(src, pos)
+	if !ok {
 		return FootnoteReference{}, 0, false
 	}
 	idx, ok := p.fnIndex[label]
@@ -1913,15 +2002,15 @@ func (p *mdParser) parseFootnoteRef(src string, pos int) (FootnoteReference, int
 	if p.traceNotes != nil {
 		*p.traceNotes = append(*p.traceNotes, label)
 	}
-	return FootnoteReference{Label: label, Index: idx}, pos + 2 + close + 1, true
+	return FootnoteReference{Label: label, Index: idx}, end, true
 }
 
-func (p *mdParser) parseImage(src string, pos int) (Image, int, bool) {
-	labelText, closeIdx, ok := matchBracketLabel(src, pos+1)
+func (p *mdParser) parseImage(src string, pos int, matches map[int]int) (Image, int, bool) {
+	labelText, closeIdx, ok := matchBracketLabel(src, pos+1, matches)
 	if !ok {
 		return Image{}, 0, false
 	}
-	url, title, end, ok := p.parseLinkTail(src, closeIdx+1, labelText)
+	url, title, end, ok := p.parseLinkTail(src, closeIdx+1, labelText, matches)
 	if !ok {
 		return Image{}, 0, false
 	}
@@ -1929,12 +2018,12 @@ func (p *mdParser) parseImage(src string, pos int) (Image, int, bool) {
 	return Image{Src: url, Alt: alt, Title: title}, end, true
 }
 
-func (p *mdParser) parseLink(src string, pos int) (Link, int, bool) {
-	labelText, closeIdx, ok := matchBracketLabel(src, pos)
+func (p *mdParser) parseLink(src string, pos int, matches map[int]int) (Link, int, bool) {
+	labelText, closeIdx, ok := matchBracketLabel(src, pos, matches)
 	if !ok {
 		return Link{}, 0, false
 	}
-	url, title, end, ok := p.parseLinkTail(src, closeIdx+1, labelText)
+	url, title, end, ok := p.parseLinkTail(src, closeIdx+1, labelText, matches)
 	if !ok {
 		return Link{}, 0, false
 	}
@@ -1944,49 +2033,55 @@ func (p *mdParser) parseLink(src string, pos int) (Link, int, bool) {
 	return Link{URL: url, Title: title, Content: content}, end, true
 }
 
-func (p *mdParser) parseLinkTail(src string, pos int, labelText string) (url, title string, end int, ok bool) {
-	// Inline link: (url "title")
-	if pos < len(src) && src[pos] == '(' {
-		i := pos + 1
-		for i < len(src) && isSpaceOrNewline(src[i]) {
-			i++
-		}
-		if i < len(src) && src[i] == ')' {
-			return "", "", i + 1, true
-		}
-		dest, rest, ok := parseLinkDestination(src[i:])
-		if !ok {
+// scanInlineLinkTail reads an inline link tail (url "title") at pos,
+// whose src[pos] is '('.
+func scanInlineLinkTail(src string, pos int) (url, title string, end int, ok bool) {
+	i := pos + 1
+	for i < len(src) && isSpaceOrNewline(src[i]) {
+		i++
+	}
+	if i < len(src) && src[i] == ')' {
+		return "", "", i + 1, true
+	}
+	dest, rest, ok := parseLinkDestination(src[i:])
+	if !ok {
+		return "", "", 0, false
+	}
+	consumed := len(src[i:]) - len(rest)
+	j := i + consumed
+	ws := j
+	for j < len(src) && isSpaceOrNewline(src[j]) {
+		j++
+	}
+	var t string
+	if j < len(src) && src[j] != ')' {
+		if j == ws {
 			return "", "", 0, false
 		}
-		consumed := len(src[i:]) - len(rest)
-		j := i + consumed
-		ws := j
+		var tok bool
+		t, rest, tok = parseLinkTitle(src[j:])
+		if !tok {
+			return "", "", 0, false
+		}
+		j += len(src[j:]) - len(rest)
 		for j < len(src) && isSpaceOrNewline(src[j]) {
 			j++
 		}
-		var t string
-		if j < len(src) && src[j] != ')' {
-			if j == ws {
-				return "", "", 0, false
-			}
-			var tok bool
-			t, rest, tok = parseLinkTitle(src[j:])
-			if !tok {
-				return "", "", 0, false
-			}
-			j += len(src[j:]) - len(rest)
-			for j < len(src) && isSpaceOrNewline(src[j]) {
-				j++
-			}
-		}
-		if j >= len(src) || src[j] != ')' {
-			return "", "", 0, false
-		}
-		return unescapeMarkdown(dest), unescapeMarkdown(t), j + 1, true
+	}
+	if j >= len(src) || src[j] != ')' {
+		return "", "", 0, false
+	}
+	return unescapeMarkdown(dest), unescapeMarkdown(t), j + 1, true
+}
+
+func (p *mdParser) parseLinkTail(src string, pos int, labelText string, matches map[int]int) (url, title string, end int, ok bool) {
+	// Inline link: (url "title")
+	if pos < len(src) && src[pos] == '(' {
+		return scanInlineLinkTail(src, pos)
 	}
 	// Full or collapsed reference link: [text][ref] or [ref][]
 	if pos < len(src) && src[pos] == '[' {
-		refLabel, closeRef, ok := matchBracketLabel(src, pos)
+		refLabel, closeRef, ok := matchBracketLabel(src, pos, matches)
 		if ok {
 			key := refLabel
 			if key == "" {
@@ -2004,9 +2099,23 @@ func (p *mdParser) parseLinkTail(src string, pos int, labelText string) (url, ti
 	return "", "", 0, false
 }
 
-func matchBracketLabel(src string, openPos int) (string, int, bool) {
-	depth := 0
-	for i := openPos + 1; i < len(src); {
+// bracketMatches pairs every '[' in src[from:] with its matching ']':
+// the close at which nesting depth returns past it. It scans from
+// from, the first opener the tokenizer actually queried, with the
+// tokenizer's own stepping for the constructs it jumps over
+// (successful code spans, inline math, angle autolinks and HTML
+// tags, bare autolinks, footnote references, and inline link
+// tails on a successful parse; a failed backtick run is skipped
+// whole, as the tokenizer emits it literally), so no jump can
+// skip past a queried opener the tokenizer reached. One stack pass
+// computes all pairs (a reference tail's label is peeked with a
+// plain depth scan and retraced on a definition miss), so unmatched
+// opens cost one scan total instead of one scan to end-of-text
+// per open.
+func (p *mdParser) bracketMatches(src string, from int) map[int]int {
+	matches := make(map[int]int)
+	var stack []int
+	for i := from; i < len(src); {
 		switch src[i] {
 		case '\\':
 			i += 2
@@ -2016,21 +2125,138 @@ func matchBracketLabel(src string, openPos int) (string, int, bool) {
 				i = end
 				continue
 			}
+			for i < len(src) && src[i] == '`' {
+				i++
+			}
+		case '$':
+			if !p.opts.NoMath {
+				if _, end, ok := parseInlineMath(src, i); ok {
+					i = end
+					continue
+				}
+			}
+			i += dollarsStr(src, i)
+		case '<':
+			if _, _, end, ok := parseAngleAutolink(src, i); ok {
+				i = end
+				continue
+			}
+			if end, ok := scanInlineHTMLTag(src, i, p.opts.MDX); ok {
+				i = end
+				continue
+			}
+			i++
+		case 'h', 'w':
+			// A bare autolink the tokenizer would take whole at top
+			// level; inside brackets it must not swallow a closing ']'.
+			if len(stack) == 0 && (i == 0 || isAutolinkBoundary(src, i)) {
+				if _, _, end, ok := parseBareAutolink(src, i); ok {
+					i = end
+					continue
+				}
+			}
+			i++
+		case '!':
+			// An unescaped '![' opens an image whose alt text the
+			// tokenizer tries before a footnote reference: push '['
+			// directly so a leading '[^' is not skipped as a footnote.
+			if i+1 < len(src) && src[i+1] == '[' {
+				stack = append(stack, i+1)
+				i += 2
+				continue
+			}
 			i++
 		case '[':
-			depth++
+			// A footnote reference the tokenizer would take whole.
+			if i+1 < len(src) && src[i+1] == '^' {
+				if _, end, ok := p.footnoteLabel(src, i); ok {
+					i = end
+					continue
+				}
+			}
+			stack = append(stack, i)
 			i++
 		case ']':
-			if depth == 0 {
-				return src[openPos+1 : i], i, true
+			if n := len(stack); n > 0 {
+				open := stack[n-1]
+				stack = stack[:n-1]
+				matches[open] = i
+				// A link tail the tokenizer would consume whole:
+				// specials inside its destination or title open
+				// nothing here.
+				if i+1 < len(src) && src[i+1] == '(' {
+					if _, _, end, ok := scanInlineLinkTail(src, i+1); ok {
+						i = end
+						continue
+					}
+				}
+				// A full or collapsed reference tail the tokenizer
+				// would consume whole, but only when its definition
+				// hits: the label is read without inline jumps
+				// (never inline-tokenized, so no math/HTML/autolink
+				// jumps inside it), and on a miss the '[' is
+				// ordinary text for both scanners and stepping
+				// continues into it naturally.
+				if len(p.linkDefs) > 0 && i+1 < len(src) && src[i+1] == '[' {
+					if refLabel, refClose, ok := scanRefLabel(src, i+1); ok {
+						key := refLabel
+						if key == "" {
+							key = src[open+1 : i]
+						}
+						if _, exists := p.linkDefs[normalizeLabel(key)]; exists {
+							matches[i+1] = refClose
+							i = refClose + 1
+							continue
+						}
+					}
+				}
 			}
-			depth--
 			i++
 		default:
 			i++
 		}
 	}
+	return matches
+}
+
+// scanRefLabel reads a flat reference link label starting at openPos ('[').
+// Link definitions cannot contain an unescaped ']', so hitting an unescaped
+// '[' or a code span containing ']' cannot match p.linkDefs and aborts early,
+// keeping bracketMatches linear even on repeated "[][..." inputs.
+func scanRefLabel(src string, openPos int) (string, int, bool) {
+	for i := openPos + 1; i < len(src); {
+		switch src[i] {
+		case '\\':
+			i += 2
+			continue
+		case '`':
+			if _, end, ok := parseCodeSpan(src, i); ok {
+				if strings.IndexByte(src[i:end], ']') >= 0 {
+					return "", 0, false
+				}
+				i = end
+				continue
+			}
+			for i < len(src) && src[i] == '`' {
+				i++
+			}
+		case '[':
+			return "", 0, false
+		case ']':
+			return src[openPos+1 : i], i, true
+		default:
+			i++
+		}
+	}
 	return "", 0, false
+}
+
+func matchBracketLabel(src string, openPos int, matches map[int]int) (string, int, bool) {
+	closeIdx, ok := matches[openPos]
+	if !ok {
+		return "", 0, false
+	}
+	return src[openPos+1 : closeIdx], closeIdx, true
 }
 
 func parseLinkDestination(s string) (url, rest string, ok bool) {
@@ -2413,16 +2639,6 @@ func unclosedElement(tag string) (string, bool) {
 	return name, true
 }
 
-// isClosingTag reports whether tag closes the element name (</details>).
-func isClosingTag(tag, name string) bool {
-	rest, ok := strings.CutPrefix(strings.TrimSpace(tag), "</")
-	if !ok {
-		return false
-	}
-	rest, ok = strings.CutSuffix(rest, ">")
-	return ok && strings.EqualFold(strings.TrimSpace(rest), name)
-}
-
 // rawHTMLClosers pairs each raw HTML opener in toks[start:end] with the
 // closing tag tokensToInlines gives it: the first same-name closer after
 // balancing nested openers of that name, as a forward scan from the opener
@@ -2449,7 +2665,7 @@ func rawHTMLClosers(toks []inlineToken, start, end int) map[int]int {
 }
 
 // closingTagName returns the lowercase element name a closing tag closes
-// (</details>), matching isClosingTag's reading.
+// (</details>), for stack keying against unclosedElement names.
 func closingTagName(tag string) (string, bool) {
 	rest, ok := strings.CutPrefix(strings.TrimSpace(tag), "</")
 	if !ok {
@@ -2574,6 +2790,12 @@ func applyPatterns(in []Inline, ext []Extension) []Inline {
 				out = append(out, Underline{walk(it.Content)})
 			case Mark:
 				out = append(out, Mark{walk(it.Content), it.Color})
+			case Span:
+				it.Content = walk(it.Content)
+				out = append(out, it)
+			case Spoiler:
+				it.Content = walk(it.Content)
+				out = append(out, it)
 			case Superscript:
 				out = append(out, Superscript{walk(it.Content)})
 			case Subscript:

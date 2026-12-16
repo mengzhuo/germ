@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +35,7 @@ import (
 // image glycin fails on. NSGO_GLYCIN=0 turns glycin off.
 
 var (
+	glyLoaderNew                    func(file uintptr) uintptr
 	glyLoaderNewForBytes            func(bytes uintptr) uintptr
 	glyLoaderSetAcceptedFormats     func(loader uintptr, formats uint32)
 	glyLoaderLoad                   func(loader uintptr, err *uintptr) uintptr
@@ -54,20 +54,22 @@ var (
 	glyFrameGetBufBytes             func(frame uintptr) uintptr
 	glyLoaderErrorQuark             func() uint32
 
-	// GLib, bound here so glycin needs none of the window's bindings.
-	glyGBytesNew      func(data unsafe.Pointer, size uintptr) uintptr
-	glyGBytesNewTake  func(data, size uintptr) uintptr
-	glyGBytesRef      func(bytes uintptr) uintptr
-	glyGBytesUnref    func(bytes uintptr)
-	glyGBytesGetData  func(bytes uintptr, size *uintptr) uintptr
-	glyGMalloc        func(size uintptr) uintptr
-	glyGStrfreev      func(strv uintptr)
-	glyGErrorFree     func(err uintptr)
-	glyGObjectUnref   func(object uintptr)
-	nativeBytesOnce   sync.Once
-	glycinOnce        sync.Once
-	glycinMimes       map[string]bool
-	glycinNoMoreFrame uint32 // the quark of GlyLoaderError
+	// GLib and GIO, bound here so glycin needs none of the window's bindings.
+	glyGBytesNew       func(data unsafe.Pointer, size uintptr) uintptr
+	glyGBytesNewTake   func(data, size uintptr) uintptr
+	glyGBytesRef       func(bytes uintptr) uintptr
+	glyGBytesUnref     func(bytes uintptr)
+	glyGBytesGetData   func(bytes uintptr, size *uintptr) uintptr
+	glyGMalloc         func(size uintptr) uintptr
+	glyGStrfreev       func(strv uintptr)
+	glyGErrorFree      func(err uintptr)
+	glyGObjectUnref    func(object uintptr)
+	glyGFileNewForPath func(path *byte) uintptr
+	nativeBytesOnce    sync.Once
+	glycinOnce         sync.Once
+	glycinMimes        map[string]bool
+	glycinOff          string // why glycin is not used, for NativeRuntime
+	glycinNoMoreFrame  uint32 // the quark of GlyLoaderError
 )
 
 const (
@@ -83,12 +85,23 @@ const (
 // glycinAvailable loads glycin once and reports whether it has loaders.
 func glycinAvailable() bool {
 	glycinOnce.Do(func() {
-		if os.Getenv("NSGO_GLYCIN") == "0" || openCanvasLibs() != nil {
+		if os.Getenv("NSGO_GLYCIN") == "0" {
+			glycinOff = "NSGO_GLYCIN=0"
+			return
+		}
+		if err := openCanvasLibs(); err != nil {
+			glycinOff = err.Error()
 			return
 		}
 		bindNativeBytes()
 		lib, err := loadSharedLib("glycin", "libglycin-2.so.0", "libglycin-2.so")
 		if err != nil {
+			glycinOff = "libglycin-2 not found"
+			return
+		}
+		gio, err := loadSharedLib("GIO", "libgio-2.0.so.0", "libgio-2.0.so")
+		if err != nil {
+			glycinOff = "libgio-2.0 not found"
 			return
 		}
 		defer func() {
@@ -96,9 +109,11 @@ func glycinAvailable() bool {
 			// this backend reads.
 			if recover() != nil {
 				glycinMimes = nil
+				glycinOff = "libglycin-2 lacks a function this backend calls"
 			}
 		}()
 		reg := purego.RegisterLibFunc
+		reg(&glyLoaderNew, lib, "gly_loader_new")
 		reg(&glyLoaderNewForBytes, lib, "gly_loader_new_for_bytes")
 		reg(&glyLoaderSetAcceptedFormats, lib, "gly_loader_set_accepted_memory_formats")
 		reg(&glyLoaderLoad, lib, "gly_loader_load")
@@ -119,6 +134,7 @@ func glycinAvailable() bool {
 		reg(&glyGStrfreev, glibLib, "g_strfreev")
 		reg(&glyGErrorFree, glibLib, "g_error_free")
 		reg(&glyGObjectUnref, gobjectLib, "g_object_unref")
+		reg(&glyGFileNewForPath, gio, "g_file_new_for_path")
 		glycinNoMoreFrame = glyLoaderErrorQuark()
 		mimes := map[string]bool{}
 		if strv := glyLoaderGetMimeTypes(); strv != 0 {
@@ -133,6 +149,8 @@ func glycinAvailable() bool {
 		}
 		if len(mimes) > 0 {
 			glycinMimes = mimes
+		} else {
+			glycinOff = "no glycin loaders found"
 		}
 	})
 	return glycinMimes != nil
@@ -147,6 +165,8 @@ func glycinReads(format imagedecode.Format) bool {
 		return false
 	}
 	switch format {
+	case imagedecode.BMP:
+		return glycinMimes["image/bmp"]
 	case imagedecode.PNG:
 		return glycinMimes["image/png"]
 	case imagedecode.JPEG:
@@ -196,11 +216,9 @@ func (n *nativePixels) free() {
 	}
 }
 
-// own makes p's frames' pixels n's, freed with p if no slot frees them
-// first.
+// own makes p's frames' pixels n's, a decode no view holds yet.
 func (p *picture) own(n *nativePixels) {
-	p.native = n
-	runtime.AddCleanup(p, func(n *nativePixels) { n.free() }, n)
+	p.data = newPictureData(n)
 }
 
 // glycinDecode decodes data with glycin into premultiplied BGRA pixels
@@ -208,7 +226,7 @@ func (p *picture) own(n *nativePixels) {
 // image or still request decodes the first frame only. An animation's
 // frames over imagedecode's bounds make it fail, for imagedecode to
 // decode it within them.
-func glycinDecode(data []byte, r decodeRequest) (pic *picture, err error) {
+func glycinDecode(data []byte, r decodeRequest) (*picture, error) {
 	if len(data) == 0 {
 		return nil, errors.New("glycin: empty image data")
 	}
@@ -219,6 +237,30 @@ func glycinDecode(data []byte, r decodeRequest) (pic *picture, err error) {
 		return nil, errors.New("glycin: cannot make a loader")
 	}
 	defer glyGObjectUnref(loader)
+	return glycinDecodeLoader(loader, r)
+}
+
+// glycinDecodeFile decodes a local image file directly via gly_loader_new and
+// a GFile so neither the encoded file bytes nor the decoded pixels enter Go's
+// heap.
+func glycinDecodeFile(path string, r decodeRequest) (*picture, error) {
+	if path == "" || !glycinAvailable() {
+		return nil, errors.New("glycin: unavailable")
+	}
+	file := glyGFileNewForPath(cstr(path))
+	if file == 0 {
+		return nil, errors.New("glycin: cannot open file")
+	}
+	defer glyGObjectUnref(file)
+	loader := glyLoaderNew(file)
+	if loader == 0 {
+		return nil, errors.New("glycin: cannot make a loader")
+	}
+	defer glyGObjectUnref(loader)
+	return glycinDecodeLoader(loader, r)
+}
+
+func glycinDecodeLoader(loader uintptr, r decodeRequest) (pic *picture, err error) {
 	glyLoaderSetAcceptedFormats(loader, glyBGRAPremultipliedSelection)
 	var gerr uintptr
 	image := glyLoaderLoad(loader, &gerr)
@@ -231,8 +273,12 @@ func glycinDecode(data []byte, r decodeRequest) (pic *picture, err error) {
 	if w <= 0 || h <= 0 {
 		return nil, errors.New("glycin: image has no pixels")
 	}
+	if r.maxPixels > 0 && int64(w) > r.maxPixels/int64(h) {
+		return nil, driver.ErrImageTooLarge
+	}
 	tw, th := r.decodeSize(w, h)
-	if int64(tw)*int64(th) > imagedecode.MaxBitmapPixels {
+	maxOut := max(r.maxPixels, int64(imagedecode.MaxBitmapPixels))
+	if int64(tw) > maxOut/int64(th) {
 		return nil, fmt.Errorf("%w: %d×%d pixels", imagedecode.ErrTooLarge, tw, th)
 	}
 	req := glyFrameRequestNew()
@@ -362,6 +408,29 @@ func glycinSize(data []byte) (driver.Size, error) {
 		return driver.Size{}, imagedecode.ErrFormat
 	}
 	defer glyGObjectUnref(loader)
+	return glycinSizeLoader(loader)
+}
+
+// glycinSizeFile returns the pixel dimensions of a local image file via
+// gly_loader_new without reading its bytes onto Go's heap.
+func glycinSizeFile(path string) (driver.Size, error) {
+	if path == "" || !glycinAvailable() {
+		return driver.Size{}, imagedecode.ErrFormat
+	}
+	file := glyGFileNewForPath(cstr(path))
+	if file == 0 {
+		return driver.Size{}, imagedecode.ErrFormat
+	}
+	defer glyGObjectUnref(file)
+	loader := glyLoaderNew(file)
+	if loader == 0 {
+		return driver.Size{}, imagedecode.ErrFormat
+	}
+	defer glyGObjectUnref(loader)
+	return glycinSizeLoader(loader)
+}
+
+func glycinSizeLoader(loader uintptr) (driver.Size, error) {
 	var gerr uintptr
 	image := glyLoaderLoad(loader, &gerr)
 	if image == 0 {
@@ -376,13 +445,14 @@ func glycinSize(data []byte) (driver.Size, error) {
 // decode it no larger than the view shows it, as Apple's backend asks
 // ImageIO for a thumbnail.
 type decodeRequest struct {
-	mode    driver.ResizeMode
-	view    driver.Size // the view's size in points; zero for all pixels
-	ratio   float64     // the screen's pixels per point
-	natural driver.Size // the size the source declares, or zero
-	density float64     // the source's pixels per point by its "@2x"
-	limit   int         // the longest side to decode at; 0 for none
-	still   bool        // decode the first frame only
+	mode      driver.ResizeMode
+	view      driver.Size // the view's size in points; zero for all pixels
+	ratio     float64     // the screen's pixels per point
+	natural   driver.Size // the size the source declares, or zero
+	density   float64     // the source's pixels per point by its "@2x"
+	limit     int         // the longest side to decode at; 0 for none
+	still     bool        // decode the first frame only
+	maxPixels int64       // source pixel budget, before scaling; 0 for none
 }
 
 // decodeSize returns the size to decode a w×h bitmap at so it stays

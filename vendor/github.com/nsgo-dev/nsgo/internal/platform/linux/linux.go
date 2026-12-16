@@ -29,6 +29,7 @@ package linux
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"slices"
@@ -38,6 +39,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
+	"github.com/nsgo-dev/nsgo/internal/platform/appimage"
 	"github.com/nsgo-dev/nsgo/internal/platform/caption"
 	"github.com/nsgo-dev/nsgo/internal/platform/finger"
 	"github.com/nsgo-dev/nsgo/internal/platform/hover"
@@ -71,6 +73,8 @@ type Options struct {
 	LaunchFiles func(args []string) []string
 	// SkipSingleInstance disables the single-instance lock, as nsgo dev builds do so they do not hand off to an installed copy or an overlapping reload.
 	SkipSingleInstance bool
+	// StrictSingleInstance claims the lock even where SkipSingleInstance is set, quitting there rather than handing the launch to a running copy, and keeps the app from starting when the lock cannot be taken (nsgo.yaml's single_instance: strict).
+	StrictSingleInstance bool
 	// Components are the native components Native elements name.
 	Components driver.NativeComponents
 	// Fonts are font files under the app's resources, registered before
@@ -102,6 +106,10 @@ type Options struct {
 	Host engine.HostOptions
 	// test is what a test host opens the app with.
 	test *testOpen
+	// testAllViews keeps the engine's view pacing and culling off for the
+	// package's native tests, as a test host does, so a test's steps reach
+	// every view.
+	testAllViews bool
 }
 
 // ignoreTestInput reports whether a physical GTK input callback should be ignored because this window belongs to nsgotest and is outside a scripted testSurface step.
@@ -194,6 +202,8 @@ type window struct {
 	settingsHandlers []uint64
 	// contrastHandler is the handler on GNOME's accessibility settings, which are not GTK's.
 	contrastHandler uint64
+	// accentHandler is the handler on GNOME 47+'s interface accent-color setting.
+	accentHandler uint64
 	// wmLayoutHandler is the handler on GNOME's wm.preferences button-layout setting, which is not GTK's.
 	wmLayoutHandler uint64
 	// compositedHandler is the handler on the display's composited property, which outlives the window.
@@ -231,6 +241,12 @@ type window struct {
 	overlayRoomSent bool
 	// popupGap is what GTK takes of a popover's gap to its box (overlaypopup.go).
 	popupGap int32
+	// popupSurfaceSize and popupSurfaceAt track the surface's allocation
+	// relative to its native window so popups re-present only on real surface
+	// resizes or shifts, not on unrelated commits.
+	popupSurfaceSize driver.Size
+	popupSurfaceAt   graphenePoint
+	popupSurfaceSet  bool
 
 	env    driver.Environment
 	envPin func(driver.Environment) driver.Environment
@@ -261,13 +277,15 @@ type window struct {
 	// destroyPending is a WindowDestroy applied during an allocation, which the main loop carries out once GTK has returned from it (requestDestroy).
 	destroyPending bool
 	// releasing guards releaseSurface against re-entry when closeTasks drains a pending destroy.
-	releasing  bool
-	gpuMu      sync.Mutex
-	gpuPending map[driver.NodeID][]driver.GPUFrame
-	gpuPosted  bool
-	gpuClosed  bool
-	gpuSources map[driver.NodeID]*gpuSourceSlot
-	gpuMaxTex  map[driver.NodeID]uint32
+	releasing bool
+	// batchDestroyWeight accumulates viewDestroyWeight across deletes in the current batch drain or layout step.
+	batchDestroyWeight int
+	gpuMu              sync.Mutex
+	gpuPending         map[driver.NodeID][]driver.GPUFrame
+	gpuPosted          bool
+	gpuClosed          bool
+	gpuSources         map[driver.NodeID]*gpuSourceSlot
+	gpuMaxTex          map[driver.NodeID]uint32
 
 	// The main thread's. views is indexed by NodeID.
 	views []*view
@@ -286,6 +304,7 @@ type window struct {
 	backdropClock        uintptr
 	backdropClockHandler uint64
 	entries              map[uintptr]*view
+	caret                caretState
 	natives              map[uintptr]*view // by the objects of hosted widgets
 	appID                string
 	keys                 []driver.KeyBinding
@@ -307,6 +326,8 @@ type window struct {
 	// tickID is the surface's tick callback and watchID the timer watching it while the clock runs; ticked is when the frame clock last ticked.
 	tickID, watchID uint32
 	ticked          time.Time
+	answer          inputAnswer
+	popupSyncPosted bool
 	// frameWanted is set while the app waits for a display frame, by the
 	// engine goroutine; clockOn mirrors ticking for it, as a running clock
 	// serves the frame without a hop to the main loop.
@@ -349,6 +370,7 @@ type window struct {
 
 	components driver.NativeComponents
 	drop       fileDrop
+	valueDrop  valueDrop
 	dragOut    fileDragOut
 
 	// surfaceCursor is the cursor last set on the surface, once surfaceCursorSet: the style's over the view the hit test finds.
@@ -374,12 +396,13 @@ type window struct {
 	barDrag      *barDrag // the bar the pointer drags
 	pinching     *twoFinger
 	// wheelTaker is the view with OnWheel a touchpad scroll goes to.
-	wheelTaker       *view
-	rotating         *twoFinger
-	closing          atomic.Bool
-	watchingTimeZone bool
-	lastWidth        driver.Points
-	lastHeight       driver.Points
+	wheelTaker         *view
+	rotating           *twoFinger
+	closing            atomic.Bool
+	watchingTimeZone   bool
+	watchingSystemWake bool
+	lastWidth          driver.Points
+	lastHeight         driver.Points
 	// wlParent is the Wayland export of wlParentSurface, the portals' parent handle; wlParentExporting tracks an export in flight for a surface, and wlParentWaiters wait for it (parent_wayland.go).
 	wlParent          string
 	wlParentSurface   uintptr
@@ -425,6 +448,13 @@ type window struct {
 	// its glide after the touchpad's fingers lifted.
 	wheeled     *view
 	wheelMotion *scrollbar.Motion
+	// wheelLast is when the last wheel turn or touchpad scroll came,
+	// wheelHoriz whether its raw axis was horizontal, and wheelGesture
+	// whether a touchpad scroll gesture is in progress between scroll-begin
+	// and scroll-end/decelerate (wheelLatched).
+	wheelLast    time.Time
+	wheelHoriz   bool
+	wheelGesture bool
 	// roles are the accessible roles of the views the batch being applied
 	// creates (access.go).
 	roles           map[driver.NodeID]int32
@@ -462,6 +492,8 @@ type window struct {
 	transparent bool
 	// appearance is the one the app forces.
 	appearance driver.Appearance
+	// scrollPerf is a test-only observer measuring a scroll view's placements and snapshots.
+	scrollPerf *scrollPerfObserver
 }
 
 // menuBuild is where a menu's actions go.
@@ -471,7 +503,7 @@ type menuBuild struct {
 	refs   map[uintptr]menuRef
 }
 
-// updateConfig is how the app Run runs updates. Linux has no updater of its own: a check reads the app's appcast, and package updater hands a verified package to the package manager that installed the app, or offers the release's page where none did (selfUpdatable).
+// updateConfig is how the app Run runs updates. Linux has no updater of its own: a check reads the app's appcast, and package updater hands a verified package to the package manager that installed the app or replaces its AppImage, as the app's update policy chose (ResolveUpdates), or offers the release's page.
 var updateConfig updates.Config
 
 // InstalledBy names the sandbox whose store installed the app and updates
@@ -488,11 +520,17 @@ func InstalledBy() string {
 	return ""
 }
 
+// ResolveUpdates finds out, once as the app starts, where the running copy came from and how it updates, which decide, the app's update policy, chooses (updates.ResolveLinux): the sandbox InstalledBy names, the AppImage the app runs from, a read-only store, or the package manager that owns the executable.
+func ResolveUpdates(c updates.Config, decide func(driver.UpdateOrigin) driver.UpdateAction) updates.Config {
+	exe, _ := os.Executable()
+	return updates.ResolveLinux(c, exe, appimage.Path(exe), InstalledBy(), decide)
+}
+
 // Run opens a window showing app and runs GTK's main loop. Call it from
 // main; it returns when the window closes.
 func Run(app engine.App, opts Options) {
 	args := engine.Launched(opts.LaunchFiles)
-	// One copy runs per app ID; an app without one, a test's window, or a dev build runs as many as it is started.
+	// One copy runs per app ID; an app without one, a test's window, or a dev build of an app without single_instance: strict runs as many as it is started.
 	instance, alreadyRunning := claimRunInstance(opts, args)
 	if alreadyRunning {
 		return
@@ -520,9 +558,15 @@ func Run(app engine.App, opts Options) {
 	w.run()
 }
 
-// claimRunInstance claims the single-instance lock for Run unless the app has no ID, opts.SkipSingleInstance is set (nsgo dev), or Run is hosting a test.
+// claimRunInstance claims the single-instance lock for Run unless the app has no ID, opts.SkipSingleInstance is set (nsgo dev) without opts.StrictSingleInstance, or Run is hosting a test.
 func claimRunInstance(opts Options, args engine.Launch) (*instance, bool) {
-	if opts.ID == "" || opts.SkipSingleInstance || opts.test != nil {
+	if opts.ID == "" || opts.test != nil {
+		return nil, false
+	}
+	if opts.StrictSingleInstance {
+		return claimStrictInstance(opts.ID, opts.InstanceKey, args, !opts.SkipSingleInstance)
+	}
+	if opts.SkipSingleInstance {
 		return nil, false
 	}
 	return claimInstance(opts.ID, opts.InstanceKey, args)
@@ -610,6 +654,7 @@ func newWindow(opts Options, embedded bool) *window {
 		epoch:      time.Now(),
 		embedded:   embedded,
 	}
+	w.textGate.workFn = w.perfWork
 	w.animator = driver.NewAnimator(w.animatorReport)
 	w.handle = registerWindow(w)
 	w.chrome.keys = map[string]menuRef{}
@@ -619,14 +664,15 @@ func newWindow(opts Options, embedded bool) *window {
 // startEngine starts app's engine at size.
 func (w *window) startEngine(app engine.App, opts Options, size driver.Size) {
 	eopts := engine.Options{
-		ReadAsset:      imageload.ReadAsset,
-		Updater:        opts.Updates.State(false),
-		Size:           size,
-		Environment:    w.env,
-		NetworkWatcher: networkWatcher{},
-		EnvProbe:       linuxEnvProbe{appID: w.appID},
-		Appearance:     opts.Appearance,
-		Host:           opts.Host,
+		ReadAsset:         imageload.ReadAsset,
+		ReadAssetProgress: imageload.ReadAssetProgress,
+		Updater:           opts.Updates.State(false),
+		Size:              size,
+		Environment:       w.env,
+		NetworkWatcher:    networkWatcher{},
+		EnvProbe:          linuxEnvProbe{appID: w.appID},
+		Appearance:        opts.Appearance,
+		Host:              opts.Host,
 		// The app's own window takes its global shortcuts; a host's widget leaves them to the host.
 		HotKeys:      !w.embedded,
 		Tray:         !w.embedded,
@@ -639,11 +685,13 @@ func (w *window) startEngine(app engine.App, opts Options, size driver.Size) {
 			TitleBar: opts.TitleBar, TitleBarHeight: opts.TitleBarHeight}
 	}
 	eopts.SetDirs(engine.AppDirs(opts.ID))
+	eopts.ConfigDir = engine.AppConfigDir(opts.ID, eopts.DataDir)
 	eopts.UserDir = engine.SystemUserDir(nil)
 	if opts.test != nil {
 		eopts.UseTest(opts.test.options, &opts.test.pin)
 		w.envPin = eopts.Pin
 	}
+	eopts.AllViews = opts.testAllViews
 	linuxCacheDir = eopts.CacheDir
 	if opts.Perf && opts.test == nil || opts.test != nil && opts.test.options.FPS {
 		eopts.Perf = w.startPerf()
@@ -706,6 +754,9 @@ func (w *window) openSurface(cfg driver.SurfaceConfig) {
 	// Applied as the window maps (windowMappedCallback).
 	child.workspaces = cfg.Workspaces
 	child.createWindow(opts)
+	if w.hud != nil && w.opts.Hidden && (cfg.Main || (cfg.Kind == driver.SurfaceWindow && (w.hud.owner == w || w.hud.owner == nil))) {
+		child.adoptPerf(w)
+	}
 	if child.parentWindow != nil {
 		gtkWindowSetTransientFor(child.win, child.parentWindow.win)
 	}
@@ -791,7 +842,7 @@ func NewView(app engine.App, opts Options) (*View, error) {
 	}
 	w := newWindow(opts, true)
 	w.app, w.opts = app, opts
-	w.surface = w.newViewWidget(nil)
+	w.surface = w.newViewWidget(nil, false)
 	gtkWidgetSetHexpand(w.surface, 1)
 	gtkWidgetSetVexpand(w.surface, 1)
 	// Keys reach the surface while the focus is in it, which a press
@@ -857,6 +908,17 @@ func (w *window) closeEditors() {
 	for _, v := range w.views {
 		if v != nil {
 			w.releaseEditor(v)
+		}
+	}
+}
+
+// closeImages cancels in-flight image loads and releases the picture references
+// held by a stopped app window's views so they do not stay pinned in pictures.
+func (w *window) closeImages() {
+	for _, v := range w.views {
+		if v != nil {
+			v.source.reset(driver.ImageSource{})
+			v.placeholder.reset(driver.ImageSource{})
 		}
 	}
 }
@@ -980,6 +1042,7 @@ func (w *window) stop() {
 		w.closing.Store(true)
 	}
 	w.cancelPinchTimeout()
+	w.stopCaretBlink()
 	w.closeText()
 	drainPangoWork(false)
 	w.clearMenuBar()
@@ -988,9 +1051,12 @@ func (w *window) stop() {
 	}
 	w.closeVideos()
 	w.closeEditors()
+	w.closeImages()
 	w.clearBackdrops()
+	w.detachInputAnswer()
 	w.destroyOwnedWindows()
 	w.closeTasks()
+	pictures.evict(0)
 	engine.SyncStorage()
 	if fn, ok := linuxCustomCursorClose.Get(); ok {
 		fn(w)
@@ -1014,7 +1080,7 @@ func (w *window) createWindow(opts Options) {
 	}
 
 	w.box = gtkBoxNew(1, 0) // vertical
-	w.surface = w.newViewWidget(nil)
+	w.surface = w.newViewWidget(nil, false)
 	gtkWidgetSetHexpand(w.surface, 1)
 	gtkWidgetSetVexpand(w.surface, 1)
 	gtkBoxAppend(w.box, w.surface)
@@ -1034,9 +1100,14 @@ func (w *window) createWindow(opts Options) {
 // app's lifecycle change.
 func (w *window) setupSettings() {
 	followPowerProfiles()
+	followPortalAccent()
 	if !w.watchingTimeZone {
 		w.watchingTimeZone = true
 		acquireTimeZoneWatcher()
+	}
+	if !w.watchingSystemWake {
+		w.watchingSystemWake = true
+		acquireSystemWakeWatcher()
 	}
 	gSignalConnect(w.surface, "map", cbMapped, w.handle)
 	gSignalConnect(w.surface, "unmap", cbMapped, w.handle)
@@ -1048,6 +1119,9 @@ func (w *window) setupSettings() {
 	}
 	if settings := gnomeA11ySettingsForWatch(); settings != 0 {
 		w.contrastHandler = gSignalConnect(settings, "changed::high-contrast", cbSettingsChanged, w.handle)
+	}
+	if settings := gnomeAccentSettingsForWatch(); settings != 0 {
+		w.accentHandler = gSignalConnect(settings, "changed::accent-color", cbAccentChanged, w.handle)
 	}
 	if !w.embedded {
 		if settings := gnomeWMLayoutSettingsForWatch(); settings != 0 {
@@ -1186,12 +1260,6 @@ func (w *window) closeTasks() {
 	}
 }
 
-// gIdleApply schedules cb(handle) on the main loop; the callback
-// returns G_SOURCE_REMOVE.
-func gIdleApply(cb uintptr, handle uintptr) {
-	gIdleAdd(cb, handle)
-}
-
 func runCallback(data uintptr) int32 {
 	if w := windowOf(data); w != nil {
 		w.runTasks()
@@ -1253,7 +1321,10 @@ func (w *window) applyBatches() {
 	}
 	w.applying = true
 	w.reapply = false
-	defer func() { w.applying = false }()
+	defer func() {
+		w.applying = false
+		w.flushHeapDestroy()
+	}()
 	done := w.measuring(true)
 	for commits := w.batches.DrainCommits(); len(commits) > 0; commits = w.batches.DrainCommits() {
 		for i, c := range commits {
@@ -1288,7 +1359,7 @@ func (w *window) applyBatches() {
 		w.reapply = false
 	}
 	// Overlays shown, moved or gone past the window: their popups follow.
-	w.syncPopups()
+	w.queuePopupSync()
 	done()
 	w.queueTrayDraw()
 	w.schedulePresent()
@@ -1337,12 +1408,15 @@ func (w *window) shutdown(forced bool) {
 	w.closePopups()
 	w.closing.Store(true)
 	w.cancelPinchTimeout()
+	w.stopCaretBlink()
 	if g := gpus.Load(); g != nil {
 		g.closeAll(w)
 	}
 	w.clearWaylandParent()
 	w.restoreMenuFocus()
 	w.shieldScroll.reset()
+	w.wheelGesture = false
+	w.wheelLast = time.Time{}
 	if forced {
 		w.closeEngine(true)
 		engine.SyncStorage()
@@ -1355,6 +1429,10 @@ func (w *window) shutdown(forced bool) {
 	if w.watchingTimeZone {
 		w.watchingTimeZone = false
 		releaseTimeZoneWatcher()
+	}
+	if w.watchingSystemWake {
+		w.watchingSystemWake = false
+		releaseSystemWakeWatcher()
 	}
 	if fn, ok := linuxAudioClose.Get(); ok {
 		fn(w)
@@ -1460,8 +1538,10 @@ func (w *window) releaseSurface() {
 	}
 	w.releasing = true
 	w.closing.Store(true)
+	w.clearDragOut()
 	w.stopMemoryPressure()
 	w.cancelPinchTimeout()
+	w.stopCaretBlink()
 	// The views still leaving are in w.layouts alone, and the tick that would bury them stopped with the surface.
 	for _, v := range w.layouts {
 		if v.dying {
@@ -1477,6 +1557,7 @@ func (w *window) releaseSurface() {
 		}
 	}
 	w.clearBackdrops()
+	w.detachInputAnswer()
 	w.destroyOwnedWindows()
 	if len(w.settingsHandlers) > 0 {
 		if settings := gtkSettingsGetDefault(); settings != 0 {
@@ -1493,6 +1574,10 @@ func (w *window) releaseSurface() {
 	if w.contrastHandler != 0 {
 		gSignalHandlerDisconnect(gnomeA11ySettingsForWatch(), w.contrastHandler)
 		w.contrastHandler = 0
+	}
+	if w.accentHandler != 0 {
+		gSignalHandlerDisconnect(gnomeAccentSettingsForWatch(), w.accentHandler)
+		w.accentHandler = 0
 	}
 	if w.wmLayoutHandler != 0 {
 		gSignalHandlerDisconnect(gnomeWMLayoutSettingsForWatch(), w.wmLayoutHandler)
@@ -1520,8 +1605,17 @@ func (w *window) releaseSurface() {
 		gObjectUnref(w.surface)
 	}
 	w.win, w.surface = 0, 0
+	w.batchDestroyWeight = 0
 	windowHandles.Delete(w.handle)
 	updateAppSurface()
+	recordSurfaceHeapDestroy()
+}
+
+func (w *window) flushHeapDestroy() {
+	if weight := w.batchDestroyWeight; weight > 0 {
+		w.batchDestroyWeight = 0
+		recordHeapDestroy(weight)
+	}
 }
 
 func (w *window) view(id driver.NodeID) *view {
@@ -1536,7 +1630,12 @@ func (w *window) apply(b *driver.MountBatch) {
 	w.devGeometry.Begin(b.GeometryVersion)
 	defer func() { w.devGeometry.End(); w.reportGeometry() }()
 	w.batch++
-	var rescroll, loads, labels, removed []*view
+	var rescroll, loads, labels, removed, scrollSync []*view
+	queueScrollSync := func(sv *view) {
+		if sv != nil && !sv.deleted && sv.kind == driver.KindScroll && !slices.Contains(scrollSync, sv) {
+			scrollSync = append(scrollSync, sv)
+		}
+	}
 	var focusSingles, focusSubtrees []*view
 	var focusTreeDirty, pointerTargetsDirty, cursorDirty, inputRegionDirty bool
 	type focusChange struct {
@@ -1813,16 +1912,21 @@ func (w *window) apply(b *driver.MountBatch) {
 			}
 			continue
 		case driver.ItemImageCacheLimit:
+			imageload.SetCacheLimit(it.Bytes)
+			pictures.setLimit(it.Bytes)
 			if fn, ok := linuxCanvasLimit.Get(); ok {
 				fn(w, it.Bytes)
 			}
 			continue
 		case driver.ItemTrimMemory:
 			imageload.Trim()
+			pictures.evict(0)
 			w.releaseRasterCache()
 			if fn, ok := linuxCanvasTrim.Get(); ok {
 				fn(w)
 			}
+			w.batchDestroyWeight = 0
+			trimCHeapNow()
 			continue
 		case driver.ItemKeymap:
 			started := it.HeldKeys && !w.heldKeys
@@ -1879,7 +1983,11 @@ func (w *window) apply(b *driver.MountBatch) {
 		switch it.Kind {
 		case driver.ItemInsert:
 			if p := w.view(it.Parent); p != nil {
+				oldParent := v.parent
 				v.detach()
+				if oldParent != nil && oldParent != p && oldParent.kind == driver.KindScroll {
+					queueScrollSync(oldParent)
+				}
 				at := len(p.children)
 				before := w.view(it.Before)
 				if before != nil {
@@ -1891,7 +1999,14 @@ func (w *window) apply(b *driver.MountBatch) {
 				}
 				p.children = slices.Insert(p.children, at, v)
 				v.parent = p
-				w.insertWidget(p, v, before)
+				w.keyframeChanged(v)
+				if v.style.BlendMode != driver.BlendNormal {
+					p.blendingChildren++
+				}
+				if w.insertWidget(p, v, before, at) {
+					queueScrollSync(p)
+				}
+				w.keyframeChanged(p)
 				w.inserted(v, p, lb)
 				if v.kind == driver.KindModal || w.modalCount > 0 {
 					focusTreeDirty = true
@@ -1905,9 +2020,13 @@ func (w *window) apply(b *driver.MountBatch) {
 				}
 			}
 		case driver.ItemRemove:
+			oldParent := v.parent
 			v.detach()
 			w.unparentWidget(v.widget)
 			v.allocated = false
+			if oldParent != nil && oldParent.kind == driver.KindScroll && (len(oldParent.sticky) > 0 || v.style.BlendMode != driver.BlendNormal || oldParent.scrollContent == 0) {
+				queueScrollSync(oldParent)
+			}
 			removed = append(removed, v)
 			if v.kind == driver.KindModal || w.modalCount > 0 {
 				focusTreeDirty = true
@@ -1916,6 +2035,8 @@ func (w *window) apply(b *driver.MountBatch) {
 		case driver.ItemDelete:
 			w.animator.Forget(v.id)
 			isModal := v.kind == driver.KindModal
+			oldParent := v.parent
+			hadBlend := v.style.BlendMode != driver.BlendNormal
 			id := v.id
 			switch {
 			case v.parent != nil && v.parent.dying:
@@ -1924,6 +2045,9 @@ func (w *window) apply(b *driver.MountBatch) {
 				w.retire(v, lb)
 			default:
 				w.delete(v)
+			}
+			if oldParent != nil && !oldParent.deleted && oldParent.kind == driver.KindScroll && (len(oldParent.sticky) > 0 || hadBlend || oldParent.scrollContent == 0) {
+				queueScrollSync(oldParent)
 			}
 			if isModal || w.modalCount > 0 {
 				focusTreeDirty = true
@@ -1958,6 +2082,21 @@ func (w *window) apply(b *driver.MountBatch) {
 			oldStyle := v.style
 			hadTransition := v.transition != nil
 			w.setStyle(v, it.ViewStyle)
+			if (oldStyle.BlendMode != driver.BlendNormal) != (v.style.BlendMode != driver.BlendNormal) {
+				if p := v.parent; p != nil {
+					if v.style.BlendMode != driver.BlendNormal {
+						p.blendingChildren++
+					} else {
+						p.blendingChildren--
+					}
+					if p.kind == driver.KindScroll {
+						queueScrollSync(p)
+					}
+				}
+			}
+			if v.kind == driver.KindScroll && (oldStyle.ChildPerspective != v.style.ChildPerspective || hadTransition != (v.transition != nil)) {
+				queueScrollSync(v)
+			}
 			if v.style.Hidden != oldStyle.Hidden {
 				w.accessChanged(v)
 				w.showWidget(v)
@@ -2012,6 +2151,7 @@ func (w *window) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemInput:
 			w.configure(v, it.Input())
+			w.keyframeChanged(v)
 			focusSingles = append(focusSingles, v)
 		case driver.ItemInputValue:
 			w.setValue(v, it.Value, it.Count)
@@ -2044,19 +2184,24 @@ func (w *window) apply(b *driver.MountBatch) {
 				oldDrag := v.props.WindowDrag
 				oldSel := v.props.Selectable
 				oldArea := v.props.SelectionArea
+				oldAcceptsValue := v.props.AcceptsValueDrop
 				if v.props.LabelledBy != it.ViewProps.LabelledBy {
 					labels = append(labels, v)
 				}
 				v.props = *it.ViewProps
+				w.keyframeChanged(v)
 				if v.props.Disabled && w.drop.over == v {
 					w.setDropOver(nil)
+				}
+				w.setValueDropProps(v, oldAcceptsValue)
+				if v.props.PointerEvents != oldPE {
+					w.setViewPass(v, v.props.PointerEvents == driver.PointerEventsBoxNone)
+					w.syncCanTarget(v)
+					pointerTargetsDirty, cursorDirty, inputRegionDirty = true, true, true
 				}
 				w.accessChanged(v)
 				if v.focusStopSelf() != oldStop {
 					focusSingles = append(focusSingles, v)
-				}
-				if v.props.PointerEvents != oldPE {
-					pointerTargetsDirty, cursorDirty, inputRegionDirty = true, true, true
 				}
 				if v.props.Selectable != oldSel || v.props.SelectionArea != oldArea {
 					cursorDirty = true
@@ -2083,7 +2228,11 @@ func (w *window) apply(b *driver.MountBatch) {
 			w.refreshChanged(v)
 			rescroll = append(rescroll, v) // insets change the offsets
 		case driver.ItemScrollContent:
+			oldSize := v.size
 			v.size = it.Size
+			if v.scrollContent != 0 && v.size != oldSize && v.widget != 0 {
+				w.queueAllocate(v.widget)
+			}
 			w.changed(v)
 			rescroll = append(rescroll, v)
 		case driver.ItemFocus, driver.ItemBlur:
@@ -2194,12 +2343,16 @@ func (w *window) apply(b *driver.MountBatch) {
 		focusTreeDirty = true
 		pointerTargetsDirty, cursorDirty, inputRegionDirty = true, true, true
 	}
+	for _, v := range scrollSync {
+		w.syncScrollContent(v)
+	}
 	for _, v := range labels {
 		w.updateLabelRelation(v)
 	}
 	// Bindings change with the batch, and its views exist now.
 	w.showAnimated()
 	w.updateDropTarget()
+	w.updateValueDropTarget()
 	for _, v := range rescroll {
 		// Late commits retain the refresh room even after its animation ends.
 		if !v.deleted {
@@ -2281,7 +2434,7 @@ func (w *window) create(id driver.NodeID, kind driver.ViewKind) {
 	// A new view has the default style and no props or events: the core
 	// sends them only when they differ.
 	v := &view{win: w, id: id, kind: kind, style: driver.DefaultViewStyle, born: w.batch}
-	v.widget = w.newViewWidget(v)
+	v.widget = w.newViewWidget(v, false)
 	w.views[id] = v
 	if kind == driver.KindModal {
 		w.modalCount++
@@ -2312,8 +2465,11 @@ func (w *window) setRoot(id driver.NodeID) {
 // delete drops v and its subtree. The engine deletes the children too,
 // so they are detached but their own items release what they hold.
 func (w *window) delete(v *view) {
-	if !v.deleted && v.kind == driver.KindModal {
-		w.modalCount--
+	if !v.deleted {
+		w.batchDestroyWeight += viewDestroyWeight(v.kind)
+		if v.kind == driver.KindModal {
+			w.modalCount--
+		}
 	}
 	if sh := shaders.Load(); sh != nil {
 		sh.release(w, v)
@@ -2332,6 +2488,7 @@ func (w *window) delete(v *view) {
 			w.wheelMotion = nil
 		}
 		w.wheeled = nil
+		w.wheelLast = time.Time{}
 	}
 	if w.wheelTaker == v {
 		w.wheelTaker = nil
@@ -2341,6 +2498,8 @@ func (w *window) delete(v *view) {
 		c.parent = nil
 	}
 	v.children = nil
+	v.scrollContentSplit = 0
+	v.blendingChildren = 0
 	if v.text != nil {
 		v.text.Release()
 		v.text = nil
@@ -2399,6 +2558,12 @@ func (w *window) windowCommand(c *driver.WindowCommand) {
 		w.chrome.titleBar = c.TitleBar
 		w.chrome.height = c.Height
 		w.caption.hover, w.caption.pressed = caption.None, caption.None
+		if w.captionButtons() {
+			w.snapCaptionFade(time.Now(), w.currentCaptionLook())
+		} else {
+			clear(w.caption.fades[:])
+		}
+		w.redrawCaption()
 		w.applyDecorations()
 		w.showMenuBar()
 		w.applyTitleBarColor()
@@ -2544,28 +2709,47 @@ func (w *window) moveOffset(v *view, offset driver.Point) {
 }
 
 // wheel scrolls the innermost scroll view under at that can move in the
-// wheel's direction. dx and dy are GTK's scroll deltas in points. A
-// mouse wheel's turns ease there (wheelEase) unless the user turned
-// animation effects off; a touchpad's follow the fingers.
+// wheel's direction. dx and dy are discrete wheel notches when eased is
+// true, and surface points when eased is false. A mouse wheel's turns
+// ease there (wheelEase) unless the user turned animation effects off;
+// a touchpad's follow the fingers.
 func (w *window) wheel(at driver.Point, dx, dy float64, eased bool) {
 	root := w.view(w.root)
 	if root == nil {
 		return
 	}
 	w.stopWheelGlide()
-	if dy != 0 {
+	if eased {
+		w.wheelGesture = false
+	}
+	under := scrollsAt(root, at, nil)
+	now := time.Now()
+	horiz := math.Abs(dx) > math.Abs(dy)
+	latched := w.wheelLatched(under, eased, horiz, now)
+	if latched == nil && dy != 0 {
 		hitScrolls, _ := viewsAt(root, at, func(v *view) bool {
 			return v.kind == driver.KindScroll || v.kind == driver.KindInput && v.textView != 0
 		}, nil)
 		if n := len(hitScrolls); n > 0 && hitScrolls[n-1].kind == driver.KindInput {
-			if w.wheelInput(hitScrolls[n-1], dy) {
+			if w.wheelInput(hitScrolls[n-1], dy, eased) {
+				w.wheeled = nil
+				w.wheelLast = time.Time{}
 				return
 			}
 		}
 	}
-	under := scrollsAt(root, at, nil)
+	if latched != nil {
+		under = []*view{latched}
+		w.wheelLast = now
+	} else {
+		w.wheeled = nil
+		w.wheelLast = time.Time{}
+	}
+	if eased && dx == 0 && wheelSideways(under, dy) {
+		dx, dy = dy, 0
+	}
 	if eased && !w.motionReduced() {
-		w.wheelEase(under, dx, dy)
+		w.wheelEase(under, dx, dy, horiz, now)
 		return
 	}
 	for _, v := range slices.Backward(under) {
@@ -2573,33 +2757,104 @@ func (w *window) wheel(at driver.Point, dx, dy float64, eased bool) {
 			continue
 		}
 		offset := v.offset
+		d := v.wheelDelta(dx, dy, eased)
 		if v.scroll.Zooms() {
 			if dx == 0 && dy == 0 {
 				continue
 			}
-			offset.X += driver.Points(dx)
-			offset.Y += driver.Points(dy)
+			offset.X += d.X
+			offset.Y += d.Y
 		} else if v.scroll.Horizontal {
 			if dx == 0 {
 				continue
 			}
-			offset.X += driver.Points(dx)
+			offset.X += d.X
 		} else {
 			if dy == 0 {
 				continue
 			}
-			offset.Y += driver.Points(dy)
+			offset.Y += d.Y
 		}
 		from := v.offset
 		w.stopWheelScrolls(under, v)
 		w.interruptScrollAnimation(v) // the wheel takes over
 		if w.scrollTo(v, offset) {
 			w.wheeled = v
+			w.wheelLast = now
+			w.wheelHoriz = horiz
 			w.wheelTurned(v, v.offset.X-from.X+v.offset.Y-from.Y)
 			return
 		}
 	}
 	w.stopWheelScrolls(under, nil)
+}
+
+// wheelLatchGap is the longest pause between wheel notches that keeps them
+// on the view the last one moved, as on macOS.
+const wheelLatchGap = 200 * time.Millisecond
+
+// wheelLatched is the scroll view a wheel turn or touchpad scroll at now
+// stays on, or nil when it finds its view anew among under, innermost
+// last: an active touchpad gesture (between wheelBegin and wheelEnd)
+// stays on the view it moved however long it pauses, while wheel notches
+// (and smooth scrolls outside a gesture) stay on it while they come
+// within wheelLatchGap and the pointer stays over it, matching the wheel
+// axis for notches, so a view the content brings under the pointer does
+// not take a scroll already going. A latched view at its edge takes the
+// scroll without moving, as no other view moves in the same scroll.
+func (w *window) wheelLatched(under []*view, notches, horiz bool, now time.Time) *view {
+	v := w.wheeled
+	if v == nil || v.deleted {
+		return nil
+	}
+	if !notches && w.wheelGesture {
+		return v
+	}
+	if now.Sub(w.wheelLast) > wheelLatchGap || !slices.Contains(under, v) {
+		return nil
+	}
+	if notches && w.wheelHoriz != horiz {
+		return nil
+	}
+	return v
+}
+
+// wheelSideways reports whether a mouse wheel's vertical turn of dy moves a
+// horizontal scroll view among under, innermost last, as no view scrolling
+// vertically there can scroll: a row that only scrolls sideways takes the
+// wheel, as on the web and in GTK's own scrolled windows.
+func wheelSideways(under []*view, dy float64) bool {
+	if dy == 0 {
+		return false
+	}
+	sideways := false
+	for _, v := range under {
+		if v.scroll.Behavior.NoScroll {
+			continue
+		}
+		if v.scroll.Zooms() {
+			ylo, yhi := scrollbar.ZoomAxisLimits(&v.scroll, v.frame.Size, v.size, v.zoomScale(), false)
+			if yhi > ylo {
+				return false
+			}
+			continue
+		}
+		if !v.scroll.Horizontal {
+			lo, hi := scrollbar.Limits(&v.scroll, v.frame.Size, v.size, false)
+			if hi > lo {
+				return false
+			}
+			continue
+		}
+		d := v.wheelDelta(dy, 0, true)
+		base, _ := scrollbar.WheelBase(&v.scroll, v.frame.Size, v.size, v.zoomScale(), v.offset, v.wheeling, d, false)
+		to := base
+		to.X += d.X
+		if v.clampOffset(to, false) != base {
+			sideways = true
+		}
+	}
+	return sideways
 }
 
 // background is the color behind v: its own or its nearest ancestor's.

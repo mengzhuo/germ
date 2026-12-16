@@ -1,7 +1,7 @@
 //go:build !nsgo_noimagedecode
 
 // Package imagedecode decodes image bytes into premultiplied pixels for
-// the backends that decode images themselves: PNG, JPEG, GIF and WebP,
+// the backends that decode images themselves: PNG, JPEG, BMP, GIF and WebP,
 // animated GIF and WebP with every frame composited, and SVG drawn by a
 // rasterizer of its own from core.ParseSVG's drawing, as NSH's svg module
 // draws with resvg. It is pure Go, so every target decodes alike.
@@ -16,6 +16,7 @@ package imagedecode
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -24,9 +25,12 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"math"
+	"os"
 	"time"
 
+	"golang.org/x/image/bmp"
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/webp"
 
@@ -72,37 +76,6 @@ var (
 	// than a document may ask for.
 	ErrTooComplex = svgdecode.ErrTooComplex
 )
-
-// Format is an image file format.
-type Format uint8
-
-const (
-	Unknown Format = iota
-	PNG
-	JPEG
-	GIF
-	WebP
-	SVG
-	KTX2
-)
-
-func (f Format) String() string {
-	switch f {
-	case PNG:
-		return "PNG"
-	case JPEG:
-		return "JPEG"
-	case GIF:
-		return "GIF"
-	case WebP:
-		return "WebP"
-	case SVG:
-		return "SVG"
-	case KTX2:
-		return "KTX2"
-	}
-	return "unknown"
-}
 
 // Layout is the byte order of a pixel. Pixels are always premultiplied.
 type Layout uint8
@@ -176,9 +149,15 @@ func Sniff(data []byte) Format {
 		return GIF
 	case len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && string(data[8:12]) == "WEBP":
 		return WebP
+	case len(data) >= 18 && string(data[:2]) == "BM" && binary.LittleEndian.Uint32(data[6:]) == 0:
+		// DIB headers supported by x/image/bmp: BITMAPINFOHEADER, V4 and V5.
+		switch binary.LittleEndian.Uint32(data[14:]) {
+		case 40, 108, 124:
+			return BMP
+		}
 	case driver.IsKTX2(data):
 		return KTX2
-	case sniffSVG(data):
+	case svgdecode.Sniff(data):
 		return SVG
 	}
 	return Unknown
@@ -195,7 +174,7 @@ func Decode(data []byte, opts Options) (img *Image, err error) {
 	switch format {
 	case PNG:
 		img, err = decodePNG(data, opts.Straight, opts.Still)
-	case JPEG:
+	case JPEG, BMP:
 		img, err = decodeStill(data, format, opts.Straight)
 	case GIF:
 		img, err = decodeGIF(data, opts.Still)
@@ -246,6 +225,8 @@ func Size(data []byte) (size driver.Size, err error) {
 	switch Sniff(data) {
 	case PNG:
 		cfg, err = png.DecodeConfig(bytes.NewReader(data))
+	case BMP:
+		cfg, err = bmp.DecodeConfig(bytes.NewReader(data))
 	case JPEG:
 		cfg, err = jpeg.DecodeConfig(bytes.NewReader(data))
 	case GIF:
@@ -270,11 +251,58 @@ func Size(data []byte) (size driver.Size, err error) {
 	return driver.Size{Width: driver.Points(cfg.Width), Height: driver.Points(cfg.Height)}, nil
 }
 
-// decodeStill decodes a PNG or a JPEG.
+// SizeFile returns an image file's size as Size does, streaming only its
+// leading header bytes from disk instead of loading the whole file onto Go's
+// heap. For SVG or unknown formats it returns ErrFormat so callers can fall
+// back to full-document SVG parsing or a platform decoder.
+func SizeFile(path string) (size driver.Size, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			size, err = driver.Size{}, fmt.Errorf("imagedecode: decoder panicked: %v", r)
+		}
+	}()
+	f, err := os.Open(path)
+	if err != nil {
+		return driver.Size{}, err
+	}
+	defer f.Close()
+	var hdr [4096]byte
+	n, rerr := io.ReadFull(f, hdr[:])
+	if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+		return driver.Size{}, rerr
+	}
+	head := hdr[:n]
+	var cfg image.Config
+	switch Sniff(head) {
+	case PNG:
+		cfg, err = png.DecodeConfig(io.MultiReader(bytes.NewReader(head), f))
+	case BMP:
+		cfg, err = bmp.DecodeConfig(io.MultiReader(bytes.NewReader(head), f))
+	case JPEG:
+		cfg, err = jpeg.DecodeConfig(io.MultiReader(bytes.NewReader(head), f))
+	case GIF:
+		cfg, err = gif.DecodeConfig(io.MultiReader(bytes.NewReader(head), f))
+	case WebP:
+		cfg, err = webp.DecodeConfig(io.MultiReader(bytes.NewReader(head), f))
+	case KTX2:
+		return driver.KTX2Size(head)
+	default:
+		return driver.Size{}, ErrFormat
+	}
+	if err != nil {
+		return driver.Size{}, err
+	}
+	return driver.Size{Width: driver.Points(cfg.Width), Height: driver.Points(cfg.Height)}, nil
+}
+
+// decodeStill decodes a PNG, JPEG or BMP.
 func decodeStill(data []byte, format Format, straight bool) (*Image, error) {
 	decodeConfig, decode := png.DecodeConfig, png.Decode
-	if format == JPEG {
+	switch format {
+	case JPEG:
 		decodeConfig, decode = jpeg.DecodeConfig, jpeg.Decode
+	case BMP:
+		decodeConfig, decode = bmp.DecodeConfig, bmp.Decode
 	}
 	cfg, err := decodeConfig(bytes.NewReader(data))
 	if err != nil {
@@ -387,18 +415,18 @@ func premultiplied(m image.Image) *image.RGBA {
 // swapRB turns RGBA pixels into BGRA ones, or back.
 func swapRB(pix []byte) { svgdecode.SwapRB(pix) }
 
-// frameDelay returns how long a frame of an animation shows, as browsers
+// FrameDelay returns how long a frame of an animation shows, as browsers
 // time them.
-func frameDelay(d time.Duration) time.Duration {
+func FrameDelay(d time.Duration) time.Duration {
 	if d <= 10*time.Millisecond {
 		return 100 * time.Millisecond
 	}
 	return d
 }
 
-// animationOutputSize returns the frame dimensions (outW, outH) that fit
+// AnimationOutputSize returns the frame dimensions (outW, outH) that fit
 // keep frames within MaxAnimationBytes while preserving aspect ratio.
-func animationOutputSize(w, h, keep int) (int, int) {
+func AnimationOutputSize(w, h, keep int) (int, int) {
 	if keep <= 1 || w <= 0 || h <= 0 {
 		return w, h
 	}

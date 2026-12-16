@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	projectcfg "github.com/nsgo-dev/nsgo/project"
 )
 
 // override is a flag that remembers whether the user gave it, so nsgo dev
@@ -74,26 +76,23 @@ func boolFlag(fs *flag.FlagSet, name, usage string) *boolOverride {
 	return o
 }
 
-// overrides are the app values nsgo.yaml gives, as flags shared by nsgo dev
-// and nsgo build.
-type overrides struct {
+// appFlags set the app identity and versions used by dev, build and
+// direct update preflight. The installer slug can depend on the name or ID.
+type appFlags struct {
 	name, id, version *override[string]
 	buildNumber       *override[int]
-	// plugins are -plugin's flags, a plugin's setting each (parsePluginFlags).
-	plugins *[]string
 }
 
-func bindOverrides(fs *flag.FlagSet) *overrides {
-	return &overrides{
+func bindAppFlags(fs *flag.FlagSet) *appFlags {
+	return &appFlags{
 		name:        stringFlag(fs, "name", "the app `name` (default: nsgo.yaml's name)"),
 		id:          stringFlag(fs, "id", "the bundle `id` (default: nsgo.yaml's id)"),
 		version:     stringFlag(fs, "version", "the app `version` (default: nsgo.yaml's version)"),
 		buildNumber: intFlag(fs, "build-number", "the build's `number`, CFBundleVersion and Android's versionCode (default: nsgo.yaml's build_number)"),
-		plugins:     stringListFlag(fs, "plugin", "set a plugin's `name.setting=value` over nsgo.yaml's plugins, as -plugin tsx.limits=default; repeatable"),
 	}
 }
 
-func (o *overrides) apply(p *project) {
+func (o *appFlags) apply(p *project) error {
 	o.name.replace(&p.Name)
 	// A generated ID follows the name, as it does when nsgo.yaml is read.
 	if p.idDefault {
@@ -102,8 +101,26 @@ func (o *overrides) apply(p *project) {
 	o.id.replace(&p.ID)
 	o.version.replace(&p.Version)
 	o.buildNumber.replace(&p.BuildNumber)
+	return p.ValidateIdentity()
+}
+
+// overrides add plugin settings to the app flags for dev and build.
+type overrides struct {
+	*appFlags
+	plugins *[]string
+}
+
+func bindOverrides(fs *flag.FlagSet) *overrides {
+	return &overrides{
+		appFlags: bindAppFlags(fs),
+		plugins:  stringListFlag(fs, "plugin", "set a plugin's `name.setting=value` over nsgo.yaml's plugins, as -plugin tsx.limits=default; repeatable"),
+	}
+}
+
+func (o *overrides) apply(p *project) error {
 	p.pluginFlags = slices.Clone(*o.plugins)
 	p.pluginsResolved = false
+	return o.appFlags.apply(p)
 }
 
 // devFlags are nsgo dev's flags; those that name an nsgo.yaml value replace
@@ -202,31 +219,75 @@ func (f *devFlags) options() devOptions {
 		highlight: f.highlight, devtools: f.devtools, layout: string(f.layout), automation: f.auto, fps: f.fps, lang: f.lang, clip: f.clip, profile: f.profile, services: f.services}
 }
 
-func (f *devFlags) apply(p *project) {
-	f.overrides.apply(p)
+func (f *devFlags) apply(p *project) error {
+	if err := f.overrides.apply(p); err != nil {
+		return err
+	}
 	f.target.replace(&p.Dev.Target)
 	if f.hotReload.set {
 		p.Dev.HotReload = &f.hotReload.value
 	}
 	f.panel.replace(&p.Dev.Panel)
+	return nil
+}
+
+// releaseFlags select the artifacts build writes and update preflight
+// expects. Keep execution and signing options on build alone.
+type releaseFlags struct {
+	targets *override[string]
+	output  *override[string]
+	install *boolOverride
+	skip    *override[[]string]
+	channel *override[string]
+	stream  string
+	rollout *override[time.Duration]
+}
+
+func bindReleaseFlags(fs *flag.FlagSet) *releaseFlags {
+	f := &releaseFlags{}
+	f.targets = stringFlag(fs, "target", "comma-separated `targets`: all for every platform Go and Xcode build, miniprogram for every mini program, minigame for every mini game, or their names; a bare OS such as windows builds both its architectures (default: nsgo.yaml's build.targets)")
+	f.output = stringFlag(fs, "output", "the `output` directory (default: nsgo.yaml's build.output)")
+	f.install = boolFlag(fs, "installers", "package macOS, Windows and Linux targets for users to install: a disk image, a Windows installer, Debian and Arch packages (default: nsgo.yaml's build.installers, else true)")
+	f.skip = bindOverride(fs, "skip-installers", "skip installers for comma-separated desktop `systems`: macos, windows or linux (default: nsgo.yaml's build.skip_installers)", func(s string) ([]string, error) {
+		if s == "" {
+			return nil, nil
+		}
+		systems := strings.Split(s, ",")
+		return systems, projectcfg.ValidateSkipInstallers(systems)
+	})
+	f.channel = stringFlag(fs, "channel", "the `channel` the packages are handed out through, which decides how they update: direct, store, steam or none (default: nsgo.yaml's updates.channel)")
+	fs.StringVar(&f.stream, "release-channel", "", "the release `channel`, such as beta, the appcasts offer this release on: only users who opted into it with updater.SetChannel are offered it (default: the default stream)")
+	f.rollout = bindOverride(fs, "phased-rollout", "roll out in seven groups one `interval` apart, such as 24h, for automatic checks (0 for everyone at once)", time.ParseDuration)
+	return f
+}
+
+func (f *releaseFlags) apply(p *project) {
+	if f.targets.set {
+		p.Build.Targets = strings.Split(f.targets.value, ",")
+		p.buildAll = slices.Contains(p.Build.Targets, "all")
+	}
+	if f.output.set {
+		p.Build.Output = p.resolve(f.output.value)
+	}
+	if f.install.set {
+		p.Build.Installers = &f.install.value
+	}
+	f.skip.replace(&p.Build.SkipInstallers)
+	f.channel.replace(&p.Updates.Channel)
+	p.releaseChannel = f.stream
+	f.rollout.replace(&p.phasedRollout)
 }
 
 // buildFlags are nsgo build's flags; those that name an nsgo.yaml value
 // replace it when the user gives them.
 type buildFlags struct {
 	*overrides
-	targets        *override[string]
-	output         *override[string]
+	*releaseFlags
 	ldflags        *[]string
 	open           *boolOverride
-	install        *boolOverride
-	skip           *override[[]string]
 	jobs           *override[int]
-	channel        *override[string]
 	androidChannel string
 	notes          string
-	stream         string
-	rollout        time.Duration
 	run            bool
 	embed          bool
 	release        bool
@@ -238,25 +299,12 @@ type buildFlags struct {
 }
 
 func bindBuildFlags(fs *flag.FlagSet) *buildFlags {
-	f := &buildFlags{overrides: bindOverrides(fs)}
-	f.targets = stringFlag(fs, "target", "comma-separated `targets`: all for every platform Go and Xcode build, miniprogram for every mini program, minigame for every mini game, or their names; a bare OS such as windows builds both its architectures (default: nsgo.yaml's build.targets)")
-	f.output = stringFlag(fs, "output", "the `output` directory (default: nsgo.yaml's build.output)")
+	f := &buildFlags{overrides: bindOverrides(fs), releaseFlags: bindReleaseFlags(fs)}
 	f.ldflags = stringListFlag(fs, "ldflags", "add app linker `flags` to nsgo.yaml's build.ldflags, as go build's -ldflags takes them; repeat for more")
 	f.open = boolFlag(fs, "open", "open the output directory (default: nsgo.yaml's build.open)")
-	f.install = boolFlag(fs, "installers", "package macOS, Windows and Linux targets for users to install: a disk image, a Windows installer, Debian and Arch packages (default: nsgo.yaml's build.installers, else true)")
-	f.skip = bindOverride(fs, "skip-installers", "skip installers for comma-separated desktop `systems`: macos, windows or linux (default: nsgo.yaml's build.skip_installers)", func(s string) ([]string, error) {
-		if s == "" {
-			return nil, nil
-		}
-		systems := strings.Split(s, ",")
-		return systems, validateSkipInstallers(systems)
-	})
 	f.jobs = intFlag(fs, "jobs", "how many targets build at once, sharing compile workers across them (default: nsgo.yaml's build.jobs, else half the CPUs)")
-	f.channel = stringFlag(fs, "channel", "the `channel` the packages are handed out through, which decides how they update: direct, store, steam or none (default: nsgo.yaml's updates.channel)")
 	fs.StringVar(&f.androidChannel, "android-channel", "", "build signed Android APKs for configured android.channels `names` (comma-separated, or all)")
 	fs.StringVar(&f.notes, "release-notes", "", "a Markdown `file` of the release's notes, which the appcasts carry for the update prompts to show")
-	fs.StringVar(&f.stream, "release-channel", "", "the release `channel`, such as beta, the appcasts offer this release on: only users who opted into it with updater.SetChannel are offered it (default: the default stream)")
-	fs.DurationVar(&f.rollout, "phased-rollout", 0, "roll this release out in seven groups of installations, one more each `interval`, such as 24h, to automatic checks; manual checks get it at once (default: everyone at once)")
 	fs.BoolVar(&f.run, "run", false, "start the package built for this machine: the app, the iPhone's, simulator's or Android device's, or the site served")
 	fs.StringVar(&f.device, "device", "", "the `device` -run starts the package on: an iPhone's name, UDID, serial or ECID, a simulator's name or UDID, or an adb serial or emulator's AVD name (default: the only one connected, or the booted simulator)")
 	fs.StringVar(&f.team, "team", "", "the Apple developer `team` -run signs the iPhone's package with (default: the team Xcode last used)")
@@ -268,33 +316,24 @@ func bindBuildFlags(fs *flag.FlagSet) *buildFlags {
 	return f
 }
 
-func (f *buildFlags) apply(p *project) {
-	f.overrides.apply(p)
-	if f.targets.set {
-		p.Build.Targets = strings.Split(f.targets.value, ",")
-		p.buildAll = slices.Contains(p.Build.Targets, "all")
+func (f *buildFlags) apply(p *project) error {
+	if err := f.overrides.apply(p); err != nil {
+		return err
 	}
-	if f.output.set {
-		p.Build.Output = p.resolve(f.output.value)
-	}
+	f.releaseFlags.apply(p)
 	if f.open.set {
 		p.Build.Open = &f.open.value
 	}
-	if f.install.set {
-		p.Build.Installers = &f.install.value
-	}
-	f.skip.replace(&p.Build.SkipInstallers)
 	f.jobs.replace(&p.Build.Jobs)
-	f.channel.replace(&p.Updates.Channel)
 	p.androidChannel = f.androidChannel
 	if f.notes != "" {
 		p.updatesNotes, _ = filepath.Abs(f.notes)
 	}
-	p.releaseChannel, p.phasedRollout = f.stream, f.rollout
 	p.Build.LDFlags = append(p.Build.LDFlags, (*f.ldflags)...)
 	p.buildRun, p.buildEmbed, p.buildDynamic = f.run, f.embed, f.dynamic
 	p.buildReleaseTags = f.release
 	p.buildPanel = f.panel
 	p.buildDevice, p.buildTeam = f.device, f.team
 	f.sign.apply(p)
+	return nil
 }

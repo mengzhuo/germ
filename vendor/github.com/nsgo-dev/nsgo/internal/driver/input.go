@@ -10,6 +10,68 @@ type TextRange struct {
 	Start, End int
 }
 
+// CompositionClause is a part of an input method's composition that the
+// input method styles on its own, as Windows' TSF display attributes say:
+// the dotted line under what is still being typed, the bold one under the
+// clause it converts.
+type CompositionClause struct {
+	// Range is the clause's part of the composition's text, in UTF-16
+	// units.
+	Range TextRange
+	// Underline is the line the input method draws under the clause.
+	Underline CompositionUnderline
+	// Thick says the line is bold.
+	Thick bool
+	// Color, Background and LineColor are the clause's text, fill and
+	// line colors, 0 for the field's own.
+	Color, Background, LineColor Color
+}
+
+// CompositionUnderline is the line under a composition's clause.
+type CompositionUnderline uint8
+
+const (
+	// CompositionUnderlineSolid is a solid line, what a field draws under
+	// a composition its input method does not style.
+	CompositionUnderlineSolid CompositionUnderline = iota
+	CompositionUnderlineDotted
+	CompositionUnderlineDashed
+	CompositionUnderlineWavy
+	// CompositionUnderlineNone is no line.
+	CompositionUnderlineNone
+)
+
+// Segments returns the pieces of the line from x0 to x1, width thick, for
+// a view that draws a composition itself: each piece's start, end and
+// offset down from the line's top. A dotted line is square dots a dot
+// apart, a dashed one dashes three dots long two apart, and a wavy one
+// dots alternating up and down; none is no piece.
+func (u CompositionUnderline) Segments(x0, x1, width float32) [][3]float32 {
+	if x1 <= x0 || width <= 0 {
+		return nil
+	}
+	var on, off float32
+	switch u {
+	case CompositionUnderlineNone:
+		return nil
+	case CompositionUnderlineDotted, CompositionUnderlineWavy:
+		on, off = width, width
+	case CompositionUnderlineDashed:
+		on, off = 3*width, 2*width
+	default:
+		return [][3]float32{{x0, x1, 0}}
+	}
+	var pieces [][3]float32
+	for i, x := 0, x0; x < x1; i, x = i+1, x+on+off {
+		var dy float32
+		if u == CompositionUnderlineWavy && i%2 == 1 {
+			dy = -width
+		}
+		pieces = append(pieces, [3]float32{x, min(x+on, x1), dy})
+	}
+	return pieces
+}
+
 // SubmitBehavior is what Return does in a text field.
 type SubmitBehavior uint8
 
@@ -182,6 +244,91 @@ func LimitEdit(text string, replaced int, insert string, maxLength int) (kept st
 		kept = ""
 	}
 	return kept, kept != "" || insert == ""
+}
+
+// SingleLine replaces line breaks with spaces, as a single-line field holds
+// them.
+func SingleLine(s string) string {
+	out := []byte(nil)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != '\n' && c != '\r' {
+			if out != nil {
+				out = append(out, c)
+			}
+			continue
+		}
+		if out == nil {
+			out = append([]byte{}, s[:i]...)
+		}
+		if c == '\r' && i+1 < len(s) && s[i+1] == '\n' {
+			i++
+		}
+		out = append(out, ' ')
+	}
+	if out == nil {
+		return s
+	}
+	return string(out)
+}
+
+// InsertEdit is the resolved result of replacing a text field's selection with
+// plain text under its editing rules (ApplyInsert).
+type InsertEdit struct {
+	// Start and End are the clamped UTF-16 selection bounds in the original
+	// text, aligned to Unicode scalar value boundaries.
+	Start, End int
+	// Text is the normalized, MaxLength-clamped replacement text.
+	Text string
+	// Value is the resulting field text after replacing [Start, End) with Text.
+	Value string
+	// Caret is the UTF-16 caret offset right after Text (Start + UTF16Len(Text)).
+	Caret int
+}
+
+// ApplyInsert computes the single edit that replaces sel in current with
+// insert under c's Readonly, Disabled, Multiline and MaxLength rules. It
+// returns ok == false when the edit is a no-op (read-only, disabled, nothing
+// fits under MaxLength, or empty insert at a collapsed caret).
+func ApplyInsert(current string, sel TextRange, insert string, c InputConfig) (InsertEdit, bool) {
+	if c.Readonly || c.Disabled {
+		return InsertEdit{}, false
+	}
+	curLen := UTF16Len(current)
+	rawStart := min(max(sel.Start, 0), curLen)
+	rawEnd := min(max(sel.End, rawStart), curLen)
+	left := UTF16Offset(current, rawStart)
+	right := UTF16Offset(current, rawEnd)
+	start := UTF16Units(current, left)
+	end := UTF16Units(current, right)
+	replaced := end - start
+	if insert == "" {
+		if replaced == 0 {
+			return InsertEdit{}, false
+		}
+		return InsertEdit{
+			Start: start,
+			End:   end,
+			Text:  "",
+			Value: current[:left] + current[right:],
+			Caret: start,
+		}, true
+	}
+	normalized := insert
+	if !c.Multiline {
+		normalized = SingleLine(normalized)
+	}
+	kept, ok := LimitEdit(current, replaced, normalized, c.MaxLength)
+	if !ok {
+		return InsertEdit{}, false
+	}
+	return InsertEdit{
+		Start: start,
+		End:   end,
+		Text:  kept,
+		Value: current[:left] + kept + current[right:],
+		Caret: start + UTF16Len(kept),
+	}, true
 }
 
 // KeyOf is what EventKeyPress reports for an edit inserting text: the

@@ -152,6 +152,9 @@ type Terminal struct {
 	// syncEndedToggled is that state for a frame this write ended.
 	cursorToggled    bool
 	syncEndedToggled bool
+	// cursorChanged is whether this write changed the cursor's visibility;
+	// a held cursor stays held across writes that did not touch it.
+	cursorChanged bool
 	// cursorHold holds back a synchronized frame's cursor show: ConPTY can
 	// split a program's "show cursor" from the move that puts it in place,
 	// and drawing the gap shows the cursor at the old cell. It clears on the
@@ -276,6 +279,12 @@ func New(opts Options) (*Terminal, error) {
 		limit = 64 << 20
 	}
 	t.term.SetImageLimit(uint64(max(limit, 0)))
+	// Local sessions may transmit images by file, temp file or shared memory,
+	// as Ghostty enables them; remote Conn sessions stay direct-only so a
+	// remote peer cannot probe local files or remove local temp/shm data.
+	if opts.Conn == nil && limit >= 0 {
+		t.term.SetImageMediums(os.TempDir())
+	}
 	// Grapheme clusters take the cells of their width, as in Ghostty.
 	t.term.SetModeDefault(vt.ModeGraphemes, true)
 	switch {
@@ -487,6 +496,7 @@ func (t *Terminal) write(p []byte) {
 	var dirChanged bool
 	t.syncEnded = false
 	t.syncEndedToggled = false
+	t.cursorChanged = false
 	if t.term != nil {
 		t.term.Write(p)
 		t.contentGen++
@@ -500,8 +510,16 @@ func (t *Terminal) write(p []byte) {
 				dir, dirChanged = d, true
 			}
 		}
-		if runtime.GOOS == "windows" && t.syncEnded && t.syncEndedToggled && t.term.CursorVisible() {
-			t.holdCursorLocked()
+		if runtime.GOOS == "windows" {
+			switch {
+			case t.syncEnded && (t.syncEndedToggled || t.cursorToggled) && t.term.CursorVisible():
+				t.holdCursorLocked()
+			case t.cursorHold && !t.cursorChanged && t.term.CursorVisible():
+				// The rest of a split frame has not arrived yet; keep the
+				// settled cursor through writes that do not touch it.
+			default:
+				t.clearCursorHoldLocked()
+			}
 		} else {
 			t.clearCursorHoldLocked()
 		}
@@ -684,7 +702,7 @@ func (t *Terminal) Reset() {
 		t.term.Reset()
 		t.contentGen++
 		t.held = false
-		t.cursorToggled, t.syncEndedToggled = false, false
+		t.cursorToggled, t.syncEndedToggled, t.cursorChanged = false, false, false
 		t.clearCursorHoldLocked()
 		t.lastDir = fileURLPath(t.term.Pwd())
 		t.syncMarks()
@@ -1071,6 +1089,7 @@ func (t *Terminal) syncOutput(on bool) {
 // t.mu is held.
 func (t *Terminal) cursorVisibility(bool) {
 	t.cursorToggled = true
+	t.cursorChanged = true
 }
 
 // clearCursorHoldLocked stops holding the cursor hidden; t.mu is held.

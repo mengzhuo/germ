@@ -24,6 +24,7 @@ func init() { testhost.Register(host{}) }
 type host struct{}
 
 func (host) Main(run func() int) {
+	useMainBundleResources()
 	sceneReady = make(chan struct{})
 	// devicectl on an iPhone and simctl in a simulator bridge the app's output but not its exit code: the tool's token marks where this run's output starts and what it exits with, as Android's host marks its log, even when the app ends before simctl attaches to it.
 	token := os.Getenv("NSGO_TEST_RUN")
@@ -82,6 +83,18 @@ func (host) Open(root func(cx *core.Scope) core.Node, o testhost.Options) (testh
 		return nil, errors.New("the scene did not connect")
 	}
 	test := &testOpen{options: o}
+	if o.Cleanup != nil {
+		// Register before startEngine so LIFO cleanup runs after engine
+		// teardown, draining any final queued batches before clearing.
+		o.Cleanup(func() {
+			onMainSync(func() {
+				runner.applyQueued()
+				if clear, ok := nowPlayingClears.Get(); ok {
+					clear(runner)
+				}
+			})
+		})
+	}
 	onMainSync(func() {
 		// The tests run unattended, often minutes after the build began: Auto-Lock would lock a device and suspend the app mid-test.
 		pinAwake()

@@ -544,12 +544,13 @@ func open(app engine.App, opts Options, test *testOpen) *surface {
 	s.env = s.environment()
 	s.setAppearance(opts.Appearance)
 	eopts := engine.Options{
-		Updater:        s.initUpdates(opts),
-		ReadAsset:      readAsset,
-		Size:           s.size(),
-		Environment:    s.env,
-		NetworkWatcher: networkWatcher{},
-		Appearance:     opts.Appearance,
+		Updater:           s.initUpdates(opts),
+		ReadAsset:         readAsset,
+		ReadAssetProgress: readAssetProgress,
+		Size:              s.size(),
+		Environment:       s.env,
+		NetworkWatcher:    networkWatcher{},
+		Appearance:        opts.Appearance,
 	}
 	if opts.Storage == "indexeddb" {
 		s.indexedStorage = newIndexedStorage(opts.ID)
@@ -2232,6 +2233,10 @@ func (s *surface) mount(b *driver.MountBatch) {
 			if v.input != nil {
 				s.selectInput(v, it.Selection)
 			}
+		case driver.ItemInsertText:
+			if v.input != nil {
+				s.insertInput(v, it.Value)
+			}
 		case driver.ItemEvents:
 			s.setEvents(v, it.Events)
 		case driver.ItemAccessibilityLabel:
@@ -2780,6 +2785,18 @@ func setViewProps(v *view, p *driver.ViewProps) {
 		}
 	}
 	setAttr(el, "aria-labelledby", strings.Join(labelled, " "))
+	active := ""
+	if p.ActiveDescendant != 0 {
+		active = v.accessPrefix + strconv.FormatUint(uint64(p.ActiveDescendant), 10)
+	}
+	setAttr(el, "aria-activedescendant", active)
+	var controls []string
+	if p.Controls != nil {
+		for _, id := range *p.Controls {
+			controls = append(controls, v.accessPrefix+strconv.FormatUint(uint64(id), 10))
+		}
+	}
+	setAttr(el, "aria-controls", strings.Join(controls, " "))
 	flag := func(on bool) string {
 		if on {
 			return "true"

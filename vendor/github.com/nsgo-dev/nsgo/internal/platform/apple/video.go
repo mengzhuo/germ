@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"structs"
+	"sync"
 	"time"
 
 	"github.com/ebitengine/purego"
@@ -34,6 +35,8 @@ type Video struct {
 	timeToken         objc.ID
 	endToken          objc.ID
 	rateToken         objc.ID
+	readyObserver     objc.ID
+	readyTarget       objc.ID
 	stopInterruptions func()
 	stopRoutes        func()
 	stopBackground    func()
@@ -50,8 +53,9 @@ type Video struct {
 
 // videoStatus is what a player reported so far.
 type videoStatus struct {
-	loaded, failed, buffering bool
-	play                      videoPlayback
+	loaded, failed, buffering   bool
+	firstFrameReady, firstFrame bool
+	play                        videoPlayback
 	// settling is until when the player may still post rate changes it finishes late, after the backend's own play or pause (asked); pending says one came meanwhile, for reason.
 	settling time.Time
 	pending  bool
@@ -94,7 +98,33 @@ var (
 	avFoundation, avKit         bool
 	avFoundationTried, kitTried bool
 	classVideoLayerView         objc.Class
+	videoReadyObserverClass     objc.Class
+	videoReadyObservers         sync.Map // objc.ID -> videoReadyObserver
 )
+
+type videoReadyObserver struct {
+	video  *Video
+	target objc.ID
+	status *videoStatus
+}
+
+func registerVideoReadyObserver() {
+	if videoReadyObserverClass != 0 {
+		return
+	}
+	videoReadyObserverClass = RegisterClass("NsgoVideoReadyObserver", Class("NSObject"), nil, []objc.MethodDef{
+		{Cmd: sel("observeValueForKeyPath:ofObject:change:context:"), Fn: func(self objc.ID, _ objc.SEL, _ objc.ID, object objc.ID, _ objc.ID, _ uintptr) {
+			if raw, ok := videoReadyObservers.Load(self); ok {
+				obs := raw.(videoReadyObserver)
+				OnMain(func() {
+					if obs.video.status == obs.status && obs.video.readyTarget == object {
+						obs.video.checkReadyForDisplay()
+					}
+				})
+			}
+		}},
+	})
+}
 
 func loadAVFoundation() bool {
 	if !avFoundationTried {
@@ -344,6 +374,7 @@ func (v *Video) open() {
 			st.cancelLoading = nil
 			if err != nil {
 				st.failed = true
+				v.detachReadyObserver()
 				v.Dispatch(driver.Event{Kind: driver.EventError, Text: err.Error()})
 				return
 			}
@@ -412,6 +443,7 @@ func (v *Video) installVideoItem(st *videoStatus, asset objc.ID) {
 // close stops the player and stops observing it. A macOS view keeps the
 // last frame; an iOS one lets the player's layer or controller go.
 func (v *Video) close() {
+	v.detachReadyObserver()
 	v.ClearHitTestAlpha()
 	st := v.status
 	if st != nil && st.cancelLoading != nil {
@@ -490,18 +522,19 @@ func (v *Video) close() {
 	}
 }
 
-// The macOS Now Playing center is shared by every AVPlayerView in the
-// process. These views and the manual publisher are managed on the main thread.
+// The Now Playing center is shared by every controlled AVPlayerView (macOS)
+// and AVPlayerViewController (iOS) in the process. These objects and the
+// manual publisher are managed on the main thread.
 var (
-	macControlledVideos = map[objc.ID]struct{}{}
-	manualNowPlaying    bool
+	controlledVideos = map[objc.ID]struct{}{}
+	manualNowPlaying bool
 )
 
 // SetManualNowPlaying suspends automatic publication by controlled macOS
-// videos while a manual publication owns the system's controls.
+// and iOS videos while a manual publication owns the system's controls.
 func SetManualNowPlaying(active bool) {
 	manualNowPlaying = active
-	for view := range macControlledVideos {
+	for view := range controlledVideos {
 		view.Send(sel("setUpdatesNowPlayingInfoCenter:"), !active)
 	}
 }
@@ -517,8 +550,9 @@ func (v *Video) show() {
 		}
 		return
 	}
+	v.detachReadyObserver()
 	retired, layer := v.shown, v.layer
-	delete(macControlledVideos, retired)
+	delete(controlledVideos, retired)
 	v.shown, v.layer = 0, 0
 	v.endPiPThen(func() { releaseMacPlayerView(retired, layer) })
 	if v.player == 0 {
@@ -527,7 +561,7 @@ func (v *Video) show() {
 	var shown objc.ID
 	if c := playerClass(v.config.Controls, "AVPlayerView"); c != 0 {
 		shown = objc.ID(c).Send(sel("alloc")).Send(sel("initWithFrame:"), CGRect{})
-		macControlledVideos[shown] = struct{}{}
+		controlledVideos[shown] = struct{}{}
 		if manualNowPlaying {
 			shown.Send(sel("setUpdatesNowPlayingInfoCenter:"), false)
 		}
@@ -547,6 +581,7 @@ func (v *Video) show() {
 	}
 	WithoutAnimation(func() { fill(v.holder, shown) })
 	v.shown = shown
+	v.attachReadyObserver()
 }
 
 var playerActions objc.ID
@@ -581,6 +616,12 @@ func (v *Video) attach() {
 	bounds := objc.Send[CGRect](v.holder, sel("bounds"))
 	if c := playerClass(v.config.Controls, "AVPlayerViewController"); c != 0 {
 		ctrl := objc.ID(c).Send(sel("new"))
+		if objc.Send[bool](ctrl, sel("respondsToSelector:"), sel("setUpdatesNowPlayingInfoCenter:")) {
+			controlledVideos[ctrl] = struct{}{}
+			if manualNowPlaying {
+				ctrl.Send(sel("setUpdatesNowPlayingInfoCenter:"), false)
+			}
+		}
 		ctrl.Send(sel("setPlayer:"), v.player)
 		ctrl.Send(sel("setShowsPlaybackControls:"), true)
 		if view := ctrl.Send(sel("view")); view != 0 {
@@ -602,6 +643,7 @@ func (v *Video) attach() {
 			v.holder.Send(sel("layer")).Send(sel("addSublayer:"), v.layer)
 		})
 	}
+	v.attachReadyObserver()
 }
 
 // parentController is the nearest view controller of the holder, else
@@ -618,8 +660,103 @@ func (v *Video) parentController() objc.ID {
 
 // detach undoes attach.
 func (v *Video) detach() {
+	v.detachReadyObserver()
 	releasePlayerViews(v.layer, v.controller)
 	v.layer, v.controller = 0, 0
+}
+
+// readyForDisplayTarget returns the AVPlayerLayer, AVPlayerView or
+// AVPlayerViewController whose readyForDisplay property reports when the
+// first decoded frame can show, or 0 if none is attached.
+func (v *Video) readyForDisplayTarget() objc.ID {
+	switch {
+	case v.layer != 0:
+		return v.layer
+	case v.controller != 0:
+		return v.controller
+	case runtime.GOOS != "ios" && v.shown != 0 && objc.Send[bool](v.shown, sel("respondsToSelector:"), sel("isReadyForDisplay")):
+		return v.shown
+	default:
+		return 0
+	}
+}
+
+func (v *Video) attachReadyObserver() {
+	v.detachReadyObserver()
+	st := v.status
+	if st == nil || st.failed || st.firstFrame {
+		return
+	}
+	if st.firstFrameReady {
+		v.emitFirstFrame(st)
+		return
+	}
+	target := v.readyForDisplayTarget()
+	if target == 0 {
+		return
+	}
+	registerVideoReadyObserver()
+	obs := objc.ID(videoReadyObserverClass).Send(sel("new"))
+	videoReadyObservers.Store(obs, videoReadyObserver{video: v, target: target, status: st})
+	v.readyObserver = obs
+	v.readyTarget = target
+	target.Send(sel("addObserver:forKeyPath:options:context:"), obs, NSString("readyForDisplay"), uint(0), uintptr(0))
+	v.checkReadyForDisplay()
+}
+
+func (v *Video) detachReadyObserver() {
+	if v.readyObserver == 0 {
+		v.readyTarget = 0
+		return
+	}
+	obs, target := v.readyObserver, v.readyTarget
+	v.readyObserver, v.readyTarget = 0, 0
+	if target != 0 {
+		target.Send(sel("removeObserver:forKeyPath:context:"), obs, NSString("readyForDisplay"), uintptr(0))
+	}
+	videoReadyObservers.Delete(obs)
+	obs.Send(sel("release"))
+}
+
+func (v *Video) checkReadyForDisplay() {
+	st := v.status
+	if st == nil || st.failed || st.firstFrame || v.readyTarget == 0 {
+		return
+	}
+	if !objc.Send[bool](v.readyTarget, sel("isReadyForDisplay")) {
+		return
+	}
+	v.markFirstFrameReady(st)
+}
+
+func (v *Video) markFirstFrameReady(st *videoStatus) {
+	if v.status != st || st == nil || st.failed || st.firstFrame {
+		return
+	}
+	st.firstFrameReady = true
+	v.detachReadyObserver()
+	if !st.loaded {
+		v.report()
+		return
+	}
+	v.emitFirstFrame(st)
+}
+
+func (v *Video) emitFirstFrame(st *videoStatus) {
+	if v.status != st || st == nil || !st.loaded || st.failed || st.firstFrame {
+		return
+	}
+	if !st.firstFrameReady && v.readyTarget != 0 && objc.Send[bool](v.readyTarget, sel("isReadyForDisplay")) {
+		st.firstFrameReady = true
+	}
+	if !st.firstFrameReady {
+		return
+	}
+	st.firstFrame = true
+	v.detachReadyObserver()
+	if v.Dispatch != nil {
+		v.Dispatch(driver.Event{Kind: driver.EventFirstFrame})
+	}
 }
 
 // releasePlayerViews removes and releases an iOS player's layer and controller, either of which may be 0.
@@ -629,6 +766,7 @@ func releasePlayerViews(layer, controller objc.ID) {
 		layer.Send(sel("release"))
 	}
 	if controller != 0 {
+		delete(controlledVideos, controller)
 		controller.Send(sel("willMoveToParentViewController:"), objc.ID(0))
 		controller.Send(sel("view")).Send(sel("removeFromSuperview"))
 		controller.Send(sel("removeFromParentViewController"))
@@ -873,8 +1011,10 @@ func (v *Video) report() {
 		size := objc.Send[CGSize](item, sel("presentationSize"))
 		v.Dispatch(driver.Event{Kind: driver.EventLoad, Duration: v.itemDuration(), RateChangeable: true,
 			Size: driver.Size{Width: driver.Points(size.Width), Height: driver.Points(size.Height)}})
+		v.emitFirstFrame(st)
 	case state == failed && !st.failed:
 		st.failed = true
+		v.detachReadyObserver()
 		message := "the video failed to load"
 		if err := item.Send(sel("error")); err != 0 {
 			message = GoString(err.Send(sel("localizedDescription")))
@@ -932,7 +1072,7 @@ func (v *Video) Seek(position time.Duration) {
 // shows.
 func (v *Video) Close() {
 	if runtime.GOOS != "ios" {
-		delete(macControlledVideos, v.shown)
+		delete(controlledVideos, v.shown)
 	}
 	v.close()
 	v.frame = pipVideo{}

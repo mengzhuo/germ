@@ -388,6 +388,7 @@ var (
 	pangoLayoutIterGetLine             func(uintptr) uintptr
 	pangoLayoutIterGetRun              func(uintptr) uintptr
 	pangoLayoutIterGetBaseline         func(uintptr) int32
+	pangoLayoutIterGetRunBaseline      func(uintptr) int32
 	pangoLayoutIterGetRunExtents       func(uintptr, *pangoRectangle, *pangoRectangle)
 	pangoLayoutIterGetLineExtents      func(uintptr, *pangoRectangle, *pangoRectangle)
 	pangoLayoutLineGetXRanges          func(uintptr, int32, int32, *uintptr, *int32)
@@ -741,6 +742,7 @@ func bind() {
 	bindDecor()
 	bindCaptionIcons()
 	bindFileDrop()
+	bindValueDrop()
 	bindFileDrag()
 	bindPaste()
 	bindSystem()
@@ -843,6 +845,7 @@ func bindCanvasLibs() {
 	bindSyscall(&pangoLayoutIterGetLine, pangoLib, "pango_layout_iter_get_line_readonly")
 	bindSyscall(&pangoLayoutIterGetRun, pangoLib, "pango_layout_iter_get_run_readonly")
 	bindSyscall(&pangoLayoutIterGetBaseline, pangoLib, "pango_layout_iter_get_baseline")
+	bindSyscall(&pangoLayoutIterGetRunBaseline, pangoLib, "pango_layout_iter_get_run_baseline")
 	bindSyscall(&pangoLayoutIterGetRunExtents, pangoLib, "pango_layout_iter_get_run_extents")
 	bindSyscall(&pangoLayoutIterGetLineExtents, pangoLib, "pango_layout_iter_get_line_extents")
 	purego.RegisterLibFunc(&pangoLayoutLineGetXRanges, pangoLib, "pango_layout_line_get_x_ranges")

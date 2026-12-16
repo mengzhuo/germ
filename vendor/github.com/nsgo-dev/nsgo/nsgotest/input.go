@@ -54,6 +54,10 @@ type InputConfig struct {
 	// ReportCaretDrag reports whether the input takes a keyboard's caret
 	// control via Input.OnCaretDrag.
 	ReportCaretDrag bool
+	// CompositionBox is where the app shows what an input method composes
+	// in the field, in the view's points, or zero for where the field lays
+	// it out (Input.CompositionBox).
+	CompositionBox core.Bounds
 }
 
 func inputConfig(c driver.InputConfig) InputConfig {
@@ -85,6 +89,7 @@ func inputConfig(c driver.InputConfig) InputConfig {
 		HideIndicator:      c.HideIndicator,
 		ReportTextCommands: c.ReportTextCommands,
 		ReportCaretDrag:    c.ReportCaretDrag,
+		CompositionBox:     c.CompositionBox,
 	}
 }
 

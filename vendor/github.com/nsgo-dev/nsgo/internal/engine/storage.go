@@ -17,7 +17,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
-// AppDirs returns app id's data, cache and logs directories on this system: Application Support, Caches and, on macOS, Logs in Library on Apple platforms, %APPDATA%, %LOCALAPPDATA% and its Logs on Windows, XDG_DATA_HOME, XDG_CACHE_HOME and XDG_STATE_HOME on Linux, each with a directory named by id, or "default" when id names no directory. Android's runtime supplies the app's data and cache directories. On iOS, watchOS and Android, logs go in the data directory. All are "" on the web.
+// AppDirs returns app id's data, cache and logs directories on this system: Application Support, Caches and, on macOS, Logs in Library on Apple platforms, %APPDATA%, %LOCALAPPDATA% and its Logs on Windows, XDG_DATA_HOME, XDG_CACHE_HOME and XDG_STATE_HOME on Linux, each ignored where it is relative, as the XDG Base Directory specification has it, each with a directory named by id, or "default" when id names no directory. Android's runtime supplies the app's data and cache directories. On iOS, watchOS and Android, logs go in the data directory. All are "" on the web.
 func AppDirs(id string) (data, cache, logs string) {
 	return appDirs(runtime.GOOS, id, os.Getenv)
 }
@@ -53,7 +53,9 @@ func appDirs(goos, id string, env func(string) string) (data, cache, logs string
 	case "windows":
 		data, cache = env("APPDATA"), env("LOCALAPPDATA")
 	default:
-		data, cache, logs = env("XDG_DATA_HOME"), env("XDG_CACHE_HOME"), env("XDG_STATE_HOME")
+		// The XDG Base Directory specification has a relative path, which would follow the directory the app starts in, ignored, as is a relative HOME.
+		home = absolutePOSIX(home)
+		data, cache, logs = absolutePOSIX(env("XDG_DATA_HOME")), absolutePOSIX(env("XDG_CACHE_HOME")), absolutePOSIX(env("XDG_STATE_HOME"))
 		if data == "" {
 			data = under(home, ".local/share")
 		}
@@ -75,6 +77,16 @@ func appDirs(goos, id string, env func(string) string) (data, cache, logs string
 		logs = under(data, "logs")
 	}
 	return data, cache, logs
+}
+
+// absolutePOSIX is path, or "" where it is not an absolute POSIX path.
+// Using POSIX rules rather than filepath.IsAbs keeps appDirs("linux", ...)
+// independent of the host OS when tested on Windows.
+func absolutePOSIX(path string) string {
+	if !strings.HasPrefix(path, "/") {
+		return ""
+	}
+	return path
 }
 
 // appDirName is the directory of app id: the id, or "default" for an id
@@ -296,10 +308,32 @@ func writeFile(path string, data []byte) error {
 }
 
 // SetDirs sets the app's directories and keeps its storage in a file in
-// data, unless data is "".
+// data, unless data is "". Its configuration directory is data until the
+// platform sets ConfigDir (AppConfigDir).
 func (o *Options) SetDirs(data, cache, logs string) {
-	o.DataDir, o.CacheDir, o.LogsDir = data, cache, logs
+	o.DataDir, o.CacheDir, o.LogsDir, o.ConfigDir = data, cache, logs, data
 	if data != "" {
 		o.Storage = OpenFileStorage(data)
 	}
+}
+
+// AppConfigDir returns app id's configuration directory: XDG_CONFIG_HOME, else ~/.config, with a directory named by id on Linux and other XDG systems, ignoring a relative path as AppDirs does, and data, the app's data directory, on the platforms that keep no configuration apart from data, macOS, iOS, Windows, Android and the web among them.
+func AppConfigDir(id, data string) string {
+	return appConfigDir(runtime.GOOS, id, data, os.Getenv)
+}
+
+func appConfigDir(goos, id, data string, env func(string) string) string {
+	switch goos {
+	case "android", "js", "darwin", "ios", "windows", "wasip1":
+		return data
+	}
+	config := absolutePOSIX(env("XDG_CONFIG_HOME"))
+	if config == "" {
+		home := absolutePOSIX(env("HOME"))
+		if home == "" {
+			return ""
+		}
+		config = filepath.Join(home, ".config")
+	}
+	return filepath.Join(config, appDirName(id))
 }

@@ -401,6 +401,7 @@ var webWarned sync.Once
 func (w *window) configureWeb(v *view, c *driver.WebConfig) {
 	if v.web == nil {
 		v.web = &web{config: *c}
+		w.keyframeChanged(v)
 		if err := openWebKit(); err != nil {
 			webWarned.Do(func() { logging.Errorf("nsgo: WebView is not available: %v; it shows a placeholder", err) })
 			w.host(v, &v.web.hosted, webPlaceholder(), false)
@@ -600,6 +601,7 @@ func (w *window) makeWeb(v *view) {
 	gtkEventControllerSetPropagationPhase(scroll, propagationPhaseCapture)
 	w.connect(v, scroll, "scroll", cbWebScroll)
 	w.connect(v, scroll, "scroll-begin", cbWebScrollBegin)
+	w.connect(v, scroll, "scroll-end", cbWebScrollEnd)
 	w.connect(v, scroll, "decelerate", cbWebScrollDecelerate)
 	gtkWidgetAddController(wv.widget, scroll)
 	wv.scroll = scroll
@@ -1073,6 +1075,7 @@ func (w *window) closeWeb(v *view) {
 		gObjectUnref(item)
 	}
 	v.web = nil
+	w.keyframeChanged(v)
 	cancelDownloads(v)
 	if wv.widget != 0 {
 		delete(webPages, wv.widget)
@@ -1659,6 +1662,14 @@ func webScrollBeginCallback(controller, data uintptr) {
 	}
 	w.shieldScroll.reset()
 	w.wheelBegin()
+}
+
+func webScrollEndCallback(controller, data uintptr) {
+	w, v := webOf(data, controller)
+	if v == nil || !v.web.config.NoScroll {
+		return
+	}
+	w.wheelEnd()
 }
 
 func webScrollDecelerateCallback(controller uintptr, vx, vy float64, data uintptr) {

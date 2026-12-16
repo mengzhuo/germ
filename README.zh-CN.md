@@ -37,7 +37,7 @@ Git Bash 的实际形态是 **MinTTY + MSYS2 bash**，它的痛点是结构性�
 
 | 层 | 用什么 | 为什么不需要 cgo |
 | --- | --- | --- |
-| 窗口与控件 | nsgo v0.6.1-nightly.20261213，Windows 后端是 Direct2D / DirectWrite | 全部经 `syscall.NewLazyDLL` 调 COM 与 user32/gdi32 |
+| 窗口与控件 | nsgo v0.6.1-nightly.20261216，Windows 后端是 Direct2D / DirectWrite | 全部经 `syscall.NewLazyDLL` 调 COM 与 user32/gdi32 |
 | 终端仿真 | govt v0.8.0 | 纯 Go 实现，不加载 DLL，链接期不碰 C |
 | 伪终端 | `kernel32!CreatePseudoConsole` 等 6 个 API | 手写 STARTUPINFOEX 与进程属性列表，纯 `syscall` |
 | 标签页 / 主题 / 菜单 / 配置 / MCP | 本项目；MCP 使用官方 `modelcontextprotocol/go-sdk` | 全部是纯 Go，链接期不碰 C |
@@ -427,8 +427,8 @@ tools/winshot                截图工具（纯 syscall + GDI），按需手动�
 | 组件 | 版本 | 许可 | 官网 |
 | --- | --- | --- | --- |
 | [govt](https://github.com/mengzhuo/govt) | v0.8.0 | MIT | https://github.com/mengzhuo/govt |
-| [nsgo](https://github.com/nsgo-dev/nsgo) | v0.6.1-nightly.20261213 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
-| [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.8.0 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
+| [nsgo](https://github.com/nsgo-dev/nsgo) | v0.6.1-nightly.20261216 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
+| [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.9.1 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
 | [Ghostty](https://ghostty.org)（主题集与格式） | 内置 | MIT | https://ghostty.org |
 | [Lucide](https://lucide.dev)（图标） | 内置 | ISC | https://lucide.dev |
 

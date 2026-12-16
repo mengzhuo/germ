@@ -15,8 +15,8 @@ import (
 // Source is the language the messages are written in.
 const Source = "en"
 
-// Catalog holds the messages' languages: en, the source, ja, zh-Hans, and those other packages supply.
-var Catalog = i18n.NewCatalog("en", "ja", "zh-Hans")
+// Catalog holds the messages' languages: en, the source, ja, zh-Hans, zh-Hant, and those other packages supply.
+var Catalog = i18n.NewCatalog("en", "ja", "zh-Hans", "zh-Hant")
 
 // Messages say the messages in one language, their times in the hour
 // cycle hc the user set; with mark, the source's with their arguments
@@ -24,11 +24,19 @@ var Catalog = i18n.NewCatalog("en", "ja", "zh-Hans")
 type Messages struct {
 	lang, hc string
 	mark     bool
+	overlay  *i18n.Overlay
 }
 
 // In returns the messages in the catalog's language that suits locale
 // best, as zh-Hant suits zh-TW, else in the source language.
 func In(locale string) Messages { return Messages{lang: Catalog.Match(locale)} }
+
+// In returns the messages in the catalog's language that suits locale
+// best, keeping msgs's surface overrides and hour cycle.
+func (msgs Messages) In(locale string) Messages {
+	msgs.lang = Catalog.MatchOverlay(msgs.overlay, locale)
+	return msgs
+}
 
 // For returns the messages in the language the app shows under cx
 // (i18n.Language), their times as the user reads them; a binding that
@@ -36,9 +44,12 @@ func In(locale string) Messages { return Messages{lang: Catalog.Match(locale)} }
 //
 //go:noinline
 func For(cx *core.Scope) Messages {
-	msgs := In(i18n.Language(cx))
-	msgs.hc = cx.Env().LocaleSettings().HourCycle
-	return msgs
+	overlay := Catalog.Overlay(cx)
+	return Messages{
+		lang:    Catalog.MatchFor(cx, i18n.Language(cx)),
+		hc:      cx.Env().LocaleSettings().HourCycle,
+		overlay: overlay,
+	}
 }
 
 // Parameters names the parameters of each message that has some, by
@@ -222,6 +233,15 @@ var textsZhHans = i18n.NewTexts("全部展开暂存还原更改…折叠合并�
 		15, 6, 6, 6, 6,
 	})
 
+// textsZhHant are the messages without arguments in zh-Hant.
+var textsZhHant = i18n.NewTexts("全部展開暫存捨棄變更…收合合併展開合併色相不透明度飽和度與亮度十六進位顏色從螢幕取色顏色格式複製顏色紅色綠色藍色色相角度飽和度百分比亮度百分比明度百分比不透明度百分比上個月下個月清除找不到結果搜尋搜尋指令搜尋指令…沒有符合的指令載入中…指令更多表情符號選擇器搜尋表情符號搜尋表情符號…沒有符合的表情符號表情符號分類膚色預設膚色淺膚色中淺膚色中等膚色中深膚色深膚色最近使用笑臉與情感人物與身體動物與自然食物與飲料旅遊與地點活動物品符號旗幟",
+	[]uint16{
+		12, 6, 15, 12, 12, 6, 12, 18, 18, 15, 12, 12, 6, 6, 6, 12,
+		18, 15, 15, 21, 9, 9, 6, 15, 6, 12, 15, 21, 12, 6, 6, 21,
+		18, 21, 27, 18, 6, 12, 9, 12, 12, 12, 9, 12, 15, 15, 15, 15,
+		15, 6, 6, 6, 6,
+	})
+
 // texts returns the messages without arguments in lang, nil for a
 // language the catalog lacks.
 func texts(lang string) *i18n.Texts {
@@ -232,6 +252,8 @@ func texts(lang string) *i18n.Texts {
 		return textsJa
 	case "zh-Hans":
 		return textsZhHans
+	case "zh-Hant":
+		return textsZhHant
 	}
 	return nil
 }
@@ -250,12 +272,28 @@ func (msgs Messages) text(i int) string {
 	}
 	st := suppliedTexts.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if st != nil {
-			if t := (*st)[lang]; t != nil && t[i] != "" {
-				return t[i]
+		if lang != "" {
+			if msgs.overlay != nil {
+				if s, ok := msgs.overlay.Text(lang, keyOfText[i]); ok {
+					return s
+				}
 			}
-		}
-		if lang == "" {
+			if st != nil {
+				if t := (*st)[lang]; t != nil && t[i] != "" {
+					return t[i]
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if s, ok := msgs.overlay.Text(Source, keyOfText[i]); ok {
+					return s
+				}
+			}
+			if st != nil {
+				if t := (*st)[Source]; t != nil && t[i] != "" {
+					return t[i]
+				}
+			}
 			return textsEn.At(i)
 		}
 		if t := texts(lang); t != nil {
@@ -271,7 +309,24 @@ func (msgs Messages) text(i int) string {
 //
 //go:noinline
 func textFor(cx *core.Scope, i int) string {
-	return In(i18n.Language(cx)).text(i)
+	overlay := Catalog.Overlay(cx)
+	return Messages{lang: Catalog.MatchFor(cx, i18n.Language(cx)), overlay: overlay}.text(i)
+}
+
+// Register the catalog's message schema for runtime partial merges.
+func init() {
+	Catalog.Define(keyOfText[:],
+		i18n.MessageSpec{Key: "sortBy", Params: []i18n.Param{{Name: "column", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "diffUnchangedLines", Params: []i18n.Param{{Name: "n", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "calendarMonth", Params: []i18n.Param{{Name: "d", Kind: i18n.ParamTime}}},
+		i18n.MessageSpec{Key: "calendarMonthName", Params: []i18n.Param{{Name: "d", Kind: i18n.ParamTime}}},
+		i18n.MessageSpec{Key: "calendarWeekday", Params: []i18n.Param{{Name: "d", Kind: i18n.ParamTime}}},
+		i18n.MessageSpec{Key: "calendarWeekdayName", Params: []i18n.Param{{Name: "d", Kind: i18n.ParamTime}}},
+		i18n.MessageSpec{Key: "calendarDay", Params: []i18n.Param{{Name: "d", Kind: i18n.ParamTime}}},
+		i18n.MessageSpec{Key: "flowLabel", Params: []i18n.Param{{Name: "nodes", Kind: i18n.ParamInt}, {Name: "edges", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "ratingValue", Params: []i18n.Param{{Name: "value", Kind: i18n.ParamString}, {Name: "max", Kind: i18n.ParamInt}}},
+		i18n.MessageSpec{Key: "listResults", Params: []i18n.Param{{Name: "n", Kind: i18n.ParamInt}}},
+	)
 }
 
 // Supply adds the messages t has in lang to the catalog, over its own.
@@ -361,9 +416,27 @@ func (msgs Messages) SortBy(column string) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].SortBy; f != nil {
-				return f(column)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "sortBy", column); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].SortBy; f != nil {
+					return f(column)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "sortBy", column); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].SortBy; f != nil {
+					return f(column)
+				}
 			}
 		}
 		switch lang {
@@ -373,6 +446,8 @@ func (msgs Messages) SortBy(column string) string {
 			return column + "で並べ替え"
 		case "zh-Hans":
 			return "按" + column + "排序"
+		case "zh-Hant":
+			return "依" + column + "排序"
 		}
 	}
 }
@@ -390,9 +465,27 @@ func (msgs Messages) DiffUnchangedLines(n int) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].DiffUnchangedLines; f != nil {
-				return f(n)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "diffUnchangedLines", n); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].DiffUnchangedLines; f != nil {
+					return f(n)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "diffUnchangedLines", n); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].DiffUnchangedLines; f != nil {
+					return f(n)
+				}
 			}
 		}
 		switch lang {
@@ -411,6 +504,8 @@ func (msgs Messages) DiffUnchangedLines(n int) string {
 			return "未変更の " + i18n.FormatNumber("ja", float64(n)) + " 行"
 		case "zh-Hans":
 			return i18n.FormatNumber("zh-Hans", float64(n)) + " 行未修改"
+		case "zh-Hant":
+			return i18n.FormatNumber("zh-Hant", float64(n)) + " 行未變更"
 		}
 	}
 }
@@ -706,9 +801,27 @@ func (msgs Messages) CalendarMonth(d time.Time) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].CalendarMonth; f != nil {
-				return f(msgs.hc, d)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "calendarMonth", d); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].CalendarMonth; f != nil {
+					return f(msgs.hc, d)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "calendarMonth", d); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].CalendarMonth; f != nil {
+					return f(msgs.hc, d)
+				}
 			}
 		}
 		switch lang {
@@ -718,6 +831,8 @@ func (msgs Messages) CalendarMonth(d time.Time) string {
 			return i18n.FormatDate(msgs.dated("ja"), d, i18n.DateOptions{Skeleton: "yMMMM"})
 		case "zh-Hans":
 			return i18n.FormatDate(msgs.dated("zh-Hans"), d, i18n.DateOptions{Skeleton: "yMMMM"})
+		case "zh-Hant":
+			return i18n.FormatDate(msgs.dated("zh-Hant"), d, i18n.DateOptions{Skeleton: "yMMMM"})
 		}
 	}
 }
@@ -735,9 +850,27 @@ func (msgs Messages) CalendarMonthName(d time.Time) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].CalendarMonthName; f != nil {
-				return f(msgs.hc, d)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "calendarMonthName", d); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].CalendarMonthName; f != nil {
+					return f(msgs.hc, d)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "calendarMonthName", d); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].CalendarMonthName; f != nil {
+					return f(msgs.hc, d)
+				}
 			}
 		}
 		switch lang {
@@ -747,6 +880,8 @@ func (msgs Messages) CalendarMonthName(d time.Time) string {
 			return i18n.FormatDate(msgs.dated("ja"), d, i18n.DateOptions{Skeleton: "MMM"})
 		case "zh-Hans":
 			return i18n.FormatDate(msgs.dated("zh-Hans"), d, i18n.DateOptions{Skeleton: "MMM"})
+		case "zh-Hant":
+			return i18n.FormatDate(msgs.dated("zh-Hant"), d, i18n.DateOptions{Skeleton: "MMM"})
 		}
 	}
 }
@@ -764,9 +899,27 @@ func (msgs Messages) CalendarWeekday(d time.Time) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].CalendarWeekday; f != nil {
-				return f(msgs.hc, d)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "calendarWeekday", d); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].CalendarWeekday; f != nil {
+					return f(msgs.hc, d)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "calendarWeekday", d); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].CalendarWeekday; f != nil {
+					return f(msgs.hc, d)
+				}
 			}
 		}
 		switch lang {
@@ -776,6 +929,8 @@ func (msgs Messages) CalendarWeekday(d time.Time) string {
 			return i18n.FormatDate(msgs.dated("ja"), d, i18n.DateOptions{Skeleton: "EEEEE"})
 		case "zh-Hans":
 			return i18n.FormatDate(msgs.dated("zh-Hans"), d, i18n.DateOptions{Skeleton: "EEEEE"})
+		case "zh-Hant":
+			return i18n.FormatDate(msgs.dated("zh-Hant"), d, i18n.DateOptions{Skeleton: "EEEEE"})
 		}
 	}
 }
@@ -793,9 +948,27 @@ func (msgs Messages) CalendarWeekdayName(d time.Time) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].CalendarWeekdayName; f != nil {
-				return f(msgs.hc, d)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "calendarWeekdayName", d); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].CalendarWeekdayName; f != nil {
+					return f(msgs.hc, d)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "calendarWeekdayName", d); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].CalendarWeekdayName; f != nil {
+					return f(msgs.hc, d)
+				}
 			}
 		}
 		switch lang {
@@ -805,6 +978,8 @@ func (msgs Messages) CalendarWeekdayName(d time.Time) string {
 			return i18n.FormatDate(msgs.dated("ja"), d, i18n.DateOptions{Skeleton: "EEEE"})
 		case "zh-Hans":
 			return i18n.FormatDate(msgs.dated("zh-Hans"), d, i18n.DateOptions{Skeleton: "EEEE"})
+		case "zh-Hant":
+			return i18n.FormatDate(msgs.dated("zh-Hant"), d, i18n.DateOptions{Skeleton: "EEEE"})
 		}
 	}
 }
@@ -822,9 +997,27 @@ func (msgs Messages) CalendarDay(d time.Time) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].CalendarDay; f != nil {
-				return f(msgs.hc, d)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "calendarDay", d); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].CalendarDay; f != nil {
+					return f(msgs.hc, d)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "calendarDay", d); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].CalendarDay; f != nil {
+					return f(msgs.hc, d)
+				}
 			}
 		}
 		switch lang {
@@ -834,6 +1027,8 @@ func (msgs Messages) CalendarDay(d time.Time) string {
 			return i18n.FormatDate(msgs.dated("ja"), d, i18n.DateOptions{Skeleton: "yMMMMEEEEd"})
 		case "zh-Hans":
 			return i18n.FormatDate(msgs.dated("zh-Hans"), d, i18n.DateOptions{Skeleton: "yMMMMEEEEd"})
+		case "zh-Hant":
+			return i18n.FormatDate(msgs.dated("zh-Hant"), d, i18n.DateOptions{Skeleton: "yMMMMEEEEd"})
 		}
 	}
 }
@@ -860,9 +1055,27 @@ func (msgs Messages) FlowLabel(nodes int, edges int) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].FlowLabel; f != nil {
-				return f(nodes, edges)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "flowLabel", nodes, edges); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].FlowLabel; f != nil {
+					return f(nodes, edges)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "flowLabel", nodes, edges); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].FlowLabel; f != nil {
+					return f(nodes, edges)
+				}
 			}
 		}
 		switch lang {
@@ -890,6 +1103,8 @@ func (msgs Messages) FlowLabel(nodes int, edges int) string {
 			return i18n.FormatNumber("ja", float64(nodes)) + " 個のノード、" + i18n.FormatNumber("ja", float64(edges)) + " 本のエッジ"
 		case "zh-Hans":
 			return i18n.FormatNumber("zh-Hans", float64(nodes)) + " 个节点，" + i18n.FormatNumber("zh-Hans", float64(edges)) + " 条边"
+		case "zh-Hant":
+			return i18n.FormatNumber("zh-Hant", float64(nodes)) + " 個節點，" + i18n.FormatNumber("zh-Hant", float64(edges)) + " 條邊"
 		}
 	}
 }
@@ -1111,9 +1326,27 @@ func (msgs Messages) RatingValue(value string, max_ int) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].RatingValue; f != nil {
-				return f(value, max_)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "ratingValue", value, max_); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].RatingValue; f != nil {
+					return f(value, max_)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "ratingValue", value, max_); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].RatingValue; f != nil {
+					return f(value, max_)
+				}
 			}
 		}
 		switch lang {
@@ -1123,6 +1356,8 @@ func (msgs Messages) RatingValue(value string, max_ int) string {
 			return i18n.FormatNumber("ja", float64(max_)) + " つ星のうち " + value
 		case "zh-Hans":
 			return value + " 星（满分 " + i18n.FormatNumber("zh-Hans", float64(max_)) + " 星）"
+		case "zh-Hant":
+			return value + " 顆星（滿分 " + i18n.FormatNumber("zh-Hant", float64(max_)) + " 顆星）"
 		}
 	}
 }
@@ -1140,9 +1375,27 @@ func (msgs Messages) ListResults(n int) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].ListResults; f != nil {
-				return f(n)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "listResults", n); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].ListResults; f != nil {
+					return f(n)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "listResults", n); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].ListResults; f != nil {
+					return f(n)
+				}
 			}
 		}
 		switch lang {
@@ -1185,6 +1438,19 @@ func (msgs Messages) ListResults(n int) string {
 				default:
 					b.WriteString(i18n.FormatNumber("zh-Hans", float64(n)))
 					b.WriteString(" 个结果")
+				}
+			}
+			return b.String()
+		case "zh-Hant":
+			var b strings.Builder
+			switch {
+			case n == 0:
+				b.WriteString("無結果")
+			default:
+				switch i18n.Cardinal("zh-Hant", float64(n)) {
+				default:
+					b.WriteString(i18n.FormatNumber("zh-Hant", float64(n)))
+					b.WriteString(" 個結果")
 				}
 			}
 			return b.String()

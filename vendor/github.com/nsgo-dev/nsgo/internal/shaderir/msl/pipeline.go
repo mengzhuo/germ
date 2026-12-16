@@ -65,7 +65,17 @@ func CompilePipeline(p *shaderir.Program) (PipelineSource, error) {
 			w.bindingSlot[i] = sampSlot
 			w.slots = append(w.slots, BindingSlot{Group: b.Group, Binding: b.Binding, Kind: b.Kind, Slot: sampSlot})
 			sampSlot++
+		case shaderir.BindingAccelerationStructure:
+			// Metal binds an acceleration structure at a buffer index.
+			w.bindingSlot[i] = bufSlot
+			w.slots = append(w.slots, BindingSlot{Group: b.Group, Binding: b.Binding, Kind: b.Kind, Slot: bufSlot})
+			bufSlot++
 		}
+	}
+	w.rayQuery = p.UsesRayQuery()
+	if w.rayQuery {
+		w.registerStructs(shaderir.RayDescType())
+		w.registerStructs(shaderir.RayIntersectionType())
 	}
 	for _, wt := range p.Workgroups {
 		w.registerStructs(wt)
@@ -82,18 +92,7 @@ func CompilePipeline(p *shaderir.Program) (PipelineSource, error) {
 		body = append(body, w.emitHelper(f)...)
 	}
 
-	vEntry := p.VertexEntry
-	if vEntry == "" && p.VertexFunc.Block != nil {
-		vEntry = "vs_main"
-	}
-	fEntry := p.FragmentEntry
-	if fEntry == "" && p.FragmentFunc.Block != nil {
-		fEntry = "fs_main"
-	}
-	cEntry := p.ComputeEntry
-	if cEntry == "" && p.ComputeFunc.Block != nil {
-		cEntry = "cs_main"
-	}
+	vEntry, fEntry, cEntry := resolveEntryNames(p)
 
 	if p.VertexFunc.Block != nil {
 		body = append(body, w.emitVertex(vEntry)...)
@@ -107,12 +106,18 @@ func CompilePipeline(p *shaderir.Program) (PipelineSource, error) {
 
 	var out []string
 	out = append(out, Prelude(), "")
+	if w.rayQuery {
+		out = append(out, rayQueryPrelude, "")
+	}
 	for i, st := range w.structTypes {
 		name := fmt.Sprintf("S%d", i)
 		out = append(out, w.emitStructDecl(name, st)...)
 		if w.needStructCtor[name] {
 			out = append(out, w.emitStructCtor(name, st)...)
 		}
+	}
+	if w.rayQuery {
+		out = append(out, w.rayQueryHelpers()...)
 	}
 	if len(p.Privates) > 0 {
 		out = append(out, "struct Privates {")
@@ -147,6 +152,8 @@ type pipeWriter struct {
 	bufferSizeBindings []BindingSlot
 	bufferSizeIndex    map[int]int
 	wgHelpers          map[int]bool
+	// rayQuery is whether the program binds an acceleration structure or casts rays.
+	rayQuery bool
 }
 
 func (w *pipeWriter) resolveArrayLength(e shaderir.Expr) (bindingIdx, baseOffset, elemStride int, ok bool) {
@@ -427,7 +434,7 @@ func (w *pipeWriter) registerStructs(t shaderir.Type) {
 	switch t.Main {
 	case shaderir.Struct:
 		w.structName(t)
-	case shaderir.Array:
+	case shaderir.Array, shaderir.PtrFunction, shaderir.PtrPrivate:
 		if len(t.Sub) > 0 {
 			w.registerStructs(t.Sub[0])
 		}
@@ -474,6 +481,10 @@ func (w *pipeWriter) typeStr(t shaderir.Type) string {
 		return "texture2d<float, access::write>"
 	case shaderir.Sampler, shaderir.SamplerComparison:
 		return "sampler"
+	case shaderir.AccelerationStructure:
+		return "raytracing::instance_acceleration_structure"
+	case shaderir.RayQuery:
+		return "__nsgo_ray_query"
 	default:
 		return basicTypeString(t.Main)
 	}
@@ -529,6 +540,8 @@ func (w *pipeWriter) bindingParam(i int, b shaderir.Binding) string {
 		return fmt.Sprintf("texture2d<%s, %s> B%d [[texture(%d)]]", mslStorageTexelType(b.StorageFormat), mslStorageAccess(b.StorageAccess), i, slot)
 	case shaderir.BindingSampler:
 		return fmt.Sprintf("sampler B%d [[sampler(%d)]]", i, slot)
+	case shaderir.BindingAccelerationStructure:
+		return fmt.Sprintf("%s B%d [[buffer(%d)]]", w.typeStr(b.Type), i, slot)
 	default:
 		return ""
 	}
@@ -558,6 +571,8 @@ func (w *pipeWriter) helperBindingParams() ([]string, []string) {
 			params = append(params, fmt.Sprintf("texture2d<%s, %s> B%d", mslStorageTexelType(b.StorageFormat), mslStorageAccess(b.StorageAccess), i))
 		case shaderir.BindingSampler:
 			params = append(params, fmt.Sprintf("sampler B%d", i))
+		case shaderir.BindingAccelerationStructure:
+			params = append(params, fmt.Sprintf("%s B%d", w.typeStr(b.Type), i))
 		}
 		args = append(args, fmt.Sprintf("B%d", i))
 	}
@@ -580,7 +595,11 @@ func (w *pipeWriter) emitHelper(f shaderir.Func) []string {
 		params = append(params, "thread Privates& privates")
 	}
 	for i, pt := range f.InParams {
-		params = append(params, w.declVar(pt, fmt.Sprintf("l%d", i)))
+		if pt.IsPtr() {
+			params = append(params, fmt.Sprintf("thread %s& l%d", w.typeStr(pt.Deref()), i))
+		} else {
+			params = append(params, w.declVar(pt, fmt.Sprintf("l%d", i)))
+		}
 	}
 	ret := "void"
 	if f.Return.Main != shaderir.None {
@@ -723,12 +742,66 @@ func (w *pipeWriter) emitCompute(entry string) []string {
 	for i, wt := range w.p.Workgroups {
 		lines = append(lines, fmt.Sprintf("\tthreadgroup %s;", w.declVar(wt, fmt.Sprintf("W%d", i))))
 	}
+	lines = append(lines, w.zeroWorkgroups()...)
 	if len(w.p.Privates) > 0 {
 		lines = append(lines, "\tPrivates privates = {};")
 	}
 	lines = append(lines, w.emitBlock(w.p.ComputeFunc.Block, w.p.ComputeFunc.Block, 1, "compute", nil)...)
 	lines = append(lines, "}", "")
 	return lines
+}
+
+// mslWorkgroupAlign returns the Metal alignment in bytes of a threadgroup
+// variable type. Types with alignment < 4 (such as bool, array<bool, N>, or a
+// struct of only bools) cannot be zeroed via threadgroup uint* without
+// misaligned 4-byte stores.
+func mslWorkgroupAlign(t shaderir.Type) int {
+	switch t.Main {
+	case shaderir.Bool:
+		return 1
+	case shaderir.Int, shaderir.Uint, shaderir.Float, shaderir.AtomicInt, shaderir.AtomicUint:
+		return 4
+	case shaderir.Vec2, shaderir.IVec2, shaderir.UVec2, shaderir.Mat2, shaderir.Mat3x2, shaderir.Mat4x2:
+		return 8
+	case shaderir.Vec3, shaderir.Vec4, shaderir.IVec3, shaderir.IVec4, shaderir.UVec3, shaderir.UVec4,
+		shaderir.Mat2x3, shaderir.Mat2x4, shaderir.Mat3, shaderir.Mat3x4, shaderir.Mat4x3, shaderir.Mat4:
+		return 16
+	case shaderir.Array:
+		if len(t.Sub) == 0 {
+			return 1
+		}
+		return mslWorkgroupAlign(t.Sub[0])
+	case shaderir.Struct:
+		align := 1
+		for _, f := range t.Sub {
+			align = max(align, mslWorkgroupAlign(f))
+		}
+		return align
+	default:
+		return 1
+	}
+}
+
+// zeroWorkgroups zeroes the workgroup variables before the body runs, as WGSL requires and Metal's threadgroup memory does not do: 4-byte-aligned variables are zeroed by 4-byte words across the workgroup's invocations, variables with smaller alignment are zeroed by bytes to avoid misaligned stores, and a barrier makes the zeros visible to all.
+func (w *pipeWriter) zeroWorkgroups() []string {
+	if len(w.p.Workgroups) == 0 {
+		return nil
+	}
+	ws := w.p.ComputeFunc.WorkgroupSize
+	threads := max(ws[0], 1) * max(ws[1], 1) * max(ws[2], 1)
+	var lines []string
+	for i, wt := range w.p.Workgroups {
+		if mslWorkgroupAlign(wt) >= 4 {
+			lines = append(lines,
+				fmt.Sprintf("\tfor (uint __i = __local_invocation_index; __i < sizeof(W%d) / 4; __i += %du) { reinterpret_cast<threadgroup uint*>(&W%d)[__i] = 0u; }", i, threads, i),
+			)
+		} else {
+			lines = append(lines,
+				fmt.Sprintf("\tfor (uint __i = __local_invocation_index; __i < sizeof(W%d); __i += %du) { reinterpret_cast<threadgroup uchar*>(&W%d)[__i] = 0; }", i, threads, i),
+			)
+		}
+	}
+	return append(lines, "\tthreadgroup_barrier(mem_flags::mem_threadgroup);")
 }
 
 func (w *pipeWriter) localName(stage string, idx int) string {
@@ -881,6 +954,94 @@ func (e *blockEnv) WorkgroupType(idx int) shaderir.Type {
 	return shaderir.Type{}
 }
 
+func (w *pipeWriter) funcByIndex(idx int) *shaderir.Func {
+	for i := range w.p.Funcs {
+		if w.p.Funcs[i].Index == idx {
+			return &w.p.Funcs[i]
+		}
+	}
+	return nil
+}
+
+// emitPackedPtrCall lowers a helper call that passes a packed_float3/int3/uint3
+// buffer-struct field to a thread T& parameter via copy-in/copy-out temporaries,
+// because Metal forbids binding a non-const unpacked vector reference directly to
+// a packed vector member.
+func (w *pipeWriter) emitPackedPtrCall(indent string, lhsExpr *shaderir.Expr, call shaderir.Expr, env *blockEnv) ([]string, bool) {
+	if call.Type != shaderir.Call || len(call.Exprs) < 2 || call.Exprs[0].Type != shaderir.FunctionExpr {
+		return nil, false
+	}
+	fn := w.funcByIndex(call.Exprs[0].Index)
+	if fn == nil {
+		return nil, false
+	}
+	type packedArg struct {
+		argIdx   int
+		lval     string
+		packed   string
+		unpacked string
+		tmp      string
+	}
+	var pArgs []packedArg
+	for i, a := range call.Exprs[1:] {
+		if i >= len(fn.InParams) || !fn.InParams[i].IsPtr() {
+			continue
+		}
+		if packed, unpacked, ok := w.packedVec3Field(a, env); ok {
+			pArgs = append(pArgs, packedArg{
+				argIdx:   i,
+				lval:     w.emitLValue(a, env),
+				packed:   packed,
+				unpacked: unpacked,
+				tmp:      fmt.Sprintf("__ptr%d", i),
+			})
+		}
+	}
+	if len(pArgs) == 0 {
+		return nil, false
+	}
+	overrides := map[int]string{}
+	lines := []string{indent + "{"}
+	for _, pa := range pArgs {
+		lines = append(lines, fmt.Sprintf("%s\t%s %s = %s(%s);", indent, pa.unpacked, pa.tmp, pa.unpacked, pa.lval))
+		overrides[pa.argIdx] = pa.tmp
+	}
+	_, bArgs := w.helperBindingParams()
+	if w.wgHelpers[fn.Index] {
+		for i := range w.p.Workgroups {
+			bArgs = append(bArgs, fmt.Sprintf("W%d", i))
+		}
+	}
+	if len(w.p.Privates) > 0 {
+		bArgs = append(bArgs, "privates")
+	}
+	callArgs := make([]string, len(call.Exprs)-1)
+	for i, a := range call.Exprs[1:] {
+		if tmp, ok := overrides[i]; ok {
+			callArgs[i] = tmp
+		} else if i < len(fn.InParams) && fn.InParams[i].IsPtr() {
+			callArgs[i] = w.emitLValue(a, env)
+		} else {
+			callArgs[i] = w.emitExpr(a, env)
+		}
+	}
+	callStr := fmt.Sprintf("F%d(%s)", fn.Index, strings.Join(append(bArgs, callArgs...), ", "))
+	if lhsExpr != nil {
+		lhs := w.emitLValue(*lhsExpr, env)
+		if packed, _, ok := w.packedVec3Field(*lhsExpr, env); ok {
+			callStr = fmt.Sprintf("%s(%s)", packed, callStr)
+		}
+		lines = append(lines, fmt.Sprintf("%s\t%s = %s;", indent, lhs, callStr))
+	} else {
+		lines = append(lines, fmt.Sprintf("%s\t%s;", indent, callStr))
+	}
+	for _, pa := range pArgs {
+		lines = append(lines, fmt.Sprintf("%s\t%s = %s(%s);", indent, pa.lval, pa.packed, pa.tmp))
+	}
+	lines = append(lines, indent+"}")
+	return lines, true
+}
+
 func (w *pipeWriter) packedVec3Field(e shaderir.Expr, env *blockEnv) (packed, unpacked string, ok bool) {
 	if e.Type != shaderir.FieldSelector || len(e.Exprs) < 2 || e.Exprs[1].Type != shaderir.StructMember {
 		return "", "", false
@@ -904,7 +1065,12 @@ func (w *pipeWriter) emitBlock(top, b *shaderir.Block, level int, stage string, 
 	indent := strings.Repeat("\t", level)
 	var lines []string
 	for i, lt := range b.LocalVars {
-		if lt.Main != shaderir.None {
+		switch lt.Main {
+		case shaderir.None:
+		case shaderir.RayQuery:
+			// A query holds no value to zero; rayQueryInitialize resets it.
+			lines = append(lines, fmt.Sprintf("%s%s;", indent, w.declVar(lt, fmt.Sprintf("l%d", b.LocalVarIndexOffset+i))))
+		default:
 			lines = append(lines, fmt.Sprintf("%s%s = {};", indent, w.declVar(lt, fmt.Sprintf("l%d", b.LocalVarIndexOffset+i))))
 		}
 	}
@@ -923,6 +1089,10 @@ func (w *pipeWriter) emitBlock(top, b *shaderir.Block, level int, stage string, 
 					fmt.Sprintf("%s\tatomic_compare_exchange_weak_explicit(&(%s), &__expected, %s, memory_order_relaxed, memory_order_relaxed);", indent, w.emitLValue(call.Exprs[1], env), w.emitExpr(call.Exprs[3], env)),
 					indent+"}",
 				)
+				break
+			}
+			if packedLines, ok := w.emitPackedPtrCall(indent, nil, s.Exprs[0], env); ok {
+				lines = append(lines, packedLines...)
 				break
 			}
 			lines = append(lines, fmt.Sprintf("%s%s;", indent, w.emitExpr(s.Exprs[0], env)))
@@ -949,6 +1119,10 @@ func (w *pipeWriter) emitBlock(top, b *shaderir.Block, level int, stage string, 
 				)
 				break
 			}
+			if packedLines, ok := w.emitPackedPtrCall(indent, &s.Exprs[0], s.Exprs[1], env); ok {
+				lines = append(lines, packedLines...)
+				break
+			}
 			lhs := w.emitLValue(s.Exprs[0], env)
 			rhs := w.emitExpr(s.Exprs[1], env)
 			if packed, _, ok := w.packedVec3Field(s.Exprs[0], env); ok {
@@ -956,6 +1130,9 @@ func (w *pipeWriter) emitBlock(top, b *shaderir.Block, level int, stage string, 
 			}
 			lines = append(lines, fmt.Sprintf("%s%s = %s;", indent, lhs, rhs))
 		case shaderir.Init:
+			if env.LocalType(s.InitIndex).Main == shaderir.RayQuery {
+				break
+			}
 			lines = append(lines, fmt.Sprintf("%s%s = {};", indent, w.localName(stage, s.InitIndex)))
 		case shaderir.If:
 			lines = append(lines, fmt.Sprintf("%sif (%s) {", indent, w.emitExpr(s.Exprs[0], env)))
@@ -966,6 +1143,12 @@ func (w *pipeWriter) emitBlock(top, b *shaderir.Block, level int, stage string, 
 			}
 			lines = append(lines, indent+"}")
 		case shaderir.For:
+			if s.IsForeverLoop() {
+				lines = append(lines, indent+"for (;;) {")
+				lines = append(lines, w.emitBlock(top, s.Blocks[0], level+1, stage, fn)...)
+				lines = append(lines, indent+"}")
+				break
+			}
 			v := w.localName(stage, s.ForVarIndex)
 			var initStr, endStr string
 			if len(s.Exprs) >= 2 {
@@ -1086,11 +1269,16 @@ func (w *pipeWriter) emitExpr(e shaderir.Expr, env *blockEnv) string {
 		return fmt.Sprintf("(%s)[%s]", w.emitExpr(e.Exprs[0], env), w.emitExpr(e.Exprs[1], env))
 	case shaderir.Call:
 		callee := e.Exprs[0]
-		args := make([]string, len(e.Exprs)-1)
-		for i, a := range e.Exprs[1:] {
-			args[i] = w.emitExpr(a, env)
-		}
 		if callee.Type == shaderir.FunctionExpr {
+			fn := w.funcByIndex(callee.Index)
+			args := make([]string, len(e.Exprs)-1)
+			for i, a := range e.Exprs[1:] {
+				if fn != nil && i < len(fn.InParams) && fn.InParams[i].IsPtr() {
+					args[i] = w.emitLValue(a, env)
+				} else {
+					args[i] = w.emitExpr(a, env)
+				}
+			}
 			_, bArgs := w.helperBindingParams()
 			if w.wgHelpers[callee.Index] {
 				for i := range w.p.Workgroups {
@@ -1103,11 +1291,27 @@ func (w *pipeWriter) emitExpr(e shaderir.Expr, env *blockEnv) string {
 			all := append(bArgs, args...)
 			return fmt.Sprintf("F%d(%s)", callee.Index, strings.Join(all, ", "))
 		}
+		args := make([]string, len(e.Exprs)-1)
+		for i, a := range e.Exprs[1:] {
+			args[i] = w.emitExpr(a, env)
+		}
 		var texKind shaderir.BasicType
 		if len(e.Exprs) > 1 {
 			texKind = w.texType(e.Exprs[1])
 		}
 		switch callee.BuiltinFunc {
+		case shaderir.RayQueryInitialize:
+			return fmt.Sprintf("__nsgo_rq_init(%s)", strings.Join(args, ", "))
+		case shaderir.RayQueryProceed:
+			return fmt.Sprintf("%s.next()", args[0])
+		case shaderir.RayQueryConfirmIntersection:
+			return fmt.Sprintf("%s.commit_triangle_intersection()", args[0])
+		case shaderir.RayQueryTerminate:
+			return fmt.Sprintf("%s.abort()", args[0])
+		case shaderir.RayQueryGetCommittedIntersection:
+			return fmt.Sprintf("__nsgo_rq_committed(%s)", args[0])
+		case shaderir.RayQueryGetCandidateIntersection:
+			return fmt.Sprintf("__nsgo_rq_candidate(%s)", args[0])
 		case shaderir.TextureSample:
 			if texKind == shaderir.Texture2DArray && len(args) >= 4 {
 				return fmt.Sprintf("%s.sample(%s, %s, uint(%s))", args[0], args[1], args[2], args[3])

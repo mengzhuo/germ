@@ -76,10 +76,11 @@ func Run(app engine.App, opts Options) {
 	gm.loadFonts(opts.Fonts, reader.read)
 	s.engine = engine.Start(gm, app, engine.Options{
 		Size: size, Environment: s.env, Appearance: opts.Appearance,
-		Updater:   updater,
-		Storage:   engine.NewStorage(&storage{api: s.api, prefix: "nsgo:" + id + ":"}),
-		Secrets:   s.secretsStore(),
-		ReadAsset: reader.read,
+		Updater:           updater,
+		Storage:           engine.NewStorage(&storage{api: s.api, prefix: "nsgo:" + id + ":"}),
+		Secrets:           s.secretsStore(),
+		ReadAsset:         reader.read,
+		ReadAssetProgress: reader.readProgress,
 	})
 	bridge.Set("event", js.FuncOf(func(_ js.Value, args []js.Value) any {
 		gm.event(args)
@@ -116,7 +117,7 @@ func (gm *game) MountCommit(seq uint64, b *driver.MountBatch) {
 
 // submit takes the mounter's operations, which no render layer draws: the screen paints again.
 func (gm *game) submit([]byte) {
-	gm.syncKeyboard()
+	gm.kb.sync()
 	gm.invalidate()
 }
 

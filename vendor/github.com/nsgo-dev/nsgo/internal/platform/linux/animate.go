@@ -228,6 +228,55 @@ func frameTime(clock uintptr) time.Time {
 	return driver.DisplayTime(time.Duration(gdkFrameClockGetFrameTime(clock))*time.Microsecond, time.Duration(gGetMonotonicTime())*time.Microsecond)
 }
 
+// keyframeDrawAction is what GTK must do for a view's running keyframe.
+type keyframeDrawAction uint8
+
+const (
+	// keyframeRedraw draws v's widget alone: its keyframe stays in its snapshot.
+	keyframeRedraw keyframeDrawAction = iota
+	// keyframeReallocate allocates v's parent, as its placement takes or
+	// leaves the keyframe.
+	keyframeReallocate
+)
+
+// keyframeDraw records whether v draws its keyframe in its snapshot
+// (drawKeyframe) and reports what GTK must do for the frame: allocate v's
+// parent once when the answer flipped, as NSH's moved() does when
+// uses_draw_extra changes (nsh-platform-linux view.rs), or allocate it while
+// the keyframe stays in the placement, and redraw v alone while it stays in
+// the snapshot.
+func (w *window) keyframeDraw(v *view) keyframeDrawAction {
+	drawn := v.drawKeyframe()
+	flipped := v.setKeyframeDrawn(drawn)
+	if !drawn || flipped {
+		return keyframeReallocate
+	}
+	return keyframeRedraw
+}
+
+// keyframeChanged records whether v draws its keyframe in its snapshot
+// (drawKeyframe) after one of its inputs changed, reporting whether that
+// flipped: a flip moves the keyframe into or out of v's placement, so its
+// parent is allocated once, as NSH's moved() does when uses_draw_extra
+// changes.
+func (w *window) keyframeChanged(v *view) bool {
+	if v == nil || !v.setKeyframeDrawn(v.drawKeyframe()) {
+		return false
+	}
+	w.movedPlaced(v)
+	return true
+}
+
+// setKeyframeDrawn records whether v draws its keyframe in its snapshot,
+// reporting whether that changed.
+func (v *view) setKeyframeDrawn(drawn bool) bool {
+	if v.keyframeDrawn == drawn {
+		return false
+	}
+	v.keyframeDrawn = drawn
+	return true
+}
+
 // step moves v's animations to now and reports whether one goes on.
 func (w *window) step(v *view, now time.Time) bool {
 	keep := false
@@ -239,8 +288,14 @@ func (w *window) step(v *view, now time.Time) bool {
 		prev := t.shown
 		if elapsed >= t.duration {
 			v.transition = nil
+			if v.kind == driver.KindScroll && (prev.ChildPerspective > 0 || t.from.ChildPerspective > 0 || t.to.ChildPerspective > 0) {
+				w.syncScrollContent(v)
+			}
 			inv, allocSelf := classifyStyleInvalidation(&prev, &t.to, false, false)
 			w.invalidate(v, inv)
+			// The transition no longer keeps the keyframe out of the snapshot,
+			// which invalidate may not have noticed (invalidateNone).
+			w.keyframeChanged(v)
 			if allocSelf && v.widget != 0 {
 				w.queueAllocate(v.widget)
 			}
@@ -256,10 +311,19 @@ func (w *window) step(v *view, now time.Time) bool {
 		}
 	}
 	if a := v.style.Animation; a.Active() && !w.motionReduced() {
-		w.moved(v)
+		switch w.keyframeDraw(v) {
+		case keyframeReallocate:
+			w.moved(v)
+		default:
+			w.changed(v)
+		}
 		if _, running := a.At(now.Sub(v.keyframeStart)); running {
 			keep = true
 		}
+	} else if v.setKeyframeDrawn(false) {
+		// The animation stopped or its style left it: v's placement takes the
+		// keyframe again, with one allocation of its parent.
+		w.moved(v)
 	}
 	if m := v.wheeling; m != nil {
 		if v.scroll.Behavior.NoScroll {
@@ -319,6 +383,40 @@ func (w *window) step(v *view, now time.Time) bool {
 	return keep
 }
 
+// stepCaption advances the caption buttons' fades to now, reports whether
+// one goes on, and redraws the buttons once while any was running at entry
+// (including the tick it settles in, so its last frame shows the target).
+func (w *window) stepCaption(now time.Time) bool {
+	anyActive := false
+	for _, f := range w.caption.fades {
+		anyActive = anyActive || f.active
+	}
+	if !anyActive {
+		return false
+	}
+	if w.motionReduced() {
+		for i := range w.caption.fades {
+			w.caption.fades[i].active = false
+		}
+		w.redrawCaption()
+		return false
+	}
+	running := false
+	for i := range w.caption.fades {
+		f := &w.caption.fades[i]
+		if !f.active {
+			continue
+		}
+		if now.Sub(f.start) >= captionTransitionDuration {
+			f.active = false
+		} else {
+			running = true
+		}
+	}
+	w.redrawCaption()
+	return running
+}
+
 // tick moves every animation to now and repaints, and runs the frame the app waits for at at, the zero time for the engine's clock; fromFrameClock says the frame clock's callback runs it, rather than the timer standing in for it.
 func (w *window) tick(at time.Time, fromFrameClock bool) {
 	defer w.reportGeometry()
@@ -341,6 +439,9 @@ func (w *window) tick(at time.Time, fromFrameClock bool) {
 		running = true
 	}
 	if w.stepImages(now) {
+		running = true
+	}
+	if w.stepCaption(now) {
 		running = true
 	}
 	if w.frameWanted.Swap(false) && w.engine != nil {

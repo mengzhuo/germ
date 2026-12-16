@@ -21,8 +21,9 @@ type AttributedText struct {
 	// Shadow is drawn behind the whole text's glyphs. It is drawing only:
 	// it changes no line.
 	Shadow TextShadow
-	// Attachments are views inside the text, in order: each takes the
-	// place of an AttachmentRune of Text, which a span styles.
+	// Attachments are views inside the text, in order of Offset, which
+	// never decreases: each takes the place of an AttachmentRune of
+	// Text, which a span styles.
 	Attachments []TextAttachment
 	// Origin is, for a text an engine cut from another (Cut, CutToFit,
 	// CutRest), the index of each attachment in the text it was cut
@@ -467,9 +468,12 @@ func (t *AttributedText) origin(i int) int {
 	return i
 }
 
-// slice returns the bytes from a to b of t as a text of their own, its
-// spans and attachments with them.
-func (t *AttributedText) slice(a, b int) AttributedText {
+// Slice returns the bytes from a to b of t as a text of their own, its
+// spans clipped and attachments shifted with them. The range clamps
+// to t's bounds.
+func (t *AttributedText) Slice(a, b int) AttributedText {
+	a = min(max(a, 0), len(t.Text))
+	b = min(max(b, a), len(t.Text))
 	out := *t
 	out.Text = t.Text[a:b]
 	out.Spans, out.Attachments, out.Origin = nil, nil, nil
@@ -497,7 +501,7 @@ func (t *AttributedText) slice(a, b int) AttributedText {
 // break joins the two, and the result clips at MaxLines.
 func (t *AttributedText) CutRest(start int, fits func(*AttributedText) bool) AttributedText {
 	start = min(max(start, 0), len(t.Text))
-	head, rest := t.slice(0, start), t.slice(start, len(t.Text))
+	head, rest := t.Slice(0, start), t.Slice(start, len(t.Text))
 	rest.MaxLines = 1
 	cut := rest.CutToFit(fits)
 	out := head

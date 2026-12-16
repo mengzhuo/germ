@@ -47,6 +47,32 @@ func (c *MeasureCache) Len() int {
 	return len(c.now) + len(c.old)
 }
 
+// Has reports whether the cache already holds a measurement for (text, width).
+func (c *MeasureCache) Has(text uint64, width driver.Points) bool {
+	k := measureKey{text: text}
+	if width.IsAuto() {
+		k.auto = true
+	} else {
+		k.width = float32(width)
+	}
+	if _, ok := c.now[k]; ok {
+		return true
+	}
+	_, ok := c.old[k]
+	return ok
+}
+
+// Put stores a precomputed measurement for (text, width).
+func (c *MeasureCache) Put(text uint64, width driver.Points, size driver.Size) {
+	k := measureKey{text: text}
+	if width.IsAuto() {
+		k.auto = true
+	} else {
+		k.width = float32(width)
+	}
+	c.put(k, size)
+}
+
 // Size returns what p, prepared from a text of layout hash text, measures
 // wrapped at width.
 func (c *MeasureCache) Size(text uint64, p driver.PreparedText, width driver.Points) driver.Size {
@@ -75,18 +101,18 @@ func (c *MeasureCache) put(k measureKey, s driver.Size) {
 	c.now[k] = s
 }
 
-// Word returns how wide word is in style, unwrapped, preparing it only
-// when the cache has not measured it.
-func (c *MeasureCache) Word(engine driver.TextEngine, word string, style driver.TextStyle) driver.Points {
-	at := driver.AttributedText{Text: word, Style: style}
-	h := c.Hash(&at)
+// Word returns how wide at measures unwrapped, preparing it only
+// when the cache has not measured it. at is one word of a larger
+// text, spans and attachments included, and the hash covers them.
+func (c *MeasureCache) Word(engine driver.TextEngine, at *driver.AttributedText) driver.Points {
+	h := c.Hash(at)
 	k := measureKey{text: h, auto: true}
 	if s, ok := c.now[k]; ok {
 		return s.Width
 	}
 	s, ok := c.old[k]
 	if !ok {
-		p := engine.Prepare(&at)
+		p := engine.Prepare(at)
 		s = p.Measure(driver.Auto)
 		p.Release()
 	}
@@ -97,8 +123,14 @@ func (c *MeasureCache) Word(engine driver.TextEngine, word string, style driver.
 // Hash is the layout hash of at: what measuring it depends on, which is
 // all of it but its colors and shadow.
 func (c *MeasureCache) Hash(at *driver.AttributedText) uint64 {
+	return Hash(c.seed, at)
+}
+
+// Hash is the layout hash of at under seed: what measuring it depends on,
+// which is all of it but its colors and shadow.
+func Hash(seed maphash.Seed, at *driver.AttributedText) uint64 {
 	var h maphash.Hash
-	h.SetSeed(c.seed)
+	h.SetSeed(seed)
 	h.WriteString(at.Text)
 	writeStyle(&h, at.Style)
 	var b [8]byte
@@ -110,11 +142,13 @@ func (c *MeasureCache) Hash(at *driver.AttributedText) uint64 {
 	}
 	word(uint64(at.MaxLines))
 	word(uint64(at.Ellipsize))
+	word(uint64(len(at.Spans)))
 	for _, sp := range at.Spans {
 		word(uint64(sp.Start))
 		word(uint64(sp.End))
 		writeStyle(&h, sp.Style)
 	}
+	word(uint64(len(at.Attachments)))
 	for _, a := range at.Attachments {
 		word(uint64(a.Offset))
 		word(uint64(math.Float32bits(float32(a.Size.Width)))<<32 | uint64(math.Float32bits(float32(a.Size.Height))))

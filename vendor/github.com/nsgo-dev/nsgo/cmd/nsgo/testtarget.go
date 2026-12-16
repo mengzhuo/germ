@@ -64,6 +64,7 @@ func runTargetTests(ctx context.Context, p *project, opts testOptions) error {
 	if opts.failfast {
 		flags = withTargetFailFast(flags)
 	}
+	p.testTags = append(p.testTags, flags.tags...)
 	if flags.count <= 0 {
 		plain("no tests run (-count=%d)", flags.count)
 		return (&testRun{out: os.Stderr}).finish(opts, nil)
@@ -991,6 +992,8 @@ func buildTargetRunner(ctx context.Context, p *project, dir string, opts testOpt
 		if err != nil {
 			return targetRunner{}, err
 		}
+		_, skippedProfile, skippedAdHoc := p.macEntitlements("-")
+		warnSkippedMacEntitlements(ctx, skippedProfile, skippedAdHoc)
 		return local(filepath.Join(app, "Contents", "MacOS", p.Name)), nil
 	case "windows":
 		if runtime.GOOS != "windows" {

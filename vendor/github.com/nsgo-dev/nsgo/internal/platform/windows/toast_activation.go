@@ -412,7 +412,7 @@ func attachToastActivation(w *window, e *engine.Engine) {
 	toastActivation.pending = nil
 	toastActivation.Unlock()
 	for _, ev := range pending {
-		dispatchToastActivation(ev)
+		e.Dispatch(ev)
 	}
 }
 
@@ -424,22 +424,27 @@ func endToastActivation(w *window) {
 	toastActivation.Unlock()
 }
 
-// dispatchToastActivation hands ev, a press of a toast or of one of its buttons, to the engine, or keeps it until one runs, and brings the window to the front for a press of the toast.
+// toastActivationEvents returns the events a toast activation dispatches: the press or action event, followed by EventReopen for a press of the toast itself so the core shows the main window or runs OnReopen rather than restoring a hidden root window.
+func toastActivationEvents(ev driver.Event) []driver.Event {
+	if ev.Data == nil {
+		return []driver.Event{ev, {Kind: driver.EventReopen}}
+	}
+	return []driver.Event{ev}
+}
+
+// dispatchToastActivation hands ev, a press of a toast or of one of its buttons, to the engine, or keeps it until one runs. A press of the toast reopens the app, as a second launch does, so the core shows the main window rather than the hidden root an app of its own windows runs on.
 func dispatchToastActivation(ev driver.Event) {
+	evs := toastActivationEvents(ev)
 	toastActivation.Lock()
-	e, w := toastActivation.engine, toastActivation.window
+	e := toastActivation.engine
 	if e == nil {
-		toastActivation.pending = append(toastActivation.pending, ev)
+		toastActivation.pending = append(toastActivation.pending, evs...)
 	}
 	toastActivation.Unlock()
 	if e != nil {
-		e.Dispatch(ev)
-	}
-	if w != nil && ev.Data == nil {
-		w.post(func() {
-			showWindow.Call(w.hwnd, swRestore)
-			setForegroundWindow.Call(w.hwnd)
-		})
+		for _, ev := range evs {
+			e.Dispatch(ev)
+		}
 	}
 }
 

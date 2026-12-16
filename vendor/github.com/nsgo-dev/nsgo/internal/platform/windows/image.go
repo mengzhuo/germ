@@ -11,6 +11,7 @@ package windows
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strconv"
 	"strings"
@@ -34,6 +35,9 @@ type picture struct {
 	// size is its intrinsic size: an SVG's in points, a bitmap's pixels.
 	size driver.Size
 	svg  bool
+	// native holds frames[0].Pix when WIC decoded it outside Go's heap;
+	// nil when pixels are on Go's heap.
+	native *nativePixels
 }
 
 // animated reports whether the picture has frames to play.
@@ -65,16 +69,20 @@ func (p *picture) frameAt(elapsed time.Duration) (int, bool) {
 // imageSlot is an image view's source or placeholder and what the window
 // keeps for it.
 type imageSlot struct {
-	used  uint64 // the last canvas draw that used this slot
-	bytes int64  // encoded image bytes
-	src   driver.ImageSource
-	load  *imageLoad // the load under way, if any
-	pic   *picture
+	used     uint64 // the last canvas draw that used this slot
+	bytes    int64  // encoded image bytes
+	src      driver.ImageSource
+	load     *imageLoad // the load under way, if any
+	redecode *imageLoad
+	asked    int
+	pic      *picture
 	// frame is the frame an animation shows, playing since start while
 	// playing is set; ended once it played its loops.
-	frame          int
-	start          time.Time
-	playing, ended bool
+	frame           int
+	start           time.Time
+	playing, ended  bool
+	animation       *animationBitmaps
+	animationFailed *gfx
 	// bitmap is frame as a Direct2D bitmap, tinted with tint, made in
 	// generation.
 	bitmap                    *comObject
@@ -108,8 +116,16 @@ func (s *imageSlot) reset(src driver.ImageSource) {
 		s.load.cancel()
 		s.load = nil
 	}
+	if s.redecode != nil {
+		s.redecode.cancel()
+		s.redecode = nil
+	}
+	s.asked = 0
+	s.releaseAnimationBitmaps()
+	s.animationFailed = nil
 	releaseAll(&s.bitmap, &s.blur, &s.canvasTint)
 	s.releaseShade()
+	s.pic.free()
 	s.pic = nil
 	s.src = src
 	s.frame, s.playing, s.ended = 0, false, false
@@ -122,12 +138,20 @@ func (s *imageSlot) showPixels(src driver.ImageSource) {
 		s.load.cancel()
 		s.load = nil
 	}
+	if s.redecode != nil {
+		s.redecode.cancel()
+		s.redecode = nil
+	}
+	s.asked = 0
+	s.releaseAnimationBitmaps()
+	s.animationFailed = nil
 	p := src.Pixels
 	w, h := p.Rect.Dx(), p.Rect.Dy()
 	var pix []byte
-	if s.pic != nil && s.pic.width == w && s.pic.height == h && len(s.pic.frames) == 1 && len(s.pic.frames[0].Pix) == w*h*4 {
+	if s.pic != nil && s.pic.native == nil && s.pic.width == w && s.pic.height == h && len(s.pic.frames) == 1 && len(s.pic.frames[0].Pix) == w*h*4 {
 		pix = s.pic.frames[0].Pix
 	} else {
+		s.pic.free()
 		pix = make([]byte, w*h*4)
 	}
 	for y := range h {
@@ -157,7 +181,7 @@ func (s *imageSlot) alpha(now time.Time) float32 {
 }
 
 func sameSource(a, b driver.ImageSource) bool {
-	return a.URI == b.URI && a.Size == b.Size && len(a.Data) == len(b.Data) &&
+	return a.URI == b.URI && driver.SameImageHeaders(a.Headers, b.Headers) && a.Size == b.Size && len(a.Data) == len(b.Data) &&
 		(len(a.Data) == 0 || &a.Data[0] == &b.Data[0]) && a.Compressed.Same(b.Compressed) &&
 		a.Pixels == b.Pixels && a.Offscreen.Same(b.Offscreen) && a.Version == b.Version
 }
@@ -189,10 +213,12 @@ func (w *window) setImage(v *view, c *driver.ImageConfig) bool {
 		v.source.reset(c.Source)
 		changed = true
 	}
+	w.refitPicture(v, &v.source)
 	if !sameSource(v.placeholder.src, c.Placeholder) || (stillChanged && !v.placeholder.empty() && c.Placeholder.Compressed == nil) {
 		v.placeholder.reset(c.Placeholder)
 		changed = true
 	}
+	w.refitPicture(v, &v.placeholder)
 	return changed
 }
 
@@ -224,36 +250,45 @@ func (w *window) load(v *view, s *imageSlot, report bool) {
 		}
 	}
 	src := s.src
-	still := v.image.Still
+	request := w.imageDecodeRequest(v, s)
 	go func() {
 		var pic *picture
 		var err error
 		if src.Compressed != nil {
 			pic, err = decodeCompressedPicture(src.Compressed)
+		} else if lf, isLocal, rerr := imageload.ResolveLocalFile(ctx, src); rerr != nil {
+			err = rerr
+		} else if isLocal {
+			pic, err = decodeImageFileRequest(ctx, lf, request, progress)
 		} else {
 			var data []byte
 			data, err = imageload.Load(ctx, src, progress)
 			if err == nil {
-				pic, err = decodeImage(ctx, data, still)
+				pic, err = decodeImageRequest(ctx, data, request)
 			}
 		}
 		if ctx.Err() != nil {
+			pic.free()
 			return // replaced or deleted
 		}
 		w.post(func() {
 			if s.load != ld {
+				pic.free()
 				return
 			}
 			s.load = nil
 			cancel()
 			if err != nil {
+				pic.free()
 				if report {
 					w.report(v, driver.Event{Kind: driver.EventError, ID: v.id, Text: err.Error()})
 					w.report(v, driver.Event{Kind: driver.EventLoadEnd, ID: v.id})
 				}
 				return
 			}
+			s.pic.free()
 			s.pic = pic
+			s.asked = max(pic.width, pic.height)
 			w.play(v, s)
 			if report {
 				// An SVG's size is its intrinsic one in whole points.
@@ -283,17 +318,115 @@ func decode(ctx context.Context, data []byte) (*picture, error) {
 }
 
 func decodeImage(ctx context.Context, data []byte, still bool) (*picture, error) {
+	return decodeImageRequest(ctx, data, imageDecodeRequest{still: still})
+}
+
+func decodeImageRequest(ctx context.Context, data []byte, request imageDecodeRequest) (*picture, error) {
 	done, err := imagedecode.Wait(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer done()
-	img, err := imagedecode.Decode(data, imagedecode.Options{Layout: imagedecode.BGRA, Still: still})
+	return decodeRequestedImage(ctx, data, request)
+}
+
+func decodeImageGo(data []byte, still bool) (*picture, error) {
+	return decodeRequestedImage(context.Background(), data, imageDecodeRequest{still: still})
+}
+
+// decodeRequestedImage routes a decode: WIC off the Go heap for the formats
+// it handles (still JPEG/PNG, GIF, WebP frames, BMP/TIFF/ICO), imagedecode
+// otherwise.
+func decodeRequestedImage(ctx context.Context, data []byte, request imageDecodeRequest) (*picture, error) {
+	if wicDisabled() {
+		return decodeWithImagedecode(data, request)
+	}
+	format := imagedecode.Sniff(data)
+	if format == imagedecode.Unknown && wicAdditionalBitmap(data) {
+		return decodeWIC(ctx, data, request)
+	}
+	if wicStill(data) || format == imagedecode.GIF || (format == imagedecode.WebP && wicMayDecodeWebP()) {
+		pic, err := decodeWIC(ctx, data, request)
+		if err == nil {
+			return pic, nil
+		}
+		if errors.Is(err, imagedecode.ErrTooLarge) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+	}
+	return decodeWithImagedecode(data, request)
+}
+
+func decodeWithImagedecode(data []byte, request imageDecodeRequest) (*picture, error) {
+	img, err := imagedecode.Decode(data, imagedecode.Options{Layout: imagedecode.BGRA, Still: request.still})
 	if err != nil {
 		return nil, err
 	}
-	return &picture{width: img.Width, height: img.Height, frames: img.Frames, plays: img.Plays, size: img.Size,
-		svg: img.Format == imagedecode.SVG}, nil
+	pic := &picture{width: img.Width, height: img.Height, frames: img.Frames, plays: img.Plays, size: img.Size,
+		svg: img.Format == imagedecode.SVG}
+	if !pic.svg {
+		scalePicture(pic, request)
+	}
+	return pic, nil
+}
+
+// decodeImageFile decodes a verified regular local image file directly with
+// WIC off Go's heap for still raster formats, falling back cleanly to reading
+// bytes (without imageload LRU caching) and imagedecode for SVG, KTX2,
+// animated GIF/WebP/APNG, or formats WIC does not decode.
+func decodeImageFile(ctx context.Context, lf imageload.LocalFile, still bool, progress imageload.Progress) (*picture, error) {
+	return decodeImageFileRequest(ctx, lf, imageDecodeRequest{still: still}, progress)
+}
+
+func decodeImageFileRequest(ctx context.Context, lf imageload.LocalFile, request imageDecodeRequest, progress imageload.Progress) (*picture, error) {
+	if lf.Size == 0 {
+		return nil, imagedecode.ErrFormat
+	}
+	done, err := imagedecode.Wait(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	var hdr [4096]byte
+	head, err := lf.PeekHeader(hdr[:])
+	if err != nil {
+		return nil, err
+	}
+	if len(head) == 0 {
+		return nil, imagedecode.ErrFormat
+	}
+	format := imagedecode.Sniff(head)
+	tryWIC := !wicDisabled() && format != imagedecode.SVG && format != imagedecode.KTX2
+	if tryWIC && !request.still {
+		switch format {
+		case imagedecode.GIF, imagedecode.WebP:
+			tryWIC = false
+		case imagedecode.PNG:
+			if imagedecode.IsAnimatedPNGFile(lf.Path) {
+				tryWIC = false
+			}
+		}
+	}
+	if tryWIC {
+		pic, werr := wicDecodeFileRequest(ctx, lf.Path, request)
+		if werr == nil {
+			if progress != nil && lf.Size > 0 {
+				progress(lf.Size, lf.Size)
+			}
+			return pic, nil
+		}
+		if errors.Is(werr, imagedecode.ErrTooLarge) || errors.Is(werr, context.Canceled) || errors.Is(werr, context.DeadlineExceeded) {
+			return nil, werr
+		}
+		if format == imagedecode.Unknown && !imageload.MaybeSVGHeader(head) && !errors.Is(werr, errWICFallback) {
+			return nil, werr
+		}
+	}
+	data, err := lf.Read(ctx, progress)
+	if err != nil {
+		return nil, err
+	}
+	return decodeRequestedImage(ctx, data, request)
 }
 
 // play plays s's picture in v from its first frame when it is animated
@@ -309,12 +442,13 @@ func (w *window) play(v *view, s *imageSlot) {
 			return false
 		}
 		if s == &v.placeholder && v.source.pic != nil {
-			s.playing = false // the source covers it
+			s.stopPlaying() // the source covers it
 			return false
 		}
 		if visible(v.style.TintColor) {
 			// Tinted, it shows its first frame until the tint goes.
-			s.frame, s.playing = 0, false
+			s.frame = 0
+			s.stopPlaying()
 			w.redrawView(v)
 			return false
 		}
@@ -323,7 +457,10 @@ func (w *window) play(v *view, s *imageSlot) {
 			s.frame = frame
 			w.redrawView(v)
 		}
-		s.playing, s.ended = more, !more
+		if !more {
+			s.stopPlaying()
+			s.ended = true
+		}
 		return more
 	})
 }
@@ -536,7 +673,10 @@ func (p *painter) drawPicture(v *view, s *imageSlot, tint driver.Color, r rectF)
 	if s.pic == nil {
 		return
 	}
-	bmp := s.bitmapOf(p.dc, tint)
+	bmp := s.animationBitmap(p.g, p.dc, tint)
+	if bmp == nil {
+		bmp = s.bitmapOf(p.dc, tint)
+	}
 	if bmp == nil {
 		return
 	}
@@ -544,6 +684,7 @@ func (p *painter) drawPicture(v *view, s *imageSlot, tint driver.Color, r rectF)
 	if d.empty() {
 		return
 	}
+	p.w.refitPicture(v, s)
 	interpolation := imageInterpolation(v.image.Sampling)
 	blur := max(float32(v.image.BlurRadius), 0)
 	if blur <= 0 {
@@ -622,13 +763,46 @@ func natural(s *imageSlot) driver.Size {
 		return s.pic.size
 	}
 	d := density(s.src.URI)
-	return driver.Size{Width: driver.Points(float64(s.pic.width) / d), Height: driver.Points(float64(s.pic.height) / d)}
+	sw, sh := s.pic.sourceSize()
+	return driver.Size{Width: driver.Points(float64(sw) / d), Height: driver.Points(float64(sh) / d)}
 }
 
 // imageInfo answers an ItemImageInfo off the window thread.
 func (w *window) imageInfo(it *driver.MountItem) {
 	item := *it
-	go func() { w.engine.Dispatch(imageload.Info(&item, imagedecode.Size)) }()
+	go func() { w.engine.Dispatch(imageload.InfoWithFile(&item, imageSizeFile, wicImageSize)) }()
+}
+
+func imageSizeFile(lf imageload.LocalFile) (driver.Size, error) {
+	if lf.Size == 0 {
+		return driver.Size{}, imagedecode.ErrFormat
+	}
+	size, err := imagedecode.SizeFile(lf.Path)
+	if !errors.Is(err, imagedecode.ErrFormat) {
+		return size, err
+	}
+	var hdr [4096]byte
+	head, herr := lf.PeekHeader(hdr[:])
+	if herr != nil {
+		return driver.Size{}, herr
+	}
+	if imagedecode.Sniff(head) == imagedecode.SVG {
+		return driver.Size{}, imageload.ErrFallback
+	}
+	if !wicDisabled() {
+		size, werr := wicSizeFile(lf.Path)
+		if werr == nil {
+			return size, nil
+		}
+		if imageload.MaybeSVGHeader(head) {
+			return driver.Size{}, imageload.ErrFallback
+		}
+		return driver.Size{}, werr
+	}
+	if imageload.MaybeSVGHeader(head) {
+		return driver.Size{}, imageload.ErrFallback
+	}
+	return driver.Size{}, imagedecode.ErrFormat
 }
 
 // density returns the N of a "name@Nx.png" URI, else 1.

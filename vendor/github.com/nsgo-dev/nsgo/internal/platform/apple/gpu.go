@@ -106,6 +106,10 @@ type gpuRender struct {
 	layouts     map[driver.GPUID]*gpuBindGroupLayout
 	groups      map[driver.GPUID]*gpuBindGroup
 	pipelines   map[driver.GPUID]*gpuPipeline
+	// computePipelines are the compute pipelines (gpu_compute.go).
+	computePipelines map[driver.GPUID]*gpuComputePipeline
+	// accels are the BLAS and TLAS (gpu_accel.go).
+	accels map[driver.GPUID]*gpuAccel
 	// bindRecorder and bindSizesRecorder are set only in tests to record Metal bind-group calls without a live MTLRenderCommandEncoder.
 	bindRecorder      func(op gpuBindOp)
 	bindSizesRecorder func(stage driver.GPUShaderStageFlags, slot uint, sizes []uint32)
@@ -329,6 +333,7 @@ func newGPURender(dev objc.ID, devGen uint64, layer, queue objc.ID, cfg driver.G
 		buffers: map[driver.GPUID]objc.ID{}, bufferSizes: map[driver.GPUID]uint64{}, textures: map[driver.GPUID]*gpuTexture{}, samplers: map[driver.GPUID]objc.ID{},
 		layouts: map[driver.GPUID]*gpuBindGroupLayout{}, groups: map[driver.GPUID]*gpuBindGroup{},
 		pipelines:           map[driver.GPUID]*gpuPipeline{},
+		computePipelines:    map[driver.GPUID]*gpuComputePipeline{},
 		timestampCounterSet: cs, calCPU: calCPU, calGPU: calGPU,
 	}
 	r.generation.Store(gpuGenerations.Add(1))
@@ -464,9 +469,18 @@ func (r *gpuRender) readyEvent(width, height int) *driver.GPUEvent {
 	ev.Limits = driver.DefaultGPULimits()
 	ev.Limits.MaxTextureDimension2D = 8192
 	ev.Limits.MaxTextureDimension3D = 2048
+	if dev != 0 {
+		// Metal binds a buffer of any length it can allocate, so one storage binding may span a whole buffer.
+		if n := uint64(dev.Send(sel("maxBufferLength"))); n > ev.Limits.MaxBufferSize {
+			ev.Limits.MaxBufferSize = min(n, 1<<32-4)
+			ev.Limits.MaxStorageBufferBindingSize = ev.Limits.MaxBufferSize
+		}
+	}
 	bc, etc2, astc := metalCompressionFeaturesFor(dev)
 	ev.Features = driver.GPUFeatures{
 		StorageBuffers:         true,
+		StorageTextures:        true,
+		Compute:                true,
 		MSAA4x:                 true,
 		Depth32Float:           true,
 		Anisotropy:             true,
@@ -476,6 +490,12 @@ func (r *gpuRender) readyEvent(width, height int) *driver.GPUEvent {
 		TextureCompressionBC:   bc,
 		TextureCompressionETC2: etc2,
 		TextureCompressionASTC: astc,
+		RayQuery:               metalSupportsRayQuery(dev),
+	}
+	if ev.Features.RayQuery {
+		ev.Limits.MaxBLASGeometries = 1 << 16
+		ev.Limits.MaxBLASTriangles = 1 << 28
+		ev.Limits.MaxTLASInstances = 1 << 24
 	}
 	ev.Adapter = metalAdapterFor(dev)
 	ev.Adapter.API = driver.GPUAPIMetal
@@ -705,6 +725,13 @@ func (r *gpuRender) releaseResources(closing bool) {
 	for _, p := range r.pipelines {
 		p.release()
 	}
+	for _, p := range r.computePipelines {
+		p.release()
+	}
+	for _, a := range r.accels {
+		a.release()
+	}
+	clear(r.accels)
 	clear(r.buffers)
 	clear(r.bufferSizes)
 	clear(r.textures)
@@ -712,6 +739,7 @@ func (r *gpuRender) releaseResources(closing bool) {
 	clear(r.layouts)
 	clear(r.groups)
 	clear(r.pipelines)
+	clear(r.computePipelines)
 	for _, t := range []*gpuTexture{r.surface, r.msaa, r.depth} {
 		if t != nil {
 			t.object.Send(selRelease)
@@ -973,6 +1001,7 @@ const (
 	mtlTextureType3D            = 7
 
 	mtlTextureUsageShaderRead   = 1
+	mtlTextureUsageShaderWrite  = 2
 	mtlTextureUsageRenderTarget = 4
 	mtlStorageModePrivate       = 2
 
@@ -1089,6 +1118,9 @@ func gpuNewTexture(dev objc.ID, desc driver.GPUTextureDesc) objc.ID {
 	}
 	if desc.Usage&driver.GPUTextureRenderAttachment != 0 {
 		usage |= mtlTextureUsageRenderTarget
+	}
+	if desc.Usage&driver.GPUTextureStorage != 0 {
+		usage |= mtlTextureUsageShaderRead | mtlTextureUsageShaderWrite
 	}
 	d.Send(sel("setUsage:"), usage)
 	// Uploads and readbacks blit through buffers, so no texture needs the CPU.
@@ -1320,13 +1352,24 @@ func compileMetalPipeline(p *driver.GPUPipelineDesc) (compiledMetalPipeline, err
 	}, nil
 }
 
-// mtlLibCache caches compiled MTLLibrary handles process-wide on the active Metal device and generation by SHA-256 of MSL source so repeated pipelines and devices avoid invoking Metal's source compiler again.
+// mtlLibCacheKey identifies a compiled MTLLibrary by MSL source hash and math precision mode so fast-math and precise-math libraries never collide.
+type mtlLibCacheKey struct {
+	hash        [32]byte
+	preciseMath bool
+}
+
+const (
+	mtlMathModeSafe                      = 0 // MTLMathModeSafe (macOS 15+ / iOS 18+)
+	mtlMathFloatingPointFunctionsPrecise = 1 // MTLMathFloatingPointFunctionsPrecise (macOS 15+ / iOS 18+)
+)
+
+// mtlLibCache caches compiled MTLLibrary handles process-wide on the active Metal device and generation by SHA-256 of MSL source and math precision mode so repeated pipelines and devices avoid invoking Metal's source compiler again.
 var (
 	mtlLibCacheMu    sync.Mutex
 	mtlLibCacheDev   objc.ID
 	mtlLibCacheGen   uint64
-	mtlLibCache      = map[[32]byte]objc.ID{}
-	mtlLibCacheOrder [][32]byte
+	mtlLibCache      = map[mtlLibCacheKey]objc.ID{}
+	mtlLibCacheOrder []mtlLibCacheKey
 	selRetain        = sel("retain")
 )
 
@@ -1350,11 +1393,45 @@ func clearMetalLibCache() {
 	}
 }
 
-func gpuGetMetalLibrary(dev objc.ID, devGen uint64, source string) (objc.ID, error) {
+// gpuMetalCompileOptions returns 0 for Metal's default fast math, or a newly allocated MTLCompileOptions configured for strict IEEE-754 math when preciseMath is true. The caller must release a non-zero return value.
+func gpuMetalCompileOptions(preciseMath bool) objc.ID {
+	if !preciseMath {
+		return 0
+	}
+	cls := Class("MTLCompileOptions")
+	if cls == 0 {
+		return 0
+	}
+	opts := objc.ID(cls).Send(selNew)
+	if opts == 0 {
+		return 0
+	}
+	if objc.Send[bool](opts, sel("respondsToSelector:"), sel("setMathMode:")) {
+		opts.Send(sel("setMathMode:"), int(mtlMathModeSafe))
+		if objc.Send[bool](opts, sel("respondsToSelector:"), sel("setMathFloatingPointFunctions:")) {
+			opts.Send(sel("setMathFloatingPointFunctions:"), int(mtlMathFloatingPointFunctionsPrecise))
+		}
+	} else if objc.Send[bool](opts, sel("respondsToSelector:"), sel("setFastMathEnabled:")) {
+		opts.Send(sel("setFastMathEnabled:"), false)
+	}
+	return opts
+}
+
+// gpuMetalPreciseSource disables floating-point expression contraction (FMA fusion) in Metal source. Even with MTLMathModeSafe / fastMathEnabled = NO, Metal's Clang frontend defaults to FP_CONTRACT ON within a single expression (e.g. a * b - c * d fusing into fma), so #pragma STDC FP_CONTRACT OFF is required for exact separate-rounding semantics.
+func gpuMetalPreciseSource(source string) string {
+	const inc = "#include <metal_stdlib>\n"
+	const pragma = "#pragma STDC FP_CONTRACT OFF\n"
+	if after, ok := strings.CutPrefix(source, inc); ok {
+		return inc + pragma + after
+	}
+	return pragma + source
+}
+
+func gpuGetMetalLibrary(dev objc.ID, devGen uint64, source string, preciseMath bool) (objc.ID, error) {
 	if dev == 0 {
 		return 0, fmt.Errorf("no active Metal device")
 	}
-	key := sha256.Sum256([]byte(source))
+	key := mtlLibCacheKey{hash: sha256.Sum256([]byte(source)), preciseMath: preciseMath}
 	mtlLibCacheMu.Lock()
 	if mtlLibCacheDev != dev || mtlLibCacheGen != devGen {
 		for k, lib := range mtlLibCache {
@@ -1372,8 +1449,16 @@ func gpuGetMetalLibrary(dev objc.ID, devGen uint64, source string) (objc.ID, err
 	}
 	mtlLibCacheMu.Unlock()
 
+	compileSource := source
+	opts := gpuMetalCompileOptions(preciseMath)
+	if opts != 0 {
+		defer opts.Send(selRelease)
+	}
+	if preciseMath {
+		compileSource = gpuMetalPreciseSource(source)
+	}
 	var errObj objc.ID
-	lib := dev.Send(sel("newLibraryWithSource:options:error:"), NSString(source), objc.ID(0), unsafe.Pointer(&errObj))
+	lib := dev.Send(sel("newLibraryWithSource:options:error:"), NSString(compileSource), opts, unsafe.Pointer(&errObj))
 	if lib == 0 {
 		return 0, fmt.Errorf("%s", errorText(errObj))
 	}
@@ -1431,6 +1516,14 @@ func gpuLoadMetalBinaryArchive(dev objc.ID, data []byte) objc.ID {
 }
 
 func gpuSaveMetalBinaryArchive(dev objc.ID, pipeDesc objc.ID) []byte {
+	return gpuSaveMetalBinaryArchiveWith(dev, pipeDesc, sel("addRenderPipelineFunctionsWithDescriptor:error:"))
+}
+
+func gpuSaveMetalComputeBinaryArchive(dev objc.ID, pipeDesc objc.ID) []byte {
+	return gpuSaveMetalBinaryArchiveWith(dev, pipeDesc, sel("addComputePipelineFunctionsWithDescriptor:error:"))
+}
+
+func gpuSaveMetalBinaryArchiveWith(dev objc.ID, pipeDesc objc.ID, addSel objc.SEL) []byte {
 	if pipeDesc == 0 || dev == 0 {
 		return nil
 	}
@@ -1450,7 +1543,7 @@ func gpuSaveMetalBinaryArchive(dev objc.ID, pipeDesc objc.ID) []byte {
 	}
 	defer archive.Send(selRelease)
 	errObj = 0
-	if !objc.Send[bool](archive, sel("addRenderPipelineFunctionsWithDescriptor:error:"), pipeDesc, unsafe.Pointer(&errObj)) {
+	if !objc.Send[bool](archive, addSel, pipeDesc, unsafe.Pointer(&errObj)) {
 		return nil
 	}
 	tmp, err := os.CreateTemp("", "nsgo-mtl-archive-*.metallib")
@@ -1480,7 +1573,7 @@ func gpuNewPipeline(dev objc.ID, devGen uint64, p *driver.GPUPipelineDesc) (*gpu
 	if err != nil {
 		return nil, err
 	}
-	vsLib, err := gpuGetMetalLibrary(dev, devGen, compiled.vertexSource)
+	vsLib, err := gpuGetMetalLibrary(dev, devGen, compiled.vertexSource, p.PreciseMath)
 	if err != nil {
 		return nil, err
 	}
@@ -1501,7 +1594,7 @@ func gpuNewPipeline(dev objc.ID, devGen uint64, p *driver.GPUPipelineDesc) (*gpu
 		if compiled.sharedSource {
 			gp.fragment = vsLib.Send(sel("newFunctionWithName:"), NSString(compiled.fragmentEntry))
 		} else {
-			fsLib, err := gpuGetMetalLibrary(dev, devGen, compiled.fragmentSource)
+			fsLib, err := gpuGetMetalLibrary(dev, devGen, compiled.fragmentSource, p.PreciseMath)
 			if err != nil {
 				gp.release()
 				return nil, err
@@ -1650,7 +1743,7 @@ type gpuScissor struct {
 	X, Y, Width, Height uint
 }
 
-// gpuReadback is a texture region copied into a buffer, which becomes a readback event once its command buffer completes.
+// gpuReadback is a texture region or a buffer range copied into a buffer, which becomes a readback event once its command buffer completes.
 type gpuReadback struct {
 	id        uint64
 	buffer    objc.ID
@@ -1658,12 +1751,16 @@ type gpuReadback struct {
 	stride    uint
 	format    driver.GPUTextureFormat
 	failure   string
+	// raw marks a buffer range, the row bytes after skip.
+	raw  bool
+	skip uint
 }
 
 // frameRun is one frame's command buffer and the blit encoder its uploads and copies share.
 type frameRun struct {
 	r             *gpuRender
 	cb, blit      objc.ID
+	accel         objc.ID // the MTLAccelerationStructureCommandEncoder open, if any
 	readbacks     []gpuReadback
 	sampleBuf     metalSampleBuf
 	timedPasses   []gpuTimedPass
@@ -1680,6 +1777,7 @@ func (f *frameRun) commandBuffer() objc.ID {
 
 func (f *frameRun) blitter() objc.ID {
 	if f.blit == 0 {
+		f.endAccel()
 		f.blit = f.commandBuffer().Send(sel("blitCommandEncoder"))
 	}
 	return f.blit
@@ -1751,18 +1849,35 @@ func (r *gpuRender) run(frame driver.GPUFrame) {
 	for i := range frame.Ops {
 		r.op(f, &frame.Ops[i])
 	}
-	copyIdx := 0
-	for passIdx := range frame.Passes {
-		for ; copyIdx < len(frame.Copies) && frame.Copies[copyIdx].PassIndex <= passIdx; copyIdx++ {
-			r.copyOp(f, &frame.Copies[copyIdx])
+	copyIdx, accelIdx := 0, 0
+	// before encodes the copies and acceleration structure builds recorded before pass passIdx, or all that are left for -1, in the order the encoder recorded them.
+	before := func(passIdx int) {
+		for {
+			nextCopy := copyIdx < len(frame.Copies) && (passIdx < 0 || frame.Copies[copyIdx].PassIndex <= passIdx)
+			nextAccel := accelIdx < len(frame.AccelOps) && (passIdx < 0 || frame.AccelOps[accelIdx].PassIndex <= passIdx)
+			switch {
+			case nextCopy && (!nextAccel || copyIdx < frame.AccelOps[accelIdx].AfterCopies):
+				r.copyOp(f, &frame.Copies[copyIdx])
+				copyIdx++
+			case nextAccel:
+				r.accelOp(f, &frame.AccelOps[accelIdx])
+				accelIdx++
+			default:
+				f.endBlit()
+				f.endAccel()
+				return
+			}
 		}
-		f.endBlit()
-		r.pass(f, passIdx, &frame.Passes[passIdx])
 	}
-	for ; copyIdx < len(frame.Copies); copyIdx++ {
-		r.copyOp(f, &frame.Copies[copyIdx])
+	for passIdx := range frame.Passes {
+		before(passIdx)
+		if frame.Passes[passIdx].IsCompute {
+			r.computePass(f, &frame.Passes[passIdx])
+		} else {
+			r.pass(f, passIdx, &frame.Passes[passIdx])
+		}
 	}
-	f.endBlit()
+	before(-1)
 	if frame.Present && len(frame.Passes) > 0 && r.surface != nil && r.layer != 0 {
 		r.present(f)
 	}
@@ -1784,7 +1899,16 @@ func (r *gpuRender) run(frame driver.GPUFrame) {
 		switch {
 		case rb.failure != "":
 		case !ok:
-			ev.Message = "Metal could not read the texture back: " + errorText(f.cb.Send(sel("error")))
+			what := "texture"
+			if rb.raw {
+				what = "buffer"
+			}
+			ev.Message = "Metal could not read the " + what + " back: " + errorText(f.cb.Send(sel("error")))
+		case rb.raw:
+			ev.Pixels = make([]byte, rb.row)
+			if rb.buffer != 0 {
+				copy(ev.Pixels, gpuBytes(rb.buffer, int(rb.skip+rb.row))[rb.skip:])
+			}
 		default:
 			raw := gpuBytes(rb.buffer, int(rb.stride*rb.rows))
 			ev.Pixels = make([]byte, rb.row*rb.rows)
@@ -1841,7 +1965,8 @@ func (r *gpuRender) op(f *frameRun, op *driver.GPUResourceOp) {
 			return
 		}
 		size := max(op.Buffer.Size, uint64(len(op.Buffer.Data)), 4)
-		b := r.device.Send(sel("newBufferWithLength:options:"), uint(size), uint(0))
+		// Whole 4-byte words let a blit copy any range of it on macOS (readBuffer).
+		b := r.device.Send(sel("newBufferWithLength:options:"), alignUpUint(uint(size), 4), uint(0))
 		if b == 0 {
 			r.fail(driver.GPUErrorOutOfMemory, "Metal could not allocate a %d-byte buffer", size)
 			return
@@ -1956,6 +2081,28 @@ func (r *gpuRender) op(f *frameRun, op *driver.GPUResourceOp) {
 		delete(r.pipelines, op.ID)
 	case driver.GPUOpReadTexture:
 		r.readTexture(f, op)
+	case driver.GPUOpCreateComputePipeline:
+		if op.ComputePipeline == nil {
+			return
+		}
+		p, err := gpuNewComputePipeline(r.device, r.deviceGen, op.ComputePipeline)
+		if err != nil {
+			r.fail(driver.GPUErrorShaderCompile, "Metal could not compile compute pipeline %q: %v", op.ComputePipeline.Label, err)
+			return
+		}
+		if old := r.computePipelines[op.ID]; old != nil {
+			old.release()
+		}
+		r.computePipelines[op.ID] = p
+	case driver.GPUOpDestroyComputePipeline:
+		if p := r.computePipelines[op.ID]; p != nil {
+			p.release()
+		}
+		delete(r.computePipelines, op.ID)
+	case driver.GPUOpReadBuffer:
+		r.readBuffer(f, op)
+	case driver.GPUOpCreateBLAS, driver.GPUOpDestroyBLAS, driver.GPUOpCreateTLAS, driver.GPUOpDestroyTLAS:
+		r.accelResourceOp(op)
 	}
 }
 
@@ -2727,7 +2874,7 @@ func (r *gpuRender) bindGroup(ps *passState, group uint32, set driver.GPUCommand
 						r.encBind(e, gpuBindOp{kind: gpuBindFragmentBuffer, obj: b, offset: offset, slot: uint(s.Slot)})
 					}
 				}
-			case shaderir.BindingTexture:
+			case shaderir.BindingTexture, shaderir.BindingStorageTexture:
 				if t := r.textures[ge.entry.Texture]; t != nil {
 					if bindV {
 						r.encBind(e, gpuBindOp{kind: gpuBindVertexTexture, obj: t.object, slot: uint(s.Slot)})

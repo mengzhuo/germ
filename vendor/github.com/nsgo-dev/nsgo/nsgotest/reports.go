@@ -967,6 +967,19 @@ func (a *App) Play(selector string, info core.VideoInfo) {
 	}
 }
 
+// FirstFrame reports that the video selector matches has its first frame
+// ready to display (Video.OnFirstFrame). Call it after Play to simulate
+// the first decoded frame arriving after OnLoad. The video need only be
+// mounted, as Play's.
+func (a *App) FirstFrame(selector string) {
+	a.t.Helper()
+	a.step("firstFrame(%s)", selector)
+	v := a.FindMounted(selector)
+	if v.Events.Has(driver.EventFirstFrame) {
+		a.dispatch(driver.Event{Kind: driver.EventFirstFrame, ID: v.ID})
+	}
+}
+
 // Progress reports that the video selector matches played to position:
 // its progress, then its end when position reaches duration. The video need
 // only be mounted, as Play's.
@@ -1002,6 +1015,26 @@ func (a *App) PlayVideo(selector string) {
 	}
 }
 
+// VideoError reports that the video selector matches failed to open or play
+// with message and reason, as a platform does (Video.OnError receives a
+// *core.MediaError). The video need only be mounted, as Play's.
+func (a *App) VideoError(selector, message string, reason core.MediaErrorReason) {
+	a.t.Helper()
+	a.step("videoError(%s)", selector)
+	v := a.FindMounted(selector)
+	if v.Kind != KindVideo {
+		a.t.Fatalf("nsgotest: %q is not a video (got %s)", selector, v.Kind)
+	}
+	if v.Events.Has(driver.EventError) {
+		a.dispatch(driver.Event{Kind: driver.EventError, ID: v.ID, Text: message, Index: int(reason)})
+		return
+	}
+	if a.target != nil {
+		a.t.Skipf("nsgotest: the test reports what a platform would (%s): it runs headless only", a.stepName)
+	}
+	a.Settle()
+}
+
 // Navigate reports that the web view selector matches loaded the page nav describes, as a platform does: it starts loading, then loads. The web view need only be mounted, as a hidden one goes on loading.
 func (a *App) Navigate(selector string, nav driver.WebNavigation) {
 	a.t.Helper()
@@ -1027,6 +1060,9 @@ func (a *App) EndWebProcess(selector string) {
 	a.t.Helper()
 	a.step("endWebProcess(%s)", selector)
 	v := a.FindMounted(selector)
+	if v.Kind != KindWeb {
+		a.t.Fatalf("nsgotest: %q is not a web view", selector)
+	}
 	if a.target != nil {
 		s, ok := a.target.surface.(testhost.WebProcessSurface)
 		if !ok {

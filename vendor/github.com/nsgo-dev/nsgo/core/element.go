@@ -89,6 +89,8 @@ type View struct {
 	NoScrollAnchor bool
 	// Focusable, when set, says whether the view is a Tab stop on desktops and the web, over NoFocus and whether it takes presses, following what it reads: a chart in a pressable card takes keys while focused without taking presses of its own, and a group of radios keeps one of them a stop. Return and Space press a stop only when it takes presses.
 	Focusable func() bool
+	// FocusScope confines Tab, Shift+Tab, MoveFocus and gamepad.EnableFocusNavigation to this view's subtree while keyboard focus is inside it, wrapping within the innermost enclosing scope without blocking rendering, pointer input or explicit Ref.Focus outside. Modals still take precedence over FocusScope.
+	FocusScope bool
 	// Follow names the view whose frame this absolutely positioned view
 	// follows, nil for none: along its parent's main axis it spans that
 	// view's frame, a view inside its parent, inside its own margins on
@@ -115,7 +117,13 @@ type View struct {
 	// OnFocus and OnBlur follow the keyboard focus to and from a view that takes presses or is Focusable, on desktops and the web; a click presses without focusing. A focused view that leaves the tree hears OnBlur once, after the commit that removed it, or before the next view's OnFocus when the platform reports that first.
 	OnFocus func()
 	OnBlur  func()
-	// OnKeyDown hears each key going down on a hardware keyboard while the view itself has the keyboard focus, as a Tab stop, before the keymap's bindings and the view's own Return and Space do, a modifier pressed alone included; returning true consumes the key, so no binding fires and the view does not press, as a shortcut recorder takes Command+S without the app's Save running. Global shortcuts (desktop.RegisterHotKey) take their keys before the app sees them. It reports on macOS, Windows, Linux, the web, where the browser keeps the shortcuts it gives no page, and tvOS; Android, iPhone and iPad do not report it.
+	// OnKeyDown hears each hardware key going down while the view itself has
+	// the keyboard focus, a modifier pressed alone included. Returning true
+	// consumes the key before bindings and the view's own Return and Space.
+	// Answer promptly: desktops and iOS/tvOS wait at most two seconds before
+	// continuing without the answer. Global shortcuts (desktop.RegisterHotKey)
+	// and keys the browser keeps never reach the app. On iPhone, iPad and
+	// Android, use Ref.Focus to give the view the keyboard focus.
 	OnKeyDown func(KeyEvent) bool
 	// OnKeyUp hears a key coming up that went down while the view itself had the keyboard focus, as OnKeyDown hears it, whether or not OnKeyDown consumed the down and wherever the focus has gone since; a key still held as the window loses the focus comes up then. Its Modifiers are the keys still held, a modifier released alone not among them, and Repeat is false. It reports where OnKeyDown does.
 	OnKeyUp func(KeyEvent)
@@ -146,9 +154,9 @@ type View struct {
 	OnPan         func(PanEvent)
 	PanActivation PanActivation
 	// PanScrollHandoff lets a vertical pan share a drag with the scroll
-	// view inside the view where it starts, on iOS, as a bottom sheet's
-	// does: the drag scrolls it back to its top first, and only what goes
-	// on past that moves the pan. Other platforms leave the drag to the
+	// view inside the view where it starts, on iOS and Android, as a bottom
+	// sheet's does: the drag scrolls it back to its top first, and only what
+	// goes on past that moves the pan. Other platforms leave the drag to the
 	// scroll view.
 	PanScrollHandoff bool
 	// OnPinch follows a two-finger pinch (a trackpad's on desktops);
@@ -254,6 +262,12 @@ type View struct {
 	LabelledBy []*Ref
 	// DescribedBy describes the view by the text of these visible elements, in order, over AccessibilityDescription, as LabelledBy names it.
 	DescribedBy []*Ref
+	// ActiveDescendant identifies the active item controlled by this view while keyboard focus stays here (ARIA's aria-activedescendant). Missing, hidden, detached, self, cross-surface, cross-confinement and recycled references are ignored; ActiveDescendantFunc follows reactive changes.
+	ActiveDescendant     *Ref
+	ActiveDescendantFunc func() *Ref
+	// Controls lists the elements this view controls, in declared order (ARIA's aria-controls). Missing, hidden, detached, self, repeated, cross-surface and cross-confinement references are ignored; ControlsFunc follows reactive changes.
+	Controls     []*Ref
+	ControlsFunc func() []*Ref
 	// Hint says what activating the element does, read after its label.
 	Hint     string
 	HintFunc func() string
@@ -294,6 +308,12 @@ type View struct {
 	Tooltip    Node
 	TestID     string
 	TestIDFunc func() string
+}
+
+// Box is a View with class and children and no other props. Use a View
+// literal when the view sets Style, StyleFunc, an event or another field.
+func Box(class string, children ...Node) View {
+	return View{Class: class, Children: children}
 }
 
 // A HintTooltip is a View's Tooltip that decides itself when it shows,
@@ -482,6 +502,15 @@ type Input struct {
 	IOS IOSInputProps
 	// HideCaret draws no caret.
 	HideCaret bool
+	// CompositionBox, when set, is where the app shows what an input method
+	// composes in the field, in the field's points, as a field the app draws
+	// over itself shows it at its own caret (base/terminal's at the
+	// terminal's cursor). The input method's composition and candidate
+	// windows go by it rather than by where the field lays the composition
+	// out, so they stay put as the composition changes, as Windows Terminal
+	// answers the input method with its cursor. Windows places them by it;
+	// other platforms by the field's layout. A zero box is none.
+	CompositionBox func() Bounds
 	// SelectedRange, when set, selects its range whenever it changes.
 	SelectedRange func() TextRange
 	// InputAccessoryViewID names the InputAccessoryView shown above the
@@ -547,6 +576,11 @@ type Input struct {
 	LabelFunc func() string
 	// LabelledBy names the input from visible elements, as a View's.
 	LabelledBy []*Ref
+	// ActiveDescendant, ActiveDescendantFunc, Controls and ControlsFunc are a View's active-descendant and controlled-elements references.
+	ActiveDescendant     *Ref
+	ActiveDescendantFunc func() *Ref
+	Controls             []*Ref
+	ControlsFunc         func() []*Ref
 	// AccessibilityDescription and Invalid are a View's: what the field
 	// expects, and that the app rejected its content.
 	AccessibilityDescription     string
@@ -778,20 +812,25 @@ func (r *Ref) Focus() {
 // pending ItemFocus or ItemBlur commands queued in the current turn before
 // they commit to the platform.
 func (t *Tree) effectiveFocus() *node {
-	for _, it := range slices.Backward(t.commands) {
+	cur := t.focus
+	if cur != nil && cur.deleted {
+		cur = nil
+	}
+	for _, it := range t.commands {
 		switch it.Kind {
 		case driver.ItemFocus:
 			if n := t.nodes[it.ID]; n != nil && !n.deleted {
-				return n
+				cur = n
+			} else {
+				cur = nil
 			}
-			return nil
 		case driver.ItemBlur:
-			if t.focus != nil && it.ID == t.focus.id {
-				return nil
+			if cur != nil && it.ID == cur.id {
+				cur = nil
 			}
 		}
 	}
-	return t.focus
+	return cur
 }
 
 // HoldsFocus reports whether the keyboard focus is on the element or
@@ -809,16 +848,20 @@ func (r *Ref) HoldsFocus() bool {
 	return false
 }
 
-// FocusedRef returns a reference to the element with the keyboard focus in cx's tree, as the platform last reported it, or nil when none has it; it is not tracked. The reference works while that element stays mounted, so what takes the focus without a trigger, such as a find bar a key opens, can give it back as it closes.
+// FocusedRef returns a reference to the element with the keyboard focus in cx's tree, as the platform last reported it or as pending focus commands in this turn have moved it, or nil when none has it; it is not tracked. The reference works while that element stays mounted, so what takes the focus without a trigger, such as a find bar a key opens, can give it back as it closes.
 func FocusedRef(cx *Scope) *Ref {
 	if cx == nil {
 		return nil
 	}
 	t := cx.tree()
-	if t == nil || t.focus == nil {
+	if t == nil {
 		return nil
 	}
-	return &Ref{t: t, n: t.focus}
+	n := t.effectiveFocus()
+	if n == nil {
+		return nil
+	}
+	return &Ref{t: t, n: n}
 }
 
 // Before reports whether r's view comes before other's in tree order,

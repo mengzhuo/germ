@@ -1,11 +1,13 @@
 //go:build !nsgo_steam
 
 // Package updater keeps an app up to date the way its platform does. On
-// direct macOS and Windows builds, Sparkle and WinSparkle, which nsgo build bundles when
-// nsgo.yaml configures updates, read the app's appcast on their own
-// schedule, download a newer release, verify its EdDSA signature,
-// install it and restart the app. Linux and direct Android builds read the
-// same appcast and install its verified package after confirmation. Apple
+// direct Linux, Windows, Android and macOS builds, the app reads the
+// release's signed manifest, nsgo-update.yaml, through the app's mirrors
+// (Mirrors), and installs its package, verified by the SHA-256 the manifest
+// lists, after confirmation: on Windows the release's setup, run once
+// OnQuitRequest's handlers approve the restart, or its portable executable;
+// on macOS the app copied from the release's disk image beside the running
+// one, whose code signature it checks, swapped in once the app quits. Apple
 // App Store builds offer their store page; Google Play handles a manual
 // check with its native update flow.
 package updater
@@ -14,6 +16,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,8 +28,8 @@ import (
 )
 
 // Check checks for a newer version now, as a Check for Updates… item
-// does, and shows what it finds: on direct macOS and Windows in Sparkle's and
-// WinSparkle's windows, on Linux and direct Android an alert that installs the
+// does, and shows what it finds: on Linux, Windows and direct Android and
+// macOS an alert that installs the
 // signed package after confirmation, on Google Play its native update flow,
 // elsewhere an alert that offers to open
 // the newer version's page, says the app is up to date, or says the check
@@ -37,7 +40,7 @@ func Check(cx *core.Scope) { check(cx, false, nil) }
 // newer version, as the platforms' scheduled checks do.
 func CheckInBackground(cx *core.Scope) { check(cx, true, nil) }
 
-// CheckDaily's schedule: day is how long it leaves between its checks unless nsgo.yaml's updates.interval says otherwise, as Sparkle and WinSparkle leave between theirs, and retry how long after a check that failed.
+// CheckDaily's schedule: day is how long it leaves between its checks unless nsgo.yaml's updates.interval says otherwise, and retry how long after a check that failed.
 const (
 	day   = 24 * time.Hour
 	retry = time.Hour
@@ -47,7 +50,7 @@ const (
 // a partition of the app's storage, which the app's own Storage neither
 // lists nor clears.
 
-// CheckDaily checks in the background, as CheckInBackground does, unless it has within the last day, or nsgo.yaml's updates.interval, so a newer version is offered once a day rather than at every start. Sparkle and WinSparkle keep such a schedule of their own, which updates.interval sets too; on Linux, direct Android and Apple App Store builds nsgo.Run calls CheckDaily as the app starts and as the user comes back to it when nsgo.yaml's updates.automatic is on. A check that failed, as one offline does, is tried again an hour later.
+// CheckDaily checks in the background, as CheckInBackground does, unless it has within the last day, or nsgo.yaml's updates.interval, so a newer version is offered once a day rather than at every start. On Linux, direct Windows, macOS and Android, and Apple App Store builds nsgo.Run calls CheckDaily as the app starts and as the user comes back to it when nsgo.yaml's updates.automatic is on. A check that failed, as one offline does, is tried again an hour later.
 func CheckDaily(cx *core.Scope) {
 	if !Status(cx).AutomaticChecks {
 		return
@@ -87,85 +90,261 @@ func CheckDaily(cx *core.Scope) {
 	if err := kept.SetItem(lastCheckKey, strconv.FormatInt(now.Unix(), 10)); err != nil {
 		logging.Errorf("updater: %v", err)
 	}
-	check(cx, true, func(c core.UpdateCheck) {
-		if c.Err != nil {
+	check(cx, true, func(u Update) {
+		if u.Err != nil {
 			// Due again after retry rather than a day.
 			keep(now.Add(retry - interval))
 		}
 	})
 }
 
-// check asks the platform's updater and shows what it answers, which
-// answered, if any, hears first.
-func check(cx *core.Scope, background bool, answered func(core.UpdateCheck)) {
+// Find checks for a newer release without showing anything, and done hears what it found on the app's graph goroutine, for an app that presents updates itself; Check is Find with NSGo's alerts. background checks as the scheduled checks do, applying phased rollouts to the installation's group, where a check the user asked for takes a phased release at once. Status reports what Find found meanwhile (Available, Notes, LastCheck). Where the platform's own updater shows what it finds in its windows, as Google Play's does, the answer says Shown; a web or mini program build answers Restart for an update the platform prepared.
+func Find(cx *core.Scope, background bool, done func(Update)) {
 	r := core.UpdateRequest{Background: background, Channel: Status(cx).Channel}
-	if s := core.UpdaterStatus(cx); background && !s.NativePreferences && releaseChannels(cx, s) {
-		r.RolloutID = rolloutID(cx)
+	manifest := false
+	if releaseChannels(cx, core.UpdaterStatus(cx)) {
+		// Linux, Windows, Android and direct macOS builds read the release manifest themselves, through the mirrors and with what the last check accepted.
+		manifest = true
+		r = withSources(cx, r)
+		if background {
+			r.RolloutID = rolloutID(cx)
+		}
 	}
 	cx.CheckForUpdates(r, func(c core.UpdateCheck) {
-		if answered != nil {
-			answered(c)
-		}
-		if c.Shown {
-			return
-		}
-		if s := core.UpdaterStatus(cx); !s.NativePreferences && (s.Managed == ManagedSelf || s.Managed == ManagedPage) {
-			if err := scheduleStorage(cx).SetItem(lastCheckKey, strconv.FormatInt(cx.WallTime().Unix(), 10)); err != nil {
-				logging.Errorf("updater: %v", err)
+		if !c.Shown {
+			if manifest {
+				keepSources(cx, c)
 			}
-		}
-		msgs := locales.For(cx)
-		ok := []core.AlertAction{{Label: msgs.Ok(), Role: core.AlertDefault}}
-		switch {
-		case c.Err != nil:
-			logging.Errorf("updater: %v", c.Err)
-			if !background {
-				cx.ShowAlert(core.AlertConfig{Title: msgs.UpdateError(), Message: msgs.UpdateErrorMessage(),
-					Actions: ok, Cancelable: true}, func(int) {})
-			}
-		case c.Managed == ManagedDevelopment || c.Managed == ManagedChannel || c.Managed == ManagedStore:
-			if !background {
-				message := msgs.UpdateChannel()
-				if c.Managed == ManagedDevelopment {
-					message = msgs.UpdateDevelopment()
+			if s := core.UpdaterStatus(cx); !s.NativePreferences && (s.Managed == ManagedSelf || s.Managed == ManagedPage) {
+				if err := scheduleStorage(cx).SetItem(lastCheckKey, strconv.FormatInt(cx.WallTime().Unix(), 10)); err != nil {
+					logging.Errorf("updater: %v", err)
 				}
-				if c.Managed == ManagedStore {
-					message = msgs.UpdateStore(c.Store)
-				}
-				cx.ShowAlert(core.AlertConfig{Title: msgs.UpdateError(), Message: message, Actions: ok, Cancelable: true}, func(int) {})
 			}
-		case c.Version == "" && !c.Restart:
-			// The running version is the newest, so a package staged for an earlier update has been installed or is out of date. One still downloading or installing stays.
-			if !cx.UpdateActive() {
+			if c.Err == nil && c.Version == "" && !c.Restart && c.Managed != ManagedDevelopment && c.Managed != ManagedChannel && c.Managed != ManagedStore && !cx.UpdateActive() {
+				// The running version is the newest, so a package staged for an earlier update has been installed or is out of date. One still downloading or installing stays.
 				discardStaged(cx)
 			}
-			if !background {
-				cx.ShowAlert(core.AlertConfig{Title: msgs.UpToDate(), Message: msgs.UpToDateMessage(c.App, c.Current),
-					Actions: ok, Cancelable: true}, func(int) {})
-			}
-		default:
-			offer := msgs.UpdateAvailableMessage(c.App, c.Version, c.Current)
-			if c.Restart && (c.Version == "" || c.Version == c.Current) {
-				offer = msgs.UpdateReadyMessage(c.App)
-			}
-			cx.ShowAlert(core.AlertConfig{
-				Title:   msgs.UpdateAvailable(c.App),
-				Message: updateMessage(offer, c.Notes),
-				Actions: []core.AlertAction{{Label: msgs.Update(), Role: core.AlertDefault},
-					{Label: msgs.Later(), Role: core.AlertCancel}},
-				Cancelable: true,
-			}, func(index int) {
-				if index == 0 {
-					if c.Restart {
-						cx.RequestRestart()
-					} else if c.Download != "" && installs(cx) {
-						downloadAndInstall(cx, c)
-					} else {
-						cx.OpenURL(c.URL, nil)
-					}
-				}
-			})
 		}
+		if done != nil {
+			done(updateOf(c, installs(cx)))
+		}
+	})
+}
+
+// errNoPackage says Download was given an update this copy cannot install itself.
+var errNoPackage = errors.New("updater: this copy cannot install the update itself; open its page")
+
+// Download downloads u's package off the app's graph and main threads and verifies its size and SHA-256 against the signed release manifest, from the mirrors and then its origin, and done hears what failed, nil once it is ready to install (Install, InstallOnQuit). Status reports its Phase, PhaseDownloading then PhaseReady, and its Loaded and Total bytes, as does the platform's task progress bar. The work outlives the scope that asked, and done runs under the app's root scope. u must be one this copy installs itself (Size above 0), on Linux, Windows and Android; an update the platform prepared (Restart) is ready at once. Downloading while another update downloads or installs fails; downloading the one already ready succeeds at once, and another replaces it.
+func Download(cx *core.Scope, u Update, done func(error)) {
+	download(cx, u, func(_ *core.Scope, err error) {
+		if done != nil {
+			done(err)
+		}
+	})
+}
+
+// download is Download whose done also hears the scope it runs under: the app's root scope once the download started, else cx.
+func download(cx *core.Scope, u Update, done func(app *core.Scope, err error)) {
+	finish := func(app *core.Scope, err error) {
+		if err != nil {
+			logging.Errorf("updater: %v", err)
+		}
+		done(app, err)
+	}
+	if !u.Restart && (u.Size <= 0 || u.check.Download == "" || !installs(cx)) {
+		finish(cx, errNoPackage)
+		return
+	}
+	if cx.UpdateActive() {
+		finish(cx, errors.New("updater: an update is already downloading or installing"))
+		return
+	}
+	if staged, path, ok := core.StagedUpdate(cx); ok && sameUpdate(staged, u.check) {
+		if _, err := os.Stat(path); path == "" || err == nil {
+			finish(cx, nil)
+			return
+		}
+	}
+	dir, isTemp := "", false
+	if !u.Restart {
+		discardCommittedStaged(cx)
+		var err error
+		if dir, isTemp, err = prepareStaging(cx); err != nil {
+			finish(cx, err)
+			return
+		}
+	}
+	core.DownloadUpdateInBackground(cx, u.check, dir, func(app *core.Scope, _ string, err error) {
+		if err != nil && isTemp {
+			removeTempStaging(dir)
+		}
+		finish(app, err)
+	})
+}
+
+// sameUpdate reports whether a and b name the same package of the same version.
+func sameUpdate(a, b core.UpdateCheck) bool {
+	return a.Version == b.Version && a.Restart == b.Restart && a.Download == b.Download && a.SHA256 == b.SHA256
+}
+
+// Install installs the update Download readied now, and done hears what failed: on Linux it hands the package to dpkg or pacman, which ask for administrator rights through pkexec, or replaces the AppImage, then restarts into the new version once the app's OnQuitRequest handlers agree; on Windows it replaces a portable executable, or for a copy NSGo's setup installed has the restart run the release's setup quietly, and restarts the same way, and a handler that cancels leaves the setup to run as the app next quits; on macOS it stages the new bundle from the disk image or zip beside the app's and restarts the same way, swapping the bundles as the app quits, even when a handler cancels the restart; on Android it opens the system's package installer, which asks the user and restarts the app itself; an update the platform prepared restarts. done runs under the app's root scope. A failed install keeps the update ready, so the app can try again or offer Release.Page.
+func Install(cx *core.Scope, done func(error)) {
+	install(cx, func(_ *core.Scope, err error) {
+		if done != nil {
+			done(err)
+		}
+	})
+}
+
+// install is Install whose done also hears the app's root scope, which it runs under.
+func install(cx *core.Scope, done func(app *core.Scope, err error)) {
+	core.InstallStagedUpdate(cx, func(app *core.Scope, staged core.UpdateCheck, path string, err error) {
+		if err != nil {
+			logging.Errorf("updater: %v", err)
+		} else if sys := app.Env().OS(); staged.Restart || sys == core.OSLinux || sys == core.OSMacOS {
+			installed(path)
+			defer app.RequestRestart()
+		} else if app.Env().OS() == core.OSWindows {
+			// A portable executable is in place, or the restart runs the release's setup from where it was staged.
+			defer app.RequestRestart()
+		}
+		done(app, err)
+	})
+}
+
+// InstallOnQuit has the update Download readied install as the app next quits, on Linux, Windows and macOS: once the app's OnQuitRequest handlers agreed to a quit the user or the system asked for, or to RequestQuit or RequestRestart, the app installs it before it quits, and the next launch runs the new version: Windows' setup installs it as the app exits, and starts it again only for a restart, and macOS stages the bundle and swaps it in once the app exits; a failure is logged and the app quits anyway. A forced quit, as at logout, and Quit, which asks no handler, leave it for the next time. Android, whose installer the user confirms with the app in front, installs only through Install. Downloading another update or finding the app up to date cancels it.
+func InstallOnQuit(cx *core.Scope) {
+	if sys := cx.Env().OS(); sys != core.OSLinux && sys != core.OSWindows && sys != core.OSMacOS || !installs(cx) {
+		return
+	}
+	core.InstallStagedUpdateOnQuit(cx, func(app *core.Scope, _ core.UpdateCheck, path string, err error) {
+		if err != nil {
+			logging.Errorf("updater: %v", err)
+			return
+		}
+		// Windows' setup runs from where it was staged as the app exits.
+		if app.Env().OS() == core.OSLinux {
+			installed(path)
+		}
+	})
+}
+
+// installed removes a package its installer put into place, or macOS staged the bundle it holds beside the app's, and the temporary directory holding it.
+func installed(path string) {
+	if path == "" {
+		return
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		logging.Errorf("updater: %v", err)
+	}
+	dir := filepath.Dir(path)
+	tempStagingMu.Lock()
+	temp := slices.Contains(tempStagingDirs, dir)
+	tempStagingMu.Unlock()
+	if temp {
+		removeTempStaging(dir)
+	}
+}
+
+// check finds an update and shows what it found, which answered, if any, hears first.
+func check(cx *core.Scope, background bool, answered func(Update)) {
+	Find(cx, background, func(u Update) {
+		if answered != nil {
+			answered(u)
+		}
+		present(cx, background, u)
+	})
+}
+
+// present says what a check found in NSGo's alerts: in the background only a newer release, which a copy with automatic downloads on Linux, Windows or macOS downloads and installs as the app quits without asking.
+func present(cx *core.Scope, background bool, u Update) {
+	if u.Shown {
+		return
+	}
+	msgs := locales.For(cx)
+	ok := []core.AlertAction{{Label: msgs.Ok(), Role: core.AlertDefault}}
+	switch {
+	case u.Err != nil:
+		logging.Errorf("updater: %v", u.Err)
+		if !background {
+			cx.ShowAlert(core.AlertConfig{Title: msgs.UpdateError(), Message: msgs.UpdateErrorMessage(),
+				Actions: ok, Cancelable: true}, func(int) {})
+		}
+	case u.Managed == ManagedDevelopment || u.Managed == ManagedChannel || u.Managed == ManagedStore:
+		if !background {
+			message := msgs.UpdateChannel()
+			if u.Managed == ManagedDevelopment {
+				message = msgs.UpdateDevelopment()
+			}
+			if u.Managed == ManagedStore {
+				message = msgs.UpdateStore(u.Store)
+			}
+			cx.ShowAlert(core.AlertConfig{Title: msgs.UpdateError(), Message: message, Actions: ok, Cancelable: true}, func(int) {})
+		}
+	case !u.Found():
+		if !background {
+			cx.ShowAlert(core.AlertConfig{Title: msgs.UpToDate(), Message: msgs.UpToDateMessage(u.App, u.Current),
+				Actions: ok, Cancelable: true}, func(int) {})
+		}
+	case background && u.Size > 0 && Status(cx).AutomaticDownloads:
+		// Downloaded without asking: Linux, Windows and macOS install it as the app quits, and Android, whose installer the user confirms, offers it once it is here.
+		Download(cx, u, func(err error) {
+			switch {
+			case err != nil:
+				offer(cx, u)
+			case cx.Env().OS() == core.OSLinux || cx.Env().OS() == core.OSWindows || cx.Env().OS() == core.OSMacOS:
+				InstallOnQuit(cx)
+			default:
+				offer(cx, u)
+			}
+		})
+	default:
+		offer(cx, u)
+	}
+}
+
+// offer asks whether to update to u now: Update installs it, downloading it first unless it is ready, and restarts; elsewhere it opens its page.
+func offer(cx *core.Scope, u Update) {
+	msgs := locales.For(cx)
+	message := msgs.UpdateAvailableMessage(u.App, u.Version, u.Current)
+	if u.Restart && (u.Version == "" || u.Version == u.Current) {
+		message = msgs.UpdateReadyMessage(u.App)
+	}
+	cx.ShowAlert(core.AlertConfig{
+		Title:   msgs.UpdateAvailable(u.App),
+		Message: updateMessage(message, u.Notes),
+		Actions: []core.AlertAction{{Label: msgs.Update(), Role: core.AlertDefault},
+			{Label: msgs.Later(), Role: core.AlertCancel}},
+		Cancelable: true,
+	}, func(index int) {
+		switch {
+		case index != 0:
+		case u.Restart:
+			cx.RequestRestart()
+		case u.Size > 0:
+			update(cx, u)
+		default:
+			cx.OpenURL(u.Page, nil)
+		}
+	})
+}
+
+// update downloads u, unless it is ready, and installs it, after the user chose Update, which is their approval; package managers still ask for their own elevation or install permission. A failure offers the release's page, where the user can get the package themselves. Update chosen again while one runs is ignored.
+func update(cx *core.Scope, u Update) {
+	if cx.UpdateActive() {
+		logging.Warnf("updater: an update is already downloading or installing")
+		return
+	}
+	download(cx, u, func(app *core.Scope, err error) {
+		if err != nil {
+			showInstallError(app, u)
+			return
+		}
+		install(app, func(app *core.Scope, err error) {
+			if err != nil {
+				showInstallError(app, u)
+			}
+		})
 	})
 }
 
@@ -184,7 +363,7 @@ func updateMessage(offer, notes string) string {
 	return offer + "\n\n" + notes
 }
 
-// stagingDir is the directory under the app's cache that holds the package downloadAndInstall stages, which only it writes.
+// stagingDir is the directory under the app's cache that holds the packages Download stages, which only it writes.
 const stagingDir = "nsgo.updater"
 
 var (
@@ -192,7 +371,7 @@ var (
 	tempStagingDirs []string
 )
 
-// prepareStaging returns where downloadAndInstall stages packages: under the
+// prepareStaging returns where Download stages packages: under the
 // app's private cache directory when set, or a unique 0700 temporary directory
 // from os.MkdirTemp when CacheDir is empty (never a predictable path under
 // os.TempDir).
@@ -225,8 +404,9 @@ func removeTempStaging(dir string) {
 	}
 }
 
-// discardStaged removes the packages downloadAndInstall staged on Linux and Android. Android's installer reads one through a content URI after it starts, so a package stays until the next download or a check that finds the app up to date.
+// discardStaged forgets the update Download readied and removes the packages it staged on Linux, Windows, macOS and Android. Android's installer reads one through a content URI after it starts, and Windows' setup runs from it as the app exits, so a package stays until the next download or a check that finds the app up to date.
 func discardStaged(cx *core.Scope) {
+	core.DiscardStagedUpdate(cx)
 	if !installs(cx) {
 		return
 	}
@@ -278,58 +458,17 @@ func discardCommittedStaged(cx *core.Scope) {
 	}
 }
 
-// installs reports whether the app downloads and installs packages itself: on Linux and Android, not a web build that runs as them (core.Env.Simulated).
-func installs(cx *core.Scope) bool {
-	sys := cx.Env().OS()
-	return (sys == core.OSLinux || sys == core.OSAndroid) && !cx.Env().Simulated()
-}
-
-// downloadAndInstall downloads, verifies and installs c's package off the app's graph and main threads, after the user chose Update, which is their approval; package managers still ask for their own elevation or install permission. The work outlives the scope that offered the update. Linux restarts into the new version once its installer finished; a failure is logged and offers the release's page, where the user can get the package themselves. Update chosen again while one runs is ignored.
-func downloadAndInstall(cx *core.Scope, c core.UpdateCheck) {
-	if cx.UpdateActive() {
-		logging.Warnf("updater: an update is already downloading or installing")
-		return
-	}
-	discardCommittedStaged(cx)
-	dir, isTemp, err := prepareStaging(cx)
-	if err != nil {
-		logging.Errorf("updater: %v", err)
-		showInstallError(cx, c)
-		return
-	}
-	core.InstallUpdateInBackground(cx, c, dir, func(app *core.Scope, path string, err error) {
-		if err != nil {
-			if isTemp {
-				removeTempStaging(dir)
-			}
-			logging.Errorf("updater: %v", err)
-			showInstallError(app, c)
-			return
-		}
-		if app.Env().OS() == core.OSLinux {
-			// The package manager or AppImage replacement installed it into place.
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				logging.Errorf("updater: %v", err)
-			}
-			if isTemp {
-				removeTempStaging(dir)
-			}
-			app.RequestRestart()
-		}
-	})
-}
-
-func showInstallError(app *core.Scope, c core.UpdateCheck) {
+func showInstallError(app *core.Scope, u Update) {
 	msgs := locales.For(app)
 	app.ShowAlert(core.AlertConfig{
 		Title:   msgs.InstallError(),
-		Message: msgs.InstallErrorMessage(c.App, c.Version),
+		Message: msgs.InstallErrorMessage(u.App, u.Version),
 		Actions: []core.AlertAction{{Label: msgs.OpenPage(), Role: core.AlertDefault},
 			{Label: msgs.Later(), Role: core.AlertCancel}},
 		Cancelable: true,
 	}, func(index int) {
 		if index == 0 {
-			app.OpenURL(c.URL, nil)
+			app.OpenURL(u.Page, nil)
 		}
 	})
 }

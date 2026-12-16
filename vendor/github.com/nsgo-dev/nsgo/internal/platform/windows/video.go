@@ -8,7 +8,7 @@ package windows
 //
 // The engine reports to a notify object on its own threads; each notification is posted to the main thread and finds its video again by node ID, with the serial of the source it was opened for, so a late notification of a replaced source is dropped.
 //
-// Events follow core's Video: EventLoadStart when a source opens, EventLoad with its duration and size once its metadata is known, EventProgress every ProgressInterval while playing, EventBuffer, EventEnd (not for a repeating video: the engine loops without ending), EventError. Controls draws a control bar of the window's own (play and pause, a scrubber, the time) that drives the engine directly, as the platforms' controls do.
+// Events follow core's Video: EventLoadStart when a source opens, EventLoad with its duration and size once its metadata is known, EventProgress every ProgressInterval while playing, EventBuffer, EventEnd (not for a repeating video: the engine loops without ending), EventError. Controls draws a control bar of the window's own (play and pause, a scrubber, the time, mute and fullscreen) that drives the engine directly, as the platforms' controls do.
 //
 // A local file that declares alpha (videoalpha) reports EventError, with VideoErrorAlphaUnsupported, instead of playing. What Media Foundation's decoders output for VP8's and VP9's alpha stream and HEVC's alpha layer has not been checked on a Windows machine: the bitmap is drawn with its alpha ignored, so a decoder that drops it would show the video opaque, and drawing the frames premultiplied would rest on the unchecked assumption that it keeps it. Until a machine has checked it, such a clip goes through the app's own decoder (#107).
 
@@ -108,12 +108,6 @@ const (
 	d3dBindShader      = 0x8
 	d3dBindTarget      = 0x20
 
-	// videoBar is the control bar's height in points, videoButton the
-	// play and pause button's width at its left, and videoTime the room
-	// the time takes at its right.
-	videoBar    = 40
-	videoButton = 40
-	videoTime   = 96
 	// videoFrameWait is how long a paused video waits for the frame it
 	// asked for (a seek, the first frame) before its frame client stops.
 	videoFrameWait = 3 * time.Second
@@ -137,6 +131,7 @@ type video struct {
 	// What the engine reported so far, and whether playing was asked for,
 	// applied again once the metadata is known.
 	loaded, failed, buffering, playing bool
+	firstFrameReady, firstFrame        bool
 
 	playback videoplay.State
 
@@ -149,6 +144,14 @@ type video struct {
 	progressAt   time.Time
 	scrubbing    bool
 	controlPause bool
+	// muted is the control bar's own mute state: its volume button drives
+	// the engine directly, and configure keeps it unless the app changes
+	// Muted itself.
+	muted bool
+	// enteredFullScreen records whether entering video fullscreen put the
+	// window into fullscreen, so leaving it restores an app-owned
+	// fullscreen window untouched.
+	enteredFullScreen bool
 }
 
 // videoFrame is a frame in a texture shared with Direct2D.
@@ -193,12 +196,18 @@ func (vd *video) configure(c *driver.VideoConfig) {
 		vd.controlPause = false
 		vd.playing = !c.Paused && !vd.failed
 	}
+	// The control bar's volume button drives the engine directly and
+	// records its state in vd.muted; keep that state unless the app
+	// changed Muted itself (or the source reopened).
+	if reopen || c.Muted != old.Muted {
+		vd.muted = c.Muted
+	}
 	if e := vd.engine; e != nil {
 		if apply && vd.playing && vd.playback.Completed {
 			e.callDouble(meSetCurrentTime, 0)
 			vd.playback.Completed = false
 		}
-		e.call(meSetMuted, boolArg(c.Muted))
+		e.call(meSetMuted, boolArg(vd.muted))
 		e.callDouble(meSetVolume, float64(min(max(c.Volume, 0), 1)))
 		e.call(meSetLoop, boolArg(c.Repeat))
 		e.callDouble(meSetDefaultPlaybackRate, float64(c.Rate))
@@ -222,6 +231,9 @@ func (vd *video) configure(c *driver.VideoConfig) {
 // open opens the source, or nothing.
 func (vd *video) open() {
 	vd.stop()
+	if vd.fullscreen() {
+		vd.setFullscreen(false) // a new source plays in place, not fullscreen
+	}
 	source := vd.config.Source
 	if source == "" {
 		return
@@ -292,6 +304,7 @@ func (vd *video) stop() {
 		vd.engine = nil
 	}
 	vd.loaded, vd.failed, vd.buffering, vd.controlPause = false, false, false, false
+	vd.firstFrameReady, vd.firstFrame = false, false
 	vd.playback = videoplay.State{}
 	vd.natural = [2]uint32{}
 	vd.wantFrame, vd.progressAt = time.Time{}, time.Time{}
@@ -304,6 +317,12 @@ func (vd *video) close() {
 	vd.frame = nil
 	if vd.w.barVideo == vd {
 		vd.w.barVideo = nil
+		if vd.w.hwnd != 0 {
+			releaseCapture.Call()
+		}
+	}
+	if vd.fullscreen() {
+		vd.setFullscreen(false) // the view is gone: leave fullscreen behind
 	}
 }
 
@@ -360,6 +379,7 @@ func (vd *video) notified(serial uint64, event uint32, param1 uintptr, param2 ui
 		vd.setBuffering(false)
 		vd.report(driver.Event{Kind: driver.EventLoad, Duration: seconds(duration), RateChangeable: true,
 			Size: driver.Size{Width: driver.Points(vd.natural[0]), Height: driver.Points(vd.natural[1])}})
+		vd.emitFirstFrame()
 		vd.wantFrame = time.Now().Add(videoFrameWait)
 		vd.pump()
 	case mediaPlay:
@@ -380,7 +400,17 @@ func (vd *video) notified(serial uint64, event uint32, param1 uintptr, param2 ui
 		if vd.playing && !vd.failed {
 			vd.setBuffering(true)
 		}
-	case mediaFirstFrame, mediaSeeked:
+	case mediaFirstFrame:
+		vd.wantFrame = time.Now().Add(videoFrameWait)
+		var pts int64
+		if uint32(e.call(meOnVideoStreamTick, uintptr(unsafe.Pointer(&pts)))) == 0 && vd.transfer() {
+			vd.wantFrame = time.Time{}
+			vd.markFirstFrame()
+			vd.w.redrawAll()
+		} else {
+			vd.pump()
+		}
+	case mediaSeeked:
 		vd.wantFrame = time.Now().Add(videoFrameWait)
 		vd.pump()
 	case mediaPause:
@@ -464,6 +494,7 @@ func (vd *video) tick(now time.Time) bool {
 	// S_FALSE, no new frame, is a success code too.
 	if fresh := uint32(e.call(meOnVideoStreamTick, uintptr(unsafe.Pointer(&pts)))) == 0; fresh && vd.transfer() {
 		vd.wantFrame = time.Time{}
+		vd.markFirstFrame()
 		vd.w.redrawAll()
 	}
 	playing := uint32(e.call(meIsPaused)) == 0 && uint32(e.call(meIsEnded)) == 0
@@ -510,6 +541,22 @@ func (vd *video) transfer() bool {
 	return true
 }
 
+func (vd *video) markFirstFrame() {
+	if vd.failed || vd.firstFrame {
+		return
+	}
+	vd.firstFrameReady = true
+	vd.emitFirstFrame()
+}
+
+func (vd *video) emitFirstFrame() {
+	if !vd.loaded || vd.failed || !vd.firstFrameReady || vd.firstFrame {
+		return
+	}
+	vd.firstFrame = true
+	vd.report(driver.Event{Kind: driver.EventFirstFrame})
+}
+
 // times returns the position and duration in seconds, 0 when unknown.
 func (vd *video) times() (t, d float64) {
 	if vd.engine == nil {
@@ -527,13 +574,52 @@ func (vd *video) playingNow() bool {
 // barAt reports whether x, y in the view's points of a width by height
 // view are on the control bar, which alone takes the pointer.
 func (vd *video) barAt(x, y, width, height float32) bool {
-	return vd.config.Controls && x >= 0 && x < width && y >= height-videoBar && y < height
+	return vd.config.Controls && videoplay.FitsBar(width, height) && x >= 0 && x < width && y >= height-videoplay.BarHeight && y < height
 }
 
-// press handles a press on the bar at x: the button plays or pauses, the
-// rest scrubs.
-func (vd *video) press(x, width float32) {
-	if e := vd.engine; e != nil && x < videoButton {
+// press handles a press on the bar at x, y: the play button plays or
+// pauses, the volume button mutes or unmutes, the fullscreen button
+// enters or leaves the video's fullscreen, and the track at the bottom
+// scrubs. The bar's blank areas take the press and do nothing, as the
+// browsers' bars do.
+func (vd *video) press(x, y, width, height float32) {
+	switch videoplay.Hit(x, y, width, height) {
+	case videoplay.ZonePlay:
+		vd.togglePlay()
+	case videoplay.ZoneVolume:
+		if e := vd.engine; e != nil {
+			vd.muted = !vd.muted
+			e.call(meSetMuted, boolArg(vd.muted))
+		}
+	case videoplay.ZoneFullscreen:
+		vd.setFullscreen(!vd.fullscreen())
+	case videoplay.ZoneTrack:
+		vd.scrubbing = true
+		vd.scrub(x, width)
+	default:
+		// Blank. The bar's blank areas stay inert, as the browsers' bars
+		// do. Above the bar in fullscreen, the picture is the playback
+		// surface (a press toggles play, as in a browser) and the blank
+		// around it leaves fullscreen — the lightbox's
+		// click-blank-to-close idiom.
+		if !vd.fullscreen() || y >= height-videoplay.BarHeight {
+			break
+		}
+		if f := vd.frame; f != nil && f.filled {
+			px, py, pw, ph := videoFit(driver.Contain, float32(f.width), float32(f.height), width, height)
+			if x >= px && x < px+pw && y >= py && y < py+ph {
+				vd.togglePlay()
+				break
+			}
+		}
+		vd.setFullscreen(false)
+	}
+	vd.w.redrawAll()
+}
+
+// togglePlay plays a paused or ended video and pauses a playing one.
+func (vd *video) togglePlay() {
+	if e := vd.engine; e != nil {
 		if vd.playingNow() {
 			vd.controlPause = true
 			e.call(mePause)
@@ -544,11 +630,7 @@ func (vd *video) press(x, width float32) {
 			}
 			e.call(mePlay)
 		}
-	} else {
-		vd.scrubbing = true
-		vd.scrub(x, width)
 	}
-	vd.w.redrawAll()
 }
 
 // drag follows a drag on the bar to x.
@@ -564,18 +646,45 @@ func (vd *video) released() {
 	vd.w.redrawAll()
 }
 
-// scrub seeks to where x falls on the scrubber of a bar width wide.
+// scrub seeks to the fraction of the duration x falls at on the track.
 func (vd *video) scrub(x, width float32) {
-	start, end := scrubber(width)
 	_, d := vd.times()
-	if vd.engine != nil && d > 0 && end > start {
-		f := float64(min(max((x-start)/(end-start), 0), 1))
-		vd.seekTo(f*d, true)
+	if vd.engine != nil && d > 0 {
+		vd.seekTo(videoplay.TrackFraction(x, width)*d, true)
 	}
 }
 
-// scrubber returns the scrubber's ends on a control bar width wide.
-func scrubber(width float32) (start, end float32) { return videoButton + 8, width - videoTime - 4 }
+// fullscreen reports whether this video is in fullscreen now.
+func (vd *video) fullscreen() bool { return vd.w.fullscreenVideo == vd }
+
+// setFullscreen enters or leaves the video's fullscreen: the window goes
+// fullscreen with it (unless already fullscreen or embedded), and the
+// video's picture and bar cover the whole window until it leaves (the
+// button again, clicking blank space, or Escape). One video at a time; a
+// source change leaves it.
+func (vd *video) setFullscreen(on bool) {
+	if on {
+		if vd.w.fullscreenVideo != nil {
+			return // already fullscreen, or another video owns fullscreen
+		}
+		vd.w.fullscreenVideo = vd
+		if !vd.w.embedded && !vd.w.chrome.fullScreen {
+			vd.enteredFullScreen = true
+			vd.w.setFullScreen(true, "")
+		}
+	} else {
+		if !vd.fullscreen() {
+			return
+		}
+		vd.w.fullscreenVideo = nil
+		if vd.enteredFullScreen {
+			vd.enteredFullScreen = false
+			vd.w.setFullScreen(false, "")
+		}
+	}
+	vd.w.refreshCursor()
+	vd.w.redrawAll()
+}
 
 // videoFit returns where a picture of natural size goes in a box of size,
 // as x, y, width and height.
@@ -588,56 +697,152 @@ func videoFit(mode driver.ResizeMode, nw, nh, w, h float32) (x, y, fw, fh float3
 // drawVideo paints vd's last frame in a view of width by height points,
 // fitted by its resize mode, and its control bar.
 func (p *painter) drawVideo(vd *video, width, height float32) {
-	if f := vd.frame; f != nil && f.filled && f.generation == gfxGeneration {
-		x, y, fw, fh := videoFit(vd.config.ResizeMode, float32(f.width), float32(f.height), width, height)
-		d := rectF{x, y, x + fw, y + fh}
-		p.dc.callF(rtDrawBitmap, 0b100, f.bitmap.ptr(), uintptr(unsafe.Pointer(&d)), f32(1), d2dInterpolationLinear, 0)
-	}
+	p.drawVideoPicture(vd, vd.config.ResizeMode, width, height)
 	if vd.config.Controls {
 		p.drawVideoBar(vd, width, height)
 	}
 }
 
+// drawVideoPicture paints the frame alone, fitted by mode;
+// the fullscreen overlay draws it contained in the whole window.
+func (p *painter) drawVideoPicture(vd *video, mode driver.ResizeMode, width, height float32) {
+	if f := vd.frame; f != nil && f.filled && f.generation == gfxGeneration {
+		x, y, fw, fh := videoFit(mode, float32(f.width), float32(f.height), width, height)
+		d := rectF{x, y, x + fw, y + fh}
+		p.dc.callF(rtDrawBitmap, 0b100, f.bitmap.ptr(), uintptr(unsafe.Pointer(&d)), f32(1), d2dInterpolationLinear, 0)
+	}
+}
+
 // drawVideoBar paints the control bar along the bottom of a view of
-// width by height points.
+// width by height points, laid out as the browsers' bars are: a thin
+// track across the bottom, and above it a row — the round play button,
+// the time, then volume and fullscreen at the right. The layout's
+// geometry lives in videoplay (bar_layout.go), which the pointer's hit
+// test reads too.
 func (p *painter) drawVideoBar(vd *video, w, h float32) {
-	if w < videoButton+24 || h < videoBar {
+	if !videoplay.FitsBar(w, h) {
 		return
 	}
-	top := h - videoBar
-	p.fillRect(rectF{0, top, w, h}, driver.Color(0x0000008c))
+	p.fillRect(rectF{0, h - videoplay.BarHeight, w, h}, driver.Color(0x0000008c))
 	white := driver.RGB(0xffffff)
-	cx, cy := float32(videoButton/2), top+videoBar/2
+	rowTop := h - videoplay.BarHeight
+	rowBottom := h - videoplay.TrackH
+	rowMid := (rowTop + rowBottom) / 2
+
+	// The round play button: a translucent disc, the pause bars or the
+	// play triangle inside.
+	pcx, pr := float32(videoplay.BarPad+videoplay.PlaySize/2), float32(videoplay.PlaySize/2)
+	disc := ellipse{pointF{pcx, rowMid}, pr, pr}
+	p.dc.call(rtFillEllipse, uintptr(unsafe.Pointer(&disc)), p.solid(driver.Color(0xffffff40)).ptr())
 	if vd.playingNow() {
-		for _, dx := range []float32{-5, 2} {
-			p.fillRounded(rectF{cx + dx, cy - 7, cx + dx + 3.5, cy + 7}, 1, white)
+		for _, dx := range []float32{-4.5, 1} {
+			p.fillRounded(rectF{pcx + dx, rowMid - 7, pcx + dx + 3.5, rowMid + 7}, 1, white)
 		}
-	} else if tri := p.polygon([]pointF{{cx - 5, cy - 8}, {cx + 8, cy}, {cx - 5, cy + 8}}); tri != nil {
+	} else if tri := p.polygon([]pointF{{pcx - 4, rowMid - 8}, {pcx + 8, rowMid}, {pcx - 4, rowMid + 8}}); tri != nil {
 		p.fillGeometry(tri, white)
 		tri.release()
 	}
+
+	// The time, beside the play button on the left as the browsers put it.
 	t, d := vd.times()
-	if start, end := scrubber(w); end > start {
-		fraction := float32(0)
-		if d > 0 {
-			fraction = float32(min(max(t/d, 0), 1))
+	if videoplay.ShowTime(w) {
+		if format := videoTimeFormat(); format != nil {
+			text := utf16.Encode([]rune(clock(t) + " / " + clock(d)))
+			r := rectF{videoplay.BarPad + videoplay.PlaySize + videoplay.RowGap, rowTop,
+				videoplay.BarPad + videoplay.PlaySize + videoplay.RowGap + videoplay.TimeWidth, rowBottom}
+			p.dc.call(rtDrawText, uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)), format.ptr(),
+				uintptr(unsafe.Pointer(&r)), p.solid(white).ptr(), 0, 0)
 		}
-		knob := start + (end-start)*fraction
-		p.fillRounded(rectF{start, cy - 2, end, cy + 2}, 2, driver.Color(0xffffff5a))
-		p.fillRounded(rectF{start, cy - 2, max(knob, start), cy + 2}, 2, white)
-		r := float32(6)
-		if vd.scrubbing {
-			r = 7
+	}
+
+	// The track across the bottom: a dim slot, the played span, and the
+	// knob, which grows while scrubbing.
+	fraction := 0.0
+	if d > 0 {
+		fraction = min(max(t/d, 0), 1)
+	}
+	knob := videoplay.TrackX(fraction, w)
+	trackY := h - videoplay.TrackH/2
+	p.fillRounded(rectF{videoplay.BarPad, trackY - 1.5, w - videoplay.BarPad, trackY + 1.5}, 1.5, driver.Color(0xffffff40))
+	p.fillRounded(rectF{videoplay.BarPad, trackY - 1.5, max(knob, videoplay.BarPad), trackY + 1.5}, 1.5, white)
+	r := float32(4)
+	if vd.scrubbing {
+		r = 5
+	}
+	k := ellipse{pointF{knob, trackY}, r, r}
+	p.dc.call(rtFillEllipse, uintptr(unsafe.Pointer(&k)), p.solid(white).ptr())
+
+	// Volume to the left of the fullscreen button: the horn, then a
+	// slash when muted or a wave bar when not.
+	vx := w - videoplay.BarPad - videoplay.IconSize - videoplay.RowGap - videoplay.IconSize/2
+	p.fillRect(rectF{vx - 7, rowMid - 3, vx - 3, rowMid + 3}, white)
+	if horn := p.polygon([]pointF{{vx - 3, rowMid - 3}, {vx + 2, rowMid - 3}, {vx + 7, rowMid - 8},
+		{vx + 7, rowMid + 8}, {vx + 2, rowMid + 3}, {vx - 3, rowMid + 3}}); horn != nil {
+		p.fillGeometry(horn, white)
+		horn.release()
+	}
+	if vd.muted {
+		if slash := p.polygon([]pointF{{vx - 8, rowMid + 7}, {vx - 5, rowMid + 7}, {vx + 9, rowMid - 7},
+			{vx + 6, rowMid - 7}}); slash != nil {
+			p.fillGeometry(slash, white)
+			slash.release()
 		}
-		e := ellipse{pointF{knob, cy}, r, r}
-		p.dc.call(rtFillEllipse, uintptr(unsafe.Pointer(&e)), p.solid(white).ptr())
+	} else {
+		p.fillRounded(rectF{vx + 10, rowMid - 4, vx + 12.5, rowMid + 4}, 1.25, white)
 	}
-	if format := videoTimeFormat(); format != nil {
-		text := utf16.Encode([]rune(clock(t) + " / " + clock(d)))
-		r := rectF{w - videoTime, top, w - 10, h}
-		p.dc.call(rtDrawText, uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)), format.ptr(),
-			uintptr(unsafe.Pointer(&r)), p.solid(white).ptr(), 0, 0)
+
+	// Fullscreen at the far right: four outward corner brackets to enter
+	// fullscreen, or four inward corner brackets while fullscreen.
+	fx := w - videoplay.BarPad - videoplay.IconSize/2
+	var brackets [8]rectF
+	if vd.fullscreen() {
+		// Inward corners at (fx±2, rowMid±2) with legs reaching (fx±8, rowMid±8).
+		brackets = [8]rectF{
+			{fx - 8, rowMid - 4, fx - 2, rowMid - 2}, // top-left: across
+			{fx - 4, rowMid - 8, fx - 2, rowMid - 2}, //           up
+			{fx + 2, rowMid - 4, fx + 8, rowMid - 2}, // top-right
+			{fx + 2, rowMid - 8, fx + 4, rowMid - 2},
+			{fx - 8, rowMid + 2, fx - 2, rowMid + 4}, // bottom-left
+			{fx - 4, rowMid + 2, fx - 2, rowMid + 8},
+			{fx + 2, rowMid + 2, fx + 8, rowMid + 4}, // bottom-right
+			{fx + 2, rowMid + 2, fx + 4, rowMid + 8},
+		}
+	} else {
+		const outer = float32(8)
+		brackets = [8]rectF{
+			{fx - outer, rowMid - outer, fx - outer + 6, rowMid - outer + 2}, // top-left: across
+			{fx - outer, rowMid - outer, fx - outer + 2, rowMid - outer + 6}, //          down
+			{fx + outer - 6, rowMid - outer, fx + outer, rowMid - outer + 2}, // top-right
+			{fx + outer - 2, rowMid - outer, fx + outer, rowMid - outer + 6},
+			{fx - outer, rowMid + outer - 2, fx - outer + 6, rowMid + outer}, // bottom-left
+			{fx - outer, rowMid + outer - 6, fx - outer + 2, rowMid + outer},
+			{fx + outer - 6, rowMid + outer - 2, fx + outer, rowMid + outer}, // bottom-right
+			{fx + outer - 2, rowMid + outer - 6, fx + outer, rowMid + outer},
+		}
 	}
+	for _, b := range brackets {
+		p.fillRect(b, white)
+	}
+}
+
+// drawFullscreenVideo paints the window's fullscreen video over
+// everything: a black backdrop, the picture contained in the window, and
+// its control bar across it. The frame loop calls it after the view
+// tree's draws and before the overlays, so the page below takes nothing
+// of the picture, and the pointer's barAt routes every press to the bar.
+func (p *painter) drawFullscreenVideo(size driver.Size) {
+	vd := p.w.fullscreenVideo
+	if vd == nil {
+		return
+	}
+	// The tree draw leaves the painter's transform at the last view's
+	// world matrix; the overlays draw in window coordinates, so identity
+	// first — as drawScanner and drawAlert do.
+	p.setTransform(identity)
+	w, h := float32(size.Width), float32(size.Height)
+	p.fillRect(rectF{0, 0, w, h}, driver.RGB(0x000000))
+	p.drawVideoPicture(vd, driver.Contain, w, h)
+	p.drawVideoBar(vd, w, h)
 }
 
 // videoTimeFormat is the control bar's time format, made once.
@@ -647,7 +852,7 @@ func videoTimeFormat() *comObject {
 		if f == nil {
 			return nil
 		}
-		f.call(formatSetTextAlignment, dwAlignTrailing)
+		f.call(formatSetTextAlignment, dwAlignLeading)
 		f.call(formatSetParagraphAlignment, dwParagraphCenter)
 		timeFormat = f
 	}

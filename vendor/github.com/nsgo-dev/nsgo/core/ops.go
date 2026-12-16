@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 
@@ -41,6 +42,7 @@ func NewElement(cx *Scope, props Node) *Element {
 	case Scroll:
 		n = t.newNode(driver.KindScroll, nil, owner)
 		n.ownExtra().scroll = &scrollNode{}
+		t.scrolls = append(t.scrolls, n)
 	case Input:
 		n = t.newNode(driver.KindInput, nil, owner)
 	case Image:
@@ -155,6 +157,9 @@ func (t *Tree) place(c, p, at *node) {
 		addChild(p, c)
 	}
 	c.parent = p
+	if _, ok := c.placeholderRow().(*elementPlaceholder); ok {
+		t.trackPlaceholderParent(p)
+	}
 	dropLayoutStyles(c)
 	t.childrenChanged(p)
 	// It inherits from its new parent, and brings its marks.
@@ -210,6 +215,8 @@ func (t *Tree) setView(n *node, v View) {
 	}
 	n.setBase(t, &base)
 	t.setViewParts(n, v)
+	t.bindActiveDescendant(nil, n, v.ActiveDescendant, v.ActiveDescendantFunc)
+	t.bindControls(nil, n, v.Controls, v.ControlsFunc)
 	t.rebind(n, boundValues{pan: v.PanValues, pinch: v.PinchValue, rotation: v.RotationValue})
 	class := v.Class
 	if v.ClassFunc != nil {
@@ -257,6 +264,13 @@ func (t *Tree) setView(n *node, v View) {
 		if files := v.Desktop.DragFiles(); len(files) > 0 {
 			files = slices.Clone(files)
 			p.DragFiles = &files
+		}
+	}
+	p.DragValue = nil
+	if v.Desktop.DragValue != nil {
+		if val := v.Desktop.DragValue(); val.Type != "" {
+			snapshot := driver.DragValue{Type: val.Type, Data: bytes.Clone(val.Data)}
+			p.DragValue = &snapshot
 		}
 	}
 	n.setProps(p)
@@ -419,6 +433,8 @@ func (t *Tree) setScroll(n *node, v Scroll) {
 // a Value makes it controlled, following the value of the last Set.
 func (t *Tree) setInput(n *node, v Input) {
 	t.setLabels(n, nil, v.LabelledBy)
+	t.bindActiveDescendant(nil, n, v.ActiveDescendant, v.ActiveDescendantFunc)
+	t.bindControls(nil, n, v.Controls, v.ControlsFunc)
 	base := v.Style
 	if v.StyleFunc != nil {
 		base = base.Merge(v.StyleFunc())
@@ -496,6 +512,9 @@ func (t *Tree) setInput(n *node, v Input) {
 		NoAutoCorrect: v.NoAutoCorrect, AutoComplete: v.AutoComplete, KeyboardAppearance: v.IOS.KeyboardAppearance,
 		HideCaret: v.HideCaret, HideIndicator: hideIndicator, PasteBehavior: v.PasteBehavior, Disabled: read(v.Disabled),
 		ReportTextCommands: v.OnTextCommand != nil, ReportCaretDrag: v.OnCaretDrag != nil}
+	if v.CompositionBox != nil {
+		in.config.CompositionBox = v.CompositionBox()
+	}
 	t.refreshBar(n)
 	in.valueFn = nil
 	if v.Value != nil {
@@ -529,10 +548,11 @@ func (t *Tree) setImage(n *node, v Image) {
 	if n.image == nil {
 		n.ownExtra().image = &imageNode{}
 	}
+	src = cloneImageSource(src)
 	if naturalOf(src) != naturalOf(n.image.config.Source) {
 		t.markLayout(n)
 	}
-	n.image.config = driver.ImageConfig{Source: src, Placeholder: v.Placeholder, ResizeMode: v.ResizeMode,
+	n.image.config = driver.ImageConfig{Source: src, Placeholder: cloneImageSource(v.Placeholder), ResizeMode: v.ResizeMode,
 		Sampling: v.Sampling, BlurRadius: v.BlurRadius, FadeDuration: v.FadeDuration, MaxPixels: v.MaxPixels, Still: v.Still, HitTestAlpha: alphaThreshold(v.HitTestAlpha)}
 	t.restyled(n)
 }

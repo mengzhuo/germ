@@ -44,10 +44,11 @@ type input struct {
 	embedded   bool // in a host's view, whose app's accent is the host's
 	// applying is a change made here, clipping an insertion cut to
 	// maxLength, editing an edit allowed and not reported yet, focusing a
-	// field taking the focus.
-	applying, clipping, editing, focusing bool
-	keyMods                               uint // of the key a text view handles
-	pendingSelection                      *driver.TextRange
+	// field taking the focus, caretAtEnd a programmatic focus placing the
+	// caret at the end.
+	applying, clipping, editing, focusing, caretAtEnd bool
+	keyMods                                           uint // of the key a text view handles
+	pendingSelection                                  *driver.TextRange
 	// Multiline scrolling: applied counts ItemScrollTo commands applied; lastScroll* deduplicate bounds-change notifications.
 	scrollApplied     uint32
 	lastScroll        driver.Point
@@ -481,6 +482,9 @@ func (in *input) selection() (driver.TextRange, bool) {
 		return driver.TextRange{}, false
 	}
 	r := objc.Send[apple.NSRange](e, selSelectedRange)
+	if r.Location == nsNotFound {
+		return driver.TextRange{}, false
+	}
 	return driver.TextRange{Start: int(r.Location), End: int(r.Location + r.Length)}, true
 }
 
@@ -533,14 +537,26 @@ func (in *input) styleLines() {
 	in.setLineStyle(objc.ID(font), nsColor(c.Style.Color), c.Style.LineHeight, nsTextAlignment(c.Style.Align, c.Style.RTL), c.Style.Font.Language, c.Style.LetterSpacing, c.Style.RTL)
 }
 
-// restyleField gives a field's text its language and letter spacing again once editing ends, as the field takes the field editor's text without them.
+// restyleField applies deferred alignment and writing direction and gives a field's text its language and letter spacing again once editing ends, as the field takes the field editor's text without them.
 func (in *input) restyleField() {
 	c := &in.fs.Config
-	if in.multiline || in.masked || (c.Style.Font.Language == "" && c.Style.LetterSpacing == 0) || in.editor() != 0 {
+	if in.multiline || in.editor() != 0 {
+		return
+	}
+	align := nsTextAlignment(c.Style.Align, c.Style.RTL)
+	if objc.Send[int](in.field, sel("alignment")) != align {
+		in.field.Send(selSetAlignment, align)
+	}
+	writing := nsWritingDirection(c.Style.RTL)
+	cell := in.field.Send(sel("cell"))
+	if objc.Send[int](cell, sel("baseWritingDirection")) != writing {
+		cell.Send(selSetWritingDirection, writing)
+	}
+	if in.masked || (c.Style.Font.Language == "" && c.Style.LetterSpacing == 0) {
 		return
 	}
 	if cur := apple.GoString(in.field.Send(selStringValue)); cur != "" {
-		setFieldText(in.field, cur, in.field.Send(sel("font")), in.field.Send(sel("textColor")), nsTextAlignment(c.Style.Align, c.Style.RTL), c.Style.Font.Language, c.Style.LetterSpacing, c.Style.RTL, false)
+		setFieldText(in.field, cur, in.field.Send(sel("font")), in.field.Send(sel("textColor")), align, c.Style.Font.Language, c.Style.LetterSpacing, c.Style.RTL, false)
 	}
 }
 
@@ -607,7 +623,7 @@ func (in *input) compositionChanged() {
 }
 
 func (in *input) compose(composing bool, marked string) {
-	if value, apply := in.fs.Compose(composing, marked, in.text()); apply {
+	if value, apply := in.fs.Compose(composing, marked, nil, in.text()); apply {
 		in.replaceText(value)
 	}
 }
@@ -796,7 +812,19 @@ func (in *input) focusChanged(focused bool) {
 		in.styleEditor()
 		if r := in.pendingSelection; r != nil {
 			in.pendingSelection = nil
+			prevApplying := in.applying
+			in.applying = true
 			in.selectRange(*r)
+			in.applying = prevApplying
+		} else if in.caretAtEnd && !in.multiline {
+			in.caretAtEnd = false
+			if e := in.editor(); e != 0 {
+				n := objc.Send[uint](e.Send(selString), selLength)
+				prevApplying := in.applying
+				in.applying = true
+				e.Send(selSetSelRange, apple.NSRange{Location: n})
+				in.applying = prevApplying
+			}
 		}
 	} else {
 		// Leaving the input commits any remaining text and ends its composition.
@@ -998,6 +1026,14 @@ func (in *input) command(tv objc.ID, cmd objc.SEL) bool {
 	case selInsertTabIgnore:
 		return !in.multiline
 	case selInsertTab, selInsertBacktab:
+		for n := in.host; n != 0; n = n.Send(selSuperview) {
+			if v := views[n]; v != nil {
+				if v.surface != nil && v.surface.tabInFocusScope(v, cmd == selInsertBacktab) {
+					return true
+				}
+				break
+			}
+		}
 		// Tab moves the focus out of a text view too.
 		if in.multiline {
 			step := sel("selectNextKeyView:")
@@ -1018,8 +1054,14 @@ func (in *input) command(tv objc.ID, cmd objc.SEL) bool {
 }
 
 func (in *input) unfocus() {
-	if w := in.field.Send(selWindow); w != 0 && in.focused {
+	if !in.focused {
+		return
+	}
+	if w := in.field.Send(selWindow); w != 0 && (in.stillEditing() || w.Send(selFirstResponder) == in.field) {
 		w.Send(selMakeFirstResponer, objc.ID(0))
+	}
+	if in.focused && !in.stillEditing() {
+		in.focusChanged(false)
 	}
 }
 
@@ -1028,11 +1070,55 @@ func (in *input) unfocus() {
 // the focus.
 func (in *input) focus() {
 	w := in.field.Send(selWindow)
-	if w == 0 || in.focused {
+	if w == 0 || in.focused && in.stillEditing() {
 		return
 	}
+	if in.focused {
+		// AppKit ended editing without notifying controlTextDidEndEditing:;
+		// clear the stale state so becomeFirstResponder reports EventFocus.
+		in.focused = false
+	}
+	// Lay out the editor before making it first responder: a single-line
+	// NSTextField focused at zero frame restarts editing and re-selects its
+	// text when the subsequent layout pass sets its real frame.
+	if v := views[in.field]; v != nil && v.native != 0 {
+		v.native.Send(sel("layoutSubtreeIfNeeded"))
+	}
 	pending := in.pendingSelection != nil
-	if p := overlayPanelOfWindow(w); p != nil {
+	if !in.multiline && !pending {
+		in.caretAtEnd = true
+		defer func() { in.caretAtEnd = false }()
+	}
+	p := overlayPanelOfWindow(w)
+	readonly := !in.multiline && in.fs.Config.Readonly && !in.fs.Config.Disabled
+	if readonly {
+		// AppKit refuses first responder to a non-editable field even when it
+		// selects text. selectText: attaches the shared field editor, which
+		// takes the focus when becomeFirstResponder cannot.
+		in.focusing = true
+		in.field.Send(sel("selectText:"), objc.ID(0))
+		e := in.editor()
+		if e != 0 {
+			if p != nil {
+				p.s.makeFirstResponder(e)
+			} else {
+				w.Send(selMakeFirstResponer, e)
+			}
+			if !pending && in.stillEditing() {
+				// selectText: selects everything; place the caret before
+				// focusing reports a transient whole-text selection.
+				caretToEnd(e)
+			}
+		}
+		in.focusing = false
+		if e == 0 || !in.stillEditing() {
+			return
+		}
+		in.quietEditor()
+		in.focusChanged(true)
+		return
+	}
+	if p != nil {
 		// In an overlay's panel, which takes the keyboard while it edits.
 		p.s.makeFirstResponder(in.field)
 	} else {
@@ -1040,8 +1126,20 @@ func (in *input) focus() {
 	}
 	if e := in.editor(); e != 0 && !in.multiline && !pending {
 		n := objc.Send[uint](e.Send(selString), selLength)
-		e.Send(selSetSelRange, apple.NSRange{Location: n})
+		if r, ok := in.selection(); !ok || r.Start != int(n) || r.End != int(n) {
+			prevApplying := in.applying
+			in.applying = true
+			e.Send(selSetSelRange, apple.NSRange{Location: n})
+			in.applying = prevApplying
+			in.fs.SetSelection(driver.TextRange{Start: int(n), End: int(n)})
+		}
 	}
+}
+
+// caretToEnd places a single-line field editor's caret after its text.
+func caretToEnd(e objc.ID) {
+	n := objc.Send[uint](e.Send(selString), selLength)
+	e.Send(selSetSelRange, apple.NSRange{Location: n})
 }
 
 // setSelection is ItemSelection: applied now if the editor is there, else
@@ -1054,6 +1152,73 @@ func (in *input) setSelection(r driver.TextRange) {
 	if !done {
 		in.pendingSelection = &r
 	}
+}
+
+// insertText is ItemInsertText: replaces the current selection (or inserts at
+// a collapsed caret) with text as a single native edit obeying single-line,
+// MaxLength, Readonly and Disabled rules.
+func (in *input) insertText(text string) {
+	if in == nil || in.fs.Config.Readonly || in.fs.Config.Disabled {
+		return
+	}
+	if e := in.editor(); e != 0 {
+		if objc.Send[bool](e, selHasMarkedText) {
+			in.commitMarked(e)
+		}
+		current := apple.GoString(e.Send(selString))
+		curLen := int(objc.Send[uint](e.Send(selString), selLength))
+		r := objc.Send[apple.NSRange](e, selSelectedRange)
+		selRange := driver.TextRange{Start: curLen, End: curLen}
+		if r.Location != nsNotFound {
+			selRange = driver.TextRange{Start: int(r.Location), End: int(r.Location + r.Length)}
+		}
+		edit, ok := driver.ApplyInsert(current, selRange, text, in.fs.Config)
+		if !ok {
+			return
+		}
+		nsRange := apple.NSRange{Location: uint(edit.Start), Length: uint(edit.End - edit.Start)}
+		ns := apple.NSString(edit.Text)
+		// Break undo coalescing before and after so one Cmd+Z restores the exact
+		// prior text rather than merging with earlier or later typing.
+		e.Send(sel("breakUndoCoalescing"))
+		in.applying = true
+		in.clipping = true
+		done := false
+		if objc.Send[bool](e, sel("shouldChangeTextInRange:replacementString:"), nsRange, ns) {
+			e.Send(sel("replaceCharactersInRange:withString:"), nsRange, ns)
+			e.Send(selSetSelRange, apple.NSRange{Location: uint(edit.Caret)})
+			e.Send(sel("didChangeText"))
+			done = true
+		}
+		in.clipping = false
+		in.applying = false
+		if done {
+			e.Send(sel("breakUndoCoalescing"))
+			in.changed()
+			if !in.focused {
+				in.fs.SetSelection(driver.TextRange{Start: edit.Caret, End: edit.Caret})
+			}
+		}
+		return
+	}
+	// Unfocused single-line NSTextField has no active field editor.
+	current := in.text()
+	selRange := in.fs.Selection()
+	if in.pendingSelection != nil {
+		selRange = *in.pendingSelection
+	}
+	edit, ok := driver.ApplyInsert(current, selRange, text, in.fs.Config)
+	if !ok {
+		return
+	}
+	in.applying = true
+	in.setText(edit.Value)
+	in.applying = false
+	in.updatePlaceholder()
+	caret := driver.TextRange{Start: edit.Caret, End: edit.Caret}
+	in.pendingSelection = &caret
+	in.fs.SetSelection(caret)
+	in.fs.Edited(edit.Value)
 }
 
 // value is ItemInputValue.
@@ -1170,13 +1335,16 @@ func (v *view) configure(c *driver.InputConfig) {
 		}
 		v.setEditor(c.Multiline, c.Masked)
 		in.fs.Config = *c
-		if focused {
+		if focused && !c.Disabled {
 			in.focus()
 		}
 	}
 	if c.Disabled || c.Readonly {
 		// Commit any active composition before the editor stops taking edits.
 		in.commitMarked(in.editor())
+	}
+	if c.Disabled && in.focused {
+		in.unfocus()
 	}
 	in.fs.Config = *c
 	font := apple.Font(c.Style.Font)
@@ -1185,9 +1353,9 @@ func (v *view) configure(c *driver.InputConfig) {
 	lang := c.Style.Font.Language
 	in.field.Send(selSetFont, objc.ID(font))
 	in.field.Send(selSetTextColor, nsColor(c.Style.Color))
-	in.field.Send(selSetAlignment, align)
 	in.field.Send(selSetEditable, !c.Readonly && !c.Disabled)
 	if in.multiline {
+		in.field.Send(selSetAlignment, align)
 		in.host.Send(sel("setHasVerticalScroller:"), !c.HideIndicator)
 		in.field.Send(sel("setSelectable:"), !c.Disabled)
 		// The inset's halves sum each axis's padding; textContainerOrigin
@@ -1201,10 +1369,21 @@ func (v *view) configure(c *driver.InputConfig) {
 		setPlaceholderLabel(in.label, c.Placeholder, objc.ID(font), placeholderColor(c), align, c.Style.LineHeight, lang, c.Style.LetterSpacing, c.Style.RTL)
 		in.setLineStyle(objc.ID(font), nsColor(c.Style.Color), c.Style.LineHeight, align, lang, c.Style.LetterSpacing, c.Style.RTL)
 	} else {
+		// NSControl/NSCell's setAlignment: and setBaseWritingDirection: abort
+		// an active field editor when they change, silently dropping first
+		// responder without controlTextDidEndEditing:. Update the field editor
+		// below while editing and apply them to the field/cell in restyleField
+		// once editing ends.
+		editing := in.field.Send(selCurrentEditor) != 0
+		if !editing {
+			in.field.Send(selSetAlignment, align)
+		}
 		in.field.Send(selSetEnabled, !c.Disabled)
 		// A read-only field still selects and copies: turning editing off turns selecting off with it, and the field editor of a field being edited keeps what it had.
 		in.field.Send(sel("setSelectable:"), !c.Disabled)
-		in.field.Send(sel("cell")).Send(selSetWritingDirection, writing)
+		if !editing {
+			in.field.Send(sel("cell")).Send(selSetWritingDirection, writing)
+		}
 		setPlaceholder(in.field, c.Placeholder, objc.ID(font), placeholderColor(c), align, lang, c.Style.LetterSpacing, c.Style.RTL)
 		if e := in.field.Send(selCurrentEditor); e != 0 {
 			e.Send(selSetEditable, !c.Readonly && !c.Disabled)
@@ -1322,6 +1501,9 @@ func styleFieldEditor(tv, font, color objc.ID, align int, language string, kern 
 	if a.paragraph != 0 {
 		para := newParagraph(0, align, language, rtl)
 		attrs.Send(sel("setObject:forKey:"), para, a.paragraph)
+		if n := objc.Send[uint](tv.Send(selString), selLength); n > 0 {
+			tv.Send(selTextStorage).Send(selAddAttribute, a.paragraph, para, apple.NSRange{Length: n})
+		}
 		para.Send(selRelease)
 	}
 	setLanguageAttr(attrs, language)
@@ -1491,7 +1673,37 @@ func inputLayout(self objc.ID, cmd objc.SEL) {
 	}
 	h := objc.Send[apple.CGSize](in.field, selIntrinsicContentSize).Height
 	y := float64(box.Origin.Y) + (float64(box.Size.Height)-h)/2
-	in.field.Send(selSetFrame, apple.Rect(x, y, w, h))
+	want := apple.Rect(x, y, w, h)
+	if objc.Send[apple.CGRect](in.field, selFrame) != want {
+		// Resizing an active single-line NSTextField can make AppKit restart
+		// its field editor and re-select all text; keep the active selection
+		// without reporting AppKit's transient select-all or disturbing an
+		// active IME composition.
+		var saved driver.TextRange
+		preserve := in.stillEditing()
+		if preserve {
+			if e := in.editor(); e != 0 && objc.Send[bool](e, selHasMarkedText) {
+				preserve = false
+			} else {
+				saved, preserve = in.selection()
+			}
+		}
+		if preserve {
+			prevApplying := in.applying
+			in.applying = true
+			in.field.Send(selSetFrame, want)
+			if in.stillEditing() {
+				if e := in.editor(); e == 0 || !objc.Send[bool](e, selHasMarkedText) {
+					if cur, ok := in.selection(); ok && cur != saved {
+						in.selectRange(saved)
+					}
+				}
+			}
+			in.applying = prevApplying
+		} else {
+			in.field.Send(selSetFrame, want)
+		}
+	}
 	if v.surface != nil {
 		v.surface.directTree(v.native)
 	}

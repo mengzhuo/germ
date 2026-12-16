@@ -49,7 +49,7 @@ type app struct {
 // The rest of the flags have replaced nsgo.yaml's values already, and apply
 // replaces them again after each reload.
 type devOptions struct {
-	apply       func(*project)
+	apply       func(*project) error
 	port        int    // the dev server's, which the web target is served from
 	host        string // the dev server's bind address; empty listens on every interface
 	open        bool   // whether to open the web target in the browser
@@ -362,7 +362,8 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 				srv.prepareHandoff(ctx, 300*time.Millisecond)
 				handoffDur = time.Since(handoffStart)
 			}
-			overlap := reloadNow && s.overlap
+			// An app with single_instance: strict cannot run two copies, so the old one stops before the new one starts.
+			overlap := reloadNow && s.overlap && p.SingleInstance != "strict"
 			readsBefore := srv.stateReadCount()
 			// The web target only serves unless -automation starts its own browser; the others start an app, which may boot, install and launch on a device first.
 			var starting *Step
@@ -441,8 +442,9 @@ func dev(ctx context.Context, p *project, opts devOptions) error {
 			loadNext = opts.preview.project
 		}
 		if next, err := loadNext(); err == nil {
-			opts.apply(next)
-			if err := checkDevDebug(next, opts); err != nil {
+			if err := opts.apply(next); err != nil {
+				warn("%v", err)
+			} else if err := checkDevDebug(next, opts); err != nil {
 				warn("%v", err)
 			} else {
 				next.prepareDev(opts)
@@ -487,11 +489,6 @@ func automationTargetError(target, goos string, release bool) error {
 		}
 	}
 	return errors.New("-automation drives macOS, Windows, Linux, Android, the web, mini programs and Apple devices and simulators so far: use -target android, web, miniprogram_wechat, miniprogram_qq, miniprogram_alipay or miniprogram_douyin, run it on Windows or Linux with -target native, or on a Mac with -target native, ios, tvos, watchos, ios_simulator, tvos_simulator or watchos_simulator (docs/roadmap.md, Automation)")
-}
-
-// checkDevAutomation reports why nsgo dev -automation cannot drive target on goos, or nil when it can.
-func checkDevAutomation(target, goos string, release bool) error {
-	return automationTargetError(target, goos, release)
 }
 
 // prepareDev sets what dev's builds carry: the dev client, -trace's commits, -highlight's outlines, -layout's audit, -automation's agent and the dev icons; -release strips them as nsgo build does.

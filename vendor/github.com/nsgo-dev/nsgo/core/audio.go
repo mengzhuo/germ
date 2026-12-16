@@ -261,11 +261,24 @@ type audioState struct {
 	allowed *Signal[bool]
 	// otherAudio reports whether another app is playing audio the system advises silencing background music for.
 	otherAudio *Signal[bool]
+	// outputDevicesRev increments when the output device list changes so reactive readers of AudioOutputDevices re-run.
+	outputDevicesRev *Signal[uint64]
+	// readOutputDevices is installed on first AudioOutputDevices / OnAudioOutputDevicesChange / SetAudioOutputDevice call so apps without output-device queries link no backend device provider.
+	readOutputDevices func(*Tree) []AudioOutputDevice
+	// pushedOutputDevices stores the last backend-pushed device snapshot (used on Android and nsgotest).
+	pushedOutputDevices []AudioOutputDevice
+	hasPushedDevices    bool
+	// outputDevice is the preferred output device ID for sounds and players; outputDeviceTrees tracks synced surfaces.
+	outputDevice      string
+	outputDeviceTrees map[*Tree]string
+	// outputSets tracks open pull PCM outputs per owning scope so Close can detach from any goroutine without mutating Scope.cleanups.
+	outputSets map[*Scope]*audioOutputSet
 	// Listeners for audio system events, owned directly by the scope passed to the registration function.
-	interruptions      []*audioInterruptionHandler
-	routeChanges       []*audioRouteHandler
-	otherAudioHandlers []*audioOtherHandler
-	allowedHandlers    []*audioAllowedHandler
+	interruptions        []*audioInterruptionHandler
+	routeChanges         []*audioRouteHandler
+	otherAudioHandlers   []*audioOtherHandler
+	allowedHandlers      []*audioAllowedHandler
+	outputDeviceHandlers []*audioOutputDevicesHandler
 }
 
 type audioInterruptionHandler struct {
@@ -284,8 +297,14 @@ type audioOtherHandler struct {
 }
 
 type audioAllowedHandler struct {
+	owner   *Scope
+	fn      func()
+	cleanup *cleanup
+}
+
+type audioOutputDevicesHandler struct {
 	owner *Scope
-	fn    func()
+	fn    func([]AudioOutputDevice)
 }
 
 // SetAudioMonoOutput implements audio.SetMonoOutput.
@@ -353,14 +372,15 @@ func (rt *runtime) audioState() *audioState {
 			otherAudio = rt.tree.reported.OtherAudioPlaying
 		}
 		rt.audio = &audioState{
-			rt:         rt,
-			buffers:    map[soundKey]*soundBuffer{},
-			sounds:     map[uint32]*soundBuffer{},
-			players:    map[uint32]*AudioPlayer{},
-			observed:   map[*Tree]bool{},
-			limits:     defaultSoundLimits,
-			allowed:    NewSignal(rt.root, allowed),
-			otherAudio: NewSignal(rt.root, otherAudio),
+			rt:               rt,
+			buffers:          map[soundKey]*soundBuffer{},
+			sounds:           map[uint32]*soundBuffer{},
+			players:          map[uint32]*AudioPlayer{},
+			observed:         map[*Tree]bool{},
+			limits:           defaultSoundLimits,
+			allowed:          NewSignal(rt.root, allowed),
+			otherAudio:       NewSignal(rt.root, otherAudio),
+			outputDevicesRev: NewSignal(rt.root, uint64(0)),
 		}
 	}
 	return rt.audio
@@ -464,7 +484,9 @@ func (cx *Scope) OnAudioAllowed(fn func()) {
 	}
 	h := &audioAllowedHandler{owner: cx, fn: fn}
 	st.allowedHandlers = append(st.allowedHandlers, h)
-	cx.addCleanup(func() {
+	h.cleanup = cx.addCleanup(func() {
+		h.cleanup = nil
+		h.fn = nil
 		st.allowedHandlers = slices.DeleteFunc(st.allowedHandlers, func(e *audioAllowedHandler) bool { return e == h })
 	})
 }
@@ -528,8 +550,16 @@ func (st *audioState) notifyAllowed() {
 	handlers := st.allowedHandlers
 	st.allowedHandlers = nil
 	for _, h := range handlers {
-		if !h.owner.Disposed() {
-			st.rt.tree.within(h.owner, h.fn)
+		if h.cleanup != nil {
+			h.cleanup.remove()
+			h.cleanup = nil
+		}
+	}
+	for _, h := range handlers {
+		fn := h.fn
+		h.fn = nil
+		if fn != nil && !h.owner.Disposed() {
+			st.rt.tree.within(h.owner, fn)
 		}
 	}
 }
@@ -559,6 +589,11 @@ func (rt *runtime) audioEvent(ev driver.Event) {
 		return
 	case driver.AudioAllowed:
 		rt.audioState().setAllowed(true)
+		return
+	case driver.AudioOutputDevicesChanged:
+		if st := rt.audio; st != nil {
+			st.handleOutputDevicesChanged(report.Devices)
+		}
 		return
 	}
 	st := rt.audio
@@ -660,16 +695,18 @@ type soundBuffer struct {
 
 type soundWait struct {
 	soundWaitCausal
-	owner *Scope
-	done  func(*Sound, error)
+	owner   *Scope
+	done    func(*Sound, error)
+	cleanup *cleanup
 	// gone says its owner was disposed.
 	gone bool
 }
 
 // Sound is a short sound decoded into memory, played any number of times, overlapping: the core's part of audio.Sound, which apps use. Its methods are called on the engine's goroutine.
 type Sound struct {
-	buffer *soundBuffer
-	closed bool
+	buffer  *soundBuffer
+	cleanup *cleanup
+	closed  bool
 }
 
 // LoadSound has the platform read and decode src into memory once and calls done with the sound or why not, an AudioError: the core's part of audio.LoadSound, which apps use. A source this engine's surface already holds, the same URI or bytes of the same digest, shares its decoded sound. The sound belongs to cx itself rather than the running owner, so loading with the app's scope from a handler keeps it until cx goes or Close is called; done, which runs in a later turn, never runs once cx went.
@@ -737,16 +774,20 @@ func (cx *Scope) LoadSound(src AudioSource, done func(*Sound, error)) {
 		// Each sound and player starts by loading or opening, so the backend links its audio from these alone.
 		enableService(t, driver.AudioEnabler.EnableAudio)
 		st.syncMono(t)
+		st.syncOutputDevice(t)
 		t.sendAudio(b.id, driver.AudioRequest{Command: driver.AudioLoad, Source: audioSrc,
 			MaxBytes: limits.MaxEncodedBytes, MaxDuration: limits.MaxDuration, MaxDecodedBytes: limits.MaxDecodedBytes})
 	}
 	w := &soundWait{owner: owner, done: done}
 	w.captureSite(cx.rt)
 	b.waits = append(b.waits, w)
-	owner.annotateCleanupSite(owner.addCleanup(func() {
+	w.cleanup = owner.addCleanup(func() {
 		w.gone = true
+		w.done = nil
+		w.cleanup = nil
 		b.abandoned()
-	}), "sound", w.loadSite())
+	})
+	owner.annotateCleanupSite(w.cleanup, "sound", w.loadSite())
 }
 
 // abandoned drops a load whose loads all went before it decoded.
@@ -779,7 +820,14 @@ func (b *soundBuffer) drop() {
 	if b.loaded {
 		st.decoded -= b.bytes
 	}
+	for _, w := range b.waits {
+		if w.cleanup != nil {
+			w.cleanup.remove()
+			w.cleanup = nil
+		}
+	}
 	b.waits = nil
+	b.source = driver.ImageSource{}
 	b.pendingPlays = nil
 	b.endPlaybacks()
 	if !b.evicted {
@@ -812,7 +860,8 @@ func (st *audioState) trimMemory() {
 func (b *soundBuffer) newSound(owner *Scope, site string) *Sound {
 	s := &Sound{buffer: b}
 	b.open++
-	owner.annotateCleanupSite(owner.addCleanup(s.Close), "sound", site)
+	s.cleanup = owner.addCleanup(s.Close)
+	owner.annotateCleanupSite(s.cleanup, "sound", site)
 	return s
 }
 
@@ -851,11 +900,19 @@ func (b *soundBuffer) event(e *driver.AudioEvent) {
 		return
 	}
 	waits := b.waits
+	for _, w := range waits {
+		if w.cleanup != nil {
+			w.cleanup.remove()
+			w.cleanup = nil
+		}
+	}
 	if err != nil {
 		b.drop()
 		for _, w := range waits {
-			if !w.gone && w.done != nil {
-				b.key.tree.within(w.owner, func() { w.done(nil, err) })
+			done := w.done
+			w.done = nil
+			if !w.gone && !w.owner.closing() && done != nil {
+				b.key.tree.within(w.owner, func() { done(nil, err) })
 			}
 		}
 		return
@@ -866,12 +923,14 @@ func (b *soundBuffer) event(e *driver.AudioEvent) {
 		st.restrictedDecoded += e.Bytes
 	}
 	for _, w := range waits {
-		if w.gone {
+		done := w.done
+		w.done = nil
+		if w.gone || w.owner.closing() {
 			continue
 		}
 		s := b.newSound(w.owner, w.loadSite())
-		if w.done != nil {
-			b.key.tree.within(w.owner, func() { w.done(s, nil) })
+		if done != nil {
+			b.key.tree.within(w.owner, func() { done(s, nil) })
 		}
 	}
 	if b.open == 0 {
@@ -994,6 +1053,10 @@ func (s *Sound) Close() {
 		return
 	}
 	s.closed = true
+	if s.cleanup != nil {
+		s.cleanup.remove()
+		s.cleanup = nil
+	}
 	if s.buffer.open--; s.buffer.open == 0 {
 		s.buffer.drop()
 	}
@@ -1046,6 +1109,7 @@ type AudioPlayer struct {
 	// seeks counts the AudioSeeks sent; seen and laps are the Seeks and Laps of the report the position came from last.
 	seeks, seen, laps uint32
 	plays             []func(error)
+	cleanup           *cleanup
 }
 
 // NewAudioPlayer makes a player of src, loading nothing until Play or Preload: the core's part of audio.NewPlayer, which apps use. The player belongs to cx itself rather than the running owner, so creating one with the app's scope from a button or row handler keeps it playing after that handler's scope goes, closing only when cx goes or Close is called.
@@ -1054,7 +1118,8 @@ func (cx *Scope) NewAudioPlayer(src AudioSource, opts AudioPlayerOptions) *Audio
 	opts.ProgressInterval = videoInterval(opts.ProgressInterval)
 	check, refused := audioRefusal(cx, &src)
 	p := &AudioPlayer{rt: cx.rt, tree: cx.tree(), owner: owner, id: audioIDs.Add(1), src: src, check: check, opts: opts, refused: refused, volume: 1, rate: 1}
-	owner.annotateCleanup(owner.addCleanup(p.Close), "audio-player")
+	p.cleanup = owner.addCleanup(p.Close)
+	owner.annotateCleanup(p.cleanup, "audio-player")
 	return p
 }
 
@@ -1102,6 +1167,7 @@ func (p *AudioPlayer) open() {
 	driver.SetImageSourceCheck(&audioSrc, p.check)
 	enableService(p.tree, driver.AudioEnabler.EnableAudio)
 	p.rt.audioState().syncMono(p.tree)
+	p.rt.audioState().syncOutputDevice(p.tree)
 	p.tree.sendAudio(p.id, driver.AudioRequest{Command: driver.AudioOpen, Source: audioSrc,
 		Volume: p.effectiveVolume(), Rate: p.rate, Loop: p.loop, LoopStart: max(0, p.opts.LoopStart), Session: p.opts.AudioSession, ProgressInterval: p.opts.ProgressInterval,
 		Position: p.position})
@@ -1241,10 +1307,18 @@ func (p *AudioPlayer) Close() {
 		return
 	}
 	p.closed, p.wanted, p.plays = true, false, nil
+	if p.cleanup != nil {
+		p.cleanup.remove()
+		p.cleanup = nil
+	}
 	if p.opened {
 		delete(p.rt.audioState().players, p.id)
 		p.send(driver.AudioClose)
 	}
+	p.src = AudioSource{}
+	p.check = nil
+	p.opts = AudioPlayerOptions{}
+	p.refused = nil
 }
 
 // call runs fn under the player's owner while it is open.

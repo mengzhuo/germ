@@ -10,6 +10,7 @@ package linux
 var (
 	cbCloseRequest   uintptr
 	cbApply          uintptr
+	cbSyncPopups     uintptr
 	cbPresentPainted uintptr
 	cbRun            uintptr
 	cbPangoWork      uintptr
@@ -36,12 +37,14 @@ var (
 	cbGestureEnd       uintptr
 	cbScroll           uintptr
 	cbScrollBegin      uintptr
+	cbScrollEnd        uintptr
 	cbScrollDecelerate uintptr
 	cbKeyPressed       uintptr
 	cbKeyReleased      uintptr
 	cbModifiers        uintptr
 	cbPinchTimeout     uintptr
 
+	cbCaretBlink      uintptr
 	cbEntryChanged    uintptr
 	cbEntryActivate   uintptr
 	cbEntryFocusEnter uintptr
@@ -67,6 +70,7 @@ var (
 	cbWebMotion              uintptr
 	cbWebScroll              uintptr
 	cbWebScrollBegin         uintptr
+	cbWebScrollEnd           uintptr
 	cbWebScrollDecelerate    uintptr
 	cbWebDownloadStarted     uintptr
 	cbWebDownloadDestination uintptr
@@ -78,21 +82,26 @@ var (
 	cbShield               uintptr
 	cbTouch                uintptr
 	cbViewClassInit        uintptr
+	cbViewPassClassInit    uintptr
+	cbViewPassContains     uintptr
 	cbViewDispose          uintptr
 	cbViewSizeAllocate     uintptr
 	cbViewFocus            uintptr
 	cbViewSnapshot         uintptr
-	cbViewContains         uintptr
 	cbRangeIfaceInit       uintptr
 	cbRangeSetCurrentValue uintptr
 	cbVideoPrepared        uintptr
 	cbVideoPlaying         uintptr
 	cbVideoSize            uintptr
+	cbVideoContents        uintptr
 	cbVideoEnded           uintptr
 	cbVideoError           uintptr
 	cbVideoProgress        uintptr
+	cbVideoLoadTimeout     uintptr
 
 	cbSettingsChanged       uintptr
+	cbAccentChanged         uintptr
+	cbPortalAccentChanged   uintptr
 	cbDisplaysChanged       uintptr
 	cbCurrentDisplayChanged uintptr
 	cbMenuActivate          uintptr
@@ -131,6 +140,7 @@ func init() {
 	cbCloseRequest = newCallback(closeRequestCallback)
 	cbMenuIconVisible = newCallback(menuIconVisibleCallback)
 	cbApply = newCallback(applyCallback)
+	cbSyncPopups = newCallback(syncPopupsCallback)
 	cbPresentPainted = newCallback(presentPaintedCallback)
 	cbRun = newCallback(runCallback)
 	cbPangoWork = newCallback(pangoWorkCallback)
@@ -152,12 +162,14 @@ func init() {
 	cbGestureEnd = newCallback(gestureEndCallback)
 	cbScroll = newCallback(scrollCallback)
 	cbScrollBegin = newCallback(scrollBeginCallback)
+	cbScrollEnd = newCallback(scrollEndCallback)
 	cbScrollDecelerate = newCallback(scrollDecelerateCallback)
 	cbKeyPressed = newCallback(keyPressedCallback)
 	cbKeyReleased = newCallback(keyReleasedCallback)
 	cbModifiers = newCallback(modifiersCallback)
 	cbPinchTimeout = newCallback(pinchTimeoutCallback)
 
+	cbCaretBlink = newCallback(caretBlinkCallback)
 	cbEntryChanged = newCallback(entryChangedCallback)
 	cbEntryActivate = newCallback(entryActivateCallback)
 	cbEntryFocusEnter = newCallback(entryFocusEnterCallback)
@@ -168,15 +180,18 @@ func init() {
 	cbShield = newCallback(shieldCallback)
 	cbTouch = newCallback(touchCallback)
 	cbViewClassInit = newCallback(viewClassInitCallback)
+	cbViewPassClassInit = newCallback(viewPassClassInitCallback)
+	cbViewPassContains = newCallback(viewPassContainsCallback)
 	cbViewDispose = newCallback(viewDisposeCallback)
 	cbViewSizeAllocate = newCallback(viewSizeAllocateCallback)
 	cbViewFocus = newCallback(viewFocusCallback)
 	cbViewSnapshot = newCallback(viewSnapshotCallback)
-	cbViewContains = newCallback(viewContainsCallback)
 	cbRangeIfaceInit = newCallback(rangeIfaceInitCallback)
 	cbRangeSetCurrentValue = newCallback(rangeSetCurrentValueCallback)
 
 	cbSettingsChanged = newCallback(settingsChangedCallback)
+	cbAccentChanged = newCallback(accentChangedCallback)
+	cbPortalAccentChanged = newCallback(portalAccentChangedCallback)
 	cbDisplaysChanged = newCallback(displaysChangedCallback)
 	cbCurrentDisplayChanged = newCallback(currentDisplayChangedCallback)
 	cbMenuActivate = newCallback(menuActivateCallback)

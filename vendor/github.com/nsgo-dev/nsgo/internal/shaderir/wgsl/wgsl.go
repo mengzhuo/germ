@@ -15,6 +15,9 @@ func CompilePipeline(p *shaderir.Program) (string, error) {
 	if p == nil {
 		return "", fmt.Errorf("shaderir/wgsl: nil program")
 	}
+	if p.UsesRayQuery() {
+		return "", fmt.Errorf("shaderir/wgsl: ray queries are not supported on WebGPU")
+	}
 	w := &writer{
 		p:           p,
 		structNames: map[string]string{},
@@ -30,7 +33,7 @@ func CompilePipeline(p *shaderir.Program) (string, error) {
 	}
 
 	var body []string
-	for _, f := range p.Funcs {
+	for _, f := range p.FuncsInCallOrder() {
 		body = append(body, w.emitHelper(f)...)
 	}
 	if p.VertexFunc.Block != nil {
@@ -80,13 +83,58 @@ type writer struct {
 	p           *shaderir.Program
 	structNames map[string]string
 	structTypes []shaderir.Type
+	curTop      *shaderir.Block
+	curBlock    *shaderir.Block
+	curStage    string
+	curFunc     *shaderir.Func
+}
+
+func (w *writer) LocalType(index int) shaderir.Type {
+	return w.localType(w.curTop, w.curBlock, index, w.curStage, w.curFunc)
+}
+
+func (w *writer) UniformType(index int) shaderir.Type {
+	if index >= 0 && index < len(w.p.Uniforms) {
+		return w.p.Uniforms[index]
+	}
+	return shaderir.Type{}
+}
+
+func (w *writer) PrivateType(index int) shaderir.Type {
+	if index >= 0 && index < len(w.p.Privates) {
+		return w.p.Privates[index]
+	}
+	return shaderir.Type{}
+}
+
+func (w *writer) FuncReturn(index int) shaderir.Type {
+	for i := range w.p.Funcs {
+		if w.p.Funcs[i].Index == index {
+			return w.p.Funcs[i].Return
+		}
+	}
+	return shaderir.Type{}
+}
+
+func (w *writer) BindingType(index int) shaderir.Type {
+	if index >= 0 && index < len(w.p.Bindings) {
+		return w.p.Bindings[index].Type
+	}
+	return shaderir.Type{}
+}
+
+func (w *writer) WorkgroupType(index int) shaderir.Type {
+	if index >= 0 && index < len(w.p.Workgroups) {
+		return w.p.Workgroups[index]
+	}
+	return shaderir.Type{}
 }
 
 func (w *writer) registerStructs(t shaderir.Type) {
 	switch t.Main {
 	case shaderir.Struct:
 		w.structName(t)
-	case shaderir.Array:
+	case shaderir.Array, shaderir.PtrFunction, shaderir.PtrPrivate:
 		if len(t.Sub) > 0 {
 			w.registerStructs(t.Sub[0])
 		}
@@ -180,6 +228,10 @@ func (w *writer) typeStr(t shaderir.Type) string {
 		return "atomic<i32>"
 	case shaderir.AtomicUint:
 		return "atomic<u32>"
+	case shaderir.PtrFunction:
+		return fmt.Sprintf("ptr<function, %s>", w.typeStr(t.Sub[0]))
+	case shaderir.PtrPrivate:
+		return fmt.Sprintf("ptr<private, %s>", w.typeStr(t.Sub[0]))
 	default:
 		return "f32"
 	}
@@ -422,6 +474,11 @@ func (w *writer) emitBlock(top, b *shaderir.Block, level int, stage string, fn *
 	if b == nil {
 		return nil
 	}
+	prevTop, prevBlock, prevStage, prevFunc := w.curTop, w.curBlock, w.curStage, w.curFunc
+	w.curTop, w.curBlock, w.curStage, w.curFunc = top, b, stage, fn
+	defer func() {
+		w.curTop, w.curBlock, w.curStage, w.curFunc = prevTop, prevBlock, prevStage, prevFunc
+	}()
 	indent := strings.Repeat("\t", level)
 	var lines []string
 	for i, lt := range b.LocalVars {
@@ -467,6 +524,12 @@ func (w *writer) emitBlock(top, b *shaderir.Block, level int, stage string, fn *
 			}
 			lines = append(lines, indent+"}")
 		case shaderir.For:
+			if s.IsForeverLoop() {
+				lines = append(lines, indent+"loop {")
+				lines = append(lines, w.emitBlock(top, s.Blocks[0], level+1, stage, fn)...)
+				lines = append(lines, indent+"}")
+				break
+			}
 			v := w.localName(stage, s.ForVarIndex)
 			var initStr, endStr string
 			if len(s.Exprs) >= 2 {
@@ -502,12 +565,29 @@ func (w *writer) emitBlock(top, b *shaderir.Block, level int, stage string, fn *
 	return lines
 }
 
+func (w *writer) isPtrLocal(idx int) bool {
+	return w.curStage == "helper" && w.curFunc != nil && idx >= 0 && idx < len(w.curFunc.InParams) && w.curFunc.InParams[idx].IsPtr()
+}
+
+func (w *writer) funcByIndex(idx int) *shaderir.Func {
+	for i := range w.p.Funcs {
+		if w.p.Funcs[i].Index == idx {
+			return &w.p.Funcs[i]
+		}
+	}
+	return nil
+}
+
 func (w *writer) emitExpr(e shaderir.Expr, stage string) string {
 	switch e.Type {
 	case shaderir.NumberExpr:
 		return constLit(e.Const, e.Unsigned)
 	case shaderir.LocalVariable:
-		return w.localName(stage, e.Index)
+		name := w.localName(stage, e.Index)
+		if w.isPtrLocal(e.Index) {
+			return fmt.Sprintf("(*%s)", name)
+		}
+		return name
 	case shaderir.BindingVariable:
 		return fmt.Sprintf("B%d", e.Index)
 	case shaderir.PrivateVariable:
@@ -560,12 +640,25 @@ func (w *writer) emitExpr(e shaderir.Expr, stage string) string {
 		return fmt.Sprintf("(%s)[%s]", w.emitExpr(e.Exprs[0], stage), w.emitExpr(e.Exprs[1], stage))
 	case shaderir.Call:
 		callee := e.Exprs[0]
+		if callee.Type == shaderir.FunctionExpr {
+			fn := w.funcByIndex(callee.Index)
+			args := make([]string, len(e.Exprs)-1)
+			for i, a := range e.Exprs[1:] {
+				if fn != nil && i < len(fn.InParams) && fn.InParams[i].IsPtr() {
+					if a.Type == shaderir.LocalVariable && w.isPtrLocal(a.Index) {
+						args[i] = w.localName(stage, a.Index)
+					} else {
+						args[i] = fmt.Sprintf("&(%s)", w.emitExpr(a, stage))
+					}
+				} else {
+					args[i] = w.emitExpr(a, stage)
+				}
+			}
+			return fmt.Sprintf("F%d(%s)", callee.Index, strings.Join(args, ", "))
+		}
 		args := make([]string, len(e.Exprs)-1)
 		for i, a := range e.Exprs[1:] {
 			args[i] = w.emitExpr(a, stage)
-		}
-		if callee.Type == shaderir.FunctionExpr {
-			return fmt.Sprintf("F%d(%s)", callee.Index, strings.Join(args, ", "))
 		}
 		switch callee.BuiltinFunc {
 		case shaderir.ArrayLength:
@@ -585,6 +678,18 @@ func (w *writer) emitExpr(e shaderir.Expr, stage string) string {
 		case shaderir.AtomicCompareExchangeWeak:
 			if len(args) == 3 {
 				return fmt.Sprintf("atomicCompareExchangeWeak(&(%s), %s, %s)", args[0], args[1], args[2])
+			}
+		case shaderir.FloatBitsToInt, shaderir.FloatBitsToUint, shaderir.IntBitsToFloat, shaderir.UintBitsToFloat:
+			if len(args) == 1 {
+				var target shaderir.Type
+				if e.CastType != nil {
+					target = *e.CastType
+				} else {
+					target = shaderir.TypeOf(&e, w)
+				}
+				if target.Main != shaderir.None {
+					return fmt.Sprintf("bitcast<%s>(%s)", w.typeStr(target), args[0])
+				}
 			}
 		}
 		return fmt.Sprintf("%s(%s)", builtinName(callee.BuiltinFunc), strings.Join(args, ", "))
@@ -700,6 +805,8 @@ func builtinName(f shaderir.BuiltinFunc) string {
 		return "dpdyFine"
 	case shaderir.RoundEven:
 		return "round"
+	case shaderir.Faceforward:
+		return "faceForward"
 	default:
 		return string(f)
 	}

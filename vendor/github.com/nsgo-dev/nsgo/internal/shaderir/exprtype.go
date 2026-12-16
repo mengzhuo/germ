@@ -78,7 +78,7 @@ func TypeOf(e *Expr, env TypeEnv) Type {
 	case TextureVariable:
 		return Type{Main: Texture}
 	case LocalVariable:
-		return env.LocalType(e.Index)
+		return env.LocalType(e.Index).Deref()
 	case Unary:
 		if e.Op == NotOp {
 			return Type{Main: Bool}
@@ -96,13 +96,19 @@ func TypeOf(e *Expr, env TypeEnv) Type {
 		case SwizzlingExpr:
 			return Type{Main: VectorOf(base.Scalar(), len(m.Swizzling))}
 		case StructMember:
-			return base.Sub[m.Index]
+			if m.Index >= 0 && m.Index < len(base.Sub) {
+				return base.Sub[m.Index]
+			}
+			return Type{}
 		}
 	case Index:
 		base := TypeOf(&e.Exprs[0], env)
 		switch {
 		case base.Main == Array:
-			return base.Sub[0]
+			if len(base.Sub) > 0 {
+				return base.Sub[0]
+			}
+			return Type{}
 		case base.IsMatrix():
 			return Type{Main: VectorOf(Float, base.MatrixRows())}
 		default:
@@ -200,8 +206,13 @@ func callType(e *Expr, env TypeEnv) Type {
 		return Type{Main: UVec2}
 	case ArrayLength:
 		return Type{Main: Uint}
-	case TextureStore, WorkgroupBarrier, StorageBarrier, AtomicStore:
+	case TextureStore, WorkgroupBarrier, StorageBarrier, AtomicStore,
+		RayQueryInitialize, RayQueryConfirmIntersection, RayQueryTerminate:
 		return Type{}
+	case RayQueryProceed:
+		return Type{Main: Bool}
+	case RayQueryGetCommittedIntersection, RayQueryGetCandidateIntersection:
+		return RayIntersectionType()
 	case AtomicLoad, AtomicAdd, AtomicSub, AtomicMax, AtomicMin, AtomicAnd, AtomicOr, AtomicXor, AtomicExchange:
 		if len(args) > 0 {
 			if s := TypeOf(&args[0], env).AtomicScalar(); s != None {
@@ -267,6 +278,9 @@ func callType(e *Expr, env TypeEnv) Type {
 		// A vector comes first when vectors and scalars mix.
 		return TypeOf(&args[0], env)
 	case FloatBitsToInt, FloatBitsToUint, IntBitsToFloat, UintBitsToFloat:
+		if e.CastType != nil {
+			return *e.CastType
+		}
 		s := Float
 		switch callee.BuiltinFunc {
 		case FloatBitsToInt:

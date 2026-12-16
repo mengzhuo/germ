@@ -17,6 +17,9 @@ func (p *project) linuxFileTypes() (types []string, definitions []byte, err erro
 		}
 	}
 	for _, f := range p.FileTypes {
+		if !f.On("linux") {
+			continue
+		}
 		if f.Folders {
 			add("inode/directory")
 			for _, m := range f.MIME {
@@ -61,7 +64,9 @@ func (p *project) linuxFileTypes() (types []string, definitions []byte, err erro
 }
 
 // linuxRegisters reports whether the app's desktop entry registers anything with the system, file types or URL schemes, whose caches the package's scripts refresh.
-func (p *project) linuxRegisters() bool { return len(p.FileTypes) > 0 || len(p.URLSchemes) > 0 }
+func (p *project) linuxRegisters() bool {
+	return len(p.URLSchemes) > 0 || slices.ContainsFunc(p.FileTypes, func(f fileType) bool { return f.On("linux") })
+}
 
 // linuxCacheScript refreshes desktop registration after install and uninstall. A machine without a desktop can install the package too.
 const linuxCacheScript = `#!/bin/sh

@@ -6,9 +6,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 )
 
 // Update is what a platform's updater with no windows of its own found
@@ -17,14 +19,22 @@ import (
 // running one is the newest, or why it could not check.
 type Update struct {
 	// Restart identifies a prepared platform update applied by restarting, including platforms whose updater exposes no version label.
-	Restart                          bool
-	App, Current                     string
-	Version, URL, Notes              string
-	Download, Signature, SHA256, Key string
-	Size                             int64
-	Managed                          UpdateManaged
-	Store                            string
-	Err                              string
+	Restart             bool
+	App, Current        string
+	Version, URL, Notes string
+	// Download is the package's URL at its origin, and Sources where it is read from, in order: its mirrors and the origin. SHA256 and Size, from the verified manifest, decide whether its bytes are the package.
+	Download string
+	Sources  []string
+	SHA256   string
+	Size     int64
+	Managed  UpdateManaged
+	Store    string
+	// Source and Accepted are what the updater keeps for the next check (UpdateRequest).
+	Source   string
+	Accepted map[string]string
+	// Releases lists, where the platform's feed says, the releases since the running one, newest first: Version's own first, then those it supersedes.
+	Releases []UpdateRelease
+	Err      string
 }
 
 // UpdateDownloadProgress reports bytes received by a platform update
@@ -35,19 +45,33 @@ type UpdateDownloadProgress struct{ Loaded, Total int64 }
 // client. The download runs independently of the app's surfaces.
 var UpdateDownload func(context.Context, Update, string, func(UpdateDownloadProgress)) (string, error)
 
-// AlertDismissLabel is the dismissal button of an alert with no actions in lang, a BCP 47 tag, where desktop/locales, whose catalog needs CLDR's tables, is not linked, as in mini programs. It says what desktop/locales' ok message says in its languages: 好 in Simplified Chinese, OK in English, Japanese and the rest.
+// UpdateGet is one GET of an update manifest or package through the app's own HTTP client (updater/updatehttp): it sends header, follows no redirect, writes the body of a 200 or 206 answer to body while reporting progress, and returns the status and headers, a redirect's Location among them.
+type UpdateGet func(ctx context.Context, url string, header map[string][]string, body io.Writer, progress func(loaded, total int64)) (status int, respHeader map[string][]string, err error)
+
+var updateHTTP atomic.Pointer[UpdateGet]
+
+// SetUpdateHTTP has the updater's requests go through get rather than the platform's HTTP client; nil restores the platform's.
+func SetUpdateHTTP(get UpdateGet) {
+	if get == nil {
+		updateHTTP.Store(nil)
+		return
+	}
+	updateHTTP.Store(&get)
+}
+
+// UpdateHTTP is what SetUpdateHTTP set, nil for the platform's HTTP client.
+func UpdateHTTP() UpdateGet {
+	if p := updateHTTP.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// AlertDismissLabel is the dismissal button of an alert with no actions in lang, a BCP 47 tag, where desktop/locales, whose catalog needs CLDR's tables, is not linked, as in mini programs. It says what desktop/locales' ok message says in its languages: 好 in Simplified and Traditional Chinese, OK in English, Japanese and the rest.
 func AlertDismissLabel(lang string) string {
 	tag := strings.FieldsFunc(strings.ToLower(lang), func(r rune) bool { return r == '-' || r == '_' })
 	if len(tag) == 0 || tag[0] != "zh" {
 		return "OK"
-	}
-	for _, sub := range tag[1:] {
-		switch sub {
-		case "hans":
-			return "好"
-		case "hant", "tw", "hk", "mo":
-			return "OK"
-		}
 	}
 	return "好"
 }
@@ -861,6 +885,9 @@ func (m MenuIcon) Clone() MenuIcon {
 	}
 	if len(m.Source.Variants) > 0 {
 		out.Source.Variants = maps.Clone(m.Source.Variants)
+	}
+	if len(m.Source.Headers) > 0 {
+		out.Source.Headers = NormalizeImageHeaders(m.Source.Headers)
 	}
 	return out
 }

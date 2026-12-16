@@ -61,6 +61,16 @@ type View struct {
 	// MinimumContrast is the minimum text-to-cell contrast ratio, 1 to
 	// 21. Zero preserves colors. Graphics, emoji and images are unchanged.
 	MinimumContrast float64
+	// CursorPainter, when set, draws the cursor in place of the view, over
+	// the grid and under what an input method composes, with the drawing's
+	// state saved around it. It returns how soon the view should draw
+	// again, 0 when the cursor is at rest: an animated cursor returns its
+	// frame interval while it moves. It is not called while the cursor is
+	// hidden or scrolled out of view.
+	CursorPainter func(d *core.Drawing, c CursorPaint) time.Duration
+	// SmoothBlink fades a blinking cursor out and in rather than turning
+	// it off and on.
+	SmoothBlink bool
 	// AutoFocus gives the view the keyboard focus as it mounts.
 	AutoFocus bool
 	// Transparent leaves the terminal's default background undrawn, so
@@ -121,7 +131,11 @@ type View struct {
 	// Class is Tailwind CSS classes, as core.View's, under Style.
 	Class string
 	Style core.Style
-	Label string
+	// Label names the terminal's input for assistive technology; LabelFunc
+	// replaces it and follows the signals it reads while the view stays
+	// mounted.
+	Label     string
+	LabelFunc func() string
 	// TestID names the view, and with a suffix its parts for tests: the
 	// screen "-screen", the key bar's keys "-key-" and the key's name.
 	TestID  string
@@ -170,8 +184,9 @@ type Padding struct{ X, Y core.Points }
 func (p View) Render(cx *core.Scope) core.Node {
 	v := &view{p: p, t: p.Terminal, cx: cx,
 		rev: core.NewSignal(cx, 0), sink: core.NewSignal(cx, ""), composing: core.NewSignal(cx, ""),
+		clauses: core.NewSignalFunc(cx, []core.CompositionClause(nil), slices.Equal),
 		focused: core.NewSignal(cx, false), content: core.NewSignal(cx, core.Points(0)),
-		caret: core.NewSignal(cx, core.Point{}), sinkRef: &core.Ref{}, scrollRef: &core.Ref{},
+		caret: core.NewSignal(cx, core.Bounds{Size: core.Size{Width: 8, Height: 16}}), sinkRef: &core.Ref{}, scrollRef: &core.Ref{},
 		selected: core.NewSignal(cx, false), ctrlOn: core.NewSignal(cx, false), altOn: core.NewSignal(cx, false),
 		linkOn:   core.NewSignal(cx, false),
 		fontSize: core.NewSignal(cx, configuredFontSize(p.Font)),
@@ -275,6 +290,7 @@ type view struct {
 	// sink is what the sink holds, composing what an input method
 	// composes in it, and sent the sink's text the program has.
 	sink, composing *core.Signal[string]
+	clauses         *core.Signal[[]core.CompositionClause] // the parts of composing its input method styles
 	sent            string
 	focused         *core.Signal[bool]
 	cursor          *core.Signal[vt.Cursor]
@@ -287,9 +303,9 @@ type view struct {
 	blinkOn  *core.Signal[bool]
 	fontSize *core.Signal[core.Points]
 	gridSize *core.Signal[[2]int]
-	// content is the scroll layer's height, caret the sink's place.
+	// content is the scroll layer's height, caret the cursor's cell.
 	content            *core.Signal[core.Points]
-	caret              *core.Signal[core.Point]
+	caret              *core.Signal[core.Bounds]
 	sinkRef, scrollRef *core.Ref
 	// selected says whether text is selected (Ref.Selected); ctrlOn and
 	// altOn are Control and Alt latched on the key bar for the next key.
@@ -435,7 +451,7 @@ func (v *view) draw(d *core.Drawing, size core.Size) {
 	v.ratio = max(cx.Env().PixelRatio(), 1)
 	th := v.theme(dark)
 	focused := v.focused.Get()
-	composing := v.composing.Get()
+	composing, clauses := v.composing.Get(), v.clauses.Get()
 	metrics := v.layout(d, size)
 	resized := size != v.lastSize
 	v.lastSize = size
@@ -499,7 +515,7 @@ func (v *view) draw(d *core.Drawing, size core.Size) {
 	}
 	fr := frame{
 		v: v, d: d, rs: t.rs, th: th, metrics: metrics,
-		focused: focused, composing: composing, altScreen: altScreen,
+		focused: focused, composing: composing, clauses: clauses, altScreen: altScreen,
 	}
 	fr.paint(size)
 	t.rs.Clean()
@@ -521,10 +537,18 @@ func (v *view) draw(d *core.Drawing, size core.Size) {
 	if searching {
 		cx.Post(func() { v.rev.Update(func(n int) int { return n + 1 }) })
 	}
-	if animPlaying {
+	cursorNext := fr.cursorNext
+	if hidden {
+		cursorNext = 0
+	}
+	if animPlaying || cursorNext > 0 {
 		// Owned by the canvas draw effect, so re-draws, DisplayNone (zero size),
 		// minimization and unmount automatically cancel the pending timer.
-		cx.AfterFunc(animDelay, func() {
+		delay := animDelay
+		if cursorNext > 0 && (!animPlaying || cursorNext < delay) {
+			delay = cursorNext
+		}
+		cx.AfterFunc(delay, func() {
 			v.rev.Update(func(n int) int { return n + 1 })
 		})
 	}
@@ -709,10 +733,13 @@ type frame struct {
 	altScreen bool
 	anySel    bool
 	cursor    vt.Cursor
-	caret     core.Point
+	caret     core.Bounds
 	hasCaret  bool
+	// cursorNext is how soon a CursorPainter asked to draw again.
+	cursorNext time.Duration
 	// composing is what an input method composes.
 	composing string
+	clauses   []core.CompositionClause // its parts its input method styles, nil for none
 	contrast  map[[2]core.Color]core.Color
 }
 
@@ -895,38 +922,43 @@ func (f *frame) paint(size core.Size) {
 				cursorW = cw * float32(cursorRun.width)
 			}
 			x = ox + float32(cursorCol)*cw
-			d.Save()
-			if f.focused && cur.Blinking && f.composing == "" {
-				d.SetAlpha(1).Bind(core.ArgA, v.cursorAlpha)
-			}
-			d.SetFillColor(cursorColor)
-			switch {
-			case !f.focused || cur.Style == vt.CursorBlockHollow:
-				d.SetStrokeColor(cursorColor).SetLineWidth(1).StrokeRect(x+0.5, y+0.5, cursorW-1, ch-1)
-			case v.p.CursorImage != nil:
-				// The picture is the cursor while it is focused, whatever shape
-				// the program asked for; the cell's text stays over it.
-				v.drawCursorImage(d, *v.p.CursorImage, x, y, cursorW, ch)
-				if len(cursorRun.text) > 0 && cursorRun.text[0] != ' ' {
-					if len(cursorRun.text) != 1 || !drawGraphics(d, cursorRun.text[0], x, y, cw, ch, v.ratio, cursorText) {
-						d.SetFillColor(cursorText).FillText(string(cursorRun.text), x, y+base, f.fontOf(cursorRun.bold, cursorRun.italic))
+			if paint := v.p.CursorPainter; paint != nil {
+				f.cursorNext = f.paintCursor(paint, cur, &cursorRun, x, y, cursorW, base, cursorColor, cursorText)
+			} else {
+				d.Save()
+				if f.focused && cur.Blinking && f.composing == "" {
+					d.SetAlpha(1).Bind(core.ArgA, v.cursorAlpha)
+				}
+				d.SetFillColor(cursorColor)
+				switch {
+				case !f.focused || cur.Style == vt.CursorBlockHollow:
+					d.SetStrokeColor(cursorColor).SetLineWidth(1).StrokeRect(x+0.5, y+0.5, cursorW-1, ch-1)
+				case v.p.CursorImage != nil:
+					v.drawCursorImage(d, *v.p.CursorImage, x, y, cursorW, ch)
+					if len(cursorRun.text) > 0 && cursorRun.text[0] != ' ' {
+						if len(cursorRun.text) != 1 || !drawGraphics(d, cursorRun.text[0], x, y, cw, ch, v.ratio, cursorText) {
+							d.SetFillColor(cursorText).FillText(string(cursorRun.text), x, y+base, f.fontOf(cursorRun.bold, cursorRun.italic))
+						}
+					}
+				case cur.Style == vt.CursorBar:
+					barX := ox + float32(cur.X)*cw
+					d.FillRect(barX, y, max(1, cw/8), ch)
+				case cur.Style == vt.CursorUnderline:
+					d.FillRect(x, y+ch-2, cursorW, 2)
+				default:
+					d.FillRect(x, y, cursorW, ch)
+					if len(cursorRun.text) > 0 && cursorRun.text[0] != ' ' {
+						if len(cursorRun.text) != 1 || !drawGraphics(d, cursorRun.text[0], x, y, cw, ch, v.ratio, cursorText) {
+							d.SetFillColor(cursorText).FillText(string(cursorRun.text), x, y+base, f.fontOf(cursorRun.bold, cursorRun.italic))
+						}
 					}
 				}
-			case cur.Style == vt.CursorBar:
-				barX := ox + float32(cur.X)*cw
-				d.FillRect(barX, y, max(1, cw/8), ch)
-			case cur.Style == vt.CursorUnderline:
-				d.FillRect(x, y+ch-2, cursorW, 2)
-			default:
-				d.FillRect(x, y, cursorW, ch)
-				if len(cursorRun.text) > 0 && cursorRun.text[0] != ' ' {
-					if len(cursorRun.text) != 1 || !drawGraphics(d, cursorRun.text[0], x, y, cw, ch, v.ratio, cursorText) {
-						d.SetFillColor(cursorText).FillText(string(cursorRun.text), x, y+base, f.fontOf(cursorRun.bold, cursorRun.italic))
-					}
-				}
+				d.Restore()
 			}
-			d.Restore()
-			f.caret, f.hasCaret = core.Point{X: core.Points(x), Y: core.Points(y)}, true
+			f.caret, f.hasCaret = core.Bounds{
+				Origin: core.Point{X: core.Points(x), Y: core.Points(y)},
+				Size:   core.Size{Width: core.Points(cw), Height: core.Points(ch)},
+			}, true
 		}
 		// What an input method composes shows at the cursor, over the
 		// cells it will take: the sink shows nothing. It shows even while
@@ -937,8 +969,12 @@ func (f *frame) paint(size core.Size) {
 			font := f.fonts[0][0]
 			w := d.MeasureText(text, font)
 			d.SetFillColor(bg).FillRect(x, y, w, ch)
-			d.SetFillColor(cursorColor).FillText(text, x, y+base, font)
-			d.FillRect(x, y+ch-1, w, 1)
+			if len(f.clauses) == 0 {
+				d.SetFillColor(cursorColor).FillText(text, x, y+base, font)
+				d.FillRect(x, y+ch-1, w, 1)
+			} else {
+				drawClauses(d, text, f.clauses, x, y, ch, base, font, cursorColor)
+			}
 		}
 	}
 }
@@ -1159,6 +1195,7 @@ func (v *view) sinkView() core.Node {
 	return core.Input{
 		Ref:            v.sinkRef,
 		Label:          v.p.Label,
+		LabelFunc:      v.p.LabelFunc,
 		AutoFocus:      v.p.AutoFocus,
 		Value:          v.sink.Get,
 		HideCaret:      true,
@@ -1183,10 +1220,12 @@ func (v *view) sinkView() core.Node {
 		},
 		OnCompositionChange: func(c core.Composition) {
 			if c.Composing {
+				v.clauses.Set(c.Clauses)
 				v.composing.Set(c.Text)
 				v.rev.Update(func(n int) int { return n + 1 })
 				return
 			}
+			v.clauses.Set(nil)
 			v.composing.Set("")
 			v.rev.Update(func(n int) int { return n + 1 })
 			v.flushSink()
@@ -1205,11 +1244,18 @@ func (v *view) sinkView() core.Node {
 				v.p.OnBlur()
 			}
 		},
+		// The view draws what an input method composes at the cursor, which
+		// the sink sits on: the input method's windows go by the cursor's
+		// cell, not by the sink's own layout of the text it keeps.
+		CompositionBox: func() core.Bounds {
+			return core.Bounds{Size: v.caret.Get().Size}
+		},
 		StyleFunc: func() core.Style {
 			c := v.caret.Get()
-			return core.Style{Position: core.Absolute, Left: core.Pt(c.X), Top: core.Pt(c.Y),
-				Width: core.Pt(1), Height: core.Pt(core.Points(v.cellH)), Color: clear, Background: clear,
-				SelectionColor: clear, FontSize: v.font(false, false).Size, Padding: core.Edges{}, BorderWidth: 0}
+			return core.Style{Position: core.Absolute, Left: core.Pt(c.Origin.X), Top: core.Pt(c.Origin.Y),
+				Width: core.Pt(1), Height: core.Pt(c.Size.Height), Color: clear, Background: clear,
+				SelectionColor: clear, FontSize: v.font(false, false).Size, Padding: core.Edges{}, BorderWidth: 0,
+				PointerEvents: core.PointerEventsNone}
 		},
 	}
 }

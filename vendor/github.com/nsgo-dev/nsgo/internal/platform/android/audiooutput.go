@@ -164,6 +164,9 @@ func (m *audioOutputManager) ask(body func(reqID uint32, w *writer)) (pcmControl
 
 	reply := <-ch
 	if reply.err != "" {
+		if reply.err == "nodevice" {
+			return reply, driver.ErrAudioNoDevice
+		}
 		return reply, errors.New("nsgo: audio: " + reply.err)
 	}
 	return reply, nil
@@ -296,6 +299,8 @@ func writeAudioOutputOpen(w *writer, id, reqID uint32, conf driver.AudioOutputCo
 	w.u32(uint32(conf.SampleRate))
 	w.byte(byte(conf.Channels))
 	w.u64(uint64(conf.Latency))
+	w.byte(byte(conf.Session))
+	w.str(conf.Device)
 }
 
 func writeAudioOutputStart(w *writer, id, reqID, gen uint32) {
@@ -467,9 +472,10 @@ func (o *audioOutput) Flush() int {
 	if wasRunning {
 		err = o.startLocked()
 	}
+	intr := o.conf.Interrupt
 	o.mu.Unlock()
-	if err != nil && o.conf.Interrupt != nil {
-		o.conf.Interrupt(err)
+	if err != nil && intr != nil {
+		intr(err)
 	}
 	return dropped
 }
@@ -482,6 +488,8 @@ func (o *audioOutput) Close() {
 	}
 	o.closed = true
 	o.stopLocked(false)
+	o.conf.Render = nil
+	o.conf.Interrupt = nil
 	o.mu.Unlock()
 
 	o.mgr.remove(o.id)
@@ -508,6 +516,8 @@ func (o *audioOutput) detach() {
 		o.stopCh = nil
 		o.renderDone = nil
 	}
+	o.conf.Render = nil
+	o.conf.Interrupt = nil
 	o.mu.Unlock()
 }
 
@@ -559,13 +569,14 @@ func (o *audioOutput) onInterrupted(gen uint32, played, offsetNanos int64, reaso
 	o.active = false
 	o.stopCh = nil
 	o.renderDone = nil
+	intr := o.conf.Interrupt
 	o.mu.Unlock()
 
-	if o.conf.Interrupt != nil {
+	if intr != nil {
 		if reason == "" {
 			reason = "audio output interrupted"
 		}
-		o.conf.Interrupt(errors.New("nsgo: audio: " + reason))
+		intr(errors.New("nsgo: audio: " + reason))
 	}
 }
 

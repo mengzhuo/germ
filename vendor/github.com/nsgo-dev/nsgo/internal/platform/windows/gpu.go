@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -169,13 +171,13 @@ func d3dCompileHLSLRaw(src, entry, target string, flags uint32) ([]byte, string)
 }
 
 // compileHLSLDetailedCached compiles entry of src for target (vs_5_0 / ps_5_0), reusing compiled DXBC bytecode across devices via globalHLSLCache and optional persistent blobCache (#3718, #3828).
-func compileHLSLDetailedCached(src, entry, target string, blobCache driver.GPUPipelineBlobCache) ([]byte, string) {
-	return globalHLSLCache.GetOrCompile(src, entry, target, d3dCompileFlagsDefault, blobCache, d3dCompileHLSLRaw)
+func compileHLSLDetailedCached(src, entry, target string, flags uint32, blobCache driver.GPUPipelineBlobCache) ([]byte, string) {
+	return globalHLSLCache.GetOrCompile(src, entry, target, flags, blobCache, d3dCompileHLSLRaw)
 }
 
 // compileHLSLDetailed compiles entry of src for target (vs_5_0 / ps_5_0), returning cached or freshly compiled DXBC bytecode or the compiler's diagnostic text.
 func compileHLSLDetailed(src, entry, target string) ([]byte, string) {
-	return compileHLSLDetailedCached(src, entry, target, nil)
+	return compileHLSLDetailedCached(src, entry, target, d3dCompileFlagsDefault, nil)
 }
 
 // --- Native D3D11 resource wrappers implementing d3dReleaser ---
@@ -247,21 +249,34 @@ func (s *d3d11SwapTargets) ensureBitmap(dc *comObject, scale float32) *comObject
 }
 
 type d3d11BufferHandle struct {
-	buf *comObject // non-constant buffer (vertex/index/storage), nil for uniform-only
-	cb  *comObject // constant buffer (D3D11_BIND_CONSTANT_BUFFER), nil if not uniform
-	srv *comObject // optional structured-buffer SRV
+	buf     *comObject // non-constant buffer (vertex/index/storage/indirect), nil for uniform-only
+	cb      *comObject // constant buffer (D3D11_BIND_CONSTANT_BUFFER), nil if not uniform
+	srv     *comObject // raw byte-address buffer SRV (full buffer)
+	uav     *comObject // raw byte-address buffer UAV (full buffer)
+	subSRVs map[uint64]*comObject
+	subUAVs map[uint64]*comObject
 }
 
 func (b *d3d11BufferHandle) Release() {
 	if b == nil {
 		return
 	}
-	releaseAll(&b.srv, &b.cb, &b.buf)
+	for k, v := range b.subUAVs {
+		v.release()
+		delete(b.subUAVs, k)
+	}
+	b.subUAVs = nil
+	for k, v := range b.subSRVs {
+		v.release()
+		delete(b.subSRVs, k)
+	}
+	b.subSRVs = nil
+	releaseAll(&b.uav, &b.srv, &b.cb, &b.buf)
 }
 
 type d3d11TextureHandle struct {
-	tex, srv, rtv, dsv *comObject
-	sliceRTVs          map[uint64]*comObject
+	tex, srv, rtv, dsv, uav *comObject
+	sliceRTVs               map[uint64]*comObject
 	// shared is the shared texture an imported plane views, and mutex its IDXGIKeyedMutex (gpu_external.go).
 	shared *d3d11SharedTexture
 	mutex  *comObject
@@ -276,7 +291,7 @@ func (t *d3d11TextureHandle) Release() {
 		delete(t.sliceRTVs, k)
 	}
 	t.sliceRTVs = nil
-	releaseAll(&t.mutex, &t.dsv, &t.rtv, &t.srv, &t.tex)
+	releaseAll(&t.mutex, &t.uav, &t.dsv, &t.rtv, &t.srv, &t.tex)
 	if t.shared != nil {
 		t.shared.release()
 		t.shared = nil
@@ -581,6 +596,24 @@ func (n *d3d11NativeOps) CreateBuffer(mainDesc d3d11BufferDesc, hasCB bool, cbDe
 				return nil, uint32(hr), hresultError("d3d11: CreateShaderResourceView buffer", hr)
 			}
 		}
+		if mainDesc.bindFlags&d3d11BindUnorderedAccess != 0 {
+			uavDesc := d3dRawBufferUAV(mainDesc.byteWidth)
+			if hr := g.d3d.call(d3dCreateUnorderedAccessView, h.buf.ptr(), uintptr(unsafe.Pointer(&uavDesc)), uintptr(unsafe.Pointer(&h.uav))); failed(hr) {
+				h.Release()
+				return nil, uint32(hr), hresultError("d3d11: CreateUnorderedAccessView buffer", hr)
+			}
+			// D3D11 leaves newly created buffers without pInitialData undefined
+			// (drivers may recycle non-zero heap slabs), so clear raw UAV buffers on GPU.
+			if len(initData) == 0 && h.uav != nil {
+				var ctx *comObject
+				g.d3d.call(d3dGetImmediateContext, uintptr(unsafe.Pointer(&ctx)))
+				if ctx != nil {
+					var zeros [4]uint32
+					ctx.call(ctxClearUnorderedAccessViewUint, h.uav.ptr(), uintptr(unsafe.Pointer(&zeros[0])))
+					ctx.release()
+				}
+			}
+		}
 	}
 	return h, 0, nil
 }
@@ -662,6 +695,12 @@ func (n *d3d11NativeOps) CreateTexture(desc driver.GPUTextureDesc, td d3d11Textu
 		if hr := g.d3d.call(d3dCreateDepthStencilView, h.tex.ptr(), uintptr(unsafe.Pointer(&dsv)), uintptr(unsafe.Pointer(&h.dsv))); failed(hr) {
 			h.Release()
 			return nil, uint32(hr), hresultError("d3d11: CreateDepthStencilView", hr)
+		}
+	}
+	if uav := d3dTexture2DUAVDescriptor(desc, td); uav.format != dxgiFmtUnknown && td.bindFlags&d3d11BindUnorderedAccess != 0 {
+		if hr := g.d3d.call(d3dCreateUnorderedAccessView, h.tex.ptr(), uintptr(unsafe.Pointer(&uav)), uintptr(unsafe.Pointer(&h.uav))); failed(hr) {
+			h.Release()
+			return nil, uint32(hr), hresultError("d3d11: CreateUnorderedAccessView texture", hr)
 		}
 	}
 	return h, 0, nil
@@ -855,9 +894,13 @@ func (n *d3d11NativeOps) CreatePipeline(
 	if err != nil {
 		return nil, driver.GPUErrorFailed, 0, err
 	}
-	var blobCache driver.GPUPipelineBlobCache
+	var (
+		blobCache driver.GPUPipelineBlobCache
+		flags     = d3dCompileFlagsDefault
+	)
 	if desc != nil {
 		blobCache = desc.BlobCache
+		flags = d3dCompileFlags(desc.PreciseMath)
 	}
 	var (
 		vsBC, psBC     []byte
@@ -867,13 +910,13 @@ func (n *d3d11NativeOps) CreatePipeline(
 		// Compile vertex and pixel HLSL stages concurrently on worker threads; D3DCompile is pure CPU and thread-safe, while D3D11 device calls stay on this goroutine.
 		psDone := make(chan struct{})
 		go func() {
-			psBC, psDiag = compileHLSLDetailedCached(compiled.PixelSource, compiled.PixelEntry, "ps_5_0", blobCache)
+			psBC, psDiag = compileHLSLDetailedCached(compiled.PixelSource, compiled.PixelEntry, "ps_5_0", flags, blobCache)
 			close(psDone)
 		}()
-		vsBC, vsDiag = compileHLSLDetailedCached(compiled.VertexSource, compiled.VertexEntry, "vs_5_0", blobCache)
+		vsBC, vsDiag = compileHLSLDetailedCached(compiled.VertexSource, compiled.VertexEntry, "vs_5_0", flags, blobCache)
 		<-psDone
 	} else {
-		vsBC, vsDiag = compileHLSLDetailedCached(compiled.VertexSource, compiled.VertexEntry, "vs_5_0", blobCache)
+		vsBC, vsDiag = compileHLSLDetailedCached(compiled.VertexSource, compiled.VertexEntry, "vs_5_0", flags, blobCache)
 	}
 	if vsDiag != "" {
 		return nil, driver.GPUErrorShaderCompile, 0, fmt.Errorf("d3d11: vertex HLSL compile: %s", vsDiag)
@@ -975,10 +1018,17 @@ func (n *d3d11NativeOps) ExecuteCopy(cp driver.GPUCopyOp, lookup *d3dPassLookup)
 				ctx.call(ctxUpdateSubresource, dh.buf.ptr(), 0, uintptr(unsafe.Pointer(&dbox)), uintptr(unsafe.Pointer(&sb.cbShadow[cp.SrcOffset])), 0, 0)
 			}
 		}
-		if dh.cb != nil {
-			// Mirror into shadow constant buffer if source has shadow data.
-			if len(sb.cbShadow) > 0 && cp.SrcOffset+cp.Size <= uint64(len(sb.cbShadow)) && cp.DstOffset+cp.Size <= uint64(len(db.cbShadow)) {
+		if dh.cb != nil && cp.DstOffset+cp.Size <= uint64(len(db.cbShadow)) {
+			// Mirror into shadow constant buffer from CPU shadow or GPU buffer.
+			if len(sb.cbShadow) > 0 && cp.SrcOffset+cp.Size <= uint64(len(sb.cbShadow)) {
 				copy(db.cbShadow[cp.DstOffset:cp.DstOffset+cp.Size], sb.cbShadow[cp.SrcOffset:cp.SrcOffset+cp.Size])
+				ctx.call(ctxUpdateSubresource, dh.cb.ptr(), 0, 0, uintptr(unsafe.Pointer(&db.cbShadow[0])), 0, 0)
+			} else if sh.buf != nil && cp.SrcOffset+cp.Size <= uint64(sb.mainDesc.byteWidth) {
+				raw, hr, rErr := d3dReadBufferRegion(g.d3d, ctx, sh.buf, cp.SrcOffset, cp.Size)
+				if rErr != nil {
+					return hr, rErr
+				}
+				copy(db.cbShadow[cp.DstOffset:cp.DstOffset+cp.Size], raw)
 				ctx.call(ctxUpdateSubresource, dh.cb.ptr(), 0, 0, uintptr(unsafe.Pointer(&db.cbShadow[0])), 0, 0)
 			}
 		}
@@ -1288,17 +1338,26 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 	ctx.call(ctxRSSetScissorRects, 1, uintptr(unsafe.Pointer(&sc)))
 
 	var (
-		activePipe  *d3dTrackedPipeline
-		activePH    *d3d11PipelineHandle
-		boundGroups [8]*d3dTrackedBindGroup
-		boundVBs    [8]d3d11BoundVB
-		vbDirty     bool
-		bgDirty     bool
-		stencilRef  uint32
-		blendFactor = [4]float32{0, 0, 0, 0}
-		maxVSSRV    uint32
-		maxPSSRV    uint32
+		ctx1            *comObject
+		activePipe      *d3dTrackedPipeline
+		activePH        *d3d11PipelineHandle
+		boundGroups     [8]*d3dTrackedBindGroup
+		boundDynOffsets [8][]uint32
+		boundVBs        [8]d3d11BoundVB
+		vbDirty         bool
+		bgDirty         bool
+		stencilRef      uint32
+		blendFactor     = [4]float32{0, 0, 0, 0}
+		maxVSSRV        uint32
+		maxPSSRV        uint32
+		maxVB           uint32
+		boundIB         bool
 	)
+	defer func() {
+		if ctx1 != nil {
+			ctx1.release()
+		}
+	}()
 
 	syncDrawState := func() bool {
 		if activePipe == nil || activePH == nil {
@@ -1329,12 +1388,13 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 					uintptr(unsafe.Pointer(&ptr)),
 					uintptr(unsafe.Pointer(&st)),
 					uintptr(unsafe.Pointer(&off)))
+				maxVB = max(maxVB, uint32(slot+1))
 			}
 		}
 		if bgDirty {
 			bgDirty = false
 			for _, rb := range activePipe.vsRegs {
-				e, ok := d3dResolveBinding(rb, boundGroups)
+				e, offset, ok := d3dResolveBindingWithOffset(rb, boundGroups, boundDynOffsets)
 				if !ok {
 					continue
 				}
@@ -1342,8 +1402,7 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 				case shaderir.BindingUniformBuffer:
 					if tb := lookup.buffers[e.Buffer]; tb != nil {
 						if bh, _ := tb.handle.(*d3d11BufferHandle); bh != nil && bh.cb != nil {
-							ptr := bh.cb.ptr()
-							ctx.call(ctxVSSetConstantBuffers, uintptr(rb.Register), 1, uintptr(unsafe.Pointer(&ptr)))
+							d3dSetConstantBuffer(ctx, &ctx1, ctxVSSetConstantBuffers, ctx1VSSetConstantBuffers1, rb.Register, bh.cb, tb.cbDesc.byteWidth, offset, e.Size)
 						}
 					}
 				case shaderir.BindingTexture:
@@ -1356,10 +1415,12 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 					}
 				case shaderir.BindingStorageBufferRead:
 					if tb := lookup.buffers[e.Buffer]; tb != nil {
-						if bh, _ := tb.handle.(*d3d11BufferHandle); bh != nil && bh.srv != nil {
-							ptr := bh.srv.ptr()
-							ctx.call(ctxVSSetShaderResources, uintptr(rb.Register), 1, uintptr(unsafe.Pointer(&ptr)))
-							maxVSSRV = max(maxVSSRV, rb.Register+1)
+						if bh, _ := tb.handle.(*d3d11BufferHandle); bh != nil {
+							if srv := bh.srvForRange(g.d3d, tb.mainDesc.byteWidth, offset, e.Size); srv != nil {
+								ptr := srv.ptr()
+								ctx.call(ctxVSSetShaderResources, uintptr(rb.Register), 1, uintptr(unsafe.Pointer(&ptr)))
+								maxVSSRV = max(maxVSSRV, rb.Register+1)
+							}
 						}
 					}
 				case shaderir.BindingSampler:
@@ -1372,7 +1433,7 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 				}
 			}
 			for _, rb := range activePipe.psRegs {
-				e, ok := d3dResolveBinding(rb, boundGroups)
+				e, offset, ok := d3dResolveBindingWithOffset(rb, boundGroups, boundDynOffsets)
 				if !ok {
 					continue
 				}
@@ -1380,8 +1441,7 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 				case shaderir.BindingUniformBuffer:
 					if tb := lookup.buffers[e.Buffer]; tb != nil {
 						if bh, _ := tb.handle.(*d3d11BufferHandle); bh != nil && bh.cb != nil {
-							ptr := bh.cb.ptr()
-							ctx.call(ctxPSSetConstantBuffers, uintptr(rb.Register), 1, uintptr(unsafe.Pointer(&ptr)))
+							d3dSetConstantBuffer(ctx, &ctx1, ctxPSSetConstantBuffers, ctx1PSSetConstantBuffers1, rb.Register, bh.cb, tb.cbDesc.byteWidth, offset, e.Size)
 						}
 					}
 				case shaderir.BindingTexture:
@@ -1394,10 +1454,12 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 					}
 				case shaderir.BindingStorageBufferRead:
 					if tb := lookup.buffers[e.Buffer]; tb != nil {
-						if bh, _ := tb.handle.(*d3d11BufferHandle); bh != nil && bh.srv != nil {
-							ptr := bh.srv.ptr()
-							ctx.call(ctxPSSetShaderResources, uintptr(rb.Register), 1, uintptr(unsafe.Pointer(&ptr)))
-							maxPSSRV = max(maxPSSRV, rb.Register+1)
+						if bh, _ := tb.handle.(*d3d11BufferHandle); bh != nil {
+							if srv := bh.srvForRange(g.d3d, tb.mainDesc.byteWidth, offset, e.Size); srv != nil {
+								ptr := srv.ptr()
+								ctx.call(ctxPSSetShaderResources, uintptr(rb.Register), 1, uintptr(unsafe.Pointer(&ptr)))
+								maxPSSRV = max(maxPSSRV, rb.Register+1)
+							}
 						}
 					}
 				case shaderir.BindingSampler:
@@ -1456,6 +1518,7 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 		case driver.GPUCmdSetBindGroup:
 			if cmd.Slot < uint32(len(boundGroups)) {
 				boundGroups[cmd.Slot] = lookup.bindGroups[cmd.ID]
+				boundDynOffsets[cmd.Slot] = cmd.DynamicOffsets
 				bgDirty = true
 			}
 
@@ -1469,6 +1532,7 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 			if tb := lookup.buffers[cmd.ID]; tb != nil {
 				if bh, _ := tb.handle.(*d3d11BufferHandle); bh != nil && bh.buf != nil {
 					ctx.call(ctxIASetIndexBuffer, bh.buf.ptr(), uintptr(d3dIndexFormatDXGI(cmd.IndexFormat)), uintptr(uint32(cmd.Offset)))
+					boundIB = true
 				}
 			}
 
@@ -1532,6 +1596,14 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 	if maxPSSRV > 0 {
 		zeros := make([]uintptr, maxPSSRV)
 		ctx.call(ctxPSSetShaderResources, 0, uintptr(maxPSSRV), uintptr(unsafe.Pointer(&zeros[0])))
+	}
+	if maxVB > 0 {
+		zeroBufs := make([]uintptr, maxVB)
+		zeroVals := make([]uint32, maxVB)
+		ctx.call(ctxIASetVertexBuffers, 0, uintptr(maxVB), uintptr(unsafe.Pointer(&zeroBufs[0])), uintptr(unsafe.Pointer(&zeroVals[0])), uintptr(unsafe.Pointer(&zeroVals[0])))
+	}
+	if boundIB {
+		ctx.call(ctxIASetIndexBuffer, 0, uintptr(dxgiFmtR16Uint), 0)
 	}
 
 	// Resolve MSAA render targets at pass end.
@@ -1815,13 +1887,28 @@ func (n *d3d11NativeOps) PollTimestampFrame(f *d3dTimestampFrame, block bool) ([
 
 // --- Window integration for KindGPU views ---
 
-// gpuView holds one KindGPU view's D3D11 controller on the main UI thread.
+// gpuView holds one KindGPU view's WGL OpenGL 4.3+ runner (for hardware SDR
+// views) or Direct3D 11 controller (for HDR swapchains and WARP/fallback hosts).
 type gpuView struct {
 	w        *window
 	v        *view
 	ctrl     *d3dGPUController
 	portal   *portal    // DirectComposition visual when presenting an HDR IDXGISwapChain3
 	boundRef *comObject // swapchain last bound to portal.inner
+
+	// WGL OpenGL 4.3+ backend state for non-HDR hardware views (#4738).
+	wgl             *wglRunner
+	wglCfg          driver.GPUViewConfig
+	wglTried        bool
+	glMu            sync.Mutex
+	glFrame         wglSurfaceFrame
+	glSeq           uint64
+	glPendingRedraw atomic.Bool
+	glBitmap        *comObject
+	glBitmapGen     uint64
+	glBitmapW       uint32
+	glBitmapH       uint32
+	glBitmapSeq     uint64
 }
 
 func (w *window) newGPUView(v *view) *gpuView {
@@ -1843,6 +1930,11 @@ func (gv *gpuView) release() {
 	if gv == nil {
 		return
 	}
+	if gv.wgl != nil {
+		gv.wgl.Release()
+		gv.wgl = nil
+	}
+	releaseAll(&gv.glBitmap)
 	if gv.portal != nil {
 		gv.portal.inner.call(visualSetContent, 0)
 		gv.portal.release()
@@ -1858,6 +1950,73 @@ func (gv *gpuView) release() {
 			delete(gv.w.gpuViews, gv.v.id)
 		}
 	}
+}
+
+func (gv *gpuView) mountOrResize(pw, ph uint32) bool {
+	if !gv.wglTried {
+		gv.wglTried = true
+		if !gv.wglCfg.ColorSpace.IsHDR() {
+			w, v := gv.w, gv.v
+			emit := func(ev *driver.GPUEvent) {
+				if w != nil && w.engine != nil && !v.deleted {
+					w.engine.Dispatch(driver.Event{Kind: driver.EventGPU, ID: v.id, Data: ev})
+				}
+			}
+			onPresent := func(f wglSurfaceFrame) {
+				gv.glMu.Lock()
+				gv.glFrame = f
+				gv.glSeq++
+				gv.glMu.Unlock()
+				gv.glPendingRedraw.Store(true)
+				w.gpuMu.Lock()
+				hwnd := w.hwnd
+				closed := w.gpuClosed
+				w.gpuMu.Unlock()
+				if !closed && hwnd != 0 {
+					postMessageW.Call(hwnd, wmGPU, 0, 0)
+				}
+			}
+			if r, err := newWGLRunner(gv.wglCfg, int(pw), int(ph), emit, onPresent); err == nil {
+				gv.wgl = r
+				emit(r.Ready())
+				return true
+			}
+		}
+	}
+	if gv.wgl != nil {
+		gv.wgl.Resize(pw, ph)
+		return false
+	}
+	return gv.ctrl.MountOrResize(pw, ph)
+}
+
+func (gv *gpuView) ensureGLBitmap(dc *comObject, scale float32) *comObject {
+	gv.glMu.Lock()
+	f := gv.glFrame
+	seq := gv.glSeq
+	gv.glMu.Unlock()
+	if f.width == 0 || f.height == 0 || len(f.bgra) < int(f.width*f.height*4) {
+		return nil
+	}
+	if gv.glBitmap != nil && gv.glBitmapGen == gfxGeneration && gv.glBitmapW == f.width && gv.glBitmapH == f.height {
+		if gv.glBitmapSeq != seq {
+			if !failed(gv.glBitmap.call(bitmapCopyFromMemory, 0, uintptr(unsafe.Pointer(&f.bgra[0])), uintptr(f.width*4))) {
+				gv.glBitmapSeq = seq
+			}
+		}
+		return gv.glBitmap
+	}
+	releaseAll(&gv.glBitmap)
+	props := bitmapProperties1{format: dxgiFormatBGRA, alphaMode: d2dAlphaPremultiplied, dpiX: 96 * scale, dpiY: 96 * scale}
+	if failed(dc.callSize(dcCreateBitmap, f.width, f.height, uintptr(unsafe.Pointer(&f.bgra[0])), uintptr(f.width*4), uintptr(unsafe.Pointer(&props)), uintptr(unsafe.Pointer(&gv.glBitmap)))) {
+		gv.glBitmap = nil
+		return nil
+	}
+	gv.glBitmapGen = gfxGeneration
+	gv.glBitmapW = f.width
+	gv.glBitmapH = f.height
+	gv.glBitmapSeq = seq
+	return gv.glBitmap
 }
 
 func (gv *gpuView) hdrSwap() *comObject {
@@ -1918,6 +2077,7 @@ func (w *window) configureGPU(v *view, cfg driver.GPUViewConfig) {
 	if v.gpuView == nil {
 		v.gpuView = w.newGPUView(v)
 	}
+	v.gpuView.wglCfg = cfg
 	v.gpuView.ctrl.Configure(cfg)
 }
 
@@ -1929,7 +2089,7 @@ func (w *window) syncGPUViews(configured, resized []*view) {
 		}
 		seen[v.id] = true
 		pw, ph := w.gpuPixelSize(v)
-		if v.gpuView.ctrl.MountOrResize(pw, ph) {
+		if v.gpuView.mountOrResize(pw, ph) {
 			v.gpuView.ensurePortal()
 			w.redrawView(v)
 		}
@@ -1939,7 +2099,7 @@ func (w *window) syncGPUViews(configured, resized []*view) {
 			continue
 		}
 		pw, ph := w.gpuPixelSize(v)
-		if v.gpuView.ctrl.MountOrResize(pw, ph) {
+		if v.gpuView.mountOrResize(pw, ph) {
 			v.gpuView.ensurePortal()
 			w.redrawView(v)
 		}
@@ -1952,7 +2112,7 @@ func (w *window) resizeGPUViews() {
 			continue
 		}
 		pw, ph := w.gpuPixelSize(v)
-		if v.gpuView.ctrl.MountOrResize(pw, ph) {
+		if v.gpuView.mountOrResize(pw, ph) {
 			w.redrawView(v)
 		}
 	}
@@ -2038,13 +2198,19 @@ func (w *window) processGPUFrames() {
 	w.gpuQueue = nil
 	w.gpuMu.Unlock()
 
+	for _, v := range w.gpuViews {
+		if v != nil && !v.deleted && v.gpuView != nil && v.gpuView.wgl != nil && v.gpuView.glPendingRedraw.Swap(false) {
+			w.redrawView(v)
+		}
+	}
+
 	for i, frame := range frames {
 		v := w.view(frame.ViewID)
 		if v == nil || v.deleted || v.gpuView == nil {
 			completeGPUFrame(frame)
 			// Complete any pending readbacks with an error if the view unmounted.
 			for _, op := range frame.Ops {
-				if op.Kind == driver.GPUOpReadTexture && w.engine != nil {
+				if (op.Kind == driver.GPUOpReadTexture || op.Kind == driver.GPUOpReadBuffer) && w.engine != nil {
 					w.engine.Dispatch(driver.Event{
 						Kind: driver.EventGPU,
 						ID:   frame.ViewID,
@@ -2057,6 +2223,10 @@ func (w *window) processGPUFrames() {
 					})
 				}
 			}
+			continue
+		}
+		if v.gpuView.wgl != nil {
+			v.gpuView.wgl.Submit(frame)
 			continue
 		}
 		wasLost := v.gpuView.ctrl.lost
@@ -2087,6 +2257,10 @@ func completeGPUFrame(frame driver.GPUFrame) {
 func (w *window) notifyGPUDeviceLost(hr uint32, msg string) {
 	for _, v := range w.gpuViews {
 		if v != nil && !v.deleted && v.gpuView != nil {
+			if v.gpuView.wgl != nil {
+				releaseAll(&v.gpuView.glBitmap)
+				continue
+			}
 			v.gpuView.ctrl.NotifyDeviceLost(hr, msg)
 		}
 	}
@@ -2098,9 +2272,15 @@ func (w *window) recoverGPUViews() {
 		return
 	}
 	for _, v := range w.gpuViews {
-		if v != nil && !v.deleted && v.gpuView != nil && v.gpuView.ctrl.lost {
-			if v.gpuView.ctrl.Recover() {
+		if v != nil && !v.deleted && v.gpuView != nil {
+			if v.gpuView.wgl != nil {
 				w.redrawView(v)
+				continue
+			}
+			if v.gpuView.ctrl.lost {
+				if v.gpuView.ctrl.Recover() {
+					w.redrawView(v)
+				}
 			}
 		}
 	}
@@ -2129,11 +2309,23 @@ func (w *window) releaseAllGPUViews() {
 	}
 }
 
-// drawGPU composites a KindGPU view's D3D11 swapchain texture through Direct2D,
+// drawGPU composites a KindGPU view's WGL OpenGL or D3D11 swapchain texture through Direct2D,
 // or places its DirectComposition HDR swapchain portal when HDR output is active.
 func (p *painter) drawGPU(v *view, world matrix, width, height, radius float32, clip bool) {
 	gv := v.gpuView
-	if gv == nil || gv.ctrl == nil || width <= 0 || height <= 0 {
+	if gv == nil || width <= 0 || height <= 0 {
+		return
+	}
+	if gv.wgl != nil {
+		bmp := gv.ensureGLBitmap(p.dc, p.scale)
+		if bmp == nil {
+			return
+		}
+		dst := rectF{0, 0, width, height}
+		p.dc.callF(rtDrawBitmap, 0b100, bmp.ptr(), uintptr(unsafe.Pointer(&dst)), f32(1), d2dInterpolationLinear, 0)
+		return
+	}
+	if gv.ctrl == nil {
 		return
 	}
 	swap, _ := gv.ctrl.swap.(*d3d11SwapTargets)

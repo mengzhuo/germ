@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/cldr"
+	"github.com/nsgo-dev/nsgo/internal/icumsg"
 )
 
 // shareCatalog is the package whose messages the share extension says, which an app's catalogs supply under its import path as they supply any of NSGo's.
@@ -18,7 +19,7 @@ const shareCatalog = nsgoModule + "/mobile/locales"
 // TestIOSShareStringsMatchMobileLocales checks them against mobile/locales/*.yaml.
 const shareCatalogSource = "en"
 
-var shareDefaultLanguages = []string{"en", "ja", "zh-Hans"}
+var shareDefaultLanguages = []string{"en", "ja", "zh-Hans", "zh-Hant"}
 
 var shareDefaultMessages = map[string]map[string]string{
 	"en": {
@@ -39,6 +40,13 @@ var shareDefaultMessages = map[string]map[string]string{
 		"shareSaved":    "已保存。打开{app}即可继续。",
 		"shareFailed":   "{app}没能收到这些内容，请再分享一次。",
 		"shareTooLarge": "一次分享的内容太多。请分享更少或更小的项目。",
+		"shareDone":     "完成",
+		"shareCancel":   "取消",
+	},
+	"zh-Hant": {
+		"shareSaved":    "已儲存。開啟{app}以繼續。",
+		"shareFailed":   "{app}無法接收此內容，請再分享一次。",
+		"shareTooLarge": "一次分享的內容過多。請分享較少或較小的項目。",
 		"shareDone":     "完成",
 		"shareCancel":   "取消",
 	},
@@ -144,10 +152,10 @@ func shareText(m *catalogMessage, name string) (string, error) {
 	var b strings.Builder
 	for _, part := range m.parts {
 		switch part := part.(type) {
-		case msgText:
+		case icumsg.Text:
 			b.WriteString(string(part))
-		case msgArg:
-			if part.name != "app" || part.kind != "" {
+		case icumsg.Arg:
+			if part.Name != "app" || part.Kind != "" {
 				return "", fmt.Errorf("%s: the share extension writes only {app} in %s", shareCatalog, m.key)
 			}
 			b.WriteString(name)

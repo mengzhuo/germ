@@ -210,7 +210,7 @@ func (w *window) retiring(v *view, lb *layoutBatch) bool {
 		return false
 	}
 	p := v.parent
-	return p != nil && !p.deleted && v.widget != 0 && p.widget != 0 && gtkWidgetGetParent(v.widget) == p.widget
+	return p != nil && !p.deleted && v.widget != 0 && p.widget != 0 && p.ownsChildWidget(v.widget)
 }
 
 // retire deletes v but leaves its widget where it is, fading or shrinking
@@ -237,6 +237,9 @@ func (w *window) retireInner(v *view) {
 	}
 	w.forgetDestination(v)
 	w.hovered.Forget(v.id)
+	if w.caret.v == v {
+		w.stopCaretBlink()
+	}
 	v.dying, v.deleted = true, true
 	if w.views[v.id] == v {
 		w.views[v.id] = nil
@@ -355,5 +358,6 @@ func (w *window) stepLayout(now time.Time) bool {
 	}
 	clear(w.layouts[len(live):])
 	w.layouts = live
+	w.flushHeapDestroy()
 	return len(live) > 0
 }

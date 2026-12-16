@@ -11,6 +11,7 @@ packages:
   audio: stable
   audio/sequence: stable
   audio/stream: stable
+  audio/voice: experimental
   automation: experimental
   base: stable
   base/camera: stable
@@ -30,6 +31,7 @@ packages:
   base/textview/highlight: stable
   base/textview/locales: stable
   base/toast: stable
+  camera: experimental
   cloud: stable
   core: stable
   desktop: stable
@@ -43,6 +45,7 @@ packages:
   gpu/headless: experimental
   i18n: stable
   icons/lucide: stable
+  image/svg: stable
   keyboard: experimental
   microphone: stable
   miniprogram: experimental
@@ -66,6 +69,7 @@ packages:
   ui/terminal: stable
   updater: stable
   updater/locales: stable
+  updater/updatehttp: stable
   updater/updatekey: stable
   web: stable
   widget: stable

@@ -660,7 +660,7 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 	if !ok {
 		// Without an anchor, an overlay is placed as an absolute child of
 		// its host, in the window.
-		t.setBeyond(n, false, Bounds{}, Bounds{}, 0)
+		t.setBeyond(n, false, Bounds{}, Bounds{}, 0, Point{})
 		origin = insetOrigin(s, size, hostSize, n.rtl)
 		if o.Centered {
 			// Centered along each axis its insets leave open.
@@ -703,15 +703,17 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 		// placeIn places n at size on side, where the platform put it
 		// when it places n itself, with the room it had there.
 		placeIn := func(size Size, side Placement) (Point, Placement, Size) {
-			origin, side, room := place(anchor, size, area, side, o.Align, o.Offset, o.AlignOffset, rtl)
+			origin, wantSide, room := place(anchor, size, area, side, o.Align, o.Offset, o.AlignOffset, rtl)
 			if beyond != nil && beyond.byPlatform {
 				room = beyondSpace(n, beyond, anchor)
 				room = Size{Width: max(room.Width-2*o.Margin, 0), Height: max(room.Height-2*o.Margin, 0)}
-				sent := platformAnchor(anchor, origin, size, side)
-				origin, side = placedBy(n, anchor, size, origin, side)
-				t.setBeyond(n, true, anchor, sent, side)
+				wantOrigin := origin
+				sent := platformAnchor(anchor, wantOrigin, size, wantSide)
+				origin, side = placedBy(n, anchor, size, wantOrigin, wantSide)
+				t.setBeyond(n, true, anchor, sent, wantSide, wantOrigin)
+				return origin, side, room
 			}
-			return origin, side, room
+			return origin, wantSide, room
 		}
 		if at, ok := t.covering(n, size); ok {
 			// Aligned with the anchor horizontally, the view's middle on the
@@ -742,10 +744,11 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 			side, room = want, area.Size
 			if beyond != nil && beyond.byPlatform {
 				// Over its anchor: the platform puts it below its own top.
-				top := Bounds{Origin: origin, Size: Size{Width: size.Width}}
-				origin, side = placedBy(n, anchor, size, origin, PlaceBottom)
+				wantOrigin := origin
+				top := Bounds{Origin: wantOrigin, Size: Size{Width: size.Width}}
+				origin, side = placedBy(n, anchor, size, wantOrigin, PlaceBottom)
 				room = beyondSpace(n, beyond, anchor)
-				t.setBeyond(n, true, anchor, top, PlaceBottom)
+				t.setBeyond(n, true, anchor, top, PlaceBottom, wantOrigin)
 			}
 		} else {
 			origin, side, room = placeIn(size, want)
@@ -757,15 +760,19 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 				if held != n.hoist.held {
 					t.hold(n, held, space)
 					size = Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}
-					origin, side, room = placeIn(size, side)
+					nextSide := side
+					if beyond != nil && beyond.byPlatform {
+						nextSide = want
+					}
+					origin, side, room = placeIn(size, nextSide)
 				}
 			}
 		}
 		switch {
 		case beyond == nil:
-			t.setBeyond(n, false, Bounds{}, Bounds{}, 0)
+			t.setBeyond(n, false, Bounds{}, Bounds{}, 0, Point{})
 		case !beyond.byPlatform:
-			t.setBeyond(n, true, anchor, Bounds{}, 0)
+			t.setBeyond(n, true, anchor, Bounds{}, 0, Point{})
 		}
 		origin = t.onPixel(origin)
 		pos := OverlayPosition{Placement: side, Bounds: Bounds{Origin: origin, Size: size}, Available: room,
@@ -1225,7 +1232,7 @@ func (t *Tree) back() {
 		places = t.keyPlaces()
 	}
 	for _, b := range slices.Backward(t.backs) {
-		if b.owner.Disposed() || !places.shows(b.owner, true) || !t.focusWithin(b.within) {
+		if b.owner.Disposed() || !places.shows(b.owner, true) || !t.focusWithin(b.within) || !t.backTakes(b) {
 			continue
 		}
 		taken := false
@@ -1243,29 +1250,89 @@ func (t *Tree) back() {
 	t.changed = true
 }
 
-// backPreview returns what a back gesture moves, as back routes it: the
-// screen back pops when nothing takes it first (no overlay listening for
-// cancel, no modal's OnRequestClose, no Scope.OnBackPress handler and no
-// NoPopOnBack), or the views the handler back goes to names with
-// BackOptions.Preview, the second the one the first uncovers. A handler
-// whose BackOptions.Takes says no is passed over, as its fn would be.
-func (t *Tree) backPreview() (moving, uncovered, scrim driver.NodeID) {
+// backHost returns the deepest modal host taking back, or t.view when no modal
+// is open; blocked is true when an overlay listening for cancel takes back
+// ahead of modals, back handlers and stacks.
+func (t *Tree) backHost() (host *node, blocked bool) {
 	if t.topmostCancel(t.view) != nil {
-		return 0, 0, 0
+		return nil, true
 	}
-	host := t.view
+	host = t.view
 	for top := topModal(host); top != nil; top = topModal(host) {
 		host = top
 	}
 	if t.topOverlay(host) != nil || t.framedCancel(host) != nil {
+		return nil, true
+	}
+	return host, false
+}
+
+// activeBackHandler returns the single Scope.OnBackPress handler that currently
+// owns back, or nil when an overlay, modal or nothing in t.backs takes back.
+func (t *Tree) activeBackHandler() *backHandler {
+	host, blocked := t.backHost()
+	if blocked || host.kind == driver.KindModal {
+		return nil
+	}
+	if len(t.backs) == 0 {
+		return nil
+	}
+	places := t.keyPlaces()
+	for _, b := range slices.Backward(t.backs) {
+		if !b.owner.Disposed() && places.shows(b.owner, true) && t.focusWithin(b.within) && t.backTakes(b) {
+			return b
+		}
+	}
+	return nil
+}
+
+func backEdgeFromIndex(index int) BackEdge {
+	if index == driver.BackEdgeRight {
+		return BackEdgeRight
+	}
+	return BackEdgeLeft
+}
+
+func clampBackProgress(v float32) float32 {
+	if math.IsNaN(float64(v)) || v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 1
+	}
+	return v
+}
+
+// backPreview returns what a back gesture moves, as back routes it: the
+// screen back pops when nothing takes it first (no overlay listening for
+// cancel, no modal's OnRequestClose, no Scope.OnBackPress handler and no
+// NoPopOnBack), or the views the handler back goes to names with
+// BackOptions.Preview, the second the one the first uncovers. When the active
+// handler sets BackOptions.OnProgress and ev begins a predictive back gesture
+// (Phase == GestureBegan), that handler owns the gesture and receives
+// BackGestureStart while no built-in preview animates. A handler whose
+// BackOptions.Takes says no is passed over, as its fn would be.
+func (t *Tree) backPreview(ev driver.Event) (moving, uncovered, scrim driver.NodeID) {
+	if t.backProgress != nil {
+		t.cancelBackProgress()
+	}
+	host, blocked := t.backHost()
+	if blocked {
 		return 0, 0, 0
 	}
 	if host.kind != driver.KindModal {
-		places := t.keyPlaces()
-		for _, b := range slices.Backward(t.backs) {
-			if !b.owner.Disposed() && places.shows(b.owner, true) && t.focusWithin(b.within) && t.backTakes(b) {
-				return t.handlerPreview(b)
+		if b := t.activeBackHandler(); b != nil {
+			if b.onProgress != nil && ev.Phase == driver.GestureBegan {
+				edge := backEdgeFromIndex(ev.Index)
+				progress := clampBackProgress(ev.Value)
+				t.backProgress = b
+				t.backEdge = edge
+				t.within(b.owner, func() {
+					b.onProgress(BackProgress{Edge: edge, Progress: progress, Phase: BackGestureStart})
+				})
+				return 0, 0, 0
 			}
+			return t.handlerPreview(b)
 		}
 	}
 	var stack *node
@@ -1282,6 +1349,63 @@ func (t *Tree) backPreview() (moving, uncovered, scrim driver.NodeID) {
 	}
 	t.peek(stack, screens[len(screens)-2])
 	return top.id, 0, 0
+}
+
+// backProgressed delivers one predictive back progress move to the owning
+// handler, preserving the gesture's starting edge. If another modal, overlay or
+// handler superseded ownership mid-gesture, the previous owner receives
+// BackGestureCancel and ownership ends.
+func (t *Tree) backProgressed(ev driver.Event) {
+	h := t.backProgress
+	if h == nil {
+		return
+	}
+	if t.activeBackHandler() != h {
+		t.cancelBackProgress()
+		return
+	}
+	edge := t.backEdge
+	progress := clampBackProgress(ev.Value)
+	t.within(h.owner, func() {
+		h.onProgress(BackProgress{Edge: edge, Progress: progress, Phase: BackGestureMove})
+	})
+}
+
+// cancelBackProgress ends an active custom predictive back gesture with
+// BackGestureCancel without dispatching back.
+func (t *Tree) cancelBackProgress() {
+	h, edge := t.backProgress, t.backEdge
+	t.backProgress, t.backEdge = nil, 0
+	if h != nil && !h.owner.Disposed() {
+		t.within(h.owner, func() {
+			h.onProgress(BackProgress{Edge: edge, Progress: 0, Phase: BackGestureCancel})
+		})
+		t.changed = true
+	}
+}
+
+// finishBackProgress ends an active custom predictive back gesture with
+// BackGestureFinish (when the handler still owns back) or BackGestureCancel
+// (if superseded mid-gesture), immediately before EventBack dispatches back.
+func (t *Tree) finishBackProgress() {
+	h, edge := t.backProgress, t.backEdge
+	if h == nil {
+		return
+	}
+	stillOwns := t.activeBackHandler() == h
+	t.backProgress, t.backEdge = nil, 0
+	if h.owner.Disposed() {
+		return
+	}
+	if stillOwns {
+		t.within(h.owner, func() {
+			h.onProgress(BackProgress{Edge: edge, Progress: 1, Phase: BackGestureFinish})
+		})
+	} else {
+		t.within(h.owner, func() {
+			h.onProgress(BackProgress{Edge: edge, Progress: 0, Phase: BackGestureCancel})
+		})
+	}
 }
 
 // handlerPreview returns the views back handler b's Preview names, the

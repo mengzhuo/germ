@@ -333,6 +333,17 @@ func (s *Surface) Back() {
 	s.open().Back()
 }
 
+// StartBack delegates to App.StartBack in this surface.
+func (s *Surface) StartBack(edge core.BackEdge, progress float32) *BackGesture {
+	s.app.t.Helper()
+	return s.open().StartBack(edge, progress)
+}
+
+// BackPreview delegates to App.BackPreview in this surface.
+func (s *Surface) BackPreview() BackPreview {
+	return s.open().BackPreview()
+}
+
 // HeaderBack delegates to App.HeaderBack in this surface.
 func (s *Surface) HeaderBack(selector string) {
 	s.app.t.Helper()
@@ -369,6 +380,30 @@ func (s *Surface) DragFilesOut(selector string, op core.DragOperation) []string 
 	return s.open().DragFilesOut(selector, op)
 }
 
+// StartValueDrag delegates to App.StartValueDrag in this surface.
+func (s *Surface) StartValueDrag(selector string) *ValueDrag {
+	s.app.t.Helper()
+	return s.open().StartValueDrag(selector)
+}
+
+// DragValueTo delegates to App.DragValueTo in this surface.
+func (s *Surface) DragValueTo(fromSelector string, target *Surface, toSelector string) core.DragOperation {
+	s.app.t.Helper()
+	return s.open().DragValueTo(fromSelector, target, toSelector)
+}
+
+// DropValue delegates to App.DropValue in this surface.
+func (s *Surface) DropValue(selector string, value core.DragValue) {
+	s.app.t.Helper()
+	s.open().DropValue(selector, value)
+}
+
+// DragValueOut delegates to App.DragValueOut in this surface.
+func (s *Surface) DragValueOut(selector string, op core.DragOperation) core.DragValue {
+	s.app.t.Helper()
+	return s.open().DragValueOut(selector, op)
+}
+
 // AccessibilityAction delegates to App.AccessibilityAction in this surface.
 func (s *Surface) AccessibilityAction(selector, name string) {
 	s.app.t.Helper()
@@ -399,6 +434,12 @@ func (s *Surface) Play(selector string, info core.VideoInfo) {
 	s.open().Play(selector, info)
 }
 
+// FirstFrame delegates to App.FirstFrame in this surface.
+func (s *Surface) FirstFrame(selector string) {
+	s.app.t.Helper()
+	s.open().FirstFrame(selector)
+}
+
 // Progress delegates to App.Progress in this surface.
 func (s *Surface) Progress(selector string, position, duration time.Duration) {
 	s.app.t.Helper()
@@ -417,10 +458,22 @@ func (s *Surface) PlayVideo(selector string) {
 	s.open().PlayVideo(selector)
 }
 
+// VideoError delegates to App.VideoError in this surface.
+func (s *Surface) VideoError(selector, message string, reason core.MediaErrorReason) {
+	s.app.t.Helper()
+	s.open().VideoError(selector, message, reason)
+}
+
 // Navigate delegates to App.Navigate in this surface.
 func (s *Surface) Navigate(selector string, nav core.WebNavigation) {
 	s.app.t.Helper()
 	s.open().Navigate(selector, nav)
+}
+
+// EndWebProcess delegates to App.EndWebProcess in this surface.
+func (s *Surface) EndWebProcess(selector string) {
+	s.app.t.Helper()
+	s.open().EndWebProcess(selector)
 }
 
 // PostMessage delegates to App.PostMessage in this surface.
@@ -592,7 +645,7 @@ func (s *Surface) Post(fn func()) {
 			deadline := time.Now().Add(settleWait)
 			// Finish a previous step's barrier before starting one ordered after the graph callbacks already dispatched by this queue.
 			if t.syncing != nil && !t.sync(deadline) || !t.sync(deadline) {
-				s.app.t.Fatalf("nsgotest: surface %q: timed out waiting to post", s.title())
+				s.app.failf("nsgotest: surface %q: timed out waiting to post", s.title())
 			}
 			// Earlier callbacks may close this window or its parent. Apply those closures before validating the handle on the test goroutine.
 			t.drain()

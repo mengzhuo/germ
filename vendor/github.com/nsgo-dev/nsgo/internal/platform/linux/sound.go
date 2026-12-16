@@ -32,6 +32,8 @@ const (
 	gstMessageDeviceAdded   = gstMessageExtended + 1
 	gstMessageDeviceRemoved = gstMessageExtended + 2
 	gstMessageDeviceChanged = gstMessageExtended + 7
+	// GST_BUFFER_FLAG_GAP is GST_MINI_OBJECT_FLAG_LAST << 7, which is (1 << 4) << 7 (gstbuffer.h).
+	gstBufferFlagGap = 1 << 11
 )
 
 var (
@@ -63,9 +65,14 @@ var (
 	gstBufferGetSize          func(uintptr) uintptr
 	gstBufferExtract          func(uintptr, uintptr, unsafe.Pointer, uintptr) uintptr
 	gstSampleGetBuffer        func(uintptr) uintptr
+	gstBufferGetFlags         func(uintptr) uint32
+	gstSampleGetCaps          func(uintptr) uintptr
+	gstCapsGetStructure       func(uintptr, uint32) uintptr
+	gstStructureGetInt        func(uintptr, *byte, *int32) int32
 	gstAppSrcPushBuffer       func(uintptr, uintptr) int32
 	gstAppSrcEndOfStream      func(uintptr) int32
 	gstAppSinkTryPullSample   func(uintptr, uint64) uintptr
+	gstAppSinkTryPullPreroll  func(uintptr, uint64) uintptr
 	gstAppSinkIsEOS           func(uintptr) int32
 	gstQueryNewLatency        func() uintptr
 	gstElementQuery           func(uintptr, uintptr) int32
@@ -81,6 +88,7 @@ var (
 	gstDeviceMonitorStart     func(uintptr) int32
 	gstDeviceMonitorStop      func(uintptr)
 	gstBusAddWatch            func(uintptr, uintptr, uintptr) uint32
+	gstErrorFree              func(uintptr)
 )
 
 // loadSound initializes GStreamer once, without starting any output.
@@ -101,6 +109,20 @@ func loadSound() bool {
 				purego.Dlclose(gst)
 				return false
 			}
+			// A video frame decodes without a window, before the backend has opened GLib and GObject.
+			glib, err := purego.Dlopen("libglib-2.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+			if err != nil {
+				purego.Dlclose(app)
+				purego.Dlclose(gst)
+				return false
+			}
+			gobject, err := purego.Dlopen("libgobject-2.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+			if err != nil {
+				purego.Dlclose(app)
+				purego.Dlclose(gst)
+				return false
+			}
+			purego.RegisterLibFunc(&gstErrorFree, glib, "g_error_free")
 			bind := func(fn any, name string) { purego.RegisterLibFunc(fn, gst, name) }
 			bind(&gstInitCheck, "gst_init_check")
 			bind(&gstParseLaunch, "gst_parse_launch")
@@ -130,6 +152,10 @@ func loadSound() bool {
 			bind(&gstBufferGetSize, "gst_buffer_get_size")
 			bind(&gstBufferExtract, "gst_buffer_extract")
 			bind(&gstSampleGetBuffer, "gst_sample_get_buffer")
+			bind(&gstBufferGetFlags, "gst_buffer_get_flags")
+			bind(&gstSampleGetCaps, "gst_sample_get_caps")
+			bind(&gstCapsGetStructure, "gst_caps_get_structure")
+			bind(&gstStructureGetInt, "gst_structure_get_int")
 			bind(&gstQueryNewLatency, "gst_query_new_latency")
 			bind(&gstElementQuery, "gst_element_query")
 			bind(&gstQueryParseLatency, "gst_query_parse_latency")
@@ -158,13 +184,14 @@ func loadSound() bool {
 			purego.RegisterLibFunc(&gstAppSrcPushBuffer, app, "gst_app_src_push_buffer")
 			purego.RegisterLibFunc(&gstAppSrcEndOfStream, app, "gst_app_src_end_of_stream")
 			purego.RegisterLibFunc(&gstAppSinkTryPullSample, app, "gst_app_sink_try_pull_sample")
+			purego.RegisterLibFunc(&gstAppSinkTryPullPreroll, app, "gst_app_sink_try_pull_preroll")
 			purego.RegisterLibFunc(&gstAppSinkIsEOS, app, "gst_app_sink_is_eos")
-			purego.RegisterLibFunc(&gObjectSetProperty, gobjectLib, "g_object_set_property")
-			purego.RegisterLibFunc(&gObjectSetPtr, gobjectLib, "g_object_set")
+			purego.RegisterLibFunc(&gObjectSetProperty, gobject, "g_object_set_property")
+			purego.RegisterLibFunc(&gObjectSetPtr, gobject, "g_object_set")
 			var gerr uintptr
 			ok := gstInitCheck(0, 0, &gerr) != 0
 			if gerr != 0 {
-				gErrorFree(gerr)
+				gstErrorFree(gerr)
 			}
 			return ok
 		}()
@@ -176,7 +203,7 @@ func soundError(gerr uintptr) string {
 	if gerr == 0 {
 		return ""
 	}
-	defer gErrorFree(gerr)
+	defer gstErrorFree(gerr)
 	return mediaError(goString((*gError)(cPointer(gerr)).message))
 }
 
@@ -436,8 +463,9 @@ func newSoundMixer(ended func(uint32, uint32)) *soundMixer {
 	return m
 }
 
+// soundMixerTo builds the mixer's pipeline into output. Its silence is a sine of no frequency, zeros, rather than the `silence` wave: that one's buffers are gaps, which an audio sink drops rather than writes, so it loses its place in the output and cuts the first milliseconds of the next play (NSH's sound.rs:345-365).
 func soundMixerTo(output string) *soundMixer {
-	desc := "audiotestsrc is-live=true wave=silence samplesperbuffer=480 ! " + soundCaps +
+	desc := "audiotestsrc is-live=true wave=sine freq=0 samplesperbuffer=480 ! " + soundCaps +
 		" ! audiomixer name=mixer ignore-inactive-pads=true ! audioconvert ! capsfilter name=mono caps=\"audio/x-raw,channels=2\" ! audioconvert ! " +
 		soundCaps + " ! audioconvert ! audioresample ! " + output
 	pipeline, message := soundPipeline(desc)

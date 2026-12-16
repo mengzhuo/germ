@@ -565,6 +565,11 @@ func (a *App) closed(surface *core.Tree) {
 	if a.popupTree == surface {
 		a.clearPopupMenu()
 	}
+	for i := range slices.Backward(a.alerts) {
+		if i < len(a.alertTrees) && a.alertTrees[i] == surface {
+			a.removeAlert(i)
+		}
+	}
 	if surface == a.tree {
 		a.SystemGestures = core.SystemGestureOptions{}
 		a.pointerLock = driver.PointerLock{}
@@ -614,6 +619,7 @@ var viewItemNames = map[driver.ItemKind]string{
 	driver.ItemNativeCommand:      "ItemNativeCommand",
 	driver.ItemZoomTo:             "ItemZoomTo",
 	driver.ItemSelection:          "ItemSelection",
+	driver.ItemInsertText:         "ItemInsertText",
 	driver.ItemEditMenu:           "ItemEditMenu",
 	driver.ItemScrollBy:           "ItemScrollBy",
 	driver.ItemStickyCells:        "ItemStickyCells",
@@ -674,7 +680,7 @@ func (a *App) apply(b *driver.MountBatch) {
 				}
 			}
 			a.anim.Forget(it.ID)
-			a.deleteGPUView(it.ID)
+			delete(a.gpuViews, it.ID)
 			delete(a.views, it.ID)
 			delete(a.edits, it.ID)
 			delete(a.bound, it.ID)
@@ -806,6 +812,10 @@ func (a *App) apply(b *driver.MountBatch) {
 			n := driver.UTF16Len(v.Text)
 			r := it.Selection
 			v.Selection = driver.TextRange{Start: min(max(r.Start, 0), n), End: min(max(r.End, 0), n)}
+		case driver.ItemInsertText:
+			if a.target == nil {
+				a.insertText(v, it.Value)
+			}
 		case driver.ItemEditMenu:
 			if it.Count == 0 {
 				if a.EditMenu != nil && a.EditMenu.Input == v {
@@ -1258,7 +1268,9 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 			a.post(ev)
 		case driver.ItemInstallPackage:
-			if a.env == nil || a.env.Simulated || (a.env.OS != core.OSAndroid && a.env.OS != core.OSLinux) {
+			// macOS installs only in a direct build that reads the release manifest; its App Store builds have no installer.
+			installs := a.env != nil && !a.env.Simulated && (a.env.OS == core.OSAndroid || a.env.OS == core.OSLinux || a.env.OS == core.OSWindows || a.env.OS == core.OSMacOS && a.updater.ReadsManifest)
+			if !installs {
 				a.post(driver.NoPackageInstaller(it.Count))
 				break
 			}
@@ -1385,14 +1397,18 @@ func (a *App) apply(b *driver.MountBatch) {
 			a.post(driver.DiskSpaceEvent(it.Count, a.diskSpace.Space, a.diskSpace.Err))
 		case driver.ItemImageInfo:
 			ev := driver.Event{Kind: driver.EventImageInfo, Count: it.Count}
-			if size, ok := a.ImageSizes[it.Image().Source.URI]; ok {
+			src := it.Image().Source
+			if size, ok := a.ImageSizes[src.Key()]; ok {
 				ev.Size = size
-				a.touchEncodedImage(it.Image().Source)
-			} else if len(it.Image().Source.Data) > 0 {
-				a.touchEncodedImage(it.Image().Source)
-				ev.Text = "nsgotest: no image at " + it.Image().Source.URI
+				a.touchEncodedImage(src)
+			} else if size, ok := a.ImageSizes[src.URI]; ok {
+				ev.Size = size
+				a.touchEncodedImage(src)
+			} else if len(src.Data) > 0 {
+				a.touchEncodedImage(src)
+				ev.Text = "nsgotest: no image at " + src.URI
 			} else {
-				ev.Text = "nsgotest: no image at " + it.Image().Source.URI
+				ev.Text = "nsgotest: no image at " + src.URI
 			}
 			a.post(ev)
 		case driver.ItemKeepImage:
@@ -1456,6 +1472,12 @@ func (a *App) apply(b *driver.MountBatch) {
 				}
 				a.clear[it.Surface().ID] = true
 			}
+			if it.Surface().Maximized && it.Surface().Kind == driver.SurfaceWindow {
+				if a.maximized == nil {
+					a.maximized = map[uint32]bool{}
+				}
+				a.maximized[it.Surface().ID] = true
+			}
 		case driver.ItemOverlayPermission:
 			if it.On && a.OverlayPermission != core.OverlayGranted && a.OverlayPermission != core.OverlayUnavailable {
 				a.OverlaySettings++
@@ -1497,10 +1519,14 @@ func (a *App) apply(b *driver.MountBatch) {
 			a.alertsShown = append(a.alertsShown, shown)
 			if a.target == nil {
 				a.alertTrees = append(a.alertTrees, a.responseTree)
+			} else {
+				a.alertSurfaces = append(a.alertSurfaces, a.target.applying)
 			}
 		case driver.ItemBlockNative:
 			// The touch responder keeps native drags from starting.
 			a.blocked = it.ID != 0
+		case driver.ItemBackPreview:
+			a.backPreview = BackPreview{Moving: it.ID, Uncovered: it.Uncovered, Scrim: it.Scrim}
 		case driver.ItemBackUnhandled:
 			a.BackUnhandled++
 		case driver.ItemDismissKeyboard:
@@ -1990,7 +2016,7 @@ func (a *App) CloseGuide() {
 
 // takeNotification shows d, or keeps it pending for its At, replacing the one of its ID, shown or pending.
 func (a *App) takeNotification(d driver.Notification) {
-	n := core.Notification{ID: d.ID, Title: d.Title, Body: d.Body, Silent: d.Silent, Sound: core.NotificationSound(d.Sound), At: d.At, Repeat: core.NotificationRepeat(d.Repeat)}
+	n := core.Notification{ID: d.ID, Title: d.Title, Body: d.Body, Icon: driver.CloneImageSource(d.Icon), Image: driver.CloneImageSource(d.Image), Silent: d.Silent, Sound: core.NotificationSound(d.Sound), At: d.At, Repeat: core.NotificationRepeat(d.Repeat)}
 	for _, action := range d.Actions {
 		n.Actions = append(n.Actions, core.NotificationAction(action))
 	}
@@ -2186,6 +2212,44 @@ func (a *App) commitComposingOnEnd(v *View) {
 			v.setValue(it.Value)
 			a.syncInputContent(v)
 		}
+	}
+}
+
+// insertText is ItemInsertText in headless mode: replaces v's current
+// selection (or inserts at a collapsed caret) with text as one edit obeying
+// single-line, MaxLength, Readonly and Disabled rules, reporting one
+// EventChangeText when the text changes and never EventPaste.
+func (a *App) insertText(v *View, text string) {
+	if a.target != nil || v == nil || v.Kind != KindInput || v.Input.Readonly || v.Input.Disabled {
+		return
+	}
+	if v.Composing != "" {
+		a.commitComposingOnEnd(v)
+	}
+	edit, ok := driver.ApplyInsert(v.Text, v.Selection, text, driver.InputConfig{
+		Multiline: v.Input.Multiline,
+		MaxLength: v.Input.MaxLength,
+		Readonly:  v.Input.Readonly,
+		Disabled:  v.Input.Disabled,
+	})
+	if !ok {
+		return
+	}
+	changed := edit.Value != v.Text
+	prevSel := v.Selection
+	v.Text = edit.Value
+	v.Selection = driver.TextRange{Start: edit.Caret, End: edit.Caret}
+	if changed {
+		a.edits[v.ID]++
+		a.post(driver.Event{Kind: driver.EventChangeText, ID: v.ID, Text: edit.Value, Count: a.edits[v.ID]})
+		a.syncInputContent(v)
+	}
+	if v.Selection != prevSel && v.Events.Has(driver.EventSelectionChange) {
+		a.post(driver.Event{Kind: driver.EventSelectionChange, ID: v.ID, Index: edit.Caret, Count: uint32(edit.Caret)})
+	}
+	if (changed || v.Selection != prevSel) && v.Focused && v.Events.Has(driver.EventCaretMove) && !a.noCaretMoves {
+		at, size := v.caret()
+		a.post(driver.Event{Kind: driver.EventCaretMove, ID: v.ID, Point: at, Size: size})
 	}
 }
 

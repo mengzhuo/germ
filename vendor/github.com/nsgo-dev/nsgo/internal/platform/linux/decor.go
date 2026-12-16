@@ -97,6 +97,20 @@ func aligned16(n int) []float32 {
 	return buf[off : off+n]
 }
 
+// scaleSteps is how finely quantizeScale keeps a scale: 1/512 moves the
+// edge of a 512-point box by under half a point.
+const scaleSteps = 512.0
+
+// quantizeScale rounds s to a multiple of 1/scaleSteps. GSK draws text under
+// a scale with a font Pango makes for that exact scale, and Pango keeps every
+// such font for good, in a table whose hash only tells apart whole pixel
+// sizes: each new scale an animation passes through makes every later text
+// draw slower, until an app that has animated for an hour drops frames.
+// Rounded, an animation keeps meeting the same few scales and their glyphs.
+func quantizeScale(s float64) float64 {
+	return math.Round(s*scaleSteps) / scaleSteps
+}
+
 // gskMatrixTransform returns a new GskTransform of m after next. A flat
 // m is GSK's own translation, rotation, skew and scale, which keep it a
 // 2D transform every renderer draws, Cairo's too; only depth takes a
@@ -124,7 +138,7 @@ func gskMatrixTransform(next uintptr, m driver.Matrix3D) uintptr {
 		if skew != 0 {
 			t = gskTransformSkew(t, float32(skew), 0)
 		}
-		return gskTransformScale(t, float32(sx), float32(sy))
+		return gskTransformScale(t, float32(quantizeScale(sx)), float32(quantizeScale(sy)))
 	}
 	// graphene multiplies row vectors, so its rows are m's columns, the
 	// order m keeps them in.
@@ -224,7 +238,7 @@ func (sh *shape) pushClip(snap uintptr) {
 		gtkSnapshotPushRoundedClip(snap, &sh.rect)
 		return
 	}
-	gtkSnapshotPushFill(snap, sh.cachedPath(0), fillWinding)
+	pushFillClip(snap, sh.cachedPath(0), &sh.rect.bounds)
 }
 
 // pushClipPadding clips what follows to the box's padding box, inside the border of s, with its inner corners (driver.ViewStyle.ClipBox), until a pop.
@@ -253,7 +267,7 @@ func (sh *shape) pushClipPadding(snap uintptr, s *driver.ViewStyle) {
 		p = gskPath(driver.EllipticRect(nil, x, y, w, h, inner, true, false))
 		continuousPaths.put(key, p, gskPathUnref)
 	}
-	gtkSnapshotPushFill(snap, p, fillWinding)
+	pushFillClip(snap, p, &grapheneRect{float32(x), float32(y), float32(w), float32(h)})
 }
 
 // fill paints c inside the box.
@@ -357,11 +371,88 @@ func (v *view) keyframe() (driver.Keyframe, bool) {
 	return k, true
 }
 
-// placement returns the transform v's widget is allocated with in its
+// drawKeyframe reports whether v's running keyframe animation is applied
+// inside v's own snapshot instead of its parent's allocation, as NSH's
+// draw-time extra transform is (uses_draw_extra, nsh-platform-linux
+// view.rs): its keyframe is its only transform and it hosts nothing, so it
+// queues just its own draw. Its parent is then not laid out each frame: a
+// GTK layout of the window makes GTK request a motion event for the window
+// (gtk_window_native_layout, gtk/gtkwindow.c), which the platform answers
+// with an engine pass for a pointer that did not move. Hit testing is
+// unchanged: it follows v's placement, keyframe included.
+func (v *view) drawKeyframe() bool {
+	if v.widget == 0 {
+		// A view with no widget draws nowhere.
+		return false
+	}
+	// The predicate is what keyframe() (and so placement()) applies: a style
+	// naming keyframes, not reduced motion. Animation.Active() stays true
+	// after a finite animation's last iteration: At then returns its last
+	// frame with running false, and the matrix still applies. So a resting
+	// keyframe still draws in the snapshot until a style change drops it.
+	if !v.style.Animation.Active() || (v.win != nil && v.win.motionReduced()) {
+		return false
+	}
+	if v.hasOwnExtraTransform() {
+		// A style transform, transition, animated transform, layout scale or
+		// parent perspective stays in the allocation's matrix, as NSH keeps it.
+		return false
+	}
+	if v.entry != 0 || v.hint != 0 || v.textView != 0 || v.buffer != 0 || v.vadj != 0 ||
+		v.web != nil || v.video != nil || v.native != nil || v.shader != nil || v.gpu != nil || v.fx != nil ||
+		v.fxArea != 0 || len(v.parts) > 0 {
+		// Hosted GTK widgets, editors, GL areas and effects are allocated or
+		// rendered from the allocation, not drawn in the snapshot.
+		return false
+	}
+	if p := v.parent; p != nil && p.kind == driver.KindScroll && p.zoomScale() != 1 {
+		// The scroll view's zoom is in the allocation's matrix.
+		return false
+	}
+	s := &v.style
+	if s.ContinuousCorners {
+		// A continuous-corner path is not built for a draw-time transform,
+		// as NSH refuses it.
+		return false
+	}
+	if s.ShadowColor&0xff != 0 && (s.ShadowRadius > 0 || s.ShadowOffset != driver.Point{}) {
+		// An outer shadow draws outside the view's box, as NSH refuses it.
+		return false
+	}
+	if s.Effects != nil {
+		for _, b := range s.Effects.Shadows {
+			if !b.Inset && b.Color&0xff != 0 {
+				// An outer box shadow draws outside the view's box, as NSH
+				// refuses it (view.rs uses_draw_extra).
+				return false
+			}
+		}
+	}
+	if v.props.PointerEvents != driver.PointerEventsNone && (len(v.children) > 0 || v.events != 0) {
+		// As NSH: with pointer events, the view's box and what it holds must
+		// stay where GTK places and picks them; a box-none view's children
+		// and events are hit-tested by placement, which draws here.
+		return false
+	}
+	return true
+}
+
+// placement returns the matrix hit tests and accessibility use for v in its
 // parent: its frame's place less the parent's scroll offset ox, oy, the
 // parent's perspective, its keyframes, then its transform with a layout
 // animation's scale.
 func (v *view) placement(ox, oy float32) driver.Matrix3D {
+	return v.placementFor(ox, oy, true)
+}
+
+// placedMatrix returns the matrix the platform allocates and composes v with:
+// its placement without the keyframe while v draws it in its own snapshot
+// (drawKeyframe), as NSH's transform() leaves out its extra transform.
+func (v *view) placedMatrix(ox, oy float32) driver.Matrix3D {
+	return v.placementFor(ox, oy, !v.drawKeyframe())
+}
+
+func (v *view) placementFor(ox, oy float32, keyframe bool) driver.Matrix3D {
 	f := v.shownFrame()
 	at := driver.Point{X: f.Origin.X - driver.Points(ox), Y: f.Origin.Y - driver.Points(oy)}
 	m := driver.Translate3D(float64(at.X), float64(at.Y), 0)
@@ -370,8 +461,10 @@ func (v *view) placement(ox, oy float32) driver.Matrix3D {
 			m = m.Mul(driver.ChildPerspective(d, p.shownFrame().Size, at))
 		}
 	}
-	if k, ok := v.keyframe(); ok {
-		m = m.Mul(k.Matrix(f.Size))
+	if keyframe {
+		if k, ok := v.keyframe(); ok {
+			m = m.Mul(k.Matrix(f.Size))
+		}
 	}
 	vs := *v.shownStyle()
 	if ls := v.layoutScale(); ls != 1 {
@@ -387,4 +480,14 @@ func facingAway(m driver.Matrix3D) bool {
 	x1, y1 := m.Apply(1, 0)
 	x2, y2 := m.Apply(0, 1)
 	return (x1-x0)*(y2-y0)-(y1-y0)*(x2-x0) < 0
+}
+
+// pushFillClip clips what follows to path, whose box is bounds, until a pop.
+// GSK bounds a fill node by its child, and when it diffs two frames it keeps
+// only the damage inside the old node's bounds: content that grows past what
+// the clip held last frame would stay unpainted on screen. A clear color node
+// over the whole box keeps the fill's bounds the path's own.
+func pushFillClip(snap, path uintptr, bounds *grapheneRect) {
+	gtkSnapshotPushFill(snap, path, fillWinding)
+	gtkSnapshotAppendColor(snap, &gdkRGBA{}, bounds)
 }

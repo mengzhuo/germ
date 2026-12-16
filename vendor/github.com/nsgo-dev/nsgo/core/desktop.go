@@ -524,6 +524,61 @@ func (cx *Scope) SetApplicationMenu(items []MenuItem) {
 	t.changed = true
 }
 
+// keepShownMenu leaves out of the commit an application menu the
+// platform already shows: an effect that sets the menu again for a change
+// the menu doesn't show sends the same items under new IDs, which a
+// platform would rebuild its menu bar for. The new items' actions take the
+// shown items' IDs instead.
+func (t *Tree) keepShownMenu() {
+	last := -1
+	for i, it := range t.commands {
+		if it.Kind == driver.ItemMenu {
+			last = i
+		}
+	}
+	if last < 0 {
+		return
+	}
+	next := t.commands[last].Menu()
+	if t.menuShown != nil && next != nil && t.rt.menuShown == t && t.rt.menuBar == t && sameMenu(t.menuShown, next) {
+		actions := make(map[uint32]menuAction, len(t.menuActions))
+		moveMenuActions(t.menuShown, next, t.menuActions, actions)
+		t.menuActions, t.menu = actions, t.menuShown
+		t.commands = slices.DeleteFunc(t.commands, func(it driver.MountItem) bool { return it.Kind == driver.ItemMenu })
+		return
+	}
+	t.menuShown = next
+	t.rt.menuShown = t
+}
+
+// sameMenu reports whether menus a and b show the same items, whatever
+// IDs their actions have.
+func sameMenu(a, b []driver.MenuEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := &a[i], &b[i]
+		if (x.ID == 0) != (y.ID == 0) || x.Label != y.Label || x.Shortcut != y.Shortcut || x.Role != y.Role ||
+			x.Disabled != y.Disabled || x.Checkable != y.Checkable || x.Checked != y.Checked || x.Radio != y.Radio ||
+			x.Separator != y.Separator || x.NotInText != y.NotInText || !x.Icon.Equal(y.Icon) || !sameMenu(x.Items, y.Items) {
+			return false
+		}
+	}
+	return true
+}
+
+// moveMenuActions files the actions that from holds under next's IDs in
+// to under shown's IDs: shown and next show the same items.
+func moveMenuActions(shown, next []driver.MenuEntry, from, to map[uint32]menuAction) {
+	for i := range next {
+		if id := next[i].ID; id != 0 {
+			to[shown[i].ID] = from[id]
+		}
+		moveMenuActions(shown[i].Items, next[i].Items, from, to)
+	}
+}
+
 // menuSent follows the application menu the tree sent: bindings that yield to the menu (KeyOptions.YieldsToMenu) come and go with its shortcuts, in every surface on macOS, whose one menu bar shows the menu a surface sent last.
 func (t *Tree) menuSent() {
 	t.rt.menuOrder++

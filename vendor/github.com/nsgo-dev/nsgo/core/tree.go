@@ -1,8 +1,10 @@
 package core
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
+	"hash/maphash"
 	"reflect"
 	"slices"
 	"strings"
@@ -49,6 +51,7 @@ type Tree struct {
 	menuOrder    uint64
 	rt           *runtime
 	text         driver.TextEngine
+	textBatcher  driver.TextBatcher
 	nodes        []*node // index is NodeID; 0 is unused
 	free         []NodeID
 	nodesCreated uint64 // monotonic count of native view nodes allocated
@@ -57,6 +60,7 @@ type Tree struct {
 	size         Size
 	changed      bool
 	deleted      []NodeID // retired nodes kept for command cancellation, created or not
+	released     []NodeID // views culled far from a scroll viewport, their Go nodes kept
 	commands     []driver.MountItem
 	hapticActive bool
 	moves        []move
@@ -100,6 +104,8 @@ type Tree struct {
 	shaderStarts []NodeID
 	navTops      map[*node]*node
 	lists        []*node
+	scrolls      []*node
+	cull         cullState
 	pips         []*node
 	accessories  []*node
 	// labels registers elements declaring label associations; labelled also holds controls named by those labels in the previous round.
@@ -140,6 +146,9 @@ type Tree struct {
 	keys           []*keyBinding
 	keyID          uint32
 	keysChanged    bool
+	// keyMarks counts the rounds of keyPlacesOf that read only marked
+	// scopes (Scope.keyMark).
+	keyMarks uint64
 	// held counts the keys down on the surface by name, from EventKeyDown and EventKeyUp, so both Shifts read as one "shift" until both are up; heldRead is what KeysDown reads, made by the first read, which asks the platform for every key (heldKeys).
 	held, heldCodes    map[string]int
 	heldRead, codeRead *Signal[[]string]
@@ -152,12 +161,22 @@ type Tree struct {
 	backs         []*backHandler
 	// regions are the live regions, which the views do not number: an owner may have no view but a region, as a Holder's content may (keyPlaces).
 	regions map[*node]struct{}
+	// placeholderSizers size placeholders from the rows built beside them:
+	// lazy Each mounts and parents Element placeholders sit in.
+	placeholderSizers []placeholderSizer
+	// placeholderAsks are the Element placeholders culling asked for, called
+	// in one batch by flushPlaceholderAsks.
+	placeholderAsks []*elementPlaceholder
 	// peeking is the screen a back gesture may uncover (Tree.peek).
 	peeking *node
 	// previewing is the back handler whose BackOptions.Preview a back
 	// gesture moves, and previewed the view it moves, until the gesture ends.
 	previewing *backHandler
 	previewed  NodeID
+	// backProgress is the back handler whose BackOptions.OnProgress owns
+	// the active predictive back gesture, and backEdge its starting edge.
+	backProgress *backHandler
+	backEdge     BackEdge
 	// history is the depth ItemHistory last sent, which historyAgain
 	// sends again, and historyTaken its BackTaken.
 	history      int
@@ -166,6 +185,7 @@ type Tree struct {
 	alertID      uint32
 	menuActions  map[uint32]menuAction
 	menu         []driver.MenuEntry // the application menu set, nil for the platform's default (menuHasKey)
+	menuShown    []driver.MenuEntry // the application menu last sent to the platform, which keeps its IDs (keepShownMenu)
 	popup        popupMenu
 	menuID       uint32
 	menuGen      uint32
@@ -373,6 +393,9 @@ type nodeExtra struct {
 	tooltipDescription string
 
 	labels *labelRelations
+	// cellRecycle counts how many times a core.List cell wrapper has been spared or recycled,
+	// so active-descendant references never linger onto a cell reused for another row.
+	cellRecycle uint64
 	// bound are the animated values its gestures and scrolling set, as
 	// an element last bound them (rebind).
 	bound        *boundValues
@@ -405,6 +428,8 @@ type nodeExtra struct {
 	// place is the holder a place region shows; held the holder whose
 	// content this region is.
 	place, held *Holder
+	// placeholder is the unbuilt row of a lazy Each this view stands in for.
+	placeholder rowPlaceholder
 	// elem is the Element the node is, which its own owner releases.
 	elem *Element
 	// selection holds rich Markdown/HTML selection semantics when set (e.g. by base/textview).
@@ -491,15 +516,22 @@ func (n *node) ownExtra() *nodeExtra {
 
 func (n *node) hasFlag(f nodeFlags) bool { return n.flags&f != 0 }
 
-func (n *node) setFlag(f nodeFlags, on bool) {
-	if on {
-		n.flags |= f
-	} else {
-		n.flags &^= f
+func cloneCursorHeaders(ci *CustomCursor) *CustomCursor {
+	if ci == nil || (len(ci.Image.Headers) == 0 && len(ci.Image2x.Headers) == 0) {
+		return ci
 	}
+	cp := *ci
+	cp.Image = cloneImageSource(cp.Image)
+	cp.Image2x = cloneImageSource(cp.Image2x)
+	return &cp
 }
 
 func (n *node) setBase(t *Tree, s *Style) {
+	if ci := cloneCursorHeaders(s.CursorImage); ci != s.CursorImage {
+		cp := *s
+		cp.CursorImage = ci
+		s = &cp
+	}
 	n.flags &^= flagBaseOwned
 	n.base = t.internStyle(s)
 }
@@ -587,6 +619,9 @@ type handlers struct {
 	fileEnter, fileLeave                 func()
 	fileDrop                             func([]string)
 	dragFilesEnd                         func(DragOperation)
+	dragValueEnd                         func(DragOperation)
+	valueEnter, valueMove, valueLeave    func(ValueDropEvent)
+	valueDrop                            func(ValueDropEvent)
 	action                               func(string)
 	canvasAction                         func(CanvasActionEvent)
 	transitionEnd                        func()
@@ -611,6 +646,7 @@ func (h *handlers) empty() bool {
 		h.pan == nil && h.pinch == nil && h.rotation == nil &&
 		h.wheel == nil &&
 		h.fileEnter == nil && h.fileLeave == nil && h.fileDrop == nil && h.dragFilesEnd == nil &&
+		h.dragValueEnd == nil && h.valueEnter == nil && h.valueMove == nil && h.valueLeave == nil && h.valueDrop == nil &&
 		h.action == nil && h.canvasAction == nil && h.transitionEnd == nil
 }
 
@@ -698,34 +734,108 @@ func (tn *textNode) minContent() Points {
 	if tn.engine == nil {
 		return 0
 	}
-	seen := map[string]bool{}
-	for _, word := range breakWords(tn.text.Text) {
-		if seen[word] {
-			continue
+	spans := tn.text.Spans
+	atts := tn.text.Attachments
+	spansOrdered := len(spans) > 0
+	for i, sp := range spans {
+		if sp.End < sp.Start || (i > 0 && sp.Start < spans[i-1].End) {
+			spansOrdered = false
+			break
 		}
-		seen[word] = true
+	}
+	attsOrdered := len(atts) > 0
+	for i := 1; i < len(atts); i++ {
+		if atts[i].Offset < atts[i-1].Offset {
+			attsOrdered = false
+			break
+		}
+	}
+	base := driver.AttributedText{Style: tn.text.Style}
+	var seenPlain map[string]struct{}
+	var seenStyled map[uint64]struct{}
+	var seed maphash.Seed
+	spanIdx, attIdx := 0, 0
+	for _, r := range breakWords(tn.text.Text) {
+		// Measure the word as it lies in the text: its spans and
+		// attachments decide its width, not the base style alone.
+		// MaxLines, Ellipsize and Shadow do not affect a single
+		// unwrapped word, so leave them zeroed to share cache entries.
+		var at driver.AttributedText
+		if (len(spans) == 0 || spansOrdered) && (len(atts) == 0 || attsOrdered) {
+			at = base
+			at.Text = tn.text.Text[r.start:r.end]
+			if spansOrdered {
+				for spanIdx < len(spans) && spans[spanIdx].End <= r.start {
+					spanIdx++
+				}
+				for j := spanIdx; j < len(spans) && spans[j].Start < r.end; j++ {
+					sp := spans[j]
+					sp.Start, sp.End = max(sp.Start, r.start)-r.start, min(sp.End, r.end)-r.start
+					if sp.End > sp.Start {
+						at.Spans = append(at.Spans, sp)
+					}
+				}
+			}
+			if attsOrdered {
+				for attIdx < len(atts) && atts[attIdx].Offset < r.start {
+					attIdx++
+				}
+				for ; attIdx < len(atts) && atts[attIdx].Offset < r.end; attIdx++ {
+					att := atts[attIdx]
+					att.Offset -= r.start
+					at.Attachments = append(at.Attachments, att)
+				}
+			}
+		} else {
+			at = tn.text.Slice(r.start, r.end)
+			at.MaxLines, at.Ellipsize, at.Shadow, at.Origin = 0, 0, driver.TextShadow{}, nil
+		}
+		if len(at.Spans) == 0 && len(at.Attachments) == 0 {
+			if seenPlain == nil {
+				seenPlain = map[string]struct{}{}
+			}
+			if _, ok := seenPlain[at.Text]; ok {
+				continue
+			}
+			seenPlain[at.Text] = struct{}{}
+		} else if tn.measures == nil {
+			if seenStyled == nil {
+				seed = maphash.MakeSeed()
+				seenStyled = map[uint64]struct{}{}
+			}
+			h := coretext.Hash(seed, &at)
+			if _, ok := seenStyled[h]; ok {
+				continue
+			}
+			seenStyled[h] = struct{}{}
+		}
 		var w Points
 		if tn.measures != nil {
-			w = tn.measures.Word(tn.engine, word, tn.text.Style)
+			w = tn.measures.Word(tn.engine, &at)
 		} else {
-			p := tn.engine.Prepare(&driver.AttributedText{Text: word, Style: tn.text.Style})
+			p := tn.engine.Prepare(&at)
 			w = p.Measure(Auto).Width
 			p.Release()
 		}
-		tn.minWidth = max(tn.minWidth, ceil(w, tn.ratio))
+		if w > 0 {
+			tn.minWidth = max(tn.minWidth, ceil(w, tn.ratio))
+		}
 	}
 	return tn.minWidth
 }
 
+// wordRange is one word of breakWords: its byte range in the text.
+type wordRange struct{ start, end int }
+
 // breakWords splits s where lines may break: after spaces and hyphens, and
 // around each Han, Kana and Hangul character, as most of Unicode's line
 // breaking rules allow. Trailing spaces hang, so words leave them out.
-func breakWords(s string) []string {
-	var words []string
+func breakWords(s string) []wordRange {
+	var words []wordRange
 	start := 0
 	cut := func(end int) {
 		if w := strings.TrimRight(s[start:end], " \t\n"); w != "" {
-			words = append(words, w)
+			words = append(words, wordRange{start, start + len(w)})
 		}
 		start = end
 	}
@@ -842,8 +952,7 @@ type inputNode struct {
 	themeSelection, themeCaret Color
 	lineH                      Points
 	// ratio is the device pixels per point its sizes round up to.
-	ratio   float32
-	lineFor driver.TextStyle
+	ratio float32
 	// noScale and maxScale limit the user's text size setting.
 	noScale  bool
 	maxScale float32
@@ -987,6 +1096,9 @@ func (t *Tree) resetMeasureCache() {
 // newTree returns an empty tree under root, numbered id, which becomes the graph's first unless one is.
 func newTree(root *Scope, text driver.TextEngine, id uint32) *Tree {
 	t := &Tree{root: root, rt: root.rt, id: id, text: text, nodes: []*node{nil}, measures: coretext.NewMeasureCache(), ratio: 1}
+	if tb, ok := unwrapPlatform(text).(driver.TextBatcher); ok {
+		t.textBatcher = tb
+	}
 	t.anim.t = t
 	if root.rt.tree != nil {
 		root.surf = t
@@ -1006,6 +1118,10 @@ func newTree(root *Scope, text driver.TextEngine, id uint32) *Tree {
 	// Prepared texts belong to this tree even when its platform will receive no final commit, as when an embedded engine stops.
 	root.addCleanup(func() { t.discard(t.view) })
 	if devtools.Available && root.rt.dev != nil {
+		// An app the automation agent drives makes every view its steps reach, below a scroll view's fold too: the agent keeps a model of the views the platform received (nsgotest's Batch), which a culled row has none of. NSH's test agent turns content culling off for the same reason (nsh-testing agent.rs, engine_started).
+		if devtools.Automation != nil {
+			t.SetViewPacing(false)
+		}
 		// An app that opens windows has a first tree of its own that shows no view (RootOptions.Windows): DevTools pages leave it out, while the automation's agent follows it for the app's alerts and main menu.
 		t.devSurface = &devSurface{t}
 		devtools.Register(t.devSurface, t.listed())
@@ -1268,6 +1384,8 @@ func environmentNeedsFullRound(previous, env Environment) bool {
 	previous.NotificationActions = env.NotificationActions
 	previous.NotificationReply = env.NotificationReply
 	previous.NotificationSound = env.NotificationSound
+	previous.NotificationIcon = env.NotificationIcon
+	previous.NotificationImage = env.NotificationImage
 	previous.CanQuickLook = env.CanQuickLook
 	previous.ScreenColor = env.ScreenColor
 	previous.DiscoverServices = env.DiscoverServices
@@ -1287,7 +1405,7 @@ func environmentNeedsFullRound(previous, env Environment) bool {
 // Size returns the surface size.
 func (t *Tree) Size() Size { return t.size }
 
-// Language returns the language the app shows (Env.Language): of its catalogs' languages, the one that suits the locale best, "" for an app without catalogs. The engine reads it for platform services that take a language only as they start, as WinSparkle does.
+// Language returns the language the app shows (Env.Language): of its catalogs' languages, the one that suits the locale best, "" for an app without catalogs.
 func (t *Tree) Language() string { return t.root.Env().Language() }
 
 // Changed reports whether a Commit would produce items.
@@ -1777,6 +1895,8 @@ func (t *Tree) bindStyle(cx *Scope, n *node, base Style, fn func() Style) {
 				n.style.Animated == nil && n.style.GroupStyle == nil &&
 				n.base.GroupStyle == nil && n.dyn.GroupStyle == nil &&
 				!n.base.hasStateStyles() && !n.dyn.hasStateStyles() &&
+				n.style.DeferredColors == nil && t.sscratch.DeferredColors == nil && !n.style.hasDeferredEffects() &&
+				!n.passed.SelectionColorDeferred.IsSet() &&
 				n.style.Color != 0 && t.sscratch.Color != 0 {
 				savedColor := t.sscratch.Color
 				t.sscratch.Color = n.dyn.Color
@@ -1791,8 +1911,11 @@ func (t *Tree) bindStyle(cx *Scope, n *node, base Style, fn func() Style) {
 						n.flags |= flagStyleOwned
 					}
 					n.style.Color = savedColor
-					n.passed.Color = savedColor
-					n.passed.paletteColor = false
+					// Other nodes can share the interned fields.
+					fields := *n.passed
+					fields.Color = savedColor
+					fields.paletteColor = false
+					n.passed = t.rt.internTextFields(fields)
 					n.text.stale = true
 					t.markTextResolve(n)
 					return
@@ -1802,6 +1925,7 @@ func (t *Tree) bindStyle(cx *Scope, n *node, base Style, fn func() Style) {
 		if n.dyn == nil {
 			n.dyn = new(Style)
 		}
+		t.sscratch.CursorImage = cloneCursorHeaders(t.sscratch.CursorImage)
 		*n.dyn = t.sscratch
 		t.readEnv(cx, n, n.base, n.dyn)
 		changed := t.restyle(n)
@@ -1929,6 +2053,7 @@ func (t *Tree) finishRestyle(n *node, z int, sticky bool, lines int, overflow El
 		}
 		if parent := n.nativeParent(); parent != nil {
 			t.reorder(parent)
+			delete(t.cull.cols, parent)
 		}
 	}
 	if n.style.Display != display && len(t.keys) > 0 {
@@ -2377,6 +2502,8 @@ func (t *Tree) mountView(cx *Scope, parent *node, v View) {
 	t.bindClasses(cx, n, v.Class, v.ClassFunc)
 	t.bindStyle(cx, n, v.Style, v.StyleFunc)
 	t.setViewParts(n, v)
+	t.bindActiveDescendant(cx, n, v.ActiveDescendant, v.ActiveDescendantFunc)
+	t.bindControls(cx, n, v.Controls, v.ControlsFunc)
 	t.bindAccessibility(cx, n, a11y{labelFunc: v.LabelFunc, hintFunc: v.HintFunc, descriptionFunc: v.AccessibilityDescriptionFunc, value: v.AccessibilityValue, expanded: v.Expanded, expandable: v.Expandable,
 		hidden: v.AccessibilityElementsHidden, actions: v.AccessibilityActions, actionsFunc: v.AccessibilityActionsFunc, accessible: v.Accessible,
 		important: v.ImportantForAccessibility})
@@ -2389,6 +2516,9 @@ func (t *Tree) mountView(cx *Scope, parent *node, v View) {
 	}
 	if files := v.Desktop.DragFiles; files != nil {
 		cx.renderEffect(func() { t.setDragFiles(n, files()) })
+	}
+	if val := v.Desktop.DragValue; val != nil {
+		cx.renderEffect(func() { t.setDragValue(n, val()) })
 	}
 	if v.Follow != nil {
 		t.bindFollow(cx, n, v)
@@ -2500,6 +2630,7 @@ func (t *Tree) setViewParts(n *node, v View) {
 		layout: v.OnLayout, contextMenu: v.OnContextMenu, touch: v.OnTouch, touchCapture: v.OnTouchCapture,
 		pan: v.OnPan, pinch: v.OnPinch, rotation: v.OnRotation, wheel: v.OnWheel,
 		fileEnter: v.OnFileDragEnter, fileLeave: v.OnFileDragLeave, fileDrop: v.OnFileDrop, dragFilesEnd: v.Desktop.OnDragFilesEnd,
+		dragValueEnd: v.Desktop.OnDragValueEnd, valueEnter: v.Desktop.OnValueDragEnter, valueMove: v.Desktop.OnValueDragMove, valueLeave: v.Desktop.OnValueDragLeave, valueDrop: v.Desktop.OnValueDrop,
 		focus: v.OnFocus, blur: v.OnBlur, keyDown: v.OnKeyDown, keyUp: v.OnKeyUp, transitionEnd: v.OnTransitionEnd,
 		action: v.OnAccessibilityAction})
 	if v.Responder != nil || n.nodeExtra != &zeroExtra {
@@ -2511,10 +2642,16 @@ func (t *Tree) setViewParts(n *node, v View) {
 	if v.MatchID != "" || n.nodeExtra != &zeroExtra {
 		n.ownExtra().match = v.MatchID
 	}
+	var dropValueTypes *[]string
+	if v.Desktop.OnValueDrop != nil && len(v.Desktop.DropValueTypes) > 0 {
+		types := slices.Clone(v.Desktop.DropValueTypes)
+		dropValueTypes = &types
+	}
 	n.setProps(driver.ViewProps{Role: v.Role, Label: v.Label, Hint: v.Hint, Description: v.AccessibilityDescription,
 		LiveRegion: liveRegion(v.Role, v.LiveRegion), TestID: v.TestID, MultiSelectable: v.MultiSelectable, WindowDrag: v.Desktop.WindowDrag, SelectionArea: v.Selectable, PointerEvents: v.PointerEvents, HitSlop: v.HitSlop,
-		DelayLongPress: v.DelayLongPress, NoFocus: v.NoFocus, Ripple: v.Android.Ripple,
-		PanActivation: v.PanActivation, PanScrollHandoff: v.PanScrollHandoff, DragFilesMove: v.Desktop.DragFilesMove})
+		DelayLongPress: v.DelayLongPress, NoFocus: v.NoFocus, FocusScope: v.FocusScope, Ripple: v.Android.Ripple,
+		PanActivation: v.PanActivation, PanScrollHandoff: v.PanScrollHandoff, DragFilesMove: v.Desktop.DragFilesMove,
+		DragValueMove: v.Desktop.DragValueMove, AcceptsValueDrop: v.Desktop.OnValueDrop != nil, DropValueTypes: dropValueTypes})
 	if v.IOS.BackdropMaterial != 0 || v.Android.Elevation != 0 || n.nodeExtra != &zeroExtra {
 		ex := n.ownExtra()
 		ex.material, ex.elevation = v.IOS.BackdropMaterial, v.Android.Elevation
@@ -2785,6 +2922,8 @@ func (t *Tree) inputSourced(v Input) (focus, blur func()) {
 func (t *Tree) mountInput(cx *Scope, parent *node, v Input) {
 	n := t.newNode(driver.KindInput, parent, cx)
 	t.setLabels(n, nil, v.LabelledBy)
+	t.bindActiveDescendant(cx, n, v.ActiveDescendant, v.ActiveDescendantFunc)
+	t.bindControls(cx, n, v.Controls, v.ControlsFunc)
 	t.setClasses(n, v.Class)
 	t.bindStyle(cx, n, v.Style, v.StyleFunc)
 	focus, blur := t.inputSourced(v)
@@ -2841,6 +2980,14 @@ func (t *Tree) mountInput(cx *Scope, parent *node, v Input) {
 			t.markResolve(n) // a multiline field measures it
 		})
 	}
+	if v.CompositionBox != nil {
+		cx.renderEffect(func() {
+			if b := v.CompositionBox(); b != in.config.CompositionBox {
+				in.config.CompositionBox = b
+				t.touch(n)
+			}
+		})
+	}
 	if v.ReadonlyFunc != nil {
 		cx.renderEffect(func() {
 			if r := v.ReadonlyFunc(); r != in.config.Readonly {
@@ -2889,6 +3036,7 @@ func (t *Tree) mountScroll(cx *Scope, parent *node, v Scroll) {
 		t.bindBool(cx, n, v.Busy, &n.ownProps().Busy)
 	}
 	t.setRef(n, v.Ref)
+	t.scrolls = append(t.scrolls, n)
 	n.ownExtra().scroll = &scrollNode{config: driver.ScrollConfig{Horizontal: v.Horizontal, HideIndicator: v.HideIndicator, WheelSpeed: v.WheelSpeed, WheelInvert: v.WheelInvert}, effects: v.EdgeEffects,
 		ownBar: v.Bar, hideIndicator: v.HideIndicator}
 	t.bindScrollSpec(cx, n, scrollSpec{behavior: v.Behavior, behaviorFunc: v.BehaviorFunc, offset: v.ContentOffset,
@@ -3030,6 +3178,13 @@ func (t *Tree) Dispatch(ev driver.Event) {
 			}
 		}
 		t.previewing, t.previewed = nil, 0
+		if t.backProgress != nil {
+			if ev.ID == 0 && ev.Phase == driver.GestureEnded {
+				t.finishBackProgress()
+			} else {
+				t.cancelBackProgress()
+			}
+		}
 		n := t.node(ev.ID)
 		// Escape on a view of an overlay is that overlay's, a confined owner's only while the focus is within it.
 		var overlay *node
@@ -3056,10 +3211,14 @@ func (t *Tree) Dispatch(ev driver.Event) {
 		return
 	case driver.EventBackCancelled:
 		t.previewing, t.previewed = nil, 0
+		t.cancelBackProgress()
 		t.peek(nil, nil)
 		return
+	case driver.EventBackProgress:
+		t.backProgressed(ev)
+		return
 	case driver.EventBackStarted:
-		moving, uncovered, scrim := t.backPreview()
+		moving, uncovered, scrim := t.backPreview(ev)
 		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemBackPreview, ID: moving, Uncovered: uncovered, Scrim: scrim})
 		t.changed = true
 		return
@@ -3105,10 +3264,7 @@ func (t *Tree) Dispatch(ev driver.Event) {
 		return
 	case driver.EventUpdate:
 		if state, ok := ev.Data.(*driver.UpdaterState); ok && state != nil {
-			// The platform's report leaves the core's own download progress as it is.
-			next, cur := updaterState(*state), t.rt.updater.GetUntracked()
-			next.Phase, next.Loaded, next.Total = cur.Phase, cur.Loaded, cur.Total
-			t.rt.updater.Set(next)
+			t.rt.updater.Set(reportedUpdaterState(*state, t.rt.updater.GetUntracked()))
 			return
 		}
 		if update, ok := ev.Data.(*driver.Update); ok && update != nil {
@@ -3404,9 +3560,9 @@ func (t *Tree) Dispatch(ev driver.Event) {
 		}
 	case driver.EventCompositionChange:
 		if in := n.input; in != nil && in.composition != nil {
-			c := Composition{Composing: !ev.Finished, Text: ev.Text}
+			c := Composition{Composing: !ev.Finished, Text: ev.Text, Clauses: ev.Clauses}
 			if ev.Finished {
-				c.Text = ""
+				c.Text, c.Clauses = "", nil
 			}
 			t.within(n.owner, func() {
 				if s := in.suggest; s != nil {
@@ -3519,11 +3675,45 @@ func (t *Tree) Dispatch(ev driver.Event) {
 			end := h.dragFilesEnd
 			t.within(n.owner, func() { end(DragOperation(ev.Index)) })
 		}
+	case driver.EventValueDragEnter:
+		if h.valueEnter != nil && !n.labelProps().Disabled {
+			t.within(n.owner, func() {
+				h.valueEnter(ValueDropEvent{Type: ev.Text, Position: ev.Point, PagePosition: ev.Page})
+			})
+		}
+	case driver.EventValueDragMove:
+		if h.valueMove != nil && !n.labelProps().Disabled {
+			t.within(n.owner, func() {
+				h.valueMove(ValueDropEvent{Type: ev.Text, Position: ev.Point, PagePosition: ev.Page})
+			})
+		}
+	case driver.EventValueDragLeave:
+		if h.valueLeave != nil {
+			t.within(n.owner, func() {
+				h.valueLeave(ValueDropEvent{Type: ev.Text, Position: ev.Point, PagePosition: ev.Page})
+			})
+		}
+	case driver.EventValueDrop:
+		if h.valueDrop != nil && !n.labelProps().Disabled {
+			var data []byte
+			if b, ok := ev.Data.([]byte); ok {
+				data = bytes.Clone(b)
+			}
+			t.within(n.owner, func() {
+				h.valueDrop(ValueDropEvent{Type: ev.Text, Data: data, Position: ev.Point, PagePosition: ev.Page})
+			})
+		}
+	case driver.EventDragValueEnd:
+		if h.dragValueEnd != nil {
+			end := h.dragValueEnd
+			t.within(n.owner, func() { end(DragOperation(ev.Index)) })
+		}
 	case driver.EventLoadStart:
 		call(h.loadStart)
 	case driver.EventLoadEnd:
 		call(h.loadEnd)
 	case driver.EventProgress:
+		t.rt.sawNonVideoProgress = true
 		if h.progress != nil {
 			t.within(n.owner, func() { h.progress(ev.Loaded, ev.Total) })
 		}
@@ -4125,6 +4315,9 @@ func (n *node) events() driver.EventMask {
 	}
 	if n.scroll != nil {
 		m |= n.scroll.events()
+	}
+	if n.list != nil && n.list.st.animateFollowEnd {
+		m |= maskOf(driver.EventScrollDragStart, driver.EventScrollEnd)
 	}
 	return m
 }

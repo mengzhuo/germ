@@ -380,6 +380,7 @@ features:
       - desktop/locales
       - i18n
       - icons/lucide
+      - image/svg
       - mobile
       - mobile/locales
       - nsgotest
@@ -537,13 +538,14 @@ features:
       - gameservices/verify
       - updater
       - updater/locales
+      - updater/updatehttp
       - updater/updatekey
     ci_workflows:
       - .github/workflows/check.yml
       - .github/workflows/test.yml
       - .github/workflows/quality.yml
     ci_gate: Cross-vetted in check.yml and verified with nsgotest fakes and cryptographic/appcast unit tests in test.yml; live cloud/vendor sandbox flows never block core releases.
-    test_gate: Isolated per-app nsgotest fakes, server-side attestation/receipt verifiers (attest/appattest, gameservices/verify), and Sparkle/WinSparkle/appcast unit tests.
+    test_gate: Isolated per-app nsgotest fakes, server-side attestation/receipt verifiers (attest/appattest, gameservices/verify), and updater, release-manifest and legacy-appcast unit tests.
     perf_gate: Network and I/O bound services with no frame-budget impact.
     compat_gate: All packages are stable in api-stability.yaml; unsupported targets deterministically return ErrUnsupported.
     docs:
@@ -661,15 +663,54 @@ features:
     ci_workflows:
       - .github/workflows/check.yml
       - .github/workflows/test.yml
-    ci_gate: Cross-vetted and verified via headless nsgotest fakes; macOS screen-recording permission hardware flows never block core releases.
-    test_gate: Per-app headless fake tests in nsgotest and macOS ScreenCaptureKit unit checks; other targets report ErrUnsupported.
+    ci_gate: Cross-vetted across all targets and verified via headless nsgotest fakes; hardware screen-recording permission and picker flows never block core releases.
+    test_gate: Per-app headless fake tests in nsgotest (enumerated and interactive picker flows) plus macOS, Windows, Linux and Web unit checks; mobile and non-Tier-1 targets report ErrUnsupported.
     perf_gate: No release-blocking performance budget until multi-platform capture matures.
-    compat_gate: "screencapture is experimental in api-stability.yaml (Experimental: doc marker) and currently macOS 14+ only."
+    compat_gate: "screencapture is experimental in api-stability.yaml (Experimental: doc marker) across macOS 14+, Windows, Linux and Web."
     docs:
       - ARCHITECTURE.md
       - docs/architecture/support-tiers.md
-    notes: Display/window BGRA frame streaming and H.264/HEVC recording via ScreenCaptureKit and AVAssetWriter on macOS 14+.
+    notes: Display/window enumeration, BGRA frame streaming (`Frames`), interactive system-picker capture (`PickFrames`) on macOS 14+, Windows (`Windows.Graphics.Capture`), Linux (`org.freedesktop.portal.ScreenCast` + PipeWire/GStreamer) and Web (`getDisplayMedia`), plus H.264/HEVC recording (`Record`) on macOS 14+.
 
+  camera_streaming:
+    tier: experimental
+    blocks_release: false
+    owner: platform-experimental
+    module_boundary: extraction-candidate
+    packages:
+      - camera
+    ci_workflows:
+      - .github/workflows/check.yml
+      - .github/workflows/test.yml
+    ci_gate: Cross-vetted across all targets and verified via headless nsgotest fakes, format/wire unit tests and Android JVM CameraStream checks; physical camera hardware flows never block core releases.
+    test_gate: Per-app headless fake tests in nsgotest, pixel-format conversion and Android wire/Java unit tests, and platform-gated tests on Tier 1 targets; non-Tier-1 targets report ErrUnsupported.
+    perf_gate: Bounded in-flight frame delivery and drop-oldest backpressure verified by unit tests; no release-blocking hardware perf budget until camera stabilizes.
+    compat_gate: "camera is experimental in api-stability.yaml (Experimental: doc marker), covering Tier 1 targets (macOS, iOS, Windows, Linux, Android, web) and returning ErrUnsupported elsewhere."
+    docs:
+      - ARCHITECTURE.md
+      - docs/architecture/camera.md
+      - docs/architecture/support-tiers.md
+    notes: Cross-platform real-time raw camera frame streaming (NV12/I420/BGRA/RGBA) via AVFoundation, Media Foundation, XDG Camera Portal/GStreamer, Android Camera2/ImageReader and browser MediaDevices.
+
+  full_duplex_voice:
+    tier: experimental
+    blocks_release: false
+    owner: core-maintainers
+    module_boundary: core-repo
+    packages:
+      - audio/voice
+    ci_workflows:
+      - .github/workflows/check.yml
+      - .github/workflows/test.yml
+    ci_gate: Cross-vetted across all targets and verified via unit tests, per-app nsgotest headless fakes, and Android wire/Java checks; physical microphone/speaker AEC measurements never block core releases.
+    test_gate: Unit tests in audio/voice, per-app nsgotest headless fake suites, and Android protocol/Java verification; non-Tier-1 targets return voice.ErrUnsupported.
+    perf_gate: No release-blocking performance budget until hardware round-trip and AEC convergence baselines mature.
+    compat_gate: "audio/voice is experimental in api-stability.yaml (Experimental: doc marker) across Tier 1 targets (macOS, iOS, Android, Windows, Linux and Web)."
+    docs:
+      - ARCHITECTURE.md
+      - docs/architecture/audio.md
+      - docs/architecture/support-tiers.md
+    notes: Synchronized full-duplex voice I/O with OS 3A (AEC/NS/AGC) capability reporting and explicit raw-duplex fallback on Tier 1 targets (Apple VoiceProcessingIO, Android VOICE_COMMUNICATION AudioRecord/AudioTrack + AudioEffects, Web getUserMedia + AudioWorklet, Windows WASAPI communications duplex + optional IAcousticEchoCancellationControl, Linux GStreamer webrtcdsp with PulseAudio raw-duplex fallback).
   app_automation_mcp:
     tier: experimental
     blocks_release: false

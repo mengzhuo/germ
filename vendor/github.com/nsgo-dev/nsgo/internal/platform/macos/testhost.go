@@ -84,12 +84,8 @@ func offscreenGuard(errorf func(string, ...any)) func(*driver.MountBatch) bool {
 			return false
 		}
 		for i := range b.Items {
-			if it := &b.Items[i]; !offscreenItem(it) {
+			if op := offscreenRefusal(&b.Items[i]); op != "" {
 				failed = true
-				op := it.Kind.String()
-				if it.Kind == driver.ItemCreate {
-					op += " " + it.View.String()
-				}
 				errorf("nsgotest: %s is unavailable with -offscreen", op)
 				return false
 			}
@@ -100,32 +96,58 @@ func offscreenGuard(errorf func(string, ...any)) func(*driver.MountBatch) bool {
 
 // Limit offscreen tests to a single ordinary window and local view updates.
 // A new platform service must never open system UI by default.
-func offscreenItem(it *driver.MountItem) bool {
+// An empty string accepts the item. Report names only, never view data.
+func offscreenRefusal(it *driver.MountItem) string {
 	switch it.Kind {
 	case driver.ItemOpenSurface:
 		w := it.Surface()
-		return w != nil && w.Kind == driver.SurfaceWindow && w.Main && !w.Maximized && w.Parent == 0 && !w.ParentMain
+		if w != nil && w.Kind == driver.SurfaceWindow && w.Main && !w.Maximized && w.Parent == 0 && !w.ParentMain {
+			return ""
+		}
 	case driver.ItemWindow:
 		// The engine matches the title bar to the top of the content.
-		return it.Window() != nil && it.Window().Action == driver.WindowSetBackground
+		if it.Window() != nil && it.Window().Action == driver.WindowSetBackground {
+			return ""
+		}
 	case driver.ItemCreate:
 		switch it.View {
 		case driver.KindView, driver.KindText, driver.KindScroll, driver.KindImage, driver.KindCanvas:
-			return true
+			return ""
 		}
+		return it.Kind.String() + " " + it.View.String()
 	case driver.ItemViewProps:
 		p := it.ViewProps
-		return p == nil || (!p.BeyondWindow && !p.SelectionArea && p.WindowDrag != driver.WindowDragOn && p.DragFiles == nil)
+		switch {
+		case p == nil:
+			return ""
+		case p.BeyondWindow:
+			return it.Kind.String() + " BeyondWindow"
+		case p.SelectionArea:
+			return it.Kind.String() + " SelectionArea"
+		case p.WindowDrag == driver.WindowDragOn:
+			return it.Kind.String() + " WindowDragOn"
+		case p.DragFiles != nil:
+			return it.Kind.String() + " DragFiles"
+		case p.DragValue != nil:
+			return it.Kind.String() + " DragValue"
+		case p.AcceptsValueDrop:
+			return it.Kind.String() + " AcceptsValueDrop"
+		}
+		return ""
+	case driver.ItemHistory, driver.ItemBlockNative:
+		// A drag claims the touch and shows a cancellable overlay. The
+		// macOS surface ignores both notifications.
+		return ""
 	case driver.ItemInsert, driver.ItemRemove, driver.ItemDelete, driver.ItemFrame, driver.ItemViewStyle,
 		driver.ItemText, driver.ItemEvents, driver.ItemScrollConfig, driver.ItemScrollContent, driver.ItemImage,
 		driver.ItemScrollTo, driver.ItemCanvas, driver.ItemKeymap, driver.ItemTitle, driver.ItemAnimation,
-		driver.ItemZoomTo, driver.ItemImageInfo, driver.ItemSelection, driver.ItemScrollBy, driver.ItemStickyCells,
+		driver.ItemZoomTo, driver.ItemImageInfo, driver.ItemSelection, driver.ItemInsertText, driver.ItemScrollBy, driver.ItemStickyCells,
 		driver.ItemAccessibilityLabel, driver.ItemOverflow, driver.ItemAppearance, driver.ItemDirection,
 		driver.ItemKeepImage, driver.ItemReleaseImage, driver.ItemReleaseOffscreen, driver.ItemClearTextSelection,
 		driver.ItemStatusBar:
-		return true
+		return ""
 	}
-	return false
+	return it.Kind.String()
 }
 
 func (t *testSurface) RequestQuit(id uint32, forced bool) {
@@ -149,7 +171,7 @@ func startTest(app engine.App, opts Options, test *testWindow) *surface {
 		monitor = engine.NewPerfMonitor()
 		ownPerf = monitor
 	}
-	eopts := engine.Options{ReadAsset: imageload.ReadAsset, Environment: s.env, NetworkWatcher: apple.NetworkWatcher{}, EnvProbe: macEnvProbe{}, Perf: monitor, Thread: apple.RaiseThread, Appearance: opts.Appearance,
+	eopts := engine.Options{ReadAsset: imageload.ReadAsset, ReadAssetProgress: imageload.ReadAssetProgress, Environment: s.env, NetworkWatcher: apple.NetworkWatcher{}, EnvProbe: macEnvProbe{}, Perf: monitor, Thread: apple.RaiseThread, Appearance: opts.Appearance,
 		Secrets: apple.Keychain{}, Windows: &engine.WindowOptions{Title: opts.Title, Width: opts.Width, Height: opts.Height}}
 	eopts.SetDirs(engine.AppDirs(opts.ID))
 	eopts.UserDir = engine.SystemUserDir(nil)

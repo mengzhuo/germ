@@ -269,6 +269,14 @@ func (o observed) answerScan(it driver.MountItem) {
 // App builds the root's content once.
 type App = func(cx *core.Scope) core.Node
 
+// Host, Tokens and WindowOptions are core's, for backends.
+type (
+	WindowOptions = core.WindowOptions
+	Host          = core.Host
+	HostCall      = core.HostCall
+	Tokens        = core.Tokens
+)
+
 // Options configure an engine.
 type Options struct {
 	// CheckCommits enables full-layout diagnostics for this engine only. In a test or development build it also checks that only the engine's goroutine touches its graph, and it re-panics an internal fault after the fault's cleanup, so a test fails rather than only reporting it.
@@ -303,8 +311,12 @@ type Options struct {
 	Secrets driver.SecretStore
 	// ReadAsset supplies core's bundled file reader.
 	ReadAsset func(context.Context, string) ([]byte, error)
+	// ReadAssetProgress supplies core's progress-reporting bundled file reader.
+	ReadAssetProgress func(context.Context, string, func(loaded, total int64)) ([]byte, error)
 	// DataDir, CacheDir and LogsDir are the app's directories, made when the engine starts; "" where the target has none.
 	DataDir, CacheDir, LogsDir string
+	// ConfigDir is the app's configuration directory, made when the engine starts: AppConfigDir on Linux, DataDir elsewhere.
+	ConfigDir string
 	// UserDir answers core.Scope.UserDir; nil where the target has no folders of the user's. Desktops pass SystemUserDir.
 	UserDir func(core.StandardDir) string
 	// Appearance is the appearance the app starts in, forced as
@@ -334,7 +346,9 @@ type Options struct {
 	// cores raises its priority here.
 	Thread func()
 	// Observe sees each batch of every surface before the platform does, Event each event the platform reports, and FrameRate each preferred frame rate change, with the surface's number (0 for the first), as a test host follows the app; Pin turns each environment the platform reports into the app's. None may block.
-	Observe   func(surface uint32, b *driver.MountBatch)
+	Observe func(surface uint32, b *driver.MountBatch)
+	// AllViews keeps view pacing and culling off, as Observe does, for a platform's own native tests.
+	AllViews  bool
 	Event     func(surface uint32, ev driver.Event)
 	FrameRate func(surface uint32, rate core.FrameRateRange)
 	Pin       func(driver.Environment) driver.Environment
@@ -351,17 +365,13 @@ type Options struct {
 	Answer func(surface uint32, it *driver.MountItem, dispatch func(driver.Event)) bool
 	// LogPerf logs Perf's readings once a second while the engine runs.
 	LogPerf bool
+	// PerfMark is a test host's (testhost.Options.PerfMark): it takes, as the
+	// app starts, a function that partitions Perf at a mark boundary and logs
+	// the mark line in strict order with LogPerf snapshots.
+	PerfMark func(mark func(string))
 	// Queue configures message queue batching and backpressure observability.
 	Queue QueueOptions
 }
-
-// Host, Tokens and WindowOptions are core's, for backends.
-type (
-	WindowOptions = core.WindowOptions
-	Host          = core.Host
-	HostCall      = core.HostCall
-	Tokens        = core.Tokens
-)
 
 // NewHost returns a new channel to an embedding host (core.NewHost).
 func NewHost() *Host { return core.NewHost() }
@@ -376,7 +386,7 @@ type HostOptions struct {
 	// OnError hears each failure the app does not catch, after the log,
 	// on the engine goroutine; it must not block.
 	OnError func(error)
-	// DataDir is the app's data directory, its storage's, instead of the system's for the app's ID; its logs directory goes in DataDir/logs.
+	// DataDir is the app's data directory, its storage's, instead of the system's for the app's ID; its logs directory goes in DataDir/logs and its configuration directory in DataDir.
 	DataDir string
 }
 
@@ -475,6 +485,11 @@ type runner struct {
 	graph atomic.Int64
 	// commits tracks per-surface commit, native-apply, and presentation sequence numbers.
 	commits commitTracker
+	// perf and perfLogMu serialize phase marks with periodic LogPerf snapshots.
+	perf           *PerfMonitor
+	logPerfEnabled bool
+	perfLogMu      sync.Mutex
+	perfTickReset  chan struct{}
 }
 
 type shutdownMode uint8
@@ -530,6 +545,28 @@ func (m message) isFence() bool {
 	return m.synced != nil || m.stepFrame != nil || len(m.resized) > 0
 }
 
+// isProgressEventMessage reports whether m is a plain event dispatch carrying
+// a periodic media playback progress tick (a playing video's EventProgress or
+// an audio player's AudioProgress). Image download progress carries Loaded or
+// Total bytes (and core also disqualifies any non-video EventProgress node).
+func isProgressEventMessage(m message) bool {
+	if m.synced != nil || m.stepFrame != nil || m.frame || m.fn != nil || m.hidden != nil ||
+		m.tokens != nil || m.fonts || m.attach != nil || m.remount != nil || m.surfaceErr != nil ||
+		m.detach || m.frameWindow != frameWindowUnknown || m.resize != nil || m.env != nil ||
+		m.at != nil || m.keyDown != nil {
+		return false
+	}
+	switch m.event.Kind {
+	case driver.EventProgress:
+		return m.event.Loaded == 0 && m.event.Total == 0
+	case driver.EventAudio:
+		ae, ok := m.event.Data.(*driver.AudioEvent)
+		return ok && ae != nil && ae.Phase == driver.AudioProgress
+	default:
+		return false
+	}
+}
+
 const (
 	keyDownPending uint32 = iota
 	keyDownRunning
@@ -576,6 +613,9 @@ func Start(p Platform, app App, opts Options) *Engine {
 		maxBatchDuration: opts.Queue.MaxBatchDuration,
 		softLimit:        opts.Queue.SoftLimit,
 		onBackpressure:   opts.Queue.OnBackpressure,
+		perf:             opts.Perf,
+		logPerfEnabled:   opts.LogPerf,
+		perfTickReset:    make(chan struct{}, 1),
 	}}
 	var tokens Tokens
 	if hs := opts.Host.Settings; hs != nil {
@@ -585,6 +625,7 @@ func Start(p Platform, app App, opts Options) *Engine {
 	if dir := opts.Host.DataDir; dir != "" && opts.Observe == nil {
 		opts.DataDir = dir
 		opts.LogsDir = filepath.Join(dir, "logs")
+		opts.ConfigDir = dir
 		opts.Storage = OpenFileStorage(dir)
 	}
 	e.raw = opts.Environment
@@ -594,6 +635,9 @@ func Start(p Platform, app App, opts Options) *Engine {
 	}
 	if binder, ok := unwrapPlatform(p).(EngineBinder); ok {
 		binder.BindEngine(e)
+	}
+	if opts.PerfMark != nil {
+		opts.PerfMark(e.MarkPerf)
 	}
 	go e.run(p, app, opts, tokens)
 	if opts.LogPerf && opts.Perf != nil {
@@ -605,6 +649,28 @@ func Start(p Platform, app App, opts Options) *Engine {
 	return e
 }
 
+// MarkPerf partitions the engine's PerfMonitor at a phase boundary, flushes
+// any unlogged samples of the ending marked phase when LogPerf is enabled,
+// and logs the mark line in strict order with periodic perf snapshots.
+func (e *Engine) MarkPerf(name string) {
+	e.perfLogMu.Lock()
+	defer e.perfLogMu.Unlock()
+	if m := e.perf; m != nil {
+		if e.logPerfEnabled {
+			if snap, ok := m.markAndFlush(name); ok {
+				logging.Infof("nsgo: perf %v", snap)
+			}
+		} else {
+			m.Mark(name)
+		}
+		select {
+		case e.perfTickReset <- struct{}{}:
+		default:
+		}
+	}
+	logging.Infof("nsgo: perf mark %v", name)
+}
+
 // logPerf logs m's readings once a second until the engine closes.
 func (e *Engine) logPerf(m *PerfMonitor) {
 	tick := time.NewTicker(time.Second)
@@ -613,8 +679,25 @@ func (e *Engine) logPerf(m *PerfMonitor) {
 		select {
 		case <-e.done:
 			return
+		case <-e.perfTickReset:
+			tick.Reset(time.Second)
 		case <-tick.C:
-			logging.Infof("nsgo: perf %v", m.Snapshot())
+			e.perfLogMu.Lock()
+			select {
+			case <-e.done:
+				e.perfLogMu.Unlock()
+				return
+			default:
+			}
+			select {
+			case <-e.perfTickReset:
+				tick.Reset(time.Second)
+				e.perfLogMu.Unlock()
+				continue
+			default:
+			}
+			logging.Infof("nsgo: perf %v", m.snapshotForLog())
+			e.perfLogMu.Unlock()
 		}
 	}
 }
@@ -712,7 +795,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 	if opts.Thread != nil {
 		opts.Thread()
 	}
-	for _, dir := range []string{opts.DataDir, opts.CacheDir, opts.LogsDir} {
+	for _, dir := range []string{opts.DataDir, opts.CacheDir, opts.LogsDir, opts.ConfigDir} {
 		if dir == "" {
 			continue
 		}
@@ -841,22 +924,25 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				})
 			}
 		},
-		Storage:      opts.Storage,
-		Secrets:      opts.Secrets,
-		ReadAsset:    opts.ReadAsset,
-		DataDir:      opts.DataDir,
-		CacheDir:     opts.CacheDir,
-		LogsDir:      opts.LogsDir,
-		UserDir:      opts.UserDir,
-		Host:         opts.Host.Channel,
-		Windows:      opts.Windows,
-		PlatformMain: opts.PlatformMain,
-		HotKeys:      opts.HotKeys,
-		Tray:         opts.Tray,
+		Storage:           opts.Storage,
+		Secrets:           opts.Secrets,
+		ReadAsset:         opts.ReadAsset,
+		ReadAssetProgress: opts.ReadAssetProgress,
+		DataDir:           opts.DataDir,
+		CacheDir:          opts.CacheDir,
+		LogsDir:           opts.LogsDir,
+		ConfigDir:         opts.ConfigDir,
+		UserDir:           opts.UserDir,
+		Host:              opts.Host.Channel,
+		Windows:           opts.Windows,
+		PlatformMain:      opts.PlatformMain,
+		HotKeys:           opts.HotKeys,
+		Tray:              opts.Tray,
 		Updater: core.UpdaterState{Managed: core.UpdaterManaged(opts.Updater.Managed), Store: opts.Updater.Store,
-			NativePreferences: opts.Updater.NativePreferences, AutomaticChecks: opts.Updater.AutomaticChecks,
+			NativePreferences: opts.Updater.NativePreferences, ReadsManifest: opts.Updater.ReadsManifest, AutomaticChecks: opts.Updater.AutomaticChecks,
 			AutomaticDownloads: opts.Updater.AutomaticDownloads, Channel: opts.Updater.Channel, Available: opts.Updater.Available, Notes: opts.Updater.Notes,
-			LastCheck: opts.Updater.LastCheck, CheckInterval: opts.Updater.CheckInterval},
+			LastCheck: opts.Updater.LastCheck, CheckInterval: opts.Updater.CheckInterval, Origin: opts.Updater.Origin, Legacy: (*core.UpdaterPreferences)(opts.Updater.Legacy)},
+		UpdaterMirrors: opts.Updater.Mirrors,
 		NetworkWatcher: opts.NetworkWatcher,
 		EnvProbe:       e.wrapEnvProbe(opts.EnvProbe),
 	})
@@ -887,7 +973,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 		if _, ok := p.(SharedMounter); ok && opts.Observe == nil {
 			s.commit = t.CommitShared
 		}
-		if opts.Observe != nil {
+		if opts.Observe != nil || opts.AllViews {
 			// A test's steps reach every view, as NSH's test drivers.
 			t.SetViewPacing(false)
 		}
@@ -1064,6 +1150,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 		executed := 0
 		timeBudget := e.maxBatchDuration
 		timeSplit := false
+		var passProgress, passOther bool
 		// Keep every executed resize and sync wait until this pass commits, including resizes for a surface that closed or has not attached yet. A fault closes them too.
 		for i := 0; i < len(taken); i++ {
 			if i > 0 && timeBudget > 0 && time.Since(passStart) >= timeBudget {
@@ -1083,6 +1170,13 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				taken[i].synced = nil
 			}
 			executed++
+			if m.synced == nil {
+				if isProgressEventMessage(m) {
+					passProgress = true
+				} else {
+					passOther = true
+				}
+			}
 			switch {
 			case m.synced != nil:
 				continue
@@ -1222,7 +1316,11 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 			}
 		}
 		commitStart := time.Now()
+		if passProgress && !passOther {
+			tree.SetCommitProgressOnly(true)
+		}
 		committed := commit(start)
+		tree.SetCommitProgressOnly(false)
 		commitDur := time.Since(commitStart)
 		requestFrames()
 		for _, done := range pending {
@@ -1314,8 +1412,8 @@ func (e *Engine) push(m message) bool {
 	return true
 }
 
-// enqueue queues m for the engine's next pass in O(1) using an indexed coalescing
-// table partitioned by causal segment epochs. Within a barrier-free segment, a
+// enqueue queues m for the engine's next pass in amortized O(1) using a
+// coalescing index partitioned by causal segment epochs. Within a segment, a
 // mergeable event replaces one of the same kind for the same view, a resize and
 // environment for the same surface merge into one atomic batch (preserving all
 // resize waiters), wheel turns with matching precision and modifiers accumulate
@@ -1354,22 +1452,9 @@ func (e *Engine) enqueue(m message) bool {
 	e.stats.enqueued++
 	e.stats.recordClass(class)
 
-	merged := false
-	if barrier {
-		e.segmentEpoch++
-	} else if key.kind != coalesceNone && e.coalesceIndex != nil {
-		if entry, ok := e.coalesceIndex[key]; ok && entry.epoch == e.segmentEpoch && entry.seq >= e.headSeq {
-			idx := e.head + int(entry.seq-e.headSeq)
-			wasFence := e.queue[idx].isFence()
-			mergeMessage(&e.queue[idx], m, key.kind)
-			if !wasFence && e.queue[idx].isFence() {
-				e.fenceCount++
-			}
-			e.stats.coalesced++
-			merged = true
-		}
-	}
-	if !merged {
+	if key.kind != coalesceNone && e.mergeLocked(key, &m) {
+		e.stats.coalesced++
+	} else {
 		seq := e.headSeq + uint64(len(e.queue)-e.head)
 		e.queue = append(e.queue, m)
 		if m.isFence() {
@@ -1381,6 +1466,9 @@ func (e *Engine) enqueue(m message) bool {
 			}
 			e.coalesceIndex[key] = coalesceEntry{seq: seq, epoch: e.segmentEpoch}
 		}
+	}
+	if barrier {
+		e.segmentEpoch++
 	}
 
 	depth := e.depthLocked()
@@ -1530,26 +1618,23 @@ func (e *Engine) DispatchBeforeFrame(ev driver.Event) {
 
 // DispatchKeyDown reports EventKeyDown ev and waits for the engine to run the
 // view's OnKeyDown, after what is queued before it, returning whether it
-// consumed the key: the platform calls it on its main thread before matching
-// the keymap, which a consumed key skips. It returns false once the engine has
-// ended. It must not be called from the engine goroutine.
-//
-// Callers that require a bounded wait budget or cancellation should use
-// DispatchKeyDownContext or DispatchKeyDownTimeout instead.
+// consumed the key. It returns false once the engine has ended. This wait is
+// unbounded: native UI threads must use DispatchKeyDownContext or
+// DispatchKeyDownTimeout instead. Never call it from the engine goroutine.
 func (e *Engine) DispatchKeyDown(ev driver.Event) bool {
 	consumed, _ := e.DispatchKeyDownContext(context.Background(), ev)
 	return consumed
 }
 
 // DispatchKeyDownTimeout reports EventKeyDown ev and waits at most timeout for
-// the engine's OnKeyDown answer (DispatchKeyDownContext). If timeout elapses
-// before the engine begins executing ev, the queued key down is atomically
-// cancelled so it will not run later. It must not be called from the engine
-// goroutine.
-func (e *Engine) DispatchKeyDownTimeout(ev driver.Event, timeout time.Duration) (bool, error) {
+// the engine's OnKeyDown answer. A timeout leaves the key unconsumed. If the
+// engine already claimed the down, reported is true even on timeout: the
+// platform still owes it a key up. Otherwise cancellation skips the down.
+// It must not be called from the engine goroutine.
+func (e *Engine) DispatchKeyDownTimeout(ev driver.Event, timeout time.Duration) (consumed, reported bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return e.DispatchKeyDownContext(ctx, ev)
+	return e.dispatchKeyDown(ctx, ev)
 }
 
 // DispatchKeyDownContext reports EventKeyDown ev and waits for the engine's
@@ -1559,51 +1644,48 @@ func (e *Engine) DispatchKeyDownTimeout(ev driver.Event, timeout time.Duration) 
 // never executed later. Returns ErrEngineStopped if the engine stopped before
 // answering. It must not be called from the engine goroutine.
 func (e *Engine) DispatchKeyDownContext(ctx context.Context, ev driver.Event) (bool, error) {
+	consumed, _, err := e.dispatchKeyDown(ctx, ev)
+	return consumed, err
+}
+
+func (e *Engine) dispatchKeyDown(ctx context.Context, ev driver.Event) (consumed, reported bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		e.recordKeyDownCancelled(0, false)
-		return false, err
+		return false, false, err
 	}
 	req := e.enqueueKeyDown(ev)
 	if req == nil {
-		return false, ErrEngineStopped
+		return false, false, ErrEngineStopped
 	}
 	select {
-	case consumed := <-req.done:
-		if req.state.Load() == keyDownAborted {
-			return false, ErrEngineStopped
-		}
-		return consumed, nil
+	case consumed = <-req.done:
 	case <-ctx.Done():
 		if req.state.CompareAndSwap(keyDownPending, keyDownCancelled) {
 			e.recordKeyDownCancelled(time.Since(req.enqueuedAt), true)
-			return false, ctx.Err()
+			return false, false, ctx.Err()
 		}
 		// The engine already claimed req; return the answer if ready, otherwise
 		// return ctx.Err() immediately to honor the caller's wait budget.
 		select {
-		case consumed := <-req.done:
-			if req.state.Load() == keyDownAborted {
-				return false, ErrEngineStopped
-			}
-			return consumed, nil
+		case consumed = <-req.done:
 		default:
 			e.recordKeyDownCancelled(0, false)
-			return false, ctx.Err()
+			return false, req.state.Load() == keyDownRunning, ctx.Err()
 		}
 	case <-e.exited:
 		select {
-		case consumed := <-req.done:
-			if req.state.Load() == keyDownAborted {
-				return false, ErrEngineStopped
-			}
-			return consumed, nil
+		case consumed = <-req.done:
 		default:
-			return false, ErrEngineStopped
+			return false, false, ErrEngineStopped
 		}
 	}
+	if req.state.Load() == keyDownAborted {
+		return false, false, ErrEngineStopped
+	}
+	return consumed, true, nil
 }
 
 // DispatchKeyDownAsync queues a down before returning its buffered answer. A
@@ -2002,6 +2084,13 @@ func (e *Engine) close(mode shutdownMode) {
 	e.once.Do(func() {
 		e.shutdown = mode
 		close(e.done)
+		if e.logPerfEnabled && e.perf != nil {
+			e.perfLogMu.Lock()
+			if snap, ok := e.perf.flushMarked(); ok {
+				logging.Infof("nsgo: perf %v", snap)
+			}
+			e.perfLogMu.Unlock()
+		}
 	})
 	if mode == shutdownTest {
 		<-e.exited

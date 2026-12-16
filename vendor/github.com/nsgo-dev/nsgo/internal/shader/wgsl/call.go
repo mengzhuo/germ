@@ -18,7 +18,7 @@ func (c *checker) call(x *callExpr, out *[]shaderir.Stmt, asStmt bool) value {
 	if sym := c.scope.lookup(name); sym != nil {
 		switch sym.kind {
 		case symFn:
-			return c.callFn(sym.fn, x, out)
+			return c.callFn(sym.fn, x, out, asStmt)
 		case symType:
 			if sym.alias != nil {
 				c.resolveAlias(sym)
@@ -67,10 +67,7 @@ func (c *checker) call(x *callExpr, out *[]shaderir.Stmt, asStmt bool) value {
 		return c.intrinsic(x, out)
 	}
 	if f := builtin(name); f != nil {
-		args := make([]value, len(x.args))
-		for i, a := range x.args {
-			args[i] = c.expr(a, out)
-		}
+		args := c.evalExprList(x.args, out)
 		return f(c, args, x.fn.pos, out)
 	}
 	if c.pipeline {
@@ -78,6 +75,9 @@ func (c *checker) call(x *callExpr, out *[]shaderir.Stmt, asStmt bool) value {
 			return v
 		}
 		if v, ok := c.pipelineAtomicBuiltin(name, x, out); ok {
+			return v
+		}
+		if v, ok := c.pipelineRayQueryBuiltin(name, x, out); ok {
 			return v
 		}
 	}
@@ -88,23 +88,79 @@ func (c *checker) call(x *callExpr, out *[]shaderir.Stmt, asStmt bool) value {
 	return value{}
 }
 
-func (c *checker) callFn(f *fnInfo, x *callExpr, out *[]shaderir.Stmt) value {
+func (c *checker) callFn(f *fnInfo, x *callExpr, out *[]shaderir.Stmt, asStmt bool) value {
 	if c.inInit {
 		fail(x.at(), "a var<private> initializer must be a constant expression")
 	}
 	if len(x.args) != len(f.params) {
 		fail(x.at(), "%s takes %d arguments, not %d", f.decl.name, len(f.params), len(x.args))
 	}
-	args := []shaderir.Expr{{Type: shaderir.FunctionExpr, Index: f.index}}
-	for i, a := range x.args {
-		v := c.convert(c.expr(a, out), f.params[i], a.at())
-		args = append(args, c.ir(v))
-	}
 	if c.cur == nil {
 		fail(x.at(), "the call is not a constant")
 	}
+	args := []shaderir.Expr{{Type: shaderir.FunctionExpr, Index: f.index}}
+	type evalArg struct {
+		v      value
+		frozen bool
+	}
+	evalArgs := make([]evalArg, len(x.args))
+	var seenRoots map[ptrRoot]bool
+	hasPtrParam := false
+	for i, a := range x.args {
+		var argPre []shaderir.Stmt
+		v := c.convert(c.expr(a, &argPre), f.params[i], a.at())
+		if len(argPre) > 0 {
+			for j := range i {
+				if !evalArgs[j].frozen && f.params[j].k != kPtr {
+					evalArgs[j].v = c.snapshotValue(evalArgs[j].v, out)
+					evalArgs[j].frozen = true
+				}
+			}
+			*out = append(*out, argPre...)
+		}
+		if f.params[i].k == kPtr {
+			hasPtrParam = true
+			if !v.mutable {
+				fail(a.at(), "pointer argument must be writable")
+			}
+			if v.root.kind != rootNone {
+				if seenRoots == nil {
+					seenRoots = map[ptrRoot]bool{}
+				}
+				rootKey := ptrRoot{kind: v.root.kind, index: v.root.index}
+				if seenRoots[rootKey] {
+					fail(a.at(), "pointer arguments to %s alias the same variable %s", f.decl.name, v.root.name)
+				}
+				seenRoots[rootKey] = true
+				if v.root.kind == rootPrivate {
+					c.cur.info.privatePtrCalls = append(c.cur.info.privatePtrCalls, privatePtrCall{
+						callee:  f,
+						privIdx: v.root.index,
+						name:    v.root.name,
+						pos:     a.at(),
+					})
+				}
+			}
+			v.e = c.freezePointerExpr(c.ir(v), out)
+			evalArgs[i] = evalArg{v: v, frozen: true}
+		} else {
+			evalArgs[i] = evalArg{v: v}
+		}
+	}
+	for _, ea := range evalArgs {
+		args = append(args, c.ir(ea.v))
+	}
 	c.cur.info.calls = append(c.cur.info.calls, f)
-	return value{t: f.ret, e: mk(shaderir.Expr{Type: shaderir.Call, Exprs: args}, f.ret)}
+	callExpr := mk(shaderir.Expr{Type: shaderir.Call, Exprs: args}, f.ret)
+	if hasPtrParam && !asStmt && f.ret.k != kNone {
+		// Hoist calls with pointer arguments so evaluation order is left-to-right
+		// and backends that lower packed fields or matrix columns via copy-in/copy-out
+		// always see a top-level statement.
+		tmp := c.newLocal(f.ret)
+		*out = append(*out, assign(local(tmp, f.ret), callExpr))
+		return value{t: f.ret, e: local(tmp, f.ret)}
+	}
+	return value{t: f.ret, e: callExpr}
 }
 
 // intrinsic reads what only the built-ins' source may: a picture's texel
@@ -142,7 +198,7 @@ func (c *checker) construct(t ty, x *callExpr, out *[]shaderir.Stmt) value {
 	case kMat:
 		return c.matrix(t, x, out)
 	case kArray:
-		if containsAtomic(t) {
+		if !isConstructible(t) {
 			fail(x.at(), "cannot construct %s directly", t)
 		}
 		return c.arrayOf(&t, x, out)
@@ -251,10 +307,9 @@ func foldConvert(x constant.Value, from, to kind, pos int) constant.Value {
 // vector constructs t, whose components' type is inferred from the
 // arguments unless typed.
 func (c *checker) vector(t ty, typed bool, x *callExpr, out *[]shaderir.Stmt) value {
-	args := make([]value, len(x.args))
+	args := c.evalExprList(x.args, out)
 	count := 0
 	for i, a := range x.args {
-		args[i] = c.expr(a, out)
 		switch args[i].t.k {
 		case kVec:
 			count += args[i].t.n
@@ -469,12 +524,14 @@ func (c *checker) matrix(t ty, x *callExpr, out *[]shaderir.Stmt) value {
 		return v
 	case len(x.args) == t.n:
 		col := vec(kF32, t.rows)
-		for _, a := range x.args {
-			args = append(args, c.ir(c.convert(c.expr(a, out), col, a.at())))
+		vals := c.evalExprList(x.args, out)
+		for i, a := range x.args {
+			args = append(args, c.ir(c.convert(vals[i], col, a.at())))
 		}
 	case len(x.args) == t.n*t.rows:
-		for _, a := range x.args {
-			args = append(args, c.ir(c.convert(c.expr(a, out), tF32, a.at())))
+		vals := c.evalExprList(x.args, out)
+		for i, a := range x.args {
+			args = append(args, c.ir(c.convert(vals[i], tF32, a.at())))
 		}
 	default:
 		fail(x.at(), "a %s takes %d columns or %d components", t, t.n, t.n*t.rows)
@@ -523,9 +580,10 @@ func (c *checker) structOf(t ty, x *callExpr, out *[]shaderir.Stmt) value {
 			allConst = false
 		}
 	} else {
+		raw := c.evalExprList(x.args, out)
 		vals = make([]value, len(fields))
 		for i, a := range x.args {
-			v := c.convert(c.expr(a, out), fields[i].t, a.at())
+			v := c.convert(raw[i], fields[i].t, a.at())
 			vals[i] = v
 			if v.c == nil && v.comps == nil && v.fields == nil {
 				allConst = false
@@ -560,10 +618,7 @@ func (c *checker) structOf(t ty, x *callExpr, out *[]shaderir.Stmt) value {
 
 // arrayOf constructs an array in a local, element by element.
 func (c *checker) arrayOf(t *ty, x *callExpr, out *[]shaderir.Stmt) value {
-	args := make([]value, len(x.args))
-	for i, a := range x.args {
-		args[i] = c.expr(a, out)
-	}
+	args := c.evalExprList(x.args, out)
 	var at ty
 	if t != nil {
 		at = *t
@@ -576,13 +631,22 @@ func (c *checker) arrayOf(t *ty, x *callExpr, out *[]shaderir.Stmt) value {
 		}
 		e := args[0].t
 		for _, a := range args {
+			if a.t.k == kPtr {
+				fail(x.at(), "array element cannot have a pointer type")
+			}
 			if !a.t.abstract() {
 				e = a.t
 				break
 			}
 		}
+		if e.k == kPtr {
+			fail(x.at(), "array element cannot have a pointer type")
+		}
 		e = e.concrete()
 		at = ty{k: kArray, n: len(args), arr: &e}
+		if !isConstructible(at) {
+			fail(x.at(), "cannot construct %s directly", at)
+		}
 	}
 	if c.cur == nil {
 		fail(x.at(), "an array is not a constant")
@@ -663,5 +727,11 @@ func (c *checker) bitcast(x *callExpr, out *[]shaderir.Stmt) value {
 	default:
 		f = shaderir.IntF
 	}
-	return value{t: t, e: builtinCall(f, t, c.ir(v))}
+	e := builtinCall(f, t, c.ir(v))
+	switch f {
+	case shaderir.FloatBitsToInt, shaderir.FloatBitsToUint, shaderir.IntBitsToFloat, shaderir.UintBitsToFloat:
+		target := t.ir()
+		e.CastType = &target
+	}
+	return value{t: t, e: e}
 }

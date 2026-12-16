@@ -8,8 +8,8 @@
 // in the window's DirectComposition tree, videos played by Media
 // Foundation's media engine, images decoded by Go, native components'
 // child windows following their views (component.go), files dropped
-// through OLE (drop.go), alerts as task dialogs and updates through
-// WinSparkle (updates.go). A window with a
+// through OLE (drop.go), alerts as task dialogs and updates from the
+// release manifest (updates_own.go). A window with a
 // material behind its content draws through DirectComposition too, over
 // the system backdrop DWM draws (material.go). It uses only the syscall
 // package, so it builds without cgo.
@@ -78,6 +78,8 @@ type Options struct {
 	LaunchFiles func(args []string) []string
 	// SkipSingleInstance disables the single-instance lock, as nsgo dev builds do so they do not hand off to an installed copy or an overlapping reload.
 	SkipSingleInstance bool
+	// StrictSingleInstance claims the lock even where SkipSingleInstance is set, quitting there rather than handing the launch to a running copy, and keeps the app from starting when the lock cannot be taken (nsgo.yaml's single_instance: strict).
+	StrictSingleInstance bool
 	// Components are the native components Native elements name.
 	Components driver.NativeComponents
 	// Material is the material behind the window's content, where the app
@@ -103,7 +105,7 @@ type Options struct {
 	Appearance driver.Appearance
 	// Perf shows the performance monitor over the app (perf.go).
 	Perf bool
-	// Updates is how the app updates, with WinSparkle (updates.go).
+	// Updates is how the app updates, from the release manifest (updates_own.go).
 	Updates updates.Config
 	// RegisterToast is the shortcut the installer has the app stamp with the toast activator, and UnregisterToast has the uninstaller's run remove the activator's registration, from the launch flags; either run does that alone and returns (toast_activation.go).
 	RegisterToast   string
@@ -179,6 +181,7 @@ const (
 	wmMouseWheel          = 0x020A
 	wmMouseHWheel         = 0x020E
 	wmAppCommand          = 0x0319     // what DefWindowProc makes of XBUTTON1 and back keys
+	wmDwmColorChanged     = 0x0320     // WM_DWMCOLORIZATIONCOLORCHANGED
 	wmApply               = 0x8000 + 1 // WM_APP + 1: batches are queued
 	wmRun                 = 0x8000 + 2 // functions are queued
 	wmAlert               = 0x8000 + 3 // alerts are queued
@@ -396,8 +399,10 @@ type window struct {
 	devFrame    devWindowFrame
 	devGeometry driver.GeometryObserver
 
-	powerNotification   uintptr
-	batteryNotification uintptr
+	powerNotification         uintptr
+	batteryNotification       uintptr
+	suspendResumeNotification uintptr
+	systemWake                windowsWakeState
 	// primary is the backend's own surface. Opened surfaces share its engine
 	// and message loop, but closing one must not end the process.
 	primary          bool
@@ -622,6 +627,10 @@ type window struct {
 	rawWeb, hoverWeb *webView
 	touchWebs        map[uint32]*webView
 	barVideo         *video
+	// fullscreenVideo is the video covering the whole window: its picture
+	// and control bar are drawn over everything and the pointer belongs
+	// to its bar until it leaves fullscreen. nil otherwise.
+	fullscreenVideo *video
 
 	// The gestures in progress.
 	pan                            *pan
@@ -754,9 +763,22 @@ func (w *window) launched(args launch) {
 	}
 }
 
-// claimRunInstance claims the single-instance lock for Run unless the app has no ID, opts.SkipSingleInstance is set (nsgo dev), or Run is hosting a test.
+// claimRunInstance claims the single-instance lock for Run unless the app has no ID, opts.SkipSingleInstance is set (nsgo dev) without opts.StrictSingleInstance, or Run is hosting a test. With opts.StrictSingleInstance a lock it cannot take reports the app as running, so it does not start without it.
 func claimRunInstance(opts Options, args launch) (*instance, bool, error) {
-	if opts.ID == "" || opts.SkipSingleInstance || opts.test != nil {
+	if opts.ID == "" || opts.test != nil {
+		return nil, false, nil
+	}
+	if opts.StrictSingleInstance {
+		i, running, err := claimInstanceWith(opts.ID, opts.InstanceKey, args, !opts.SkipSingleInstance)
+		switch {
+		case err != nil && !running:
+			return nil, true, fmt.Errorf("not starting without the lock single_instance: strict asks for: %w", err)
+		case running && opts.SkipSingleInstance:
+			return nil, true, errors.New("not starting, as another copy of the app is running (single_instance: strict)")
+		}
+		return i, running, err
+	}
+	if opts.SkipSingleInstance {
 		return nil, false, nil
 	}
 	return claimInstance(opts.ID, opts.InstanceKey, args)
@@ -806,7 +828,7 @@ func startRun(app engine.App, opts Options) (w *window, end func()) {
 	if opts.test == nil {
 		args = launch{Launch: engine.Launched(opts.LaunchFiles), Task: opts.DockTask}
 	}
-	// One copy runs per app ID; an app without one, a test's window, or a dev build runs as many as it is started.
+	// One copy runs per app ID; an app without one, a test's window, or a dev build of an app without single_instance: strict runs as many as it is started.
 	single, alreadyRunning, instErr := claimRunInstance(opts, args)
 	if instErr != nil {
 		logging.Errorf("nsgo: single-instance: %v", instErr)
@@ -915,7 +937,7 @@ func startRun(app engine.App, opts Options) (w *window, end func()) {
 	var client rect
 	getClientRect.Call(hwnd, uintptr(unsafe.Pointer(&client)))
 	size := w.point(client.Right, client.Bottom)
-	prepareWinSparkle(opts.Updates, hwnd)
+	prepareUpdates(opts.Updates, hwnd)
 	w.startEngine(app, opts, driver.Size{Width: size.X, Height: size.Y})
 	// Shown once its first batch is applied (presentFirst), so Windows does not reveal an unpainted window before the app's title bar, menu bar and first views arrive.
 	w.showFirst.arm(opts.Hidden)
@@ -943,10 +965,6 @@ func startRun(app engine.App, opts Options) (w *window, end func()) {
 		if len(args.Links) > 0 {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventOpenLinks, Data: args.Links})
 		}
-	}
-	if opts.test == nil {
-		// Language waits for the app's mount, so WinSparkle starts in the language the app shows.
-		startWinSparkle(opts.Updates, w, w.engine.Language)
 	}
 
 	return w, end
@@ -980,7 +998,6 @@ func (w *window) endMessages() {
 	}
 	w.closeEngine()
 	unwatchFrontmost()
-	stopWinSparkle()
 	if fn, ok := winNotifyStop.Get(); ok {
 		fn()
 	}
@@ -1007,6 +1024,9 @@ func serveMessage(m *msg, own func(t *window) bool) {
 			return
 		}
 		t.reportModality(m.Message, m.WParam)
+		if m.Message == wmKeyDown && t.escapeFullscreenVideo(m.WParam, m.LParam) {
+			return
+		}
 		if (m.Message == wmKeyDown || m.Message == wmSysKeyDown) && (t.keyDown(m.WParam, m.LParam) || t.shortcut(m.WParam, m.LParam)) {
 			// A consumed system key still counts as a key with Alt held.
 			// Otherwise releasing Alt would look like Alt was pressed alone
@@ -1019,6 +1039,19 @@ func serveMessage(m *msg, own func(t *window) bool) {
 	}
 	translateMessage.Call(uintptr(unsafe.Pointer(m)))
 	dispatchMessageW.Call(uintptr(unsafe.Pointer(m)))
+}
+
+// escapeFullscreenVideo leaves a fullscreen video on a non-repeated
+// Escape press when no scanner or alert overlay sits above it.
+func (w *window) escapeFullscreenVideo(vk, lParam uintptr) bool {
+	if vk != vkEscape || repeated(lParam) || w.fullscreenVideo == nil || w.scanner != nil || w.alert != nil {
+		return false
+	}
+	if vh := videos.Load(); vh != nil {
+		vh.exitFullscreen(w)
+	}
+	w.skipChar = true
+	return true
 }
 
 // placeNew sizes a new window so its client area is width by height in
@@ -1139,17 +1172,18 @@ var classRegistered bool
 // startEngine starts app's engine at size.
 func (w *window) startEngine(app engine.App, opts Options, size driver.Size) {
 	eopts := engine.Options{
-		ReadAsset:      imageload.ReadAsset,
-		Updater:        winSparkleStatus(),
-		Size:           size,
-		Environment:    w.env,
-		NetworkWatcher: networkWatcher{},
-		EnvProbe:       winEnvProbe{},
-		Appearance:     opts.Appearance,
-		Host:           opts.Host,
-		Tray:           !w.embedded,
-		Secrets:        credentials{},
-		PlatformMain:   opts.PlatformMain,
+		ReadAsset:         imageload.ReadAsset,
+		ReadAssetProgress: imageload.ReadAssetProgress,
+		Updater:           updaterStatus(),
+		Size:              size,
+		Environment:       w.env,
+		NetworkWatcher:    networkWatcher{},
+		EnvProbe:          winEnvProbe{},
+		Appearance:        opts.Appearance,
+		Host:              opts.Host,
+		Tray:              !w.embedded,
+		Secrets:           credentials{},
+		PlatformMain:      opts.PlatformMain,
 	}
 	if opts.Hidden || opts.PlatformMain {
 		eopts.Windows = &engine.WindowOptions{Title: opts.Title, Width: opts.Width, Height: opts.Height,
@@ -1871,7 +1905,7 @@ func (w *window) apply(b *driver.MountBatch) {
 			if it.UpdatePreference() != nil {
 				w.setUpdatePreference(it.UpdatePreference())
 			} else {
-				w.checkForUpdates(it.On, it.Count)
+				w.checkForUpdates(it.On, it.Count, updates.RequestOf(it))
 			}
 			continue
 		case driver.ItemPointerLock:
@@ -1895,7 +1929,7 @@ func (w *window) apply(b *driver.MountBatch) {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count})
 			continue
 		case driver.ItemInstallPackage:
-			w.engine.Dispatch(driver.NoPackageInstaller(it.Count))
+			w.installPackage(it.Count, it.Open().Path)
 			continue
 		case driver.ItemQuickLook:
 			if fn, ok := winQuickLooks.Get(); ok {
@@ -1980,7 +2014,7 @@ func (w *window) apply(b *driver.MountBatch) {
 			w.finishQuit()
 			continue
 		case driver.ItemQuitResponse:
-			if !answerUpdateQuit(w, it) && it.On {
+			if it.On {
 				w.finishQuit()
 			}
 			continue
@@ -2068,13 +2102,13 @@ func (w *window) apply(b *driver.MountBatch) {
 		}
 		switch it.Kind {
 		case driver.ItemEvents, driver.ItemViewProps, driver.ItemNativeCommand, driver.ItemWebCommand,
-			driver.ItemOverflow:
+			driver.ItemOverflow, driver.ItemInsertText:
 		default:
 			// Where it was, where it goes, or what it draws.
 			w.redrawView(v)
 		}
 		switch it.Kind {
-		case driver.ItemText, driver.ItemInputValue, driver.ItemSelection, driver.ItemImage,
+		case driver.ItemText, driver.ItemInputValue, driver.ItemSelection, driver.ItemInsertText, driver.ItemImage,
 			driver.ItemCanvas, driver.ItemShader, driver.ItemShaderInput, driver.ItemShaderTransition,
 			driver.ItemVideoSeek, driver.ItemOverflow, driver.ItemNativeCommand, driver.ItemWebCommand,
 			driver.ItemViewStyle:
@@ -2175,6 +2209,8 @@ func (w *window) apply(b *driver.MountBatch) {
 			if v.field != nil {
 				v.field.selectRange(it.Selection)
 			}
+		case driver.ItemInsertText:
+			// ItemInsertText is not implemented on Windows yet (#4599).
 		case driver.ItemEvents:
 			oldEvents := v.events
 			v.events = it.Events
@@ -3087,13 +3123,21 @@ func (w *window) edgeColor() driver.Color {
 	return c
 }
 
-// pressOutside reports a press at x, y in the client area to each view
-// that asks for presses outside it and does not contain the point. It
-// does not take the press: the caller handles it as before.
+// pressOutside reports a press at x, y in the client area to each shown view that asks for presses outside it and does not contain the point. It does not take the press: on desktops a press outside goes on to what is under the pointer.
 func (w *window) pressOutside(x, y int32) {
 	at := w.point(x, y)
 	for _, v := range w.views {
-		if v == nil || !v.events.Has(driver.EventPressOutside) {
+		if v == nil || v.deleted || !v.events.Has(driver.EventPressOutside) {
+			continue
+		}
+		hidden := false
+		for p := v; p != nil; p = p.parent {
+			if p.style.Hidden {
+				hidden = true
+				break
+			}
+		}
+		if hidden {
 			continue
 		}
 		if _, shown := w.surfaceBounds(v); shown && !(driver.Bounds{Size: v.frame.Size}).Contains(v.surfacePoint(at)) {
@@ -3225,6 +3269,35 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			}
 		}
 	}
+	// A fullscreen video covers the window: its overlay takes pointer and
+	// Escape input before underlying views or web views see them.
+	if w.fullscreenVideo != nil {
+		switch message {
+		case wmMouseMove, wmLButtonDown, wmLButtonUp:
+			if vh := videos.Load(); vh != nil {
+				x, y := int32(int16(lParam&0xffff)), int32(int16(lParam>>16&0xffff))
+				switch message {
+				case wmLButtonDown:
+					if wh := webViews.Load(); wh != nil {
+						wh.blurFocused(w)
+					}
+					vh.pressAt(w, x, y)
+				case wmMouseMove:
+					vh.drag(w, x, y)
+				case wmLButtonUp:
+					vh.heldButton(w, 0, false)
+				}
+			}
+			return 0
+		case wmRButtonDown, wmRButtonUp, wmMButtonDown, wmMButtonUp,
+			wmXButtonDown, wmXButtonUp, wmMouseWheel, wmMouseHWheel, wmChar:
+			return 0
+		case wmKeyDown:
+			if w.escapeFullscreenVideo(wParam, lParam) {
+				return 0
+			}
+		}
+	}
 	if message == wmMouseMove {
 		if w.opts.test != nil && w.kind == driver.SurfacePanel {
 			at := point{int32(int16(lParam)), int32(int16(lParam >> 16))}
@@ -3242,6 +3315,10 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 	case wmPointerDown, wmPointerUpdate, wmPointerUp, wmPointerLeave:
+		if w.fullscreenVideo != nil {
+			// Let DefWindowProc synthesize mouse messages for the fullscreen video's controls without passing touches to underlying web views or scroll views.
+			break
+		}
 		if w.hostedPointer(message, wParam, lParam) {
 			return 0
 		}
@@ -3271,7 +3348,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		w.mouseLeft()
 		return 0
 	case wmSetCursor:
-		if lParam&0xffff == htClientArea && !w.captionButtonUnderCursor() && (w.hostedCursor() || w.fieldCursor() || w.viewCursor()) {
+		if lParam&0xffff == htClientArea && w.fullscreenVideo == nil && !w.captionButtonUnderCursor() && (w.hostedCursor() || w.fieldCursor() || w.viewCursor()) {
 			return 1
 		}
 	case wmImeSetContext, wmImeStartComposition, wmImeComposition, wmImeEndComposition, wmImeChar, wmImeNotify, wmImeRequest:
@@ -3305,6 +3382,11 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmGPU:
 		if g := gpus.Load(); g != nil {
 			g.process(w)
+		}
+		return 0
+	case wmTSFComposition:
+		if in := w.focusedField(); in != nil {
+			in.applyTSFComposition(false)
 		}
 		return 0
 	case wmAlert:
@@ -3346,6 +3428,8 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		if isTimeZoneSettingChange(lParam) {
 			refreshTimeZone()
 		}
+		w.updateEnvironment()
+	case wmDwmColorChanged:
 		w.updateEnvironment()
 	case wmTimeChange:
 		refreshTimeZone()
@@ -3505,7 +3589,11 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 				w.clearSelection()
 				return 0
 			}
-			if w.selectPress(at, clicks, wParam&mkShift != 0) {
+			if took, onLink := w.selectPress(at, clicks, wParam&mkShift != 0); took || onLink {
+				if onLink {
+					w.pressDown(at)
+					w.pressFrom = w.pressTarget(at)
+				}
 				return 0
 			}
 			w.pressDown(at)
@@ -3614,7 +3702,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			w.selecting = nil
 		}
 		if lParam != hwnd && w.textSelection != nil {
-			w.textSelection.Dragging = false
+			w.textSelection.Release()
 			w.selectionAutoScroll = nil
 		}
 		if lParam != hwnd {
@@ -3912,7 +4000,6 @@ func (w *window) onDestroy(hwnd uintptr) {
 	}
 	if w.primary {
 		unwatchFrontmost()
-		stopWinSparkle()
 		if fn, ok := winNotifyStop.Get(); ok {
 			fn()
 		}

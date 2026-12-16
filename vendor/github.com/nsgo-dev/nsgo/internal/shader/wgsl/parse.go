@@ -194,6 +194,8 @@ type (
 		asserts []*assertStmt
 		// order is the declarations as they come, for names declared once.
 		order []any
+		// rayQuery is whether the module enables wgpu_ray_query.
+		rayQuery bool
 	}
 )
 
@@ -204,17 +206,22 @@ type parser struct {
 }
 
 func parse(src string) (*module, error) {
-	return parseWithMode(src, false)
+	return parseWithOffset(src, false, 0)
 }
 
 func parsePipeline(src string) (*module, error) {
-	return parseWithMode(src, true)
+	return parseWithOffset(src, true, 0)
 }
 
-func parseWithMode(src string, pipeline bool) (*module, error) {
+func parseWithOffset(src string, pipeline bool, posBase int) (*module, error) {
 	toks, err := lex(src)
 	if err != nil {
 		return nil, err
+	}
+	if posBase != 0 {
+		for i := range toks {
+			toks[i].pos += posBase
+		}
 	}
 	p := &parser{toks: toks, pipeline: pipeline}
 	m := &module{}
@@ -360,6 +367,25 @@ func (p *parser) topLevel(m *module) {
 		m.fns = append(m.fns, f)
 		m.order = append(m.order, f)
 		return
+	case p.is("enable") && p.pipeline && len(attrs) == 0:
+		if len(m.order) > 0 || len(m.fns) > 0 {
+			fail(t.pos, "an enable directive comes before the module's declarations")
+		}
+		p.next()
+		for {
+			ext := p.ident()
+			switch ext.text {
+			case "wgpu_ray_query":
+				m.rayQuery = true
+			default:
+				fail(ext.pos, "the extension %s is not supported", ext.text)
+			}
+			if !p.accept(",") || p.is(";") {
+				break
+			}
+		}
+		p.expect(";")
+		return
 	case p.is("enable"), p.is("requires"), p.is("diagnostic"):
 		fail(t.pos, "a shader takes no %s directive", t.text)
 	}
@@ -481,7 +507,7 @@ func (p *parser) template() []any {
 		if t := p.peek(); t.kind == tIdent && !reserved[t.text] && !p.isCallAfterIdent() && t.text != "true" && t.text != "false" {
 			args = append(args, p.typ())
 		} else {
-			args = append(args, p.binary(precShift))
+			args = append(args, p.binary(precAdditive))
 		}
 		if !p.accept(",") {
 			break
@@ -784,14 +810,9 @@ func (p *parser) unary() expr {
 		case "-", "!", "~":
 			p.next()
 			return &unaryExpr{op: t.text, x: p.unary(), pos: t.pos}
-		case "&":
-			if p.pipeline {
-				p.next()
-				return &unaryExpr{op: "&", x: p.unary(), pos: t.pos}
-			}
-			fail(t.pos, "a shader takes no pointers")
-		case "*":
-			fail(t.pos, "a shader takes no pointers")
+		case "&", "*":
+			p.next()
+			return &unaryExpr{op: t.text, x: p.unary(), pos: t.pos}
 		}
 	}
 	return p.postfix(p.primary())

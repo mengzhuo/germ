@@ -148,6 +148,7 @@ var itemKindNames = map[ItemKind]string{
 	ItemTrimMemory:              "ItemTrimMemory",
 	ItemClearTextSelection:      "ItemClearTextSelection",
 	ItemClearClipboard:          "ItemClearClipboard",
+	ItemInsertText:              "ItemInsertText",
 }
 
 // String returns the kind's name, as a log or an event prints it.
@@ -211,6 +212,7 @@ var eventKindNames = map[EventKind]string{
 	EventCaretMove:             "EventCaretMove",
 	EventPaste:                 "EventPaste",
 	EventWheel:                 "EventWheel",
+	EventFirstFrame:            "EventFirstFrame",
 	EventBack:                  "EventBack",
 	EventBackStarted:           "EventBackStarted",
 	EventBackCancelled:         "EventBackCancelled",
@@ -287,6 +289,13 @@ var eventKindNames = map[EventKind]string{
 	EventMemoryPressure:        "EventMemoryPressure",
 	EventVirtualScroll:         "EventVirtualScroll",
 	EventScreenSearch:          "EventScreenSearch",
+	EventValueDragEnter:        "EventValueDragEnter",
+	EventValueDragMove:         "EventValueDragMove",
+	EventValueDragLeave:        "EventValueDragLeave",
+	EventValueDrop:             "EventValueDrop",
+	EventDragValueEnd:          "EventDragValueEnd",
+	EventBackProgress:          "EventBackProgress",
+	EventSystemWake:            "EventSystemWake",
 }
 
 // String returns the kind's name, as a log or an event prints it.

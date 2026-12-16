@@ -89,19 +89,40 @@ func (wv *webView) local(x, y int32) (int32, int32) {
 	return int32(lx + 0.5), int32(ly + 0.5)
 }
 
+// clientSize returns the client area's size in window points, as the
+// frame's draws measure it.
+func (w *window) clientSize() driver.Size {
+	var client rect
+	getClientRect.Call(w.hwnd, uintptr(unsafe.Pointer(&client)))
+	scale := w.scale
+	if scale <= 0 {
+		scale = 1
+	}
+	return driver.Size{Width: driver.Points(float64(client.Right) / scale),
+		Height: driver.Points(float64(client.Bottom) / scale)}
+}
+
 // barAt returns the video whose control bar is under client pixel x, y,
-// and the point in its view's points.
-func (w *window) barAt(x, y int32) (*video, float32, float32) {
+// the point in its view's points, and the bar area's width and height in
+// those points. A fullscreen video owns the whole window: its bar is
+// drawn over everything at the window's own size, so the point and size
+// are the window's and every press lands on it — the page below takes
+// nothing while the video is fullscreen.
+func (w *window) barAt(x, y int32) (*video, float32, float32, float32, float32) {
+	if vd := w.fullscreenVideo; vd != nil {
+		at, size := w.point(x, y), w.clientSize()
+		return vd, float32(at.X), float32(at.Y), float32(size.Width), float32(size.Height)
+	}
 	v := w.pickAt(x, y)
 	if v == nil || v.video == nil {
-		return nil, 0, 0
+		return nil, 0, 0, 0, 0
 	}
 	at := v.surfacePoint(w.point(x, y))
 	lx, ly := float32(at.X), float32(at.Y)
 	if !v.video.barAt(lx, ly, float32(v.frame.Size.Width), float32(v.frame.Size.Height)) {
-		return nil, 0, 0
+		return nil, 0, 0, 0, 0
 	}
-	return v.video, lx, ly
+	return v.video, lx, ly, float32(v.frame.Size.Width), float32(v.frame.Size.Height)
 }
 
 // mouseButton returns the button of a mouse button message, 0 left, 1
@@ -197,7 +218,7 @@ func windowAtScreenPoint(at point) uintptr {
 // repickPanelHover tracks the view that moved under a still pointer.
 // Only hover state follows the frame; this sends no mouse move or drag.
 func (w *window) repickPanelHover() {
-	if w.engine == nil || w.hwnd == 0 || lockedPointer.owner == w || w.popupTracking || w.alert != nil || w.scanner != nil {
+	if w.engine == nil || w.hwnd == 0 || lockedPointer.owner == w || w.popupTracking || w.alert != nil || w.scanner != nil || w.fullscreenVideo != nil {
 		return
 	}
 	at, ok := w.panelHoverPoint()
@@ -366,6 +387,9 @@ func (w *window) viewCursor() bool {
 
 // cursorAt returns the cursor the views name at p, a point of the client area: the nearest view's from the one under p up, a text's span under p ahead of the text's own, or the I-beam over a selectable text's glyphs; false where none names one.
 func (w *window) cursorAt(p driver.Point) (driver.Cursor, *driver.CustomCursor, bool) {
+	if w.fullscreenVideo != nil {
+		return driver.CursorAuto, nil, false
+	}
 	root := w.view(w.root)
 	if root == nil {
 		return driver.CursorAuto, nil, false
@@ -401,7 +425,7 @@ func (w *window) refreshCursor() {
 	if !w.pointerIn || hover.Pressed(uint32(w.held), mouseButtons) != driver.MouseButtonNone {
 		return
 	}
-	if !w.hostedCursor() && !w.fieldCursor() && !w.viewCursor() {
+	if w.fullscreenVideo != nil || !w.hostedCursor() && !w.fieldCursor() && !w.viewCursor() {
 		arrow, _, _ := loadCursorW.Call(0, idcArrow)
 		setCursor.Call(arrow)
 	}
@@ -433,6 +457,9 @@ func (w *window) hostedCursor() bool {
 }
 
 func (w *window) hostedCursorAt(x, y int32) bool {
+	if w.fullscreenVideo != nil {
+		return false
+	}
 	wh := webViews.Load()
 	if wh == nil {
 		return false

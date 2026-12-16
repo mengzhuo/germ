@@ -148,6 +148,9 @@ const (
 	// a wheel's turns are GestureChanged. A gesture let go where the
 	// platform has no momentum of its own ends with its Velocity.
 	EventWheel
+	// EventFirstFrame reports that video ID's first video frame is ready to
+	// display, once per source after EventLoad.
+	EventFirstFrame
 
 	// eventMaskEnd is one past the last view-subscribable EventKind; it
 	// must stay <= 64 so every maskable kind has its own bit in EventMask.
@@ -165,10 +168,14 @@ const (
 	// back; the engine routes it to the topmost overlay, modal or stack.
 	// With the ID of a screen it is that screen's header's back button or
 	// swipe, which goes to the screen's stack while the screen is on top.
+	// When Phase is GestureEnded (Android 14+ predictive back completion),
+	// Index is BackEdgeLeft or BackEdgeRight and Value is 1.
 	EventBack EventKind = 64 + iota
 	// EventBackStarted says a back gesture began, before its EventBack or
 	// EventBackCancelled: the engine answers with ItemBackPreview and lays
-	// the screen it would uncover out under the one it pops.
+	// the screen it would uncover out under the one it pops. When Phase is
+	// GestureBegan (Android 14+ predictive back), Index is BackEdgeLeft or
+	// BackEdgeRight and Value is the initial normalized progress in [0, 1].
 	EventBackStarted
 	// EventBackCancelled says the back gesture EventBackStarted announced
 	// was given up.
@@ -363,6 +370,39 @@ const (
 	// or ScreenSearchScope (Count is the selected scope index). It has no
 	// EventMask bit.
 	EventScreenSearch
+	// EventValueDragEnter, EventValueDragMove and EventValueDragLeave follow a
+	// desktop DragValue moving over view ID: Text is the payload's Type, Point
+	// is in the view's local coordinates and Page is in its root view's. They
+	// have no EventMask bits; ViewProps.AcceptsValueDrop enables value drops.
+	EventValueDragEnter
+	EventValueDragMove
+	EventValueDragLeave
+	// EventValueDrop delivers a desktop DragValue dropped on view ID: Text is
+	// the payload's Type, Data is the copied []byte payload, Point is in the
+	// view's local coordinates and Page is in its root view's. It has no
+	// EventMask bit.
+	EventValueDrop
+	// EventDragValueEnd reports that a desktop value drag started from view ID
+	// (ViewProps.DragValue) ended: Index is the DragOperation the destination
+	// took, or DragOperationNone when cancelled or dropped where nothing
+	// accepted it. It has no EventMask bit.
+	EventDragValueEnd
+	// EventBackProgress reports a predictive back gesture's progress move on
+	// Android 14 and later: Phase is GestureChanged, Index is BackEdgeLeft
+	// or BackEdgeRight, and Value is the normalized progress in [0, 1]. It
+	// has no EventMask bit.
+	EventBackProgress
+	// EventSystemWake reports that the system woke from sleep. It names no
+	// view and has no EventMask bit.
+	EventSystemWake
+)
+
+// BackEdge values carried in Index of predictive back events
+// (EventBackStarted, EventBackProgress, EventBackCancelled and
+// gesture-finished EventBack).
+const (
+	BackEdgeLeft  = 0
+	BackEdgeRight = 1
 )
 
 // EventScreenSearch Index values.
@@ -514,6 +554,9 @@ type Event struct {
 	// Finished is whether an animation ran to its end, or the platform
 	// closed a modal.
 	Finished bool
+	// Clauses are how the input method styles EventCompositionChange's
+	// text, nil where it says nothing.
+	Clauses []CompositionClause
 	// Insets are what system UI covers of a modal (EventModalSize).
 	Insets Edges
 	// Touches are EventTouch's fingers.
@@ -541,9 +584,9 @@ type Event struct {
 // mouse moves and a gesture's moves, never its first or last report.
 func (e Event) Mergeable() bool {
 	switch e.Kind {
-	case EventScroll, EventVirtualScroll, EventProgress, EventMouseMove, EventCaretMove:
+	case EventScroll, EventVirtualScroll, EventProgress, EventMouseMove, EventCaretMove, EventValueDragMove:
 		return true
-	case EventPan, EventPinch, EventRotation, EventTouch:
+	case EventPan, EventPinch, EventRotation, EventTouch, EventBackProgress:
 		return e.Phase == GestureChanged
 	case EventPointerWatch:
 		if p, ok := e.Data.(*PointerEvent); ok && p != nil {

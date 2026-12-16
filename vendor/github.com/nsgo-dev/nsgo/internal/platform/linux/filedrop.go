@@ -30,6 +30,7 @@ func (w *window) setEvents(v *view, events driver.EventMask) {
 	v.fs.Events = events
 	had, has := v.events.Has(driver.EventFileDrop), events.Has(driver.EventFileDrop)
 	v.events = events
+	w.keyframeChanged(v)
 	w.setCursor(v)
 	switch {
 	case !had && has:
@@ -52,6 +53,7 @@ func (w *window) forgetDestination(v *view) {
 		w.drop.views--
 	}
 	v.events = 0
+	w.forgetValueDestination(v)
 }
 
 // updateDropTarget installs the drop target while a view takes files and

@@ -32,6 +32,7 @@ import (
 	"math"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -176,6 +177,11 @@ type PerfSnapshot struct {
 	Process ProcessSample
 	// GC is Go garbage collection pause distribution and cycle rate.
 	GC GCStats
+	// Phase is the monotonic phase ID incremented on each Mark boundary
+	// (0 before any Mark).
+	Phase uint64
+	// Mark is the active mark name when this snapshot was taken ("" when unmarked).
+	Mark string
 }
 
 // frame is one shown frame: when it was closed and what it cost.
@@ -229,8 +235,14 @@ type perfInner struct {
 	gcStartedAt time.Time
 	gcLastAt    time.Time
 	gcLastNum   int64
+	gcPhaseNum  int64
 	gcBuf       debug.GCStats
 	gcPauses    []time.Duration
+	// Phase isolation state, incremented and partitioned on Mark.
+	phase         uint64
+	mark          string
+	sampleSeq     uint64
+	lastLoggedSeq uint64
 }
 
 // NewPerfMonitor returns an empty monitor.
@@ -244,6 +256,7 @@ func NewPerfMonitor() *PerfMonitor {
 		gcStartedAt:  now,
 		gcLastAt:     now,
 		gcLastNum:    initGC.NumGC,
+		gcPhaseNum:   initGC.NumGC,
 		gcBuf: debug.GCStats{
 			Pause:    make([]time.Duration, 0, perfCapacity),
 			PauseEnd: make([]time.Time, 0, perfCapacity),
@@ -265,23 +278,27 @@ func (inner *perfInner) sampleGC(now time.Time) GCStats {
 		inner.gcStartedAt = now
 		inner.gcLastAt = now
 		inner.gcLastNum = inner.gcBuf.NumGC
+		inner.gcPhaseNum = inner.gcBuf.NumGC
 		return GCStats{}
 	}
 
 	var cyclesPerSec float32
 	if dt := now.Sub(inner.gcLastAt); dt > 0 {
 		if delta := inner.gcBuf.NumGC - inner.gcLastNum; delta > 0 {
-			cyclesPerSec = float32(float64(delta) / dt.Seconds())
+			window := max(dt, perfRateWindow)
+			cyclesPerSec = float32(float64(delta) / window.Seconds())
 		}
 		inner.gcLastAt = now
 		inner.gcLastNum = inner.gcBuf.NumGC
 	}
 
 	inner.gcPauses = inner.gcPauses[:0]
-	n := min(len(inner.gcBuf.Pause), len(inner.gcBuf.PauseEnd))
-	for i := range n {
-		if !inner.gcBuf.PauseEnd[i].IsZero() && !inner.gcBuf.PauseEnd[i].Before(inner.gcStartedAt) {
-			inner.gcPauses = append(inner.gcPauses, inner.gcBuf.Pause[i])
+	if inner.gcBuf.NumGC > inner.gcPhaseNum {
+		n := min(len(inner.gcBuf.Pause), len(inner.gcBuf.PauseEnd))
+		for i := range n {
+			if !inner.gcBuf.PauseEnd[i].IsZero() && !inner.gcBuf.PauseEnd[i].Before(inner.gcStartedAt) {
+				inner.gcPauses = append(inner.gcPauses, inner.gcBuf.Pause[i])
+			}
 		}
 	}
 	return GCStats{
@@ -348,6 +365,7 @@ func (m *PerfMonitor) Vsync(at time.Time, interval time.Duration) {
 		return
 	}
 	inner.frames = push(inner.frames, frame{at: at, cost: cost})
+	inner.sampleSeq++
 }
 
 func abs32(v float32) float32 {
@@ -365,6 +383,7 @@ func (m *PerfMonitor) RecordLatency(latency time.Duration) {
 	// The first batches wait for the cold first frames.
 	if m.inner.frameWarmup == 0 {
 		m.inner.latencies = push(m.inner.latencies, latency)
+		m.inner.sampleSeq++
 	}
 }
 
@@ -373,6 +392,7 @@ func (m *PerfMonitor) RecordTextRoundTrip(cost time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.inner.text = push(m.inner.text, cost)
+	m.inner.sampleSeq++
 }
 
 // RecordCommit records an engine wake-up that committed.
@@ -384,6 +404,7 @@ func (m *PerfMonitor) RecordCommit(timing CommitTiming) {
 		return
 	}
 	m.inner.commits = push(m.inner.commits, commit{at: time.Now(), timing: timing})
+	m.inner.sampleSeq++
 }
 
 // RecordBusy records that an engine wake-up was busy for d.
@@ -396,6 +417,7 @@ func (m *PerfMonitor) RecordBusy(d time.Duration) {
 	for len(inner.busy) > 0 && now.Sub(inner.busy[0].at) > perfRateWindow {
 		inner.busy = inner.busy[1:]
 	}
+	inner.sampleSeq++
 }
 
 // SetProcess stores the process' latest resource use, shown with the next
@@ -406,12 +428,103 @@ func (m *PerfMonitor) SetProcess(sample ProcessSample) {
 	m.inner.process = sample
 }
 
+func normalizeMark(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "-" {
+		return ""
+	}
+	return trimmed
+}
+
+func (inner *perfInner) hasSamplesLocked() bool {
+	return len(inner.frames) > 0 || len(inner.commits) > 0 || len(inner.busy) > 0 || len(inner.latencies) > 0 || len(inner.text) > 0
+}
+
+func (inner *perfInner) markLocked(name string) {
+	inner.phase++
+	inner.mark = normalizeMark(name)
+	inner.pending = 0
+	inner.dirty = false
+	inner.frames = inner.frames[:0]
+	inner.frameWarmup = 0
+	inner.lastVsync = time.Time{}
+	inner.ticks = inner.ticks[:0]
+	inner.commits = inner.commits[:0]
+	inner.commitWarmup = 0
+	inner.latencies = inner.latencies[:0]
+	inner.text = inner.text[:0]
+	inner.busy = inner.busy[:0]
+	var curGC debug.GCStats
+	debug.ReadGCStats(&curGC)
+	gcNow := time.Now()
+	inner.gcStartedAt = gcNow
+	inner.gcLastAt = gcNow
+	inner.gcLastNum = curGC.NumGC
+	inner.gcPhaseNum = curGC.NumGC
+	inner.gcPauses = inner.gcPauses[:0]
+	inner.lastLoggedSeq = inner.sampleSeq
+}
+
+// Mark starts a new performance phase named by name ("-" ends the active
+// mark). It increments the phase ID and clears rolling frame, tick, commit,
+// latency, text, busy and GC windows so subsequent snapshots contain only
+// samples collected after the boundary while keeping the known display
+// refresh rate and preserving legitimate slow frames immediately after the
+// mark.
+func (m *PerfMonitor) Mark(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.inner.markLocked(name)
+}
+
+// markAndFlush atomically snapshots any unlogged samples of an active marked
+// phase, then advances to the new phase and clears rolling windows.
+func (m *PerfMonitor) markAndFlush(name string) (PerfSnapshot, bool) {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var snap PerfSnapshot
+	flushed := false
+	if m.inner.mark != "" && m.inner.sampleSeq != m.inner.lastLoggedSeq && m.inner.hasSamplesLocked() {
+		snap = m.inner.snapshotLocked(now)
+		flushed = true
+	}
+	m.inner.markLocked(name)
+	return snap, flushed
+}
+
+// flushMarked snapshots any unlogged samples of an active marked phase on shutdown.
+func (m *PerfMonitor) flushMarked() (PerfSnapshot, bool) {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.inner.mark == "" || m.inner.sampleSeq == m.inner.lastLoggedSeq || !m.inner.hasSamplesLocked() {
+		return PerfSnapshot{}, false
+	}
+	snap := m.inner.snapshotLocked(now)
+	m.inner.lastLoggedSeq = m.inner.sampleSeq
+	return snap, true
+}
+
+// snapshotForLog returns a snapshot and marks the current samples as logged.
+func (m *PerfMonitor) snapshotForLog() PerfSnapshot {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	snap := m.inner.snapshotLocked(now)
+	m.inner.lastLoggedSeq = m.inner.sampleSeq
+	return snap
+}
+
 // Snapshot returns the readings as of now.
 func (m *PerfMonitor) Snapshot() PerfSnapshot {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	inner := &m.inner
+	return m.inner.snapshotLocked(now)
+}
+
+func (inner *perfInner) snapshotLocked(now time.Time) PerfSnapshot {
 	recent := func(at time.Time) bool {
 		return now.Sub(at) <= perfRateWindow
 	}
@@ -535,6 +648,8 @@ func (m *PerfMonitor) Snapshot() PerfSnapshot {
 		Frames:              frames,
 		Process:             process,
 		GC:                  gcStats,
+		Phase:               inner.phase,
+		Mark:                inner.mark,
 	}
 }
 
@@ -605,6 +720,9 @@ func (s PerfSnapshot) String() string {
 	}
 	if m := s.Process.Memory; m != nil {
 		line += fmt.Sprintf(" memory %.1fMB", float64(*m)/(1<<20))
+	}
+	if s.Phase > 0 {
+		line += fmt.Sprintf(" phase %d", s.Phase)
 	}
 	return line
 }

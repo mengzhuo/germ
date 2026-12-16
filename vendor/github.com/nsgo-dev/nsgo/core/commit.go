@@ -177,15 +177,16 @@ func (t *Tree) commit(shared bool) *driver.MountBatch {
 		t.items = t.items[:0]
 		t.shrinkItems(len(items))
 	}
+	progressOnly := t.rt.commitProgressOnly && !t.rt.sawNonVideoProgress && t.layoutAnim == nil && !hasNonProgressItem(items)
 	var b *driver.MountBatch
 	if shared {
-		t.sharedBatch = driver.MountBatch{Root: t.view.id, Items: items, LayoutAnimation: t.layoutAnim, Causes: causes, DevOnly: devOnly}
+		t.sharedBatch = driver.MountBatch{Root: t.view.id, Items: items, LayoutAnimation: t.layoutAnim, Causes: causes, DevOnly: devOnly, ProgressOnly: progressOnly}
 		b = &t.sharedBatch
 	} else {
-		b = &driver.MountBatch{Root: t.view.id, Items: items, LayoutAnimation: t.layoutAnim, Causes: causes, DevOnly: devOnly}
+		b = &driver.MountBatch{Root: t.view.id, Items: items, LayoutAnimation: t.layoutAnim, Causes: causes, DevOnly: devOnly, ProgressOnly: progressOnly}
 	}
 	if devtools.Available && devtools.HasCommitListeners() {
-		devtools.RecordCommit(int(t.id), b, t.rt.clock.Now().Sub(t.commitStart))
+		devtools.RecordCommit(t.Graph(), int(t.id), b, t.rt.clock.Now().Sub(t.commitStart))
 	}
 	if devtools.Available && t.devNative != nil && t.devNative.requested {
 		b.GeometryVersion = uint64(t.commits)
@@ -254,6 +255,31 @@ func (t *Tree) PendingTransitionEnds() bool {
 	return false
 }
 
+// SetCommitProgressOnly marks commits made while on is true as caused solely by
+// periodic media playback progress, for internal/engine and nsgotest target
+// settling. Turning it off also clears any non-video progress flag seen during
+// the pass.
+func (t *Tree) SetCommitProgressOnly(on bool) {
+	t.rt.commitProgressOnly = on
+	if !on {
+		t.rt.sawNonVideoProgress = false
+	}
+}
+
+func hasNonProgressItem(items []driver.MountItem) bool {
+	for i := range items {
+		switch items[i].Kind {
+		case driver.ItemAlert, driver.ItemOpenSurface, driver.ItemAnimation:
+			return true
+		case driver.ItemWindow:
+			if w := items[i].Window(); w != nil && w.Action == driver.WindowDestroy {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // shrinkItems drops the items' slice for a smaller one once a commit of n
 // items left most of it unused: the slice the first commit grew would stay
 // this tree's capacity for good, and a long list keep megabytes for the
@@ -269,6 +295,9 @@ func (t *Tree) shrinkItems(n int) {
 func (t *Tree) checkCommit(needLayout bool) {
 	t.checking = true
 	defer func() { t.checking = false }()
+	if resume := t.rt.suspendWork(); resume != nil {
+		defer resume()
+	}
 	sent := len(t.items)
 	if cap(t.checkFrames) < len(t.nodes) {
 		t.checkFrames = make([]Bounds, len(t.nodes))
@@ -358,6 +387,7 @@ func (t *Tree) commitRound() {
 		t.fastTextsOverflow = true
 	}
 	if !t.fastTextsOverflow && !t.fullRound && !t.remounting && !t.checking &&
+		!t.cull.dirty && len(t.placeholderAsks) == 0 &&
 		len(t.fastTexts) > 0 && len(t.stacks) == 0 && len(t.canvases) == 0 &&
 		len(t.deleted) == 0 && len(t.commands) == 0 && len(t.classParents) == 0 &&
 		len(t.peerParents) == 0 && len(t.anchoredScrolls) == 0 &&
@@ -411,6 +441,10 @@ func (t *Tree) commitRound() {
 		}
 		t.timeLayout()
 	}
+	if t.updateListsFn != nil && t.updateLabels() {
+		t.tooltipsDirty = true
+		t.resolve(t.view, textFields{Language: lang}, false)
+	}
 	t.updateTooltipDescriptions()
 	// System headers cover what the stacks' places decide.
 	for range 2 {
@@ -448,14 +482,16 @@ func (t *Tree) commitRound() {
 	}
 	t.checkPointerLock()
 	t.makeCommanded()
+	t.batchLayoutTexts(t.view)
 	t.emit(t.view)
 	t.syncPaced()
+	t.emitMoves()
+	t.syncCulled()
 	for _, n := range t.transits {
 		n.transit = false
 	}
 	clear(t.transits)
 	t.transits = t.transits[:0]
-	t.emitMoves()
 	t.emitAnimation()
 	if t.keysChanged {
 		t.keysChanged = false
@@ -469,10 +505,12 @@ func (t *Tree) commitRound() {
 	}
 	t.emitPageHead()
 	t.emitHistory()
+	t.keepShownMenu()
 	t.items = append(t.items, t.commands...)
 	clear(t.commands)
 	t.commands = t.commands[:0]
 	t.emitMatches()
+	t.emitReleased()
 	t.emitDeletes()
 	if len(t.deleted) > 0 {
 		t.framesMoved = true
@@ -583,6 +621,7 @@ func (t *Tree) commitFastTexts() bool {
 		}
 	}
 	// All fast texts measured as before: emit directly and clear dirty/resolve marks.
+	t.batchLayoutFastTexts(t.fastTexts)
 	for _, n := range t.fastTexts {
 		n.unresolved = false
 		n.dirty = false
@@ -603,6 +642,7 @@ func (t *Tree) commitFastTexts() bool {
 	t.emitStatusBar()
 	t.emitPageHead()
 	if len(t.commands) > 0 {
+		t.keepShownMenu()
 		t.items = append(t.items, t.commands...)
 		clear(t.commands)
 		t.commands = t.commands[:0]
@@ -663,7 +703,7 @@ func (t *Tree) resolveNode(n *node, inherited textFields, inheritedPS *Scope, fo
 			n.ink = nil
 		}
 		inherited = n.style.inherit(inherited)
-		if n.style.Color != 0 {
+		if n.style.Color != 0 || (n.style.DeferredColors != nil && n.style.DeferredColors.Color.IsSet() && !n.style.DeferredColors.Color.IsCurrentColor()) {
 			inherited.paletteColor = false
 			inheritedPS = nil
 		}
@@ -755,9 +795,10 @@ func (t *Tree) resolveNode(n *node, inherited textFields, inheritedPS *Scope, fo
 				sel = SelectableOff
 			}
 		}
-		if n.props.SelectionColor != inherited.SelectionColor || n.props.Selectable != sel {
+		selColor := inherited.resolveSelectionColor()
+		if n.props.SelectionColor != selColor || n.props.Selectable != sel {
 			p := n.ownProps()
-			p.SelectionColor = inherited.SelectionColor
+			p.SelectionColor = selColor
 			p.Selectable = sel
 			n.flags |= flagPartsDirty
 		}
@@ -821,7 +862,7 @@ func (t *Tree) resolveNode(n *node, inherited textFields, inheritedPS *Scope, fo
 					spanStyle.Align = sidedAlign(spanStyle.Align, ts.RTL)
 					span := driver.TextSpan{Start: start, End: b.Len(), Style: spanStyle, Cursor: sp.style.Cursor, Link: sp.press != nil,
 						Background: driver.TextBackground{
-							Color: currentIn(sp.style.Background, spanStyle.Color), Radius: sp.style.CornerRadius,
+							Color: sp.style.resolveBackground(spanStyle.Color), Radius: sp.style.CornerRadius,
 							Top: sp.style.BackgroundInsetTop, Bottom: sp.style.BackgroundInsetBottom,
 						}}
 					if o := sp.style.Opacity.Value(); o < 1 {
@@ -861,12 +902,10 @@ func (t *Tree) resolveNode(n *node, inherited textFields, inheritedPS *Scope, fo
 		}
 	case n.input != nil:
 		in := n.input
-		in.config.PlaceholderColor, in.config.SelectionColor = inherited.PlaceholderColor, inherited.SelectionColor
-		in.config.CaretColor, in.config.AccentColor = n.style.CaretColor, in.themeCaret
-		cc := func(c *Color) { *c = currentIn(*c, inherited.Color) }
-		cc(&in.config.PlaceholderColor)
-		cc(&in.config.SelectionColor)
-		cc(&in.config.CaretColor)
+		in.config.PlaceholderColor = inherited.resolvePlaceholderColor()
+		in.config.SelectionColor = inherited.resolveSelectionColor()
+		in.config.CaretColor = n.style.resolveCaretColor(inherited.Color)
+		in.config.AccentColor = in.themeCaret
 		if in.config.SelectionColor == 0 {
 			in.config.SelectionColor = in.themeSelection
 			if in.config.CaretColor == 0 {
@@ -1255,6 +1294,7 @@ func (t *Tree) emitParts(n *node) bool {
 		}
 		n.created, n.pace = true, 0
 		t.views.made++
+		t.cullMadeOutside(n)
 	}
 	// What goes into an item is a copy made only when it is sent: the
 	// comparison alone would otherwise put both values on the heap for
@@ -1671,6 +1711,12 @@ func (n *node) viewStyle() driver.ViewStyle {
 				enableService(t, driver.CustomCursorEnabler.EnableCustomCursors)
 			}
 		}
+		if len(vs.CursorImage.Image.Headers) > 0 || len(vs.CursorImage.Image2x.Headers) > 0 {
+			ci := *vs.CursorImage
+			ci.Image = cloneImageSource(ci.Image)
+			ci.Image2x = cloneImageSource(ci.Image2x)
+			vs.CursorImage = &ci
+		}
 		if n.owner != nil && n.owner.rt.restricted {
 			if t := n.owner.tree(); t != nil {
 				ci := *vs.CursorImage
@@ -1735,6 +1781,16 @@ func (t *Tree) emitMatches() {
 	t.matchGone = t.matchGone[:0]
 	clear(t.matchNew)
 	t.matchNew = t.matchNew[:0]
+}
+
+// emitReleased deletes the native views of content culled far from a
+// scroll viewport; their nodes stay in the tree.
+func (t *Tree) emitReleased() {
+	for _, id := range t.released {
+		t.items = append(t.items, driver.MountItem{Kind: driver.ItemDelete, ID: id})
+	}
+	clear(t.released)
+	t.released = t.released[:0]
 }
 
 // emitDeletes deletes the views discarded since the last round. They go

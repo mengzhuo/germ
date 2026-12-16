@@ -77,10 +77,10 @@ var (
 	selContentRectForFrame = sel("contentRectForFrameRect:styleMask:")
 )
 
-// rawHit makes the views' hitTest: return the deepest view that takes
-// the pointer, by its pointer events, rather than the pressable ancestor a
-// press goes to: for the window drag's decision, drops, selections and the
-// scroll views under the mouse.
+// rawHit makes the surface root's hitTest: return the deepest view that
+// takes the pointer, by its pointer events, rather than the pressable
+// ancestor a press goes to: for the window drag's decision, drops,
+// selections and the scroll views under the mouse.
 var rawHit bool
 
 var selMenuChosen = sel("nsgoMenuChosen:")
@@ -562,7 +562,7 @@ func dragsWindow(hit, stop objc.ID) bool {
 func (v *view) takesPointer() bool {
 	return v.kind == driver.KindInput || v.kind == driver.KindScroll || v.kind == driver.KindWeb || v.pressable() ||
 		v.events.Has(driver.EventPan) || v.events.Has(driver.EventPinch) || v.events.Has(driver.EventRotation) ||
-		v.events.Has(driver.EventContextMenu) || v.dragsFiles()
+		v.events.Has(driver.EventContextMenu) || v.dragsFiles() || v.dragsValue()
 }
 
 // setMenu makes entries the menu bar, or restores the default one.

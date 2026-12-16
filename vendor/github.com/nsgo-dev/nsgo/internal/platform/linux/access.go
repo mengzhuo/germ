@@ -694,7 +694,7 @@ func rangeSetCurrentValueCallback(widget uintptr, value float64) int32 {
 		})
 		return 1
 	}
-	if r, ok := lookupWidget(widget); ok && r.w != nil && r.v != nil && !r.v.deleted {
+	if r, ok := lookupWidget(widget); ok && r.w != nil && r.v != nil && !r.scrollContent && !r.v.deleted {
 		v := r.v
 		if v.props.Disabled || !v.events.Has(driver.EventAccessibilityAction) {
 			return 0
@@ -840,6 +840,7 @@ func (w *window) setCanvasParts(v *view, nodes []driver.CanvasNode) {
 		}
 	}
 	v.parts = nextParts
+	w.keyframeChanged(v)
 	if focusedID != "" {
 		if idx := driver.FindCanvasNode(nodes, focusedID); idx >= 0 {
 			if created[idx] || (w.focusedPartCanvas == v && focusedWidget != nextParts[idx].widget) {

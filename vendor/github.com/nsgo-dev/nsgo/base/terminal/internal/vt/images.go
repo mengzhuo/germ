@@ -1,5 +1,10 @@
 package vt
 
+// SetImageMediums enables the Kitty graphics file and temp-file mediums in
+// the native backend. The pure-Go backend accepts direct transmissions only,
+// so this is a no-op.
+func (t *Terminal) SetImageMediums(tempDir string) {}
+
 // ImageFormat is retained for source compatibility with NSGo's renderer.
 type ImageFormat int32
 

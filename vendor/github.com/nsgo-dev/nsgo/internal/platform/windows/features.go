@@ -28,15 +28,17 @@ type canvasOps struct {
 }
 
 type videoOps struct {
-	configure   func(*window, *view, *driver.VideoConfig)
-	seek        func(*view, time.Duration)
-	draw        func(*painter, *view, float32, float32)
-	close       func(*view)
-	barAt       func(*window, int32, int32) bool
-	heldButton  func(*window, int, bool) bool
-	pressAt     func(*window, int32, int32) bool
-	drag        func(*window, int32, int32) bool
-	captureLost func(*window)
+	configure      func(*window, *view, *driver.VideoConfig)
+	seek           func(*view, time.Duration)
+	draw           func(*painter, *view, float32, float32)
+	drawFullscreen func(*painter, driver.Size)
+	exitFullscreen func(*window)
+	close          func(*view)
+	barAt          func(*window, int32, int32) bool
+	heldButton     func(*window, int, bool) bool
+	pressAt        func(*window, int32, int32) bool
+	drag           func(*window, int32, int32) bool
+	captureLost    func(*window)
 }
 
 type webViewOps struct {
@@ -173,6 +175,14 @@ func (*window) EnableVideo() {
 				p.drawVideo(v.video, width, height)
 			}
 		},
+		drawFullscreen: func(p *painter, size driver.Size) {
+			p.drawFullscreenVideo(size)
+		},
+		exitFullscreen: func(w *window) {
+			if vd := w.fullscreenVideo; vd != nil {
+				vd.setFullscreen(false)
+			}
+		},
 		close: func(v *view) {
 			if v.video != nil {
 				v.video.close()
@@ -180,7 +190,7 @@ func (*window) EnableVideo() {
 			}
 		},
 		barAt: func(w *window, x, y int32) bool {
-			vd, _, _ := w.barAt(x, y)
+			vd, _, _, _, _ := w.barAt(x, y)
 			return vd != nil
 		},
 		heldButton: func(w *window, button int, down bool) bool {
@@ -196,13 +206,13 @@ func (*window) EnableVideo() {
 			return true
 		},
 		pressAt: func(w *window, x, y int32) bool {
-			vd, lx, _ := w.barAt(x, y)
+			vd, lx, ly, bw, bh := w.barAt(x, y)
 			if vd == nil {
 				return false
 			}
 			w.barVideo = vd
 			setCapture.Call(w.hwnd)
-			vd.press(lx, float32(vd.v.frame.Size.Width))
+			vd.press(lx, ly, bw, bh)
 			return true
 		},
 		drag: func(w *window, x, y int32) bool {
@@ -210,7 +220,11 @@ func (*window) EnableVideo() {
 			if vd == nil {
 				return false
 			}
-			vd.drag(float32(vd.v.surfacePoint(w.point(x, y)).X), float32(vd.v.frame.Size.Width))
+			if vd.fullscreen() {
+				vd.drag(float32(w.point(x, y).X), float32(w.clientSize().Width))
+			} else {
+				vd.drag(float32(vd.v.surfacePoint(w.point(x, y)).X), float32(vd.v.frame.Size.Width))
+			}
 			return true
 		},
 		captureLost: func(w *window) {

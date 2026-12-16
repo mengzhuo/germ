@@ -56,7 +56,7 @@ func (c *compileContext) isVertexFunc(index int) bool {
 
 func (c *compileContext) registerStructs(p *shaderir.Program, t *shaderir.Type) {
 	switch t.Main {
-	case shaderir.Array:
+	case shaderir.Array, shaderir.PtrFunction, shaderir.PtrPrivate:
 		c.registerStructs(p, &t.Sub[0])
 	case shaderir.Struct:
 		c.structName(p, t)
@@ -356,7 +356,12 @@ func (c *compileContext) function(p *shaderir.Program, f *shaderir.Func, prototy
 
 	var idx int
 	for _, t := range f.InParams {
-		args = append(args, c.varDecl(p, &t, fmt.Sprintf("l%d", idx), false))
+		if t.IsPtr() {
+			pt := t.Deref()
+			args = append(args, "thread "+c.varDecl(p, &pt, fmt.Sprintf("l%d", idx), true))
+		} else {
+			args = append(args, c.varDecl(p, &t, fmt.Sprintf("l%d", idx), false))
+		}
 		idx++
 	}
 	for _, t := range f.OutParams {
@@ -609,6 +614,12 @@ func (c *compileContext) block(p *shaderir.Program, topBlock, block *shaderir.Bl
 			}
 			lines = append(lines, fmt.Sprintf("%s}", idt))
 		case shaderir.For:
+			if s.IsForeverLoop() {
+				lines = append(lines, fmt.Sprintf("%sfor (;;) {", idt))
+				lines = append(lines, c.block(p, topBlock, s.Blocks[0], level+1)...)
+				lines = append(lines, fmt.Sprintf("%s}", idt))
+				break
+			}
 			v := c.localVariableName(p, topBlock, s.ForVarIndex)
 			var delta string
 			switch val, _ := constant.Float64Val(s.ForDelta); val {

@@ -46,7 +46,9 @@ type Options struct {
 	Errorf func(string, ...any)
 	// Updater is the test's updater snapshot, not the installed app's updater.
 	Updater core.UpdaterState
-	Size    driver.Size
+	// UpdaterMirrors are the test's nsgo.yaml updates.mirrors.
+	UpdaterMirrors []string
+	Size           driver.Size
 	// Windows runs the app with the windowless surface that opens its windows.
 	Windows bool
 	// Environment pins what the test sets over what the platform reports,
@@ -77,6 +79,11 @@ type Options struct {
 	// logs its readings once a second (nsgo test -fps), where the backend
 	// has one: macOS, iOS, Windows, Linux, Android and the web.
 	FPS bool
+	// PerfMark, when set, takes from the engine as the app starts a function
+	// that partitions the app's PerfMonitor at a mark boundary and logs the
+	// mark line in strict order with periodic perf snapshots. It may be
+	// called on any goroutine.
+	PerfMark func(mark func(string))
 	// PickImages, when set, answers the photo picks the app asks for in place of the system's picker: done takes the files picked, none when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
 	PickImages func(driver.PickRequest, func([]driver.PickedFile))
 	// PickFiles, when set, answers the file picks the app asks for in place of the system's picker: done takes the files picked, none when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
@@ -292,6 +299,14 @@ type DetailedScreenshotSurface interface {
 	ScreenshotDetailed() (ScreenshotResult, error)
 }
 
+// SessionDiagnosticSurface is implemented by test hosts that can report a
+// concise, privacy-safe GUI session diagnostic line (for example, macOS GUI
+// session screen-lock state) when a native test step, wait or assertion fails.
+// Implementations must not include user identifiers or sensitive session data.
+type SessionDiagnosticSurface interface {
+	SessionDiagnostic() string
+}
+
 var host Host
 
 // ErrNoMenu is a platform's answer to a menu step where it shows no
@@ -348,6 +363,7 @@ func Pin(env driver.Environment, p EnvironmentPin) driver.Environment {
 	var orientation driver.Orientation
 	if pin := p.Full; pin != nil {
 		env.Dark, env.ReduceMotion, env.IncreaseContrast = pin.Dark, pin.ReduceMotion, pin.IncreaseContrast
+		env.AccentColor = pin.AccentColor
 		// The test's dynamic colors, none when it gives none, so the device's wallpaper reaches no test that pins its environment.
 		env.DynamicColors = pin.DynamicColors
 		env.Captions, env.MonoAudio, env.DifferentiateWithoutColor = pin.Captions, pin.MonoAudio, pin.DifferentiateWithoutColor

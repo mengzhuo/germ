@@ -17,26 +17,44 @@ import (
 func (p *project) cacheFile(prefix, ext, content string) (string, error) {
 	sum := sha256.Sum256([]byte(content))
 	path := p.cache(prefix + "-" + hex.EncodeToString(sum[:8]) + ext)
+	return cacheFileAt(path, content)
+}
+
+// cacheFileAt atomically installs content at a path unique to that content.
+func cacheFileAt(path, content string) (string, error) {
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), prefix+"-*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(path), "cache-*.tmp")
 	if err != nil {
 		return "", err
 	}
 	if _, err := tmp.WriteString(content); err != nil {
 		tmp.Close()
+		os.Remove(tmp.Name())
 		return "", err
 	}
-	tmp.Close()
-	return path, os.Rename(tmp.Name(), path)
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		return "", err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		os.Remove(tmp.Name())
+		// On Windows, a concurrent writer or reader for the same content-addressed
+		// path can cause Rename to fail after the peer already installed it.
+		if _, statErr := os.Stat(path); statErr == nil {
+			return path, nil
+		}
+		return "", err
+	}
+	return path, nil
 }
 
-// overlay writes go's -overlay file adding files, by name, to the main
-// package. go names the package's files by its directory as $PWD spells
+// overlay writes go's -overlay file adding files relative to the app
+// directory. go names the package's files by its directory as $PWD spells
 // it or by its real path (macOS's /tmp is /private/tmp), so the overlay
 // names both.
 func (p *project) overlay(files map[string]string) (string, error) {

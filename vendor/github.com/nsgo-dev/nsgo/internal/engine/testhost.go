@@ -36,9 +36,9 @@ func (p *TestPin) Apply(env driver.Environment) driver.Environment {
 func (o *Options) UseTest(t testhost.Options, pin *TestPin) {
 	o.CheckCommits = t.CheckCommits
 	o.TestCleanup = t.Cleanup
-	o.Updater = driver.UpdaterState{Managed: driver.UpdateManaged(t.Updater.Managed), Store: t.Updater.Store, NativePreferences: t.Updater.NativePreferences,
+	o.Updater = driver.UpdaterState{Managed: driver.UpdateManaged(t.Updater.Managed), Store: t.Updater.Store, NativePreferences: t.Updater.NativePreferences, ReadsManifest: t.Updater.ReadsManifest,
 		AutomaticChecks: t.Updater.AutomaticChecks, AutomaticDownloads: t.Updater.AutomaticDownloads, Channel: t.Updater.Channel, Available: t.Updater.Available, Notes: t.Updater.Notes,
-		LastCheck: t.Updater.LastCheck, CheckInterval: t.Updater.CheckInterval}
+		LastCheck: t.Updater.LastCheck, CheckInterval: t.Updater.CheckInterval, Origin: t.Updater.Origin, Legacy: (*driver.UpdatePreference)(t.Updater.Legacy), Mirrors: t.UpdaterMirrors}
 	if t.Size.Width > 0 && t.Size.Height > 0 {
 		// A geometry measured at the surface's size is not the test's.
 		o.Size, o.Geometry = t.Size, driver.Geometry{}
@@ -48,6 +48,7 @@ func (o *Options) UseTest(t testhost.Options, pin *TestPin) {
 	o.Answer = t.Answer
 	o.DiskSpace = &t.DiskSpace
 	o.LogPerf = t.FPS
+	o.PerfMark = t.PerfMark
 	// The machine's clipboard is never the test's, and its clock is.
 	o.Clipboard = &driver.MemoryClipboard{}
 	if t.Clock != nil {
@@ -71,7 +72,7 @@ func (o *Options) UseTest(t testhost.Options, pin *TestPin) {
 	dir, err := os.MkdirTemp("", "nsgo-test-")
 	if err == nil {
 		o.TestTempDir = dir
-		o.DataDir, o.CacheDir, o.LogsDir = dir+"/data", dir+"/cache", dir+"/logs"
+		o.DataDir, o.CacheDir, o.LogsDir, o.ConfigDir = dir+"/data", dir+"/cache", dir+"/logs", dir+"/config"
 		if t.Cleanup != nil {
 			// Registered before engine.Start adds its own close cleanup so
 			// LIFO cleanup runs removal after the engine exits, and still
@@ -80,7 +81,7 @@ func (o *Options) UseTest(t testhost.Options, pin *TestPin) {
 		}
 	} else {
 		o.TestTempDir = ""
-		o.DataDir, o.CacheDir, o.LogsDir = "", "", ""
+		o.DataDir, o.CacheDir, o.LogsDir, o.ConfigDir = "", "", "", ""
 	}
 	// Nor are the user's folders.
 	dirs := t.UserDirs

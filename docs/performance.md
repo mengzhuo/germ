@@ -7,7 +7,7 @@
 
 | 指标 | 值 | 怎么测的 |
 | --- | --- | --- |
-| 打包体积（x64） | 19.3 MB，单个 `Germ.exe`（govt 后端不再附带 `ghostty-vt.dll`） | `go tool nsgo build -target windows_x64` + `ls -l dist/` |
+| 打包体积（x64） | 20.3 MB，单个 `Germ.exe`（govt 后端不再附带 `ghostty-vt.dll`） | `go tool nsgo build -target windows_x64` + `ls -l dist/` |
 | 体积构成 | `.rdata` 10.2 MiB、`.text` 9.0 MiB、`.data` 1.2 MiB，其余 0.5 MiB | `debug/pe` 读 dist 产物 |
 | 体积预算 | Go 运行时 1.6 MB；MCP SDK（含 net/http、crypto/tls）6.1 MB；nsgo + 终端 + 业务 13.2 MB | 空 main 与只引 MCP SDK 的 main 各构建一次，差值与上表相减 |
 | 开发构建 `germ.exe` | 24.7 MB（未裁剪调试信息） | `go build -o germ.exe .` |
@@ -95,7 +95,8 @@ $ ./germ.exe -selfcheck
 **修复**（vendored nsgo 与 govt 的回调）：
 
 - govt 增加 `CursorVisibility` 回调；nsgo 跨多次写入记录一帧内是否切换过光标显隐。同步帧结束时若光标处于显示状态且该帧切换过显隐，
-  就进入 cursor hold：下一次输出到达前（或 60 ms 超时后）不采用这个新位置，继续绘制上一个稳定位置的光标；下一块输出一来就解除并采用真实位置。
+  就进入 cursor hold：不采用这个新位置，继续绘制上一个稳定位置的光标；直到后续输出真的改变了光标显隐（或画面里的光标）才解除，
+  其他不碰光标的输出不会解除，最多等 60 ms。
   屏幕内容仍立即绘制，只有光标位置被延后确认。这层只在 Windows 生效（ConPTY 分块问题）。
 - 没有按显示帧合并终端重绘。试过 `RequestAnimationFrame` 合并（xterm.js 的 RenderDebouncer 风格），
   但终端输出会多等一帧才被合成；30 Hz 的 `frameRate` 下交互明显变慢，已去掉。光标 hold 本身已经消除闪烁。
@@ -128,6 +129,32 @@ $ ./germ.exe -selfcheck
 上表是实测回归：写入路径慢了约 8–18%，这轮拆函数没有把分配优化带进 `gbench` 的写入路径。
 复测命令：`go test ./tools/gbench -bench 'ColouredOutput|Erase|Scroll' -count 3`。
 验证：`go vet ./...`、`go test ./...`、`go test github.com/nsgo-dev/nsgo/base/terminal github.com/nsgo-dev/nsgo/base/terminal/internal/vt github.com/mengzhuo/govt`、`germ.exe -selfcheck`。
+
+## 2026-12-16：nsgo v0.6.1-nightly.20261216
+
+Windows 输入法部分修了两件事：TSF 输入法只往无窗口 RichEdit 里写合成文本、不经过 IMM32 消息，之前
+`OnCompositionChange` 从不触发；这次把 TSF 合成上报补上，并给隐藏光标的输入补了 `CompositionBox`，
+让候选窗守在光标格子上、合成不会被滚动或位置查询卡住。此前本地补丁让 `HideCaret` 的输入绕开 RichEdit
+走 IMM32 来拿合成事件；上游现在能处理隐藏输入了，这条补丁已删除，中文输入法切回英文后 Ctrl+B 失效的问题
+走新的 TSF/RichEdit 路径。
+
+新 nightly 还带来 `CompositionClause`（输入法下划线样式）、`CursorPainter`/`SmoothBlink`、
+Kitty 图像的 file/temp/shm 传输通道、OSC 22 鼠标形状、Kitty 动画 tick，以及镜像与编辑器相关修复。
+纯 Go 端口的适配：`vt.Terminal.MouseShape` 仍恒返回默认形状（无 OSC 22 状态）、
+`SetImageMediums` 为空实现、`AnimationTick` 仍恒 false、`ModeInBandResize` 仍只是常量；
+`go-sdk` 随 nsgo 升到 v1.9.1。vendored nsgo 仍保留本地补丁：纯 Go 终端后端、`frameRate` 上限、
+输出突发合并、同步帧光标 hold 和 resize 后重绘。`CompositionBox`、Clause 样式与 TSF 合成的实际中文
+输入体验**未测**（需要开窗和真实输入法）。
+
+同时补了两处终端侧问题：cursor hold 不再被不碰光标的后续输出提前解除，按住到光标显隐再次变化
+（最多 60 ms）；纯 Go 端口在离开备用屏时清掉在该备用屏内打开的鼠标上报，避免全屏程序退出后
+滚轮把 SGR 序列发进 shell 提示符（进入备用屏前就已打开的鼠标上报保持不动）。
+
+本机实测：单个 `Germ.exe` 20.3 MB（上一版 19.3 MB）；`germ.exe -selfcheck` 的 cmd 会话
+prompt 104ms、echo round-trip 25ms（单次，波动范围内）。
+验证：`go vet ./...`、`go test ./...`、
+`go test github.com/nsgo-dev/nsgo/base/terminal github.com/nsgo-dev/nsgo/base/terminal/internal/vt github.com/nsgo-dev/nsgo/internal/platform/windows github.com/mengzhuo/govt`、
+`germ.exe -selfcheck`。
 
 ## 2026-12-15：nsgo v0.6.1-nightly.20261213
 

@@ -1,8 +1,7 @@
-//go:build !(js && wasm) || nsgominiprogram || nsgoharmony
-
 package driver
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -196,33 +195,43 @@ func (p *svgParser) gradientWith(el *svgNode, ctm svgMatrix, deferredBBox bool) 
 		}
 		return "", false
 	}
-	var stops []GradientStop
-	for _, n := range chain {
-		last := float32(0)
-		for _, c := range n.children {
-			if c.name != "stop" {
-				continue
-			}
-			off := svgOpacity(c.attrs["offset"])
-			if _, ok := c.attrs["offset"]; !ok {
-				off = 0
-			}
-			off = max(off, last)
-			last = off
-			color := RGB(0x000000)
-			if v, ok := c.attrs["stop-color"]; ok {
-				if c, ok, _ := parseSVGColor(v); ok {
-					color = c
+	stops, cached := p.gradStops[el]
+	if !cached {
+		for _, n := range chain {
+			last := float32(0)
+			for _, c := range n.children {
+				if c.name != "stop" {
+					continue
 				}
+				off := svgOpacity(c.attrs["offset"])
+				if _, ok := c.attrs["offset"]; !ok {
+					off = 0
+				}
+				off = max(off, last)
+				last = off
+				color := RGB(0x000000)
+				if v, ok := c.attrs["stop-color"]; ok {
+					if c, ok, _ := parseSVGColor(v); ok {
+						color = c
+					}
+				}
+				if v, ok := c.attrs["stop-opacity"]; ok {
+					color = svgAlpha(color, svgOpacity(v))
+				}
+				stops = append(stops, GradientStop{Offset: off, Color: color})
 			}
-			if v, ok := c.attrs["stop-opacity"]; ok {
-				color = svgAlpha(color, svgOpacity(v))
+			if len(stops) > 0 {
+				break
 			}
-			stops = append(stops, GradientStop{Offset: off, Color: color})
 		}
-		if len(stops) > 0 {
-			break
+		if p.gradStops == nil {
+			p.gradStops = map[*svgNode][]GradientStop{}
 		}
+		p.gradStops[el] = stops
+	}
+	p.visits += len(stops)
+	if p.visits > maxSVGVisits {
+		return nil, 0, false, false
 	}
 	switch len(stops) {
 	case 0:
@@ -261,7 +270,7 @@ func (p *svgParser) gradientWith(el *svgNode, ctm svgMatrix, deferredBBox bool) 
 		}
 		return n
 	}
-	g = &CanvasGradient{Stops: stops}
+	g = &CanvasGradient{Stops: slices.Clone(stops)}
 	switch v, _ := attr("spreadMethod"); v {
 	case "reflect":
 		g.Spread = SpreadReflect
@@ -434,21 +443,31 @@ type cssRule struct {
 // parseCSSRules reads the rules of style sheets that ParseSVG applies:
 // those with simple selectors. Rules with combinators, attribute selectors
 // or pseudo-classes, and at-rules, are skipped.
-func parseCSSRules(sheets []string) []cssRule {
+func parseCSSRules(sheets []string, strict bool) ([]cssRule, error) {
 	var rules []cssRule
 	for _, sheet := range sheets {
 		s := sheet
-		for {
-			i := strings.Index(s, "/*")
-			if i < 0 {
-				break
+		if strings.Contains(s, "/*") {
+			var b strings.Builder
+			b.Grow(len(s))
+			for {
+				i := strings.Index(s, "/*")
+				if i < 0 {
+					b.WriteString(s)
+					break
+				}
+				b.WriteString(s[:i])
+				j := strings.Index(s[i+2:], "*/")
+				if j < 0 {
+					if strict {
+						return nil, fmt.Errorf("svg: unterminated CSS comment")
+					}
+					break
+				}
+				b.WriteByte(' ')
+				s = s[i+2+j+2:]
 			}
-			j := strings.Index(s[i+2:], "*/")
-			if j < 0 {
-				s = s[:i]
-				break
-			}
-			s = s[:i] + " " + s[i+2+j+2:]
+			s = b.String()
 		}
 		for {
 			s = strings.TrimSpace(s)
@@ -456,28 +475,43 @@ func parseCSSRules(sheets []string) []cssRule {
 				break
 			}
 			if s[0] == '@' {
+				if strict {
+					return nil, fmt.Errorf("svg: unsupported CSS at-rule %.40q", s)
+				}
 				s = skipCSSAtRule(s)
 				continue
 			}
 			open := strings.IndexByte(s, '{')
 			if open < 0 {
+				if strict {
+					return nil, fmt.Errorf("svg: invalid CSS rule %.40q", s)
+				}
 				break
 			}
 			end := strings.IndexByte(s[open:], '}')
 			if end < 0 {
+				if strict {
+					return nil, fmt.Errorf("svg: unterminated CSS rule %.40q", s)
+				}
 				break
 			}
-			decls := parseCSSDeclarations(s[open+1 : open+end])
+			body := s[open+1 : open+end]
+			if strict && strings.Contains(strings.ToLower(body), "!important") {
+				return nil, fmt.Errorf("svg: unsupported CSS !important")
+			}
+			decls := parseCSSDeclarations(body)
 			for sel := range strings.SplitSeq(s[:open], ",") {
 				if r, ok := parseCSSSelector(strings.TrimSpace(sel)); ok {
 					r.decls = decls
 					rules = append(rules, r)
+				} else if strict {
+					return nil, fmt.Errorf("svg: unsupported CSS selector %.80q", sel)
 				}
 			}
 			s = s[open+end+1:]
 		}
 	}
-	return rules
+	return rules, nil
 }
 
 // skipCSSAtRule returns what follows the at-rule s starts with.

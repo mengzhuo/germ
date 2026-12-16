@@ -1,8 +1,10 @@
 package driver
 
 import (
+	"cmp"
 	"fmt"
 	"image"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -446,6 +448,10 @@ const (
 	ItemClearTextSelection
 	// ItemClearClipboard empties the clipboard if it still holds the text Value that this platform's last ItemSetClipboard put there, unchanged since; anything copied after it, by this app or another, stays. Core sends it when an ItemSetClipboard's Time runs out.
 	ItemClearClipboard
+	// ItemInsertText replaces the selection in text field ID with Value, or
+	// inserts Value at a collapsed caret, as one edit obeying the field's
+	// single-line, MaxLength, Readonly and Disabled rules.
+	ItemInsertText
 )
 
 // EditAction is an editing action of an input's touch edit menu (ItemEditMenu, EventEditAction).
@@ -543,6 +549,7 @@ func NoBiometric(it *MountItem) Event {
 // Notification is a system notification (ItemShowNotification), as core.Notification. At is when it shows, zero for now; core sends a later one only where Environment.ScheduledNotifications says so, and with Repeat, At is the first time it shows, after now, and its clock reading in At's location the time of day it shows again, in the device's time zone.
 type Notification struct {
 	ID, Title, Body string
+	Icon, Image     ImageSource
 	Silent          bool
 	Sound           NotificationSound
 	At              time.Time
@@ -804,6 +811,8 @@ type MountBatch struct {
 	Causes *Causes
 	// DevOnly is true when every item in the batch belongs to DevTools' own overlay (core.UpdateHighlights), so in-process DevTools profilers skip their own UI updates.
 	DevOnly bool
+	// ProgressOnly is true when the batch came from an engine pass that ran only periodic media playback progress events (a playing video's EventProgress or an audio player's AudioProgress) without layout animations, animations, alerts or surface lifecycle changes, so target-mode test settling applies the batch without resetting its quiet timer.
+	ProgressOnly bool
 }
 
 // ViewStyle is everything a platform draws for a view itself.
@@ -1285,6 +1294,11 @@ type InputConfig struct {
 	// ReportCaretDrag asks the backend to report a keyboard's caret
 	// control via EventCaretDrag rather than moving the field's selection.
 	ReportCaretDrag bool
+	// CompositionBox is where the app shows what an input method composes
+	// in the field, in the view's points, or zero for where the field lays
+	// it out; backends that support it place the input method's windows by
+	// it (Input.CompositionBox).
+	CompositionBox Bounds
 }
 
 // Equal reports whether a and b describe the same input configuration.
@@ -1301,7 +1315,8 @@ func (a InputConfig) Equal(b InputConfig) bool {
 		a.SelectionColor == b.SelectionColor && a.CaretColor == b.CaretColor &&
 		a.AccentColor == b.AccentColor && a.HideCaret == b.HideCaret &&
 		a.HideIndicator == b.HideIndicator && a.PasteBehavior == b.PasteBehavior &&
-		a.ReportTextCommands == b.ReportTextCommands && a.ReportCaretDrag == b.ReportCaretDrag
+		a.ReportTextCommands == b.ReportTextCommands && a.ReportCaretDrag == b.ReportCaretDrag &&
+		a.CompositionBox == b.CompositionBox
 }
 
 // KeyboardType picks a software keyboard.
@@ -1337,6 +1352,13 @@ type ViewProps struct {
 	// LabelFor is the control this visible label activates. LabelPress says EventPress exists only to forward that activation: backends must not infer a button role or a Tab stop from it.
 	LabelFor   NodeID
 	LabelPress bool
+	// ActiveDescendant is the live active item controlled by this view while
+	// keyboard focus stays here (View.ActiveDescendant, Input.ActiveDescendant).
+	ActiveDescendant NodeID
+	// Controls lists the mounted elements this view controls, in declared order
+	// (View.Controls, Input.Controls). The slice is immutable, keeping ViewProps
+	// comparable; read it with ControlsList.
+	Controls *[]NodeID
 	// Description says more about the element, read after its name, as
 	// ARIA's aria-description; Hint says what activating it does.
 	Description string
@@ -1378,7 +1400,7 @@ type ViewProps struct {
 	WindowDrag    WindowDrag
 	PanActivation PanActivation
 	// PanScrollHandoff: the view's pan shares a drag with the scroll view
-	// inside it where the drag starts, on iOS (View.PanScrollHandoff).
+	// inside it where the drag starts, on iOS and Android (View.PanScrollHandoff).
 	PanScrollHandoff bool
 	// ScrollTarget, when non-zero, names the scroll view that scrolls starting
 	// on this view go to (View.ScrollTarget).
@@ -1392,8 +1414,10 @@ type ViewProps struct {
 	// SelectionActionList.
 	SelectionActions *[]SelectionAction
 	// NoFocus keeps a pressable view out of the Tab stops, and Focusable
-	// makes a Tab stop of a view that takes no presses.
-	NoFocus, Focusable bool
+	// makes a Tab stop of a view that takes no presses. FocusScope confines
+	// Tab and directional focus navigation to this view's subtree while
+	// focus is inside it, without blocking rendering or pointer input outside.
+	NoFocus, Focusable, FocusScope bool
 	// TabAfter is a shown dialog overlay's place in the Tab order, the
 	// view it follows, before that view's children: the native view
 	// right before it where the app put it, as WAI-ARIA's non-modal
@@ -1421,6 +1445,12 @@ type ViewProps struct {
 	// DragFiles are the absolute paths of the local files a drag on the view carries out of the app, on the desktops (core.DesktopViewProps.DragFiles), nil for none; the view's events then hold EventDragFilesEnd. The list is shared and never changed, as Actions is; read it with DragFileList. DragFilesMove lets the destination move them rather than copy them.
 	DragFiles     *[]string
 	DragFilesMove bool
+	// DragValue is the application-defined payload a drag on the view carries across desktop windows (core.DesktopViewProps.DragValue), nil for none. Both the struct and its Data slice are immutable snapshots. DragValueMove lets the destination move the value rather than copy it.
+	DragValue     *DragValue
+	DragValueMove bool
+	// AcceptsValueDrop reports whether the view accepts desktop value drops (core.DesktopViewProps.OnValueDrop != nil). DropValueTypes, when non-nil and non-empty, restricts accepted DragValue.Type names; read it with DropValueTypeList.
+	AcceptsValueDrop bool
+	DropValueTypes   *[]string
 }
 
 // AccessibilityPosition is where a view is among others for assistive
@@ -1599,9 +1629,32 @@ type TextEngine interface {
 	Prepare(text *AttributedText) PreparedText
 }
 
-// FontRegistrar is a TextEngine that registers fonts as the app runs, as a TSX module's imports do: RegisterFont makes the families of the font file data (TrueType, OpenType or a collection) available to the text it prepares from then on. A platform that loads a font later tells the engine (FontsChanged), which prepares its text and records its canvases again.
+// FontRegistrar is a TextEngine that registers fonts as the app runs, as a TSX module's imports do: RegisterFont makes the families of the font file data (TrueType, OpenType, a collection, WOFF 1.0 or WOFF2) available to the text it prepares from then on. A platform that loads a font later tells the engine (FontsChanged), which prepares its text and records its canvases again.
 type FontRegistrar interface {
 	RegisterFont(data []byte) error
+}
+
+// TextMeasureRequest is one text measurement in a TextBatcher batch.
+type TextMeasureRequest struct {
+	Prepared PreparedText
+	MaxWidth Points
+}
+
+// TextLayoutRequest is one final text layout in a TextBatcher batch.
+type TextLayoutRequest struct {
+	Prepared PreparedText
+	Size     Size
+}
+
+// TextBatcher is an optional TextEngine interface for backends that amortize
+// cross-thread or cross-process round-trips by executing multiple independent
+// measurements or layouts together (such as Linux's GTK main-thread Pango
+// dispatcher). MeasureBatch returns results index-for-index with reqs and the
+// number of prefix requests completed before any cancellation or surface close.
+// LayoutBatch returns layouts index-for-index with reqs.
+type TextBatcher interface {
+	MeasureBatch(reqs []TextMeasureRequest) (sizes []Size, completed int)
+	LayoutBatch(reqs []TextLayoutRequest) []TextLayout
 }
 
 // PreparedText is text a TextEngine shaped.
@@ -1680,8 +1733,15 @@ const (
 
 // ImageSource is where an image comes from: a URI (https, file path, file:, data:), bytes, such as a file embedded with go:embed (including KTX2), a GPU block-compressed texture (Compressed), pixels the app draws (Pixels), or a retained offscreen canvas drawing (Offscreen).
 type ImageSource struct {
-	URI  string
-	Data []byte
+	URI string
+	// Headers supplies HTTP request headers when loading an HTTP or HTTPS URI on
+	// Apple platforms, Windows, Linux and Android (ignored on the web, HarmonyOS
+	// and mini programs, and for non-HTTP sources). Field names are
+	// canonicalized, invalid or hop-by-hop headers are dropped, fields are copied
+	// when mounted or prepared, and custom headers are stripped across
+	// cross-origin redirects.
+	Headers map[string]string
+	Data    []byte
 	// Compressed, when set, holds a GPU block-compressed 2D texture (BC1/BC3/BC7, ETC2, or ASTC 4x4). Backends that draw images on the GPU upload it natively when the device supports Format; other backends and devices without Format decode level 0 to premultiplied RGBA once and cache it.
 	Compressed *CompressedImage
 	// Pixels, when set, is the image itself, premultiplied as image.RGBA is: nothing loads or decodes, and the view fires no load events and fades nothing in. The core copies it when the commit that carries a new Pixels or Version runs, so the app may write the next frame into the same buffer from then on, from its next RequestAnimationFrame callback for one. Without Size it measures its pixels in points. An Image's Source, a canvas's images and a Shader's Images take pixels; a Placeholder, which shows while a source loads, ignores them.
@@ -1759,25 +1819,67 @@ func (s ImageSource) Key() string {
 		key = fmt.Sprintf("data:%x", Sum256(s.Data))
 	default:
 		key = s.URI
+		if HasSchemePrefix(key, "http") || HasSchemePrefix(key, "https") {
+			if hk := ImageHeadersKey(s.Headers); hk != "" {
+				key = fmt.Sprintf("%s|hdr:%s", key, hk)
+			}
+		}
 	}
-	if key != "" && s.ColorSpace != ImageColorSpaceSRGB {
-		return fmt.Sprintf("%s|cs:%d", key, s.ColorSpace)
+	if key != "" {
+		if s.ColorSpace != ImageColorSpaceSRGB {
+			key = fmt.Sprintf("%s|cs:%d", key, s.ColorSpace)
+		}
+		if len(s.Variants) > 0 {
+			type variant struct {
+				scale float32
+				uri   string
+			}
+			variants := make([]variant, 0, len(s.Variants))
+			for scale, uri := range s.Variants {
+				if scale == 0 {
+					scale = 0
+				}
+				variants = append(variants, variant{scale: scale, uri: uri})
+			}
+			slices.SortFunc(variants, func(a, b variant) int {
+				if c := cmp.Compare(a.scale, b.scale); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.uri, b.uri)
+			})
+			var b strings.Builder
+			b.WriteString(key)
+			b.WriteString("|v:")
+			for _, v := range variants {
+				fmt.Fprintf(&b, "%g=%x;", v.scale, Sum256([]byte(v.uri)))
+			}
+			key = b.String()
+		}
 	}
 	return key
 }
 
 // Same reports whether s and o load the same image: inline data must be the same bytes, not equal ones, compressed images the same descriptor and backing slices, pixels the same buffer at the same Version, and offscreen canvases the same ID and Version.
 func (s ImageSource) Same(o ImageSource) bool {
-	return s.URI == o.URI && s.Size == o.Size && s.Scales == o.Scales && len(s.Data) == len(o.Data) &&
+	return s.URI == o.URI && SameImageHeaders(s.Headers, o.Headers) && s.Size == o.Size && s.Scales == o.Scales && len(s.Data) == len(o.Data) &&
 		(len(s.Data) == 0 || &s.Data[0] == &o.Data[0]) && s.Compressed.Same(o.Compressed) &&
 		s.Pixels == o.Pixels && s.Frozen == o.Frozen && s.Offscreen.Same(o.Offscreen) && s.Version == o.Version &&
-		s.ColorSpace == o.ColorSpace &&
+		s.ColorSpace == o.ColorSpace && maps.Equal(s.Variants, o.Variants) &&
 		(s.sourceCheck != nil) == (o.sourceCheck != nil) && s.svgKey == o.svgKey
 }
 
 // Empty reports whether s names no image.
 func (s ImageSource) Empty() bool {
 	return s.URI == "" && len(s.Data) == 0 && s.Compressed == nil && s.Pixels == nil && s.Offscreen == nil
+}
+
+// CloneImageSource snapshots mutable Data, Pixels, Variants and Headers fields of src.
+func CloneImageSource(src ImageSource) ImageSource {
+	src.Data = slices.Clone(src.Data)
+	src.Pixels = CopyPixels(src.Pixels)
+	src.Variants = maps.Clone(src.Variants)
+	src.Headers = NormalizeImageHeaders(src.Headers)
+	return src
 }
 
 // CopyPixels returns a copy of img's pixels in a buffer of its own, at the origin with rows of 4 bytes a pixel, as the core hands them to a platform; nil for nil.
@@ -2106,4 +2208,8 @@ const (
 	// AudioSessionMixWithOthers plays in iOS's silent mode as speech, with
 	// other apps' audio going on.
 	AudioSessionMixWithOthers
+	// AudioSessionVoiceChat configures bidirectional voice communication:
+	// on iOS, AVAudioSessionCategoryPlayAndRecord with AVAudioSessionModeVoiceChat;
+	// on Android, AudioManager.MODE_IN_COMMUNICATION and USAGE_VOICE_COMMUNICATION.
+	AudioSessionVoiceChat
 )

@@ -22,16 +22,26 @@ type video struct {
 	config driver.VideoConfig
 	made   bool
 	// What the stream reported so far.
-	loaded, failed, buffering bool
+	loaded, failed, buffering   bool
+	firstFrameReady, firstFrame bool
 	// playing was asked for, applied again once the stream is prepared.
 	playing  bool
 	playback videoplay.State
 	// timer reports EventProgress; timerData finds the view.
 	timer     uint32
 	timerData uintptr
-	controls  bool // the widget is a GtkVideo
-	alpha     bool // source declares an alpha channel
+	// loadTimer fails a stream that stalls before prerolling; loadTimerData finds the view.
+	loadTimer     uint32
+	loadTimerData uintptr
+	controls      bool // the widget is a GtkVideo
+	alpha         bool // source declares an alpha channel
 }
+
+// videoPrerollTimeout is how long a Linux video waits without preroll progress
+// before reporting a load error through EventError. Tests may override it.
+var videoPrerollTimeout = 30 * time.Second
+
+const videoPrerollTimeoutMessage = "video timed out waiting to preroll"
 
 // rateWarned is the warning, once, that Rate does not apply.
 var rateWarned sync.Once
@@ -41,6 +51,7 @@ var rateWarned sync.Once
 func (w *window) configureVideo(v *view, c *driver.VideoConfig) {
 	if v.video == nil {
 		v.video = &video{}
+		w.keyframeChanged(v)
 	}
 	vd := v.video
 	old, first := vd.config, !vd.made
@@ -86,7 +97,7 @@ func (w *window) configureVideo(v *view, c *driver.VideoConfig) {
 
 func (vd *video) applyRate() {
 	p := vd.player
-	if p == nil || vd.playback.Completed || p.rate == vd.config.Rate || gtkMediaStreamIsSeekable(vd.stream) == 0 {
+	if p == nil || p.play == 0 || vd.playback.Completed || p.rate == vd.config.Rate || gtkMediaStreamIsSeekable(vd.stream) == 0 {
 		return
 	}
 	p.rate = vd.config.Rate
@@ -128,6 +139,7 @@ func (w *window) openVideo(v *view) {
 	vd := v.video
 	w.closeStream(v)
 	vd.loaded, vd.failed, vd.buffering, vd.playing, vd.alpha = false, false, false, false, false
+	vd.firstFrameReady, vd.firstFrame = false, false
 	vd.playback = videoplay.State{}
 	source := vd.config.Source
 	if source == "" {
@@ -174,15 +186,18 @@ func (w *window) openVideo(v *view) {
 	// The picture's size is known with the first frame, which may come
 	// after it is prepared.
 	w.connect(v, vd.stream, "invalidate-size", cbVideoSize)
+	w.connect(v, vd.stream, "invalidate-contents", cbVideoContents)
 	w.connect(v, vd.stream, "notify::playing", cbVideoPlaying)
 	w.connect(v, vd.stream, "notify::ended", cbVideoEnded)
 	w.connect(v, vd.stream, "notify::error", cbVideoError)
+	w.startLoadTimeout(v)
 }
 
 // closeStream stops and drops v's stream.
 func (w *window) closeStream(v *view) {
 	vd := v.video
 	w.stopProgress(vd)
+	w.stopLoadTimeout(vd)
 	if vd.stream == 0 {
 		return
 	}
@@ -266,6 +281,33 @@ func (w *window) stopProgress(vd *video) {
 	}
 }
 
+// startLoadTimeout arms or resets the preroll stall timer for a loading video.
+func (w *window) startLoadTimeout(v *view) {
+	vd := v.video
+	if w.closing.Load() || v.deleted || v.dying || vd == nil || vd.stream == 0 || vd.loaded || vd.failed {
+		return
+	}
+	w.stopLoadTimeout(vd)
+	d := videoPrerollTimeout
+	if d <= 0 {
+		return
+	}
+	ms := uint32(max(d.Milliseconds(), 1))
+	vd.loadTimerData = registerVideo(w, v)
+	vd.loadTimer = gTimeoutAdd(ms, cbVideoLoadTimeout, vd.loadTimerData)
+}
+
+func (w *window) stopLoadTimeout(vd *video) {
+	if vd.loadTimer != 0 {
+		gSourceRemove(vd.loadTimer)
+		vd.loadTimer = 0
+	}
+	if vd.loadTimerData != 0 {
+		videoTimers.Delete(vd.loadTimerData)
+		vd.loadTimerData = 0
+	}
+}
+
 // seek moves the video to t if its stream can seek.
 func (vd *video) seek(t time.Duration) {
 	if vd.stream != 0 && gtkMediaStreamIsSeekable(vd.stream) != 0 {
@@ -287,9 +329,11 @@ func (vd *video) seek(t time.Duration) {
 func (w *window) closeVideo(v *view) {
 	vd := v.video
 	w.stopProgress(vd)
+	w.stopLoadTimeout(vd)
 	w.closeStream(v)
 	w.unhost(v, &vd.hosted)
 	v.video = nil
+	w.keyframeChanged(v)
 }
 
 // videoBuffer reports whether the video waits for data when that changed.
@@ -320,6 +364,7 @@ func (w *window) videoLoaded(v *view) {
 		return
 	}
 	vd.loaded = true
+	w.stopLoadTimeout(vd)
 	vd.applyRate()
 	// Playing asked for before the pipeline was ready.
 	if vd.playing && gtkMediaStreamGetPlaying(s) == 0 {
@@ -329,6 +374,31 @@ func (w *window) videoLoaded(v *view) {
 	w.report(v, driver.Event{Kind: driver.EventLoad, ID: v.id, Duration: micros(gtkMediaStreamGetDuration(s)),
 		Size:           driver.Size{Width: driver.Points(width), Height: driver.Points(height)},
 		RateChangeable: vd.player != nil && gtkMediaStreamIsSeekable(s) != 0})
+	w.emitVideoFirstFrame(v)
+}
+
+// videoFrameReady records that the stream's paintable has its first video
+// frame ready to draw and emits EventFirstFrame once EventLoad has fired.
+func (w *window) videoFrameReady(v *view) {
+	vd := v.video
+	s := vd.stream
+	if vd.failed || vd.firstFrame || s == 0 {
+		return
+	}
+	if gdkPaintableGetIntrinsicWidth(s) <= 0 || gdkPaintableGetIntrinsicHeight(s) <= 0 {
+		return
+	}
+	vd.firstFrameReady = true
+	w.emitVideoFirstFrame(v)
+}
+
+func (w *window) emitVideoFirstFrame(v *view) {
+	vd := v.video
+	if !vd.loaded || vd.failed || !vd.firstFrameReady || vd.firstFrame || vd.stream == 0 || gtkMediaStreamHasVideo(vd.stream) == 0 {
+		return
+	}
+	vd.firstFrame = true
+	w.report(v, driver.Event{Kind: driver.EventFirstFrame, ID: v.id})
 }
 
 // micros turns GTK's microseconds into a duration.
@@ -392,18 +462,77 @@ func videoErrorCallback(stream, pspec uintptr, data uintptr) {
 	if e == 0 || vd.failed {
 		return
 	}
+	w.failVideo(v, mediaError(goString((*gError)(cPointer(e)).message)))
+}
+
+func (w *window) failVideo(v *view, msg string) {
+	vd := v.video
+	if vd == nil || vd.failed {
+		return
+	}
+	w.stopLoadTimeout(vd)
 	vd.failed = true
 	// Nothing plays: no progress, and the app hears it stopped.
-	gtkMediaStreamSetPlaying(stream, 0)
-	msg := mediaError(goString((*gError)(cPointer(e)).message))
+	if vd.stream != 0 {
+		gtkMediaStreamSetPlaying(vd.stream, 0)
+	}
 	logging.Errorf("nsgo: video %s: %s", vd.config.Source, msg)
 	w.videoBuffer(v, false)
 	w.report(v, driver.Event{Kind: driver.EventError, ID: v.id, Text: msg})
 }
 
+func (w *window) failVideoLoadTimeout(v *view) {
+	vd := v.video
+	if vd == nil || vd.loaded || vd.failed || vd.stream == 0 {
+		return
+	}
+	if vd.player != nil {
+		// Retire the stalled GstPlay pipeline off the GTK thread while keeping
+		// vd.player non-nil so closeStream treats vd.stream as NsgoMediaStream.
+		vd.player.close()
+	}
+	// Mark failed before setting GTK's stream error or clearing GtkMediaFile
+	// so GTK's notify::playing cannot report a spurious controls pause.
+	w.failVideo(v, videoPrerollTimeoutMessage)
+	if vd.player != nil {
+		if videoGST.gtkError != nil && videoGST.newError != nil && videoGST.ioErrorQuark != nil && gtkMediaStreamGetError(vd.stream) == 0 {
+			const ioErrorTimedOut = 24 // G_IO_ERROR_TIMED_OUT
+			videoGST.gtkError(vd.stream, videoGST.newError(videoGST.ioErrorQuark(), ioErrorTimedOut, cstr(videoPrerollTimeoutMessage)))
+		}
+	} else {
+		gtkMediaFileClear(vd.stream)
+	}
+}
+
+func videoLoadTimeoutCallback(data uintptr) int32 {
+	t, ok := videoTimers.LoadAndDelete(data)
+	if !ok {
+		return 0 // G_SOURCE_REMOVE
+	}
+	w, v := t.(videoTimer).w, t.(videoTimer).v
+	if w.closing.Load() || v.deleted || v.dying || v.video == nil {
+		return 0
+	}
+	vd := v.video
+	if vd.loadTimerData != data {
+		return 0
+	}
+	// Returning 0 removes this GLib source; clear its ID before failing.
+	vd.loadTimer = 0
+	vd.loadTimerData = 0
+	w.failVideoLoadTimeout(v)
+	return 0 // G_SOURCE_REMOVE
+}
+
 func videoSizeCallback(stream uintptr, data uintptr) {
 	if w, v := videoOf(data, stream); v != nil {
 		w.videoLoaded(v)
+	}
+}
+
+func videoContentsCallback(stream uintptr, data uintptr) {
+	if w, v := videoOf(data, stream); v != nil {
+		w.videoFrameReady(v)
 	}
 }
 
@@ -435,7 +564,7 @@ func videoProgressCallback(data uintptr) int32 {
 	}
 	if s := v.video.stream; s != 0 && gtkMediaStreamGetPlaying(s) != 0 && gtkMediaStreamIsPrepared(s) != 0 {
 		position := micros(gtkMediaStreamGetTimestamp(s))
-		if p := v.video.player; p != nil {
+		if p := v.video.player; p != nil && p.play != 0 {
 			if nanos := videoGST.position(p.play); nanos != ^uint64(0) {
 				position = time.Duration(nanos)
 			}

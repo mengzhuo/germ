@@ -14,6 +14,9 @@
 //	                                                      headless or on a platform
 //	nsgo check [-target T] [-jobs N] [dir]               vet the app and run its plugins' checks
 //	nsgo i18n  [-source L] [dir]                         check catalogs and write their Go code
+//	nsgo licenses [-target T] [-o FILE] [-overlay DIR] [dir]
+//	                                                     write the app's third-party license notices, with -o FILE (or standard output)
+//	                                                     and/or -overlay DIR for go build -overlay, for builds without nsgo build
 //	nsgo shader [-kind auto|kage|wgsl|gpu-wgsl|gpu-kage] [-o file] <file...>
 //	                                                      precompile Kage or WGSL shaders to binary IR (.nsgoir)
 //	nsgo add    [-dry-run] [-y] [-diff] [-dir D] [-tests=false] name|@registry/name|module[@version][#component] ...
@@ -29,8 +32,12 @@
 //	                                                      through a go mod tidy shown and confirmed first
 //	nsgo version                                         print which nsgo runs
 //	nsgo doctor                                          show which targets this machine builds and runs
-//	nsgo keygen                                          print a key pair for updates
+//	nsgo keygen [-hybrid]                                print a key pair for updates, ML-DSA-65 and Ed25519 with -hybrid
 //	nsgo sign  [-target T,...] [-dry-run] [dir]          register Apple bundle IDs and capabilities and fetch App Store certificates and profiles
+//	nsgo sign updates [-o FILE] [-version V] [-build-number N] [release flags] [TARGET[:KIND]=PACKAGE | MANIFEST ...]
+//	                                                      write and sign an update manifest for packages built anywhere
+//	nsgo sign feed [-o FILE] [-keep N] MANIFEST[=URL] ...
+//	                                                      merge update manifests into a signed feed of several release channels
 //	nsgo publish itch -target web,macos_arm64 [dir]
 //	                                                      upload built packages to itch.io
 //	nsgo publish miniprogram -target minigame_wechat|minigame_douyin|miniprogram_wechat|miniprogram_douyin [-version V] [-desc D] [-preview qr.png | -check] [dir | built project]
@@ -73,6 +80,8 @@
 //	                                                      change a staged release without uploading
 //	nsgo publish -target android -internal-sharing [-json] [-dry-run] [dir | bundle.aab]
 //	                                                      upload an Android App Bundle to Google Play Internal App Sharing and print its download URL
+//	nsgo publish preflight updates [-target TARGETS] [-output DIR] [-name NAME] [-id ID] [-version VERSION] [-build-number N] [-channel direct] [-installers] [-skip-installers SYSTEMS] [-release-channel NAME] [-phased-rollout INTERVAL] [-previous-build BUILD] [-manifest FILE] [-json] [dir]
+//	                                                      check a direct release's signed appcasts, update manifest and installers offline
 //	nsgo publish preflight [manifest|permissions|signing] [-json] [-scanners NAMES] [-fail-on LEVEL] [-previous FILE] [-target-sdk N] [dir | bundle.aab]
 //	                                                      run Google Play preflight checks on an App Bundle offline (or compare Play signing keys)
 //	nsgo publish promote -from TRACK -to TRACK [-rollout FRACTION] [-replace-staged] [-listings DIR] [-dry-run] [dir]
@@ -149,8 +158,9 @@ func main() {
 		}
 		var p *project
 		if p, err = load(fs.Arg(0)); err == nil {
-			f.apply(p)
-			err = dev(ctx, p, f.options())
+			if err = f.apply(p); err == nil {
+				err = dev(ctx, p, f.options())
+			}
 		}
 	case "mcp":
 		fs := flag.NewFlagSet("mcp", flag.ExitOnError)
@@ -160,8 +170,9 @@ func main() {
 		}
 		var p *project
 		if p, err = load(fs.Arg(0)); err == nil {
-			f.apply(p)
-			err = serveMCP(ctx, p, args)
+			if err = f.apply(p); err == nil {
+				err = serveMCP(ctx, p, args)
+			}
 		}
 	case "init":
 		fs := flag.NewFlagSet("init", flag.ExitOnError)
@@ -203,8 +214,9 @@ func main() {
 		}
 		var p *project
 		if p, err = load(fs.Arg(0)); err == nil {
-			f.apply(p)
-			err = buildAll(ctx, p)
+			if err = f.apply(p); err == nil {
+				err = buildAll(ctx, p)
+			}
 		}
 	case "fetch":
 		fs := flag.NewFlagSet("fetch", flag.ExitOnError)
@@ -239,7 +251,7 @@ func main() {
 	case "check":
 		fs := flag.NewFlagSet("check", flag.ExitOnError)
 		target := fs.String("target", "", "vet for these comma-separated `targets` instead of the host (all for available Go/Xcode targets; a bare OS such as windows vets both its architectures)")
-		jobs := fs.Int("jobs", 0, "vet up to `n` targets at once, each go vet with n compile workers (default: one target at a time, with go's own default)")
+		jobs := fs.Int("jobs", 0, "vet up to `n` targets at once, splitting the CPUs' compile workers among them (default: half the CPUs)")
 		if err = parseCommand(fs, args, 1); err != nil {
 			break
 		}
@@ -265,6 +277,20 @@ func main() {
 		} else {
 			err = generateCatalog(ctx, dir, *source)
 		}
+	case "licenses":
+		fs := flag.NewFlagSet("licenses", flag.ExitOnError)
+		var o licensesOptions
+		fs.StringVar(&o.target, "target", "", "collect notices for this `target`, as build names it (default: the desktop target GOOS and GOARCH name)")
+		fs.StringVar(&o.out, "o", "", "write the notices text to this `file` (default: standard output, unless -overlay is given)")
+		fs.StringVar(&o.overlayDir, "overlay", "", "write zz_nsgo_notices.go and overlay.json into this `directory`, outside the app package, for go build -overlay")
+		if err = parseCommand(fs, args, 1); err != nil {
+			break
+		}
+		dir := fs.Arg(0)
+		if dir == "" {
+			dir = "."
+		}
+		err = licensesCommand(ctx, dir, o, os.Stdout)
 	case "shader":
 		fs := flag.NewFlagSet("shader", flag.ExitOnError)
 		kind := fs.String("kind", "auto", "shader kind: auto, kage, wgsl, gpu-wgsl, or gpu-kage")
@@ -346,11 +372,20 @@ func main() {
 		err = doctor(ctx)
 	case "keygen":
 		fs := flag.NewFlagSet("keygen", flag.ExitOnError)
+		hybrid := fs.Bool("hybrid", false, "print a hybrid ML-DSA-65 and Ed25519 key pair, whose update manifests verify only when both signatures do")
 		if err = parseCommand(fs, args, 0); err != nil {
 			break
 		}
-		err = keygen()
+		err = keygen(*hybrid)
 	case "sign":
+		if len(args) > 0 && args[0] == "updates" {
+			err = signUpdates(args[1:], os.Stdout)
+			break
+		}
+		if len(args) > 0 && args[0] == "feed" {
+			err = signFeed(args[1:], os.Stdout)
+			break
+		}
 		err = runSignCommand(ctx, args)
 	case "publish":
 		if len(args) > 0 && args[0] == "itch" {
@@ -455,6 +490,7 @@ func usage() {
   nsgo test  [-v] [-run REGEXP] [-bench REGEXP] [-failfast] [-junit FILE] [-trace] [-target macos|windows|linux|web|ios_simulator|tvos_simulator|android [-fps]] [packages... | dir | entry < steps] [-- go test flags]
   nsgo check [-target all|macos_arm64,windows_x64,linux_x64,ios,web,...] [dir]
   nsgo i18n  [-source L] [dir]
+  nsgo licenses [-target T] [-o FILE] [-overlay DIR] [dir]
   nsgo shader [-kind auto|kage|wgsl|gpu-wgsl|gpu-kage] [-o file] <file...>
   nsgo add    [-dry-run] [-y] [-diff] [-dir D] [-tests=false] name|@registry/name|module[@version][#component] ...
   nsgo add    -list [@registry] [words...]
@@ -462,8 +498,10 @@ func usage() {
   nsgo remove [-dry-run] [-y] name|@registry/name|module ...
   nsgo doctor
   nsgo version
-  nsgo keygen
+  nsgo keygen [-hybrid]
   nsgo sign  [-target ios,tvos,watchos,macos] [-dry-run] [dir]
+  nsgo sign updates [-o FILE] [-version V] [-build-number N] [-name N] [-page URL] [-release-channel C] [-phased-rollout D] [-release-notes FILE] [-published TIME] [TARGET[:KIND]=PACKAGE | MANIFEST ...]
+  nsgo sign feed [-o FILE] [-keep N] MANIFEST[=URL] ...
   nsgo publish itch -target web,macos_arm64 [dir]
   nsgo publish miniprogram -target minigame_wechat|minigame_douyin|miniprogram_wechat|miniprogram_douyin [-version V] [-desc D] [-preview qr.png | -check] [dir | built project]
   nsgo publish release [-store appstore|play|all] [-plan] [-json] [-submit] [-track TRACK] [-rollout FRACTION] [dir]
@@ -488,6 +526,7 @@ func usage() {
   nsgo publish -target android -track TRACK [-rollout FRACTION] [-release-name NAME] [-in-app-update-priority N] [-symbols FILE|DIR] [-listings DIR] [-data-safety FILE] [-dry-run] [-json] [dir | bundle.aab]
   nsgo publish -target android -track TRACK -rollout-action increase|halt|resume|complete [-rollout FRACTION] [-dry-run] [-json] [dir]
   nsgo publish -target android -internal-sharing [-json] [-dry-run] [dir | bundle.aab]
+  nsgo publish preflight updates [-target TARGETS] [-output DIR] [-name NAME] [-id ID] [-version VERSION] [-build-number N] [-channel direct] [-installers] [-skip-installers SYSTEMS] [-release-channel NAME] [-phased-rollout INTERVAL] [-previous-build BUILD] [-manifest FILE] [-json] [dir]
   nsgo publish preflight [manifest|permissions|signing] [-json] [-scanners NAMES] [-fail-on LEVEL] [-previous FILE] [-target-sdk N] [dir | bundle.aab]
   nsgo publish promote -from TRACK -to TRACK [-rollout FRACTION] [-replace-staged] [-listings DIR] [-dry-run] [dir]
   nsgo publish reviews [-store appstore|play|all] [-rating R] [-version V|current] [-territory T] [-language L] [-since D] [-until D] [-unreplied] [-sort S] [-limit N] [-json] [dir]

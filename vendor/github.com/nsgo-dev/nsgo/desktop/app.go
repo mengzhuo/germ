@@ -39,6 +39,18 @@ type (
 	WindowCapabilities = core.WindowCapabilities
 )
 
+// HotKeyState is what the platform answered a global shortcut's registration.
+type HotKeyState = core.HotKeyState
+
+// HotKey is a global shortcut's registration, whose State follows the platform's answers.
+type HotKey = core.HotKey
+
+// StandardDir names one of the user's standard folders.
+type StandardDir = core.StandardDir
+
+// FrontmostAppInfo is the application in front on the desktop: its ID, its name, its process ID and whether its frontmost window is in full screen.
+type FrontmostAppInfo = core.FrontmostAppInfo
+
 // The kinds of NativeHandle.
 const (
 	// NativeHandleNone is no handle, as Window.NativeHandle reports false.
@@ -118,6 +130,15 @@ func SetMainWindow(cx *core.Scope, w *Window) { cx.SetMainWindow(w) }
 // It takes the frame desktop.Frame reports and opens the window there as desktop.WindowOptions.Frame does: macOS and Windows at its position and size, keeping one whose top edge no screen shows in reach, and Linux at its size, placed as it maps under X11, where Frame reports a position, and where the compositor puts it under Wayland. A frame without a size leaves the window at Run's. It also applies when SetMainView opens the main window again after it closed; a window already open moves with SetWindowFrame. On macOS, while nsgo dev runs, the frame the dev tool keeps for the main window wins. Root views, phones and the web ignore it.
 func SetMainWindowFrame(cx *core.Scope, f WindowFrame) { cx.SetMainWindowFrame(f) }
 
+// SetMainWindowMaximized opens the main window nsgo.SetMainView opens maximized, zoomed on macOS, when on is true, as nsgo.WindowMaximized does, and at its size when false, so an app restores the state it keeps in its storage, which Run's options cannot read, without the window showing at its size first. Call it in the app's function before SetMainView, with SetMainWindowFrame for the size restoring gives back:
+//
+//	desktop.SetMainWindowFrame(app, frame)
+//	desktop.SetMainWindowMaximized(app, maximized)
+//	nsgo.SetMainView(app, view)
+//
+// It also applies when SetMainView opens the main window again after it closed; a window already open changes with SetMaximized. Root views, phones and the web ignore it.
+func SetMainWindowMaximized(cx *core.Scope, on bool) { cx.SetMainWindowMaximized(on) }
+
 // MainWindow returns the app's main window, including a root view's main window, or nil if none is open.
 func MainWindow(cx *core.Scope) *Window { return cx.MainWindow() }
 
@@ -158,9 +179,6 @@ func OnOpenLinks(cx *core.Scope, fn func(links []string)) { cx.OnOpenLinks(fn) }
 // NewTray adds a tray icon, which cx keeps: an image, or a view that draws it and may change, a panel its primary click shows under it, and a menu its secondary click shows. Title shows beside either image or view on macOS. Read Tray.ClickBounds in OnClick or Menu to place a custom panel with Window.ShowAt where bounds are available. Read Tray.Visible to show another indicator while macOS's menu bar has no room for the icon, as behind a MacBook's notch.
 func NewTray(cx *core.Scope, opts TrayOptions) *Tray { return cx.NewTray(opts) }
 
-// HotKeyState is what the platform answered a global shortcut's registration.
-type HotKeyState = core.HotKeyState
-
 const (
 	// HotKeyPending waits for the platform's answer.
 	HotKeyPending = core.HotKeyPending
@@ -171,9 +189,6 @@ const (
 	// HotKeyUnsupported is a key the platform cannot make a global shortcut, or a platform or session with none.
 	HotKeyUnsupported = core.HotKeyUnsupported
 )
-
-// HotKey is a global shortcut's registration, whose State follows the platform's answers.
-type HotKey = core.HotKey
 
 // RegisterHotKey runs fn when key, in core.Scope.OnKey's form such as "alt+space", is pressed whichever app has the focus, while the current owner lives. The handle's State is Pending until the platform answers, then Registered, Taken or Unsupported, and Pending again while a change to the app's shortcuts registers them anew. Global shortcuts work on macOS, on Linux and, for an app run with nsgo.Run(App), on Windows; elsewhere, nsgo.NewView's hosts included, the handle is Unsupported. Linux uses X11 passive grabs, and its compositor's global-shortcut portal on Wayland, where the shortcut is Registered once the user accepts the binding, and Taken when the binding leaves it out.
 func RegisterHotKey(cx *core.Scope, key string, fn func()) *HotKey { return cx.RegisterHotKey(key, fn) }
@@ -203,8 +218,21 @@ func RequestRestart(cx *core.Scope) {
 	}
 }
 
-// StandardDir names one of the user's standard folders.
-type StandardDir = core.StandardDir
+// RestartWith is Restart, starting the app again with the arguments args returns (or those it started with when args is nil). It gets those the app started with, after its name, as Restart passes them: NSGo's launch flags, such as --nsgo-fps, are among them, and the links the app was launched to open and the login marker are not. args runs after the app has quit, off the engine goroutine, so capture any signal values before calling RestartWith. An app turns on a mode for the next launch alone by adding a flag, such as --nsgo-fps for the performance monitor and one of its own, and off by leaving them out:
+//
+//	desktop.RestartWith(cx, func(args []string) []string {
+//		return append(args, "--nsgo-fps", "--diagnostic")
+//	})
+//
+// Under nsgo dev, and in a view a host embeds, it only quits.
+func RestartWith(cx *core.Scope, args func(launched []string) []string) { cx.RestartWith(args) }
+
+// RequestRestartWith is RequestRestart, starting the app again with the arguments args returns (RestartWith).
+func RequestRestartWith(cx *core.Scope, args func(launched []string) []string) {
+	if IsAvailable(cx) {
+		cx.RequestRestartWith(args)
+	}
+}
 
 const (
 	DocumentsDir = core.DocumentsDir
@@ -236,8 +264,10 @@ func LaunchAtLogin(cx *core.Scope, done func(on bool)) { cx.LaunchAtLogin(done) 
 // LaunchedAtLogin reports whether the system started this run as a login item, as a tray app reads it to open no window then. It is known when the app's function first runs and stays the same for the run, reopens included; a restart (Restart) reports false. macOS reads the launch Apple event, or the LaunchAgent's marker on macOS 11 and 12, and Windows and Linux the marker their login entries start the app with, or the StartupTask activation kind in an MSIX; phones and the web report false. Tests set it with nsgotest.Environment(core.Environment{LaunchedAtLogin: true}).
 func LaunchedAtLogin(cx *core.Scope) bool { return cx.Env().LaunchedAtLogin() }
 
-// FrontmostAppInfo is the application in front on the desktop: its ID, its name, its process ID and whether its frontmost window is in full screen.
-type FrontmostAppInfo = core.FrontmostAppInfo
+// SystemWakes returns the number of times the computer has woken from sleep since this app started, tracked: an effect or binding reading it runs again after each sleep/wake cycle, even while the window stays active in the foreground, so an app can check or re-establish expired network connections without reacting to every focus change.
+//
+// It starts at 0 and advances by 1 per sleep/wake cycle on macOS, Windows and Linux, for both standalone apps and embedded views. Switching windows, minimizing or restoring a window, and duplicate OS resume notifications for the same wake do not advance it. Platforms without a system wake signal keep it at 0 and continue to report core.Env.Lifecycle as usual. Tests advance it with nsgotest.App.SimulateSystemWake.
+func SystemWakes(cx *core.Scope) int { return cx.Env().SystemWakes() }
 
 // FrontmostApp returns the application in front on the desktop, the app itself included, tracked: an effect or binding reading it runs again when another app comes to the front or the one in front enters or leaves full screen.
 //

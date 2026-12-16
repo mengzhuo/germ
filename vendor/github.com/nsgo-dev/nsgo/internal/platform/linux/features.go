@@ -95,6 +95,7 @@ func (*window) EnableShaders() {
 				if v.shader != nil {
 					w.unhost(v, &v.shader.hosted)
 					v.shader = nil
+					w.keyframeChanged(v)
 				}
 			},
 		})
@@ -125,9 +126,11 @@ func (*window) EnableVideo() {
 		cbVideoPrepared = newCallback(videoPreparedCallback)
 		cbVideoPlaying = newCallback(videoPlayingCallback)
 		cbVideoSize = newCallback(videoSizeCallback)
+		cbVideoContents = newCallback(videoContentsCallback)
 		cbVideoEnded = newCallback(videoEndedCallback)
 		cbVideoError = newCallback(videoErrorCallback)
 		cbVideoProgress = newCallback(videoProgressCallback)
+		cbVideoLoadTimeout = newCallback(videoLoadTimeoutCallback)
 		videos.Store(&videoOps{
 			configure: (*window).configureVideo,
 			seek: func(v *view, d time.Duration) {
@@ -138,6 +141,7 @@ func (*window) EnableVideo() {
 			stopProgress: func(w *window, v *view) {
 				if v.video != nil {
 					w.stopProgress(v.video)
+					w.stopLoadTimeout(v.video)
 				}
 			},
 			close: func(w *window, v *view) {
@@ -169,6 +173,7 @@ func (*window) EnableWebView() {
 		cbWebMotion = newCallback(webMotionCallback)
 		cbWebScroll = newCallback(webScrollCallback)
 		cbWebScrollBegin = newCallback(webScrollBeginCallback)
+		cbWebScrollEnd = newCallback(webScrollEndCallback)
 		cbWebScrollDecelerate = newCallback(webScrollDecelerateCallback)
 		cbWebDownloadStarted = newCallback(webDownloadStartedCallback)
 		cbWebDownloadDestination = newCallback(webDownloadDestinationCallback)

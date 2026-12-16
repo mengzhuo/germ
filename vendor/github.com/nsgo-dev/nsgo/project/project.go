@@ -108,6 +108,8 @@ type Config struct {
 	// URLSchemes are the schemes of the app's own links, which its desktop, iOS
 	// and Android packages register.
 	URLSchemes []string `yaml:"url_schemes"`
+	// SingleInstance is "strict" for an app whose data two of its processes must never share, such as a database: on macOS, Windows and Linux its dev builds claim the single-instance lock too, quitting rather than handing their launch to a running copy, a lock it cannot take keeps it from starting, and nsgo dev stops the old process before it starts a reloaded one. Empty keeps the default, where dev builds run beside any copy.
+	SingleInstance string `yaml:"single_instance"`
 	// AppLinks are the HTTPS hosts associated with the full app on iOS and
 	// Android; the app's server supplies their association files.
 	AppLinks []string `yaml:"app_links"`
@@ -566,6 +568,21 @@ type FileType struct {
 	// Alternate rank so AddRecentFile keeps folders, and Linux inode/directory).
 	// A folder entry needs no extensions.
 	Folders bool `yaml:"folders"`
+	// Platforms are the platforms whose packages register it, of macos, ios,
+	// windows and linux: all of them by default.
+	Platforms []string `yaml:"platforms"`
+}
+
+// FileTypePlatforms are the platforms whose packages register file types.
+var FileTypePlatforms = []string{"macos", "ios", "windows", "linux"}
+
+// On reports whether platform's packages register f: platform is one of
+// FileTypePlatforms.
+func (f FileType) On(platform string) bool {
+	if len(f.Platforms) == 0 {
+		return slices.Contains(FileTypePlatforms, platform)
+	}
+	return slices.Contains(f.Platforms, platform)
 }
 
 // Shortcut is one of nsgo.yaml's shortcuts entries: a static home-screen
@@ -642,7 +659,7 @@ type QuickLook struct {
 	ID string `yaml:"id"`
 	// Types are the UTIs the extension previews or draws thumbnails of
 	// (QLSupportedContentTypes).
-	// When omitted, all UTIs declared in file_types are used.
+	// When omitted, all UTIs file_types registers on macOS are used.
 	Types []string `yaml:"types"`
 	// Resources lists globs relative to resources/ (such as "fonts/**" or
 	// "icons/*.png") copied into the extension's Contents/Resources. When
@@ -799,7 +816,9 @@ type WindowsConfig struct {
 	InstallerIcon   string `yaml:"installer_icon"`
 	UninstallerIcon string `yaml:"uninstaller_icon"`
 	// BeforeUninstall are the arguments the uninstaller runs the installed app with before it removes anything, such as [--restore].
-	BeforeUninstall    []string           `yaml:"before_uninstall"`
+	BeforeUninstall []string `yaml:"before_uninstall"`
+	// Portable has a direct build also release the app's executable alone, which a copy run where the user put it updates itself from (windows.portable).
+	Portable           bool               `yaml:"portable"`
 	DeviceCapabilities []string           `yaml:"device_capabilities"`
 	Store              WindowsStoreConfig `yaml:"store"`
 }
@@ -842,16 +861,20 @@ type ReleaseConfig struct {
 
 // UpdatesConfig is nsgo.yaml's updates section.
 type UpdatesConfig struct {
-	Key                string `yaml:"key"`
-	Feed               string `yaml:"feed"`
-	Automatic          *bool  `yaml:"automatic"`
-	AutomaticDownloads bool   `yaml:"automatic_downloads"`
-	Channel            string `yaml:"channel"`
+	Key  string `yaml:"key"`
+	Feed string `yaml:"feed"`
+	// Mirrors are https URL prefixes, each put before the full URL of the release manifest and of its packages, which Linux and Android try in order before the origin.
+	Mirrors            []string `yaml:"mirrors"`
+	Automatic          *bool    `yaml:"automatic"`
+	AutomaticDownloads bool     `yaml:"automatic_downloads"`
+	Channel            string   `yaml:"channel"`
 	// Interval is how long automatic checks leave between them, a Go duration such as 6h of at least MinUpdatesInterval; "" for a day.
 	Interval string `yaml:"interval"`
+	// LegacyAppcasts has a direct release write the appcasts the versions before NSGo's own updater read (true by default), so they update to it; turn it off once the app's users have moved.
+	LegacyAppcasts *bool `yaml:"legacy_appcasts"`
 }
 
-// MinUpdatesInterval is the shortest updates.interval, as Sparkle and WinSparkle check at most hourly.
+// MinUpdatesInterval is the shortest updates.interval, so automatic checks do not ask the feed more than hourly.
 const MinUpdatesInterval = time.Hour
 
 // SteamConfig is nsgo.yaml's steam section.
@@ -1036,8 +1059,8 @@ func (c *Config) Validate() error {
 	if err := c.validateAssetPacks(); err != nil {
 		return err
 	}
-	if strings.Contains(c.Name, "'") && strings.Contains(c.Name, `"`) {
-		return fmt.Errorf("nsgo.yaml: name %q has both a single and a double quote, which go build cannot pass to the app; use one kind", c.Name)
+	if err := c.ValidateIdentity(); err != nil {
+		return err
 	}
 	for _, moved := range []struct {
 		key   string
@@ -1096,7 +1119,7 @@ func (c *Config) Validate() error {
 	if c.Dev.FPS != nil || c.Build.FPS != nil {
 		return fmt.Errorf("nsgo.yaml: fps is gone: start the app with --nsgo-fps, or run nsgo dev -fps")
 	}
-	if owner, name, ok := strings.Cut(c.Releases.GitHub, "/"); c.Releases.GitHub != "" && (!ok || owner == "" || name == "" || strings.Contains(name, "/")) {
+	if c.Releases.GitHub != "" && !ValidGitHubRepo(c.Releases.GitHub) {
 		return fmt.Errorf("nsgo.yaml: release.github %q is not owner/name", c.Releases.GitHub)
 	}
 	if c.Linux.AppImageUpdate != nil {
@@ -1191,6 +1214,11 @@ func (c *Config) Validate() error {
 	}
 	if err := c.validateURLSchemes(); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
+	}
+	switch c.SingleInstance {
+	case "", "strict":
+	default:
+		return fmt.Errorf("nsgo.yaml: single_instance is %q; use strict or leave it out", c.SingleInstance)
 	}
 	if err := c.validateBeforeUninstall(); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
@@ -1381,6 +1409,11 @@ func (c *Config) HotReload() bool { return c.Dev.HotReload == nil || *c.Dev.HotR
 // UpdatesAutomatic reports whether the app checks for updates on its own (true by default).
 func (c *Config) UpdatesAutomatic() bool {
 	return c.Updates.Automatic == nil || *c.Updates.Automatic
+}
+
+// UpdatesLegacyAppcasts reports whether a direct release writes the appcasts earlier versions read (true by default).
+func (c *Config) UpdatesLegacyAppcasts() bool {
+	return c.Updates.LegacyAppcasts == nil || *c.Updates.LegacyAppcasts
 }
 
 // UpdatesInterval is how long automatic update checks leave between them: updates.interval, else a day.

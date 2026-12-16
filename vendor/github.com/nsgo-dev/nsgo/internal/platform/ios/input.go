@@ -554,7 +554,7 @@ func (in *input) changed() {
 }
 
 func (in *input) compose(composing bool, marked string) {
-	if value, apply := in.fs.Compose(composing, marked, in.text()); apply {
+	if value, apply := in.fs.Compose(composing, marked, nil, in.text()); apply {
 		in.replaceText(value)
 	}
 }
@@ -692,6 +692,65 @@ func (in *input) setSelection(r driver.TextRange) {
 		in.selectRange(r)
 	}
 	in.applying = false
+}
+
+// insertText is ItemInsertText: replaces the current selection (or inserts at
+// a collapsed caret) with text as a single native UITextInput edit obeying
+// single-line, MaxLength, Readonly and Disabled rules.
+func (in *input) insertText(text string) {
+	if in == nil || in.field == 0 || in.fs.Config.Readonly || in.fs.Config.Disabled {
+		return
+	}
+	f := in.field
+	if f.Send(sel("markedTextRange")) != 0 {
+		in.applying = true
+		f.Send(sel("unmarkText"))
+		in.applying = false
+		in.updatePlaceholder()
+		in.fs.Edited(in.text())
+		in.compose(false, "")
+	}
+	current := in.text()
+	selRange, ok := in.selection()
+	if !ok {
+		selRange = in.fs.Selection()
+	}
+	edit, ok := driver.ApplyInsert(current, selRange, text, in.fs.Config)
+	if !ok {
+		return
+	}
+	begin := f.Send(sel("beginningOfDocument"))
+	var r objc.ID
+	if begin != 0 {
+		from := f.Send(sel("positionFromPosition:offset:"), begin, edit.Start)
+		to := f.Send(sel("positionFromPosition:offset:"), begin, edit.End)
+		if from != 0 && to != 0 {
+			r = f.Send(sel("textRangeFromPosition:toPosition:"), from, to)
+		}
+	}
+	caret := driver.TextRange{Start: edit.Caret, End: edit.Caret}
+	if r != 0 {
+		in.applying = true
+		f.Send(sel("replaceRange:withText:"), r, apple.NSString(edit.Text))
+		if curSel, ok := in.selection(); !ok || curSel != caret {
+			in.selectRange(caret)
+		}
+		in.applying = false
+		in.changed()
+		if !in.focused {
+			in.fs.SetSelection(caret)
+		}
+		return
+	}
+	// Unfocused UITextField without a text range yet: update text and tracked selection directly.
+	in.applying = true
+	f.Send(selSetText, apple.NSString(edit.Value))
+	in.styleLines()
+	in.selectRange(caret)
+	in.applying = false
+	in.updatePlaceholder()
+	in.fs.SetSelection(caret)
+	in.fs.Edited(edit.Value)
 }
 
 // setBar makes bar the view above the editor's keyboard.

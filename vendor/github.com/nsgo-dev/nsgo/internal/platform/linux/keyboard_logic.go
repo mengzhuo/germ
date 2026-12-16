@@ -26,16 +26,28 @@ type ibusForwardKey struct {
 	state   uint32
 }
 
+// maxIBusAdjustSteps bounds the ForwardKeyEvent signals one adjust
+// emits, so an extreme offset cannot allocate without bound. Hosts
+// clamp arrow keys at the document edges; no keyboard gesture moves
+// a caret a million steps at once.
+const maxIBusAdjustSteps = 1 << 20
+
 // ibusAdjustCursorKeys returns the ForwardKeyEvent signals needed to move the
 // IBus client caret by offset characters (Left for negative, Right for
-// positive, empty for 0).
+// positive, empty for 0), saturated at maxIBusAdjustSteps.
 func ibusAdjustCursorKeys(offset int) []ibusForwardKey {
 	if offset == 0 {
 		return nil
 	}
 	keyval := ibusKeyRight
 	n := offset
-	if offset < 0 {
+	switch {
+	case offset > maxIBusAdjustSteps:
+		n = maxIBusAdjustSteps
+	case offset < -maxIBusAdjustSteps:
+		keyval = ibusKeyLeft
+		n = maxIBusAdjustSteps
+	case offset < 0:
 		keyval = ibusKeyLeft
 		n = -offset
 	}
@@ -107,7 +119,10 @@ func ibusKeyEvent(keyval, _ uint32, state uint32) driver.KeyboardKeyEvent {
 	if name == "" {
 		var r rune
 		switch {
-		case keyval >= 0x0020 && keyval <= 0x007E:
+		case keyval >= 0x0020 && keyval <= 0x00FF:
+			// ASCII plus Latin-1: their XKB keysyms are the raw
+			// codepoints (XK_eacute = 0x00E9); IsPrint below still
+			// filters DEL, the C1 controls, NBSP, and soft hyphen.
 			r = rune(keyval)
 		case keyval >= 0x01000100 && keyval <= 0x0110FFFF:
 			r = rune(keyval & 0x00FFFFFF)

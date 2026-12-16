@@ -25,20 +25,22 @@ type toastScheduleFile struct {
 }
 
 type persistedToast struct {
-	ID      string                      `json:"id"`
-	Title   string                      `json:"title"`
-	Body    string                      `json:"body,omitempty"`
-	Silent  bool                        `json:"silent,omitempty"`
-	Sound   driver.NotificationSound    `json:"sound,omitzero"`
-	At      time.Time                   `json:"at"`
-	Repeat  driver.NotificationRepeat   `json:"repeat"`
-	Hour    int                         `json:"hour"`
-	Minute  int                         `json:"minute"`
-	Second  int                         `json:"second"`
-	Weekday time.Weekday                `json:"weekday"`
-	Actions []driver.NotificationAction `json:"actions,omitempty"`
+	ID       string                      `json:"id"`
+	Title    string                      `json:"title"`
+	Body     string                      `json:"body,omitempty"`
+	IconURI  string                      `json:"icon_uri,omitempty"`
+	ImageURI string                      `json:"image_uri,omitempty"`
+	Silent   bool                        `json:"silent,omitempty"`
+	Sound    driver.NotificationSound    `json:"sound,omitzero"`
+	At       time.Time                   `json:"at"`
+	Repeat   driver.NotificationRepeat   `json:"repeat"`
+	Hour     int                         `json:"hour"`
+	Minute   int                         `json:"minute"`
+	Second   int                         `json:"second"`
+	Weekday  time.Weekday                `json:"weekday"`
+	Actions  []driver.NotificationAction `json:"actions,omitempty"`
 
-	seq uint64
+	token *driver.NotificationToken
 }
 
 func (p persistedToast) notification() driver.Notification {
@@ -46,6 +48,8 @@ func (p persistedToast) notification() driver.Notification {
 		ID:      p.ID,
 		Title:   p.Title,
 		Body:    p.Body,
+		Icon:    driver.ImageSource{URI: p.IconURI},
+		Image:   driver.ImageSource{URI: p.ImageURI},
 		Silent:  p.Silent,
 		Sound:   p.Sound,
 		At:      p.At,
@@ -125,26 +129,28 @@ func (m *toastRepeatManager) Schedule(n driver.Notification) bool {
 	wd := n.At.Weekday()
 	m.mu.Lock()
 	entry := &persistedToast{
-		ID:      n.ID,
-		Title:   n.Title,
-		Body:    n.Body,
-		Silent:  n.Silent,
-		Sound:   n.Sound,
-		At:      scheduledAt,
-		Repeat:  n.Repeat,
-		Hour:    h,
-		Minute:  min,
-		Second:  sec,
-		Weekday: wd,
-		Actions: n.Actions,
+		ID:       n.ID,
+		Title:    n.Title,
+		Body:     n.Body,
+		IconURI:  toastXMLImageURI(n.Icon),
+		ImageURI: toastXMLImageURI(n.Image),
+		Silent:   n.Silent,
+		Sound:    n.Sound,
+		At:       scheduledAt,
+		Repeat:   n.Repeat,
+		Hour:     h,
+		Minute:   min,
+		Second:   sec,
+		Weekday:  wd,
+		Actions:  n.Actions,
 	}
-	seq, armed := m.sched.Schedule(driver.Notification{
+	tok, armed := m.sched.Schedule(driver.Notification{
 		ID:     n.ID,
 		At:     scheduledAt.Add(m.chainDelay),
 		Repeat: driver.NotificationOnce,
 	})
 	if armed {
-		entry.seq = seq
+		entry.token = tok
 		m.entries[n.ID] = entry
 		m.saveLocked()
 	}
@@ -205,13 +211,13 @@ func (m *toastRepeatManager) Rearm() {
 	}
 	m.mu.Lock()
 	for _, entry := range updated {
-		seq, armed := m.sched.Schedule(driver.Notification{
+		tok, armed := m.sched.Schedule(driver.Notification{
 			ID:     entry.ID,
 			At:     entry.At.Add(m.chainDelay),
 			Repeat: driver.NotificationOnce,
 		})
 		if armed {
-			entry.seq = seq
+			entry.token = tok
 			m.entries[entry.ID] = entry
 		}
 	}
@@ -219,10 +225,10 @@ func (m *toastRepeatManager) Rearm() {
 	m.mu.Unlock()
 }
 
-func (m *toastRepeatManager) onChain(fired driver.Notification, _ time.Time, seq uint64) {
+func (m *toastRepeatManager) onChain(fired driver.Notification, _ time.Time, tok *driver.NotificationToken) {
 	m.mu.Lock()
 	entry := m.entries[fired.ID]
-	if entry == nil || entry.seq != seq || m.sched.Canceled(fired.ID, seq) {
+	if entry == nil || entry.token != tok || tok.Canceled() {
 		m.mu.Unlock()
 		return
 	}
@@ -230,7 +236,7 @@ func (m *toastRepeatManager) onChain(fired driver.Notification, _ time.Time, seq
 	nextAt := driver.NextClockRepeat(entry.Hour, entry.Minute, entry.Second, entry.Weekday, entry.Repeat, now)
 	entry.At = nextAt
 	nextNotif := entry.notification()
-	newSeq, armed := m.sched.Schedule(driver.Notification{
+	newTok, armed := m.sched.Schedule(driver.Notification{
 		ID:     entry.ID,
 		At:     nextAt.Add(m.chainDelay),
 		Repeat: driver.NotificationOnce,
@@ -239,12 +245,12 @@ func (m *toastRepeatManager) onChain(fired driver.Notification, _ time.Time, seq
 		m.mu.Unlock()
 		return
 	}
-	entry.seq = newSeq
+	entry.token = newTok
 	m.saveLocked()
 	m.mu.Unlock()
 
 	run := func() {
-		if m.isStale(nextNotif.ID, newSeq) || m.scheduleOnce == nil {
+		if m.isStale(nextNotif.ID, newTok) || m.scheduleOnce == nil {
 			return
 		}
 		actualAt, ok := m.scheduleOnce(nextNotif)
@@ -252,14 +258,14 @@ func (m *toastRepeatManager) onChain(fired driver.Notification, _ time.Time, seq
 			return
 		}
 		m.mu.Lock()
-		if cur := m.entries[nextNotif.ID]; cur != nil && cur.seq == newSeq {
+		if cur := m.entries[nextNotif.ID]; cur != nil && cur.token == newTok {
 			cur.At = actualAt
-			if reSeq, ok := m.sched.Schedule(driver.Notification{
+			if reTok, ok := m.sched.Schedule(driver.Notification{
 				ID:     cur.ID,
 				At:     actualAt.Add(m.chainDelay),
 				Repeat: driver.NotificationOnce,
 			}); ok {
-				cur.seq = reSeq
+				cur.token = reTok
 			}
 			m.saveLocked()
 		}
@@ -272,11 +278,11 @@ func (m *toastRepeatManager) onChain(fired driver.Notification, _ time.Time, seq
 	}
 }
 
-func (m *toastRepeatManager) isStale(id string, seq uint64) bool {
+func (m *toastRepeatManager) isStale(id string, tok *driver.NotificationToken) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.entries[id]
-	return e == nil || e.seq != seq || m.sched.Canceled(id, seq)
+	return e == nil || e.token != tok || tok.Canceled()
 }
 
 func (m *toastRepeatManager) pending() []persistedToast {

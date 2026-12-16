@@ -72,6 +72,8 @@ var (
 	awakeKeep           driver.Service[func(*surface, uint32, driver.KeepAwake)]
 	awakeRelease        driver.Service[func(*surface, uint32)]
 	awakeReleaseAll     driver.Service[func(*surface)]
+	nowPlayings         driver.Service[func(*surface, uint32, *driver.NowPlayingUpdate)]
+	nowPlayingClears    driver.Service[func(*surface)]
 	iosCacheDir         string
 )
 
@@ -185,7 +187,10 @@ func (*surface) EnableAgeRange() {
 }
 
 // EnableNotifications implements driver.NotificationEnabler.
-func (*surface) EnableNotifications() { notifications.Enable((*surface).notifyNotification) }
+func (*surface) EnableNotifications() {
+	apple.EnableHTTP(iosCacheDir)
+	notifications.Enable((*surface).notifyNotification)
+}
 
 // EnableBiometric implements driver.BiometricEnabler.
 func (*surface) EnableBiometric() {
@@ -268,4 +273,19 @@ func (*surface) EnableAwake() {
 	awakeKeep.Enable((*surface).keepAwake)
 	awakeRelease.Enable((*surface).releaseAwake)
 	awakeReleaseAll.Enable((*surface).releaseAllAwake)
+}
+
+// EnableNowPlaying implements driver.NowPlayingEnabler.
+func (*surface) EnableNowPlaying() {
+	apple.EnableHTTP(iosCacheDir)
+	nowPlayings.Enable(func(s *surface, revision uint32, update *driver.NowPlayingUpdate) {
+		if update == nil {
+			apple.ClearNowPlaying(s)
+			return
+		}
+		if !s.closed {
+			apple.SetNowPlaying(s, revision, update, s.engine.Dispatch)
+		}
+	})
+	nowPlayingClears.Enable(func(s *surface) { apple.ClearNowPlaying(s) })
 }

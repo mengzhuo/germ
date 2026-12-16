@@ -1,5 +1,10 @@
 package shaderir
 
+import (
+	"slices"
+	"strings"
+)
+
 // StageBuiltin identifies a shader stage built-in input or output.
 type StageBuiltin uint8
 
@@ -83,6 +88,7 @@ const (
 	BindingSampler
 	BindingStorageBufferReadWrite
 	BindingStorageTexture
+	BindingAccelerationStructure
 )
 
 // StorageTextureFormat identifies the texel format of a storage texture binding.
@@ -171,6 +177,99 @@ type Binding struct {
 // rather than the legacy fragment-only UI shader convention.
 func (p *Program) IsPipeline() bool {
 	return len(p.Bindings) > 0 || len(p.Workgroups) > 0 || len(p.AttributeMeta) > 0 || len(p.VaryingMeta) > 0 || len(p.FragmentOutputs) > 0 || p.FragmentVoid || p.VertexEntry != "" || p.FragmentEntry != "" || p.ComputeEntry != "" || p.ComputeFunc.Block != nil
+}
+
+// UsesRayQuery reports whether p binds an acceleration structure, holds a ray_query/acceleration_structure value, or calls a ray query built-in.
+func (p *Program) UsesRayQuery() bool {
+	for _, b := range p.Bindings {
+		if b.Kind == BindingAccelerationStructure {
+			return true
+		}
+	}
+	return p.callsRayQuery(p.ComputeFunc.Block, p.VertexFunc.Block, p.FragmentFunc.Block) || p.callsRayQuery(nil)
+}
+
+// RenderCallsRayQuery reports whether p's vertex or fragment stage, or a function either calls, uses a ray query built-in, ray_query variable, or acceleration_structure binding.
+func (p *Program) RenderCallsRayQuery() bool {
+	return p.callsRayQuery(p.VertexFunc.Block, p.FragmentFunc.Block)
+}
+
+func typeUsesRayQuery(t Type) bool {
+	switch t.Main {
+	case RayQuery, AccelerationStructure:
+		return true
+	}
+	return slices.ContainsFunc(t.Sub, typeUsesRayQuery)
+}
+
+func blockUsesRayQueryType(b *Block) bool {
+	if b == nil {
+		return false
+	}
+	if slices.ContainsFunc(b.LocalVars, typeUsesRayQuery) {
+		return true
+	}
+	for i := range b.Stmts {
+		if slices.ContainsFunc(b.Stmts[i].Blocks, blockUsesRayQueryType) {
+			return true
+		}
+	}
+	return false
+}
+
+func funcUsesRayQueryType(f *Func) bool {
+	if typeUsesRayQuery(f.Return) {
+		return true
+	}
+	if slices.ContainsFunc(f.InParams, typeUsesRayQuery) {
+		return true
+	}
+	return blockUsesRayQueryType(f.Block)
+}
+
+// callsRayQuery reports whether roots, or the functions they reach, use a ray query built-in, ray_query/acceleration_structure type, or acceleration_structure binding; with a nil root, whether any function of p does.
+func (p *Program) callsRayQuery(roots ...*Block) bool {
+	funcs := make(map[int]*Func, len(p.Funcs))
+	for i := range p.Funcs {
+		funcs[p.Funcs[i].Index] = &p.Funcs[i]
+	}
+	all := len(roots) == 1 && roots[0] == nil
+	if all {
+		roots = roots[:0]
+		for i := range p.Funcs {
+			if funcUsesRayQueryType(&p.Funcs[i]) {
+				return true
+			}
+			roots = append(roots, p.Funcs[i].Block)
+		}
+	}
+	seen := map[int]bool{}
+	found := false
+	var visit func(e *Expr)
+	visit = func(e *Expr) {
+		switch {
+		case e.Type == BuiltinFuncExpr && strings.HasPrefix(string(e.BuiltinFunc), "rayQuery"):
+			found = true
+		case e.Type == BindingVariable && e.Index >= 0 && e.Index < len(p.Bindings) && p.Bindings[e.Index].Kind == BindingAccelerationStructure:
+			found = true
+		case e.Type == FunctionExpr && !all && !seen[e.Index]:
+			seen[e.Index] = true
+			if fn := funcs[e.Index]; fn != nil {
+				if funcUsesRayQueryType(fn) {
+					found = true
+					return
+				}
+				walkExprs(visit, fn.Block)
+			}
+		}
+	}
+	for _, b := range roots {
+		if blockUsesRayQueryType(b) {
+			return true
+		}
+		walkExprs(visit, b)
+	}
+	return found
 }
 
 // FuncsInCallOrder returns p.Funcs with every function after the functions it calls, otherwise in source order. WGSL lets a function call one declared later, but MSL, HLSL and GLSL need a function declared before its first call, so their pipeline backends emit functions in this order. WGSL forbids recursion; a cycle, which the front end rejects, keeps the order in which it is first reached.

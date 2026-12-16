@@ -95,10 +95,14 @@ const (
 	EventLoadStart             = driver.EventLoadStart
 	EventProgress              = driver.EventProgress
 	EventLoad                  = driver.EventLoad
+	EventFirstFrame            = driver.EventFirstFrame
 	EventError                 = driver.EventError
 	EventLoadEnd               = driver.EventLoadEnd
 	EventPressOutside          = driver.EventPressOutside
 	EventBack                  = driver.EventBack
+	EventBackStarted           = driver.EventBackStarted
+	EventBackProgress          = driver.EventBackProgress
+	EventBackCancelled         = driver.EventBackCancelled
 	EventAlert                 = driver.EventAlert
 	EventClipboard             = driver.EventClipboard
 	EventContextMenu           = driver.EventContextMenu
@@ -119,6 +123,11 @@ const (
 	EventFileDragLeave         = driver.EventFileDragLeave
 	EventFileDrop              = driver.EventFileDrop
 	EventDragFilesEnd          = driver.EventDragFilesEnd
+	EventValueDragEnter        = driver.EventValueDragEnter
+	EventValueDragMove         = driver.EventValueDragMove
+	EventValueDragLeave        = driver.EventValueDragLeave
+	EventValueDrop             = driver.EventValueDrop
+	EventDragValueEnd          = driver.EventDragValueEnd
 	EventNative                = driver.EventNative
 	EventNativeSize            = driver.EventNativeSize
 	EventAnimation             = driver.EventAnimation

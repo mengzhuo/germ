@@ -24,6 +24,7 @@ package windows
 // a composition submits nothing. Escape goes back, then blurs the field.
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"strings"
@@ -76,8 +77,10 @@ const (
 	iaceDefault       = 0x0010
 	cfsPoint          = 0x0002
 	cfsExclude        = 0x0080
+	attrInput         = 0 // ATTR_INPUT
 	attrTargetConv    = 1 // ATTR_TARGET_CONVERTED
 	attrTargetNotConv = 3 // ATTR_TARGET_NOTCONVERTED
+	attrInputError    = 4 // ATTR_INPUT_ERROR
 
 	vkBack    = 0x08
 	vkTab     = 0x09
@@ -223,12 +226,6 @@ func (in *textInput) ensureRichEdit() *richEditHost {
 	if in == nil {
 		return nil
 	}
-	// An input that hides its caret draws its own composition, as the
-	// terminal's sink does: RichEdit keeps the composition to itself and
-	// the app never sees it.
-	if in.config.HideCaret {
-		return nil
-	}
 	if in.re != nil {
 		return in.re
 	}
@@ -291,11 +288,7 @@ func (in *textInput) reportRichEditText() bool {
 	if in == nil || in.w == nil || in.re == nil || !in.editable() {
 		return false
 	}
-	if in.model.text == in.reBaseline {
-		return false
-	}
-	in.reBaseline = in.model.text
-	if !in.fs.Edited(in.model.text) {
+	if !reportRichEditChange(&in.fs, &in.reBaseline, in.model.text, in.re.isComposing()) {
 		return false
 	}
 	in.w.uiaValueChanged(in)
@@ -308,9 +301,7 @@ func (in *textInput) onRichEditChange() {
 		return
 	}
 	in.syncFromRichEdit()
-	if in.re == nil || !in.re.composing {
-		in.reportRichEditText()
-	}
+	in.reportRichEditText()
 	in.reportSelection()
 	in.wakeCaret()
 	in.caretMoved()
@@ -326,9 +317,7 @@ func (in *textInput) onRichEditSelChange() {
 		return
 	}
 	in.syncFromRichEdit()
-	if in.re == nil || !in.re.composing {
-		in.reportRichEditText()
-	}
+	in.reportRichEditText()
 	in.reportSelection()
 	in.caretMoved()
 	in.w.followCaretIME()
@@ -973,8 +962,30 @@ func (in *textInput) draw(p *painter, world matrix) {
 				p.fillRect(rectF{r.left + thin, y - width/2, r.left + r.width - thin, y + width/2}, color)
 			}
 		}
-		underline(start, uint32(utf16Len(comp.text)), max(thin, 1))
-		if comp.hasTarget {
+		if len(comp.clauses) > 0 {
+			// The input method's styles: a dotted line under what is typed,
+			// a thick one under the clause converted.
+			for _, c := range comp.clauses {
+				if c.Underline == driver.CompositionUnderlineNone {
+					continue
+				}
+				width := max(thin, 1)
+				if c.Thick {
+					width = 2
+				}
+				lineColor := cmp.Or(c.LineColor, c.Color, color)
+				lFrom, lTo := in.layoutPos(start+uint32(c.Range.Start)), in.layoutPos(start+uint32(c.Range.End))
+				for _, r := range hitRects(layout, lFrom, lTo-lFrom, ox, oy) {
+					y := r.top + r.height - width - thin
+					for _, seg := range c.Underline.Segments(r.left+thin, r.left+r.width-thin, width) {
+						p.fillRect(rectF{seg[0], y + seg[2], seg[1], y + seg[2] + width}, lineColor)
+					}
+				}
+			}
+		} else {
+			underline(start, uint32(utf16Len(comp.text)), max(thin, 1))
+		}
+		if comp.hasTarget && len(comp.clauses) == 0 {
 			from := start + uint32(utf16Len(comp.text[:comp.targetStart]))
 			underline(from, uint32(utf16Len(comp.text[comp.targetStart:comp.targetEnd])), 2)
 		}
@@ -1071,6 +1082,7 @@ func (w *window) setFocus(in *textInput) {
 		w.notifyComposition(cpsComplete)
 		if old.re != nil {
 			old.re.focusLose()
+			old.applyTSFComposition(true)
 			old.syncFromRichEdit()
 			old.reportRichEditText()
 		}
@@ -1135,20 +1147,40 @@ func (w *window) tabTo(in *textInput) {
 }
 
 // tab moves the focus to the next field, or the previous one with Shift,
-// in tree order within the newest modal, and reports whether there was
+// in tree order within the newest modal (and the innermost enclosing
+// FocusScope when focus is inside one), and reports whether there was
 // one.
 func (w *window) tab(back bool) bool {
-	scope := w.focusScope()
-	if scope == nil {
+	modalScope := w.focusScope()
+	if modalScope == nil {
 		return false
+	}
+	scope := modalScope
+	if cur := w.focusedView(); cur != nil && !cur.deleted && isAncestor(modalScope, cur) {
+		var found *view
+		for p := cur; p != nil; p = p.parent {
+			if p.deleted || p.style.Hidden {
+				found = nil
+				break
+			}
+			if found == nil && p.props.FocusScope {
+				found = p
+			}
+			if p == modalScope {
+				if found != nil {
+					scope = found
+				}
+				break
+			}
+		}
 	}
 	var stops []*view
 	var collect func(v *view)
 	collect = func(v *view) {
-		if v.style.Hidden {
+		if v.style.Hidden || (v != scope && v.kind == driver.KindModal) {
 			return
 		}
-		if w.focusableIn(v, scope) {
+		if w.focusableIn(v, modalScope) {
 			stops = append(stops, v)
 		}
 		for _, c := range v.children {
@@ -1157,7 +1189,7 @@ func (w *window) tab(back bool) bool {
 	}
 	collect(scope)
 	if len(stops) == 0 {
-		return false
+		return scope != modalScope
 	}
 	next := 0
 	if back {
@@ -1315,6 +1347,7 @@ func (w *window) windowFocus(focused bool) {
 				in.re.focusGain(w.imeState.enabled)
 			} else {
 				in.re.focusLose()
+				in.applyTSFComposition(true)
 			}
 		}
 		w.invalidate()
@@ -1413,25 +1446,33 @@ func (w *window) placeIME() {
 	if in == nil || w.hwnd == 0 {
 		return
 	}
-	x, y, h, ok := in.caretRect()
-	if !ok {
-		return
+	top, box, ok := in.compositionBox()
+	bottom := point{top.X, box.Y}
+	right := top.X + 1
+	if ok {
+		right = max(box.X, right)
+	} else {
+		var x, y, h float32
+		if x, y, h, ok = in.caretRect(); !ok {
+			return
+		}
+		world := in.world
+		if !in.drawn {
+			b, _ := w.surfaceBounds(in.v)
+			world = translation(float64(b.Origin.X), float64(b.Origin.Y))
+		}
+		c := in.config.Content.Origin
+		px := func(lx, ly float32) point {
+			gx, gy := world.apply(float64(lx)+float64(c.X), float64(ly)+float64(c.Y))
+			return point{int32(math.Round(gx * w.scale)), int32(math.Round(gy * w.scale))}
+		}
+		top, bottom = px(x, y), px(x, y+h)
+		right = top.X + 1
 	}
-	world := in.world
-	if !in.drawn {
-		b, _ := w.surfaceBounds(in.v)
-		world = translation(float64(b.Origin.X), float64(b.Origin.Y))
-	}
-	c := in.config.Content.Origin
-	px := func(lx, ly float32) point {
-		gx, gy := world.apply(float64(lx)+float64(c.X), float64(ly)+float64(c.Y))
-		return point{int32(math.Round(gx * w.scale)), int32(math.Round(gy * w.scale))}
-	}
-	top, bottom := px(x, y), px(x, y+h)
 	w.withContext(func(himc uintptr) {
 		comp := compositionForm{style: cfsPoint, pos: top}
 		// The candidates go below the caret, never over it.
-		cand := candidateForm{style: cfsExclude, pos: bottom, area: rect{top.X, top.Y, top.X + 1, bottom.Y}}
+		cand := candidateForm{style: cfsExclude, pos: bottom, area: rect{top.X, top.Y, right, bottom.Y}}
 		immSetCompositionWindow.Call(himc, uintptr(unsafe.Pointer(&comp)))
 		immSetCandidateWindow.Call(himc, uintptr(unsafe.Pointer(&cand)))
 	})
@@ -1475,10 +1516,40 @@ func readComposition(himc uintptr) *imeText {
 	if cursor, _, _ := immGetCompositionStringW.Call(himc, gcsCursorPos, 0, 0); int32(cursor) >= 0 {
 		c.cursor = utf16ToByte(text, uint32(int32(cursor)))
 	}
-	if s, e, ok := targetClause(compositionBytes(himc, gcsCompAttr)); ok {
+	attrs := compositionBytes(himc, gcsCompAttr)
+	if s, e, ok := targetClause(attrs); ok {
 		c.targetStart, c.targetEnd, c.hasTarget = utf16ToByte(text, s), utf16ToByte(text, e), true
 	}
+	c.clauses = immClauses(attrs, len(utf16.Encode([]rune(text))))
 	return c
+}
+
+// immClauses returns the clauses of a composition n UTF-16 units long
+// from its IMM32 attributes, one per unit, styled as Windows' edit
+// controls draw them: a dotted line under what is typed, a thin one
+// under what is converted and a thick one under the clause converted;
+// nil without attributes for each unit.
+func immClauses(attrs []byte, n int) []driver.CompositionClause {
+	if n == 0 || len(attrs) != n {
+		return nil
+	}
+	var clauses []driver.CompositionClause
+	for i := 0; i < n; {
+		j := i + 1
+		for j < n && attrs[j] == attrs[i] {
+			j++
+		}
+		c := driver.CompositionClause{Range: driver.TextRange{Start: i, End: j}}
+		switch attrs[i] {
+		case attrInput, attrInputError:
+			c.Underline = driver.CompositionUnderlineDotted
+		case attrTargetConv, attrTargetNotConv:
+			c.Thick = true
+		}
+		clauses = append(clauses, c)
+		i = j
+	}
+	return clauses
 }
 
 // targetClause returns the clause being converted, in UTF-16 units, from
@@ -1514,7 +1585,7 @@ func (w *window) ime(message uint32, wParam, lParam uintptr) (uintptr, bool) {
 			r, _, _ := defWindowProcW.Call(w.hwnd, uintptr(message), wParam, lParam&^iscShowUIComposit)
 			return r, true
 		case wmImeStartComposition:
-			re.composing = true
+			re.composing, re.tsfComposing = true, false
 			in.model.composition = &imeText{}
 			re.sendMessage(wmImeStartComposition, wParam, lParam)
 			w.placeIME()
@@ -1530,20 +1601,17 @@ func (w *window) ime(message uint32, wParam, lParam uintptr) (uintptr, bool) {
 			re.sendMessage(wmImeComposition, wParam, lParam)
 			re.suppressNotify--
 			in.syncFromRichEdit()
-			if comp == nil || comp.text == "" {
-				comp = &imeText{}
-				re.composing = false
-			} else {
-				re.composing = true
+			// A cursor or clause update does not replace the preedit. No
+			// flags means cancellation; a result alone ends the old string.
+			if lParam == 0 || lParam&(gcsCompStr|gcsResultStr) != 0 {
+				in.model.composition = comp
+				re.composing = in.model.composing()
+				if !re.composing {
+					re.tsfComposing = false
+					re.tsfCurrent = nil
+				}
 			}
-			// Do not report uncommitted inline preedit text as a user edit:
-			// mutating reBaseline/fs.Count mid-composition makes cancelling
-			// composition look like an edit back to the old text and drops
-			// any external Value update held until composition ends.
-			if !re.composing {
-				in.reportRichEditText()
-			}
-			in.model.composition = comp
+			in.reportRichEditText()
 			in.reportSelection()
 			in.wakeCaret()
 			in.reveal()
@@ -1555,7 +1623,8 @@ func (w *window) ime(message uint32, wParam, lParam uintptr) (uintptr, bool) {
 			re.suppressNotify++
 			re.sendMessage(wmImeEndComposition, wParam, lParam)
 			re.suppressNotify--
-			re.composing = false
+			re.composing, re.tsfComposing = false, false
+			re.tsfCurrent = nil
 			in.model.composition = nil
 			in.syncFromRichEdit()
 			in.reportRichEditText()
@@ -1644,13 +1713,12 @@ func (in *textInput) afterEdit(changed bool) {
 	w := in.w
 	if changed {
 		in.relayout()
-		if in.re != nil {
-			in.reBaseline = in.model.text
-		}
+	}
+	if in.re != nil {
+		in.reportRichEditText()
+	} else if changed {
 		in.fs.Edited(in.model.text)
 		w.uiaValueChanged(in)
-	} else if in.re != nil {
-		in.reportRichEditText()
 	}
 	in.reportSelection()
 	in.wakeCaret()
@@ -1731,11 +1799,12 @@ func (in *textInput) selectRange(r driver.TextRange) {
 func (in *textInput) compose() {
 	m := &in.model
 	text := ""
+	var clauses []driver.CompositionClause
 	if m.composing() {
-		text = m.composition.text
+		text, clauses = m.composition.text, m.composition.clauses
 	}
 	composing := in.isComposing()
-	if value, apply := in.fs.Compose(composing, text, m.text); apply {
+	if value, apply := in.fs.Compose(composing, text, clauses, m.text); apply {
 		in.setText(value)
 	}
 }
@@ -1785,6 +1854,10 @@ func (in *textInput) configure(c *driver.InputConfig) {
 	// A field that stops taking text, disabled or read-only, first commits what the IME composes in it, while its old config still lets the result in, as the blur below would for an editable field; the browser and AppKit keep that text too.
 	if in.focused && in.editable() && (c.Disabled || c.Readonly) {
 		in.w.notifyComposition(cpsComplete)
+		if in.re != nil {
+			in.re.terminateTSFComposition()
+			in.applyTSFComposition(true)
+		}
 	}
 	if in.re != nil && in.editable() && (c.Disabled || c.Readonly) {
 		in.syncFromRichEdit()
@@ -1804,6 +1877,7 @@ func (in *textInput) configure(c *driver.InputConfig) {
 				// ImmAssociateContextEx changed the window's IME association;
 				// re-assert focus on RichEdit so TSF tracks this control again.
 				in.re.focusLose()
+				in.applyTSFComposition(true)
 				in.re.focusGain(in.w.imeState.enabled)
 			}
 		}
@@ -1878,7 +1952,7 @@ func (w *window) countClicks(lParam uintptr) int {
 	c := &w.clicks
 	var target *view
 	if root := w.view(w.root); root != nil {
-		target = hit(root, w.point(p.X, p.Y), func(v *view) bool {
+		target = viewAt(root, w.point(p.X, p.Y), func(v *view) bool {
 			return v.field != nil || v.kind == driver.KindInput || v.events.Has(driver.EventPress) || v.events.Has(driver.EventLongPress) || v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPressUp)
 		})
 	}
@@ -2300,8 +2374,10 @@ func (w *window) richEditKey(in *textInput, re *richEditHost, vk uintptr, ctrl, 
 		}
 		return forward(wmKeyDown, vkDelete)
 	case vk == vkReturn:
-		if in.isComposing() {
+		if in.isComposing() || re.isComposing() {
 			w.notifyComposition(cpsComplete)
+			re.terminateTSFComposition()
+			in.applyTSFComposition(true)
 			return true
 		}
 		insert, blur := in.fs.Return(m.text, shift || alt)

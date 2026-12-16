@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"strings"
 	"sync"
 
 	"github.com/ebitengine/purego"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/glgpu"
 	"github.com/nsgo-dev/nsgo/internal/platform/imagedecode"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
@@ -29,8 +29,9 @@ type headlessGPU struct {
 
 	// The rest belongs to the render goroutine.
 	dpy, ctx, pbuffer uintptr
-	gl                *glGPUContext
+	gl                *glgpu.Context
 	fbo, color, depth uint32
+	msaa              glgpu.SwapchainMSAA
 	width, height     int32
 }
 
@@ -51,6 +52,9 @@ func (headlessHost) NewGPUHeadless(cfg driver.GPUViewConfig, width, height int, 
 
 // EGL's names, as egl.h and its extensions give them.
 const (
+	eglNone                    = 0x3038
+	eglHeight                  = 0x3056
+	eglWidth                   = 0x3057
 	eglPlatformSurfacelessMesa = 0x31DD
 	eglSurfaceType             = 0x3033
 	eglPbufferBit              = 0x0001
@@ -148,18 +152,24 @@ func glLibrariesLoad(open func(name string, mode int) (uintptr, error)) (desktop
 	return desktopGL, err == nil
 }
 
-// softwareRenderers are what GL_RENDERER names a rasterizer on the CPU by, which is no hardware GPU.
-var softwareRenderers = []string{"llvmpipe", "softpipe", "swrast", "software rasterizer", "swiftshader"}
+type headlessOptions struct {
+	allowSoftware bool
+	forceES       bool
+}
 
-// newGPUHeadless makes an OpenGL device of no view whose surface is width by height pixels of cfg's depth, from any goroutine: OpenGL 3.3 Core where the driver has it, else OpenGL ES 3.0. emit reports its events from its render goroutine. It fails where EGL makes no context or only a software rasterizer, such as Mesa's llvmpipe, draws.
+// newGPUHeadless makes an OpenGL device of no view whose surface is width by height pixels of cfg's depth, from any goroutine: OpenGL 4.3/3.3 Core where the driver has it, else OpenGL ES 3.1/3.0. emit reports its events from its render goroutine. It fails where EGL makes no context or only a software rasterizer, such as Mesa's llvmpipe, draws.
 func newGPUHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent)) (*headlessGPU, error) {
+	return newGPUHeadlessWithOptions(cfg, width, height, emit, headlessOptions{})
+}
+
+func newGPUHeadlessWithOptions(cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent), opts headlessOptions) (*headlessGPU, error) {
 	if !loadEGLHeadless() {
 		return nil, errors.New("libepoxy, EGL or OpenGL is unavailable")
 	}
 	sctx, scancel := context.WithCancel(context.Background())
 	h := &headlessGPU{work: make(chan func(), 64), done: make(chan struct{}), emit: emit, width: int32(width), height: int32(height), sourceCtx: sctx, sourceCancel: scancel}
 	started := make(chan error, 1)
-	go h.loop(cfg, started)
+	go h.loop(cfg, opts, started)
 	if err := <-started; err != nil {
 		return nil, err
 	}
@@ -167,11 +177,11 @@ func newGPUHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driv
 }
 
 // loop makes the context current on its own thread, reports whether it could on started, and runs the work it is given until Release.
-func (h *headlessGPU) loop(cfg driver.GPUViewConfig, started chan<- error) {
+func (h *headlessGPU) loop(cfg driver.GPUViewConfig, opts headlessOptions, started chan<- error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	defer close(h.done)
-	if err := h.start(cfg); err != nil {
+	if err := h.start(cfg, opts); err != nil {
 		h.stop()
 		started <- err
 		return
@@ -184,7 +194,7 @@ func (h *headlessGPU) loop(cfg driver.GPUViewConfig, started chan<- error) {
 }
 
 // start makes the EGL context and the surface's framebuffer, on the render goroutine.
-func (h *headlessGPU) start(cfg driver.GPUViewConfig) error {
+func (h *headlessGPU) start(cfg driver.GPUViewConfig, opts headlessOptions) error {
 	// Mesa's surfaceless platform needs no window system; elsewhere, such as NVIDIA's driver, the default display finds the GPU.
 	if eglGetPlatformDisplayEXT != nil {
 		h.dpy = eglGetPlatformDisplayEXT(eglPlatformSurfacelessMesa, 0, nil)
@@ -201,15 +211,22 @@ func (h *headlessGPU) start(cfg driver.GPUViewConfig) error {
 		config uintptr
 		ok     bool
 	)
-	if headlessDesktopGL {
+	if !opts.forceES && headlessDesktopGL {
 		if config, ok = h.chooseConfig(eglOpenGLAPI, eglOpenGLBit); ok {
-			h.ctx = eglCreateContext(h.dpy, config, 0, &[]int32{eglContextMajorVersion, 3, eglContextMinorVersion, 3, eglContextOpenGLProfile, eglContextOpenGLCoreBit, eglNone}[0])
+			// Request OpenGL 4.3 Core first so drivers that honor exact requested versions enable compute; fall back to 3.3 Core.
+			h.ctx = eglCreateContext(h.dpy, config, 0, &[]int32{eglContextMajorVersion, 4, eglContextMinorVersion, 3, eglContextOpenGLProfile, eglContextOpenGLCoreBit, eglNone}[0])
+			if h.ctx == 0 {
+				h.ctx = eglCreateContext(h.dpy, config, 0, &[]int32{eglContextMajorVersion, 3, eglContextMinorVersion, 3, eglContextOpenGLProfile, eglContextOpenGLCoreBit, eglNone}[0])
+			}
 		}
 	}
 	if h.ctx == 0 && headlessGLES {
 		es = true
 		if config, ok = h.chooseConfig(eglOpenGLESAPI, eglOpenGLES3Bit); ok {
-			h.ctx = eglCreateContext(h.dpy, config, 0, &[]int32{eglContextMajorVersion, 3, eglNone}[0])
+			h.ctx = eglCreateContext(h.dpy, config, 0, &[]int32{eglContextMajorVersion, 3, eglContextMinorVersion, 1, eglNone}[0])
+			if h.ctx == 0 {
+				h.ctx = eglCreateContext(h.dpy, config, 0, &[]int32{eglContextMajorVersion, 3, eglNone}[0])
+			}
 		}
 	}
 	if h.ctx == 0 {
@@ -223,24 +240,24 @@ func (h *headlessGPU) start(cfg driver.GPUViewConfig) error {
 		}
 	}
 	renderer := goString(glGetString(gpuGLRenderer))
-	for _, name := range softwareRenderers {
-		if strings.Contains(strings.ToLower(renderer), name) {
-			return fmt.Errorf("only %s, a software rasterizer, draws OpenGL", renderer)
-		}
+	if !opts.allowSoftware && glgpu.IsSoftwareRenderer(renderer) {
+		return fmt.Errorf("only %s, a software rasterizer, draws OpenGL", renderer)
 	}
 
 	api := epoxyGL{es: es}
-	lim := mergeGPULimits(
-		api.GetIntegerv(gpuGLMaxTextureSize),
-		api.GetIntegerv(gpuGLMaxUniformBlockSize),
-		api.GetIntegerv(gpuGLUniformBufferOffsetAlign),
-		api.GetIntegerv(gpuGLMaxVertexAttribs),
+	lim := glgpu.MergeLimits(
+		api.GetIntegerv(glgpu.GLMaxTextureSize),
+		api.GetIntegerv(glgpu.GLMaxUniformBlockSize),
+		api.GetIntegerv(glgpu.GLUniformBufferOffsetAlign),
+		api.GetIntegerv(glgpu.GLMaxVertexAttribs),
 	)
-	if max3D := api.GetIntegerv(gpuGLMax3DTextureSize); max3D > 0 {
+	if max3D := api.GetIntegerv(glgpu.GLMax3DTextureSize); max3D > 0 {
 		lim.MaxTextureDimension3D = uint32(max3D)
 	}
 	bc, etc2, astc, compFormats := probeGLCompressionFeatures(api, es)
+	msaa4x := hasGLRenderbufferFuncs() && glgpu.SupportsMSAA4x(api)
 	feat := driver.GPUFeatures{
+		MSAA4x:                 msaa4x,
 		Depth32Float:           true,
 		Texture3D:              true,
 		TextureCompressionBC:   bc,
@@ -250,15 +267,21 @@ func (h *headlessGPU) start(cfg driver.GPUViewConfig) error {
 	}
 	importer := newEGLImporter()
 	feat.ImportDMABuf = importer != nil
-	h.gl = newGLGPUContext(api, es, 1, lim, feat)
-	feat = h.gl.features
+	h.gl = glgpu.NewContext(api, es, 1, lim, feat)
+	vendor := goString(glGetString(gpuGLVendor))
+	version := goString(glGetString(glgpu.GLVersion))
+	if dc := glgpu.NewDefaultDiskProgramCache(vendor, renderer, version); dc != nil {
+		h.gl.SetDefaultBlobCache(dc)
+	}
+	feat = h.gl.Features()
+	lim = h.gl.Limits()
 	if glDrawArraysIndirect == nil || glDrawElementsIndirect == nil {
-		h.gl.hasDrawIndirect = false
+		h.gl.SetHasDrawIndirect(false)
 	}
 	if importer != nil {
-		h.gl.importer = importer
+		h.gl.SetImporter(importer)
 	}
-	if err := h.makeSurface(cfg.DepthFormat); err != nil {
+	if err := h.makeSurface(cfg); err != nil {
 		return err
 	}
 	h.ready = &driver.GPUEvent{
@@ -291,33 +314,38 @@ func (h *headlessGPU) chooseConfig(api uint32, renderable int32) (uintptr, bool)
 	return config, true
 }
 
-// makeSurface makes the framebuffer passes that target the surface draw into: an RGBA8 color texture and, with a depth format, a depth texture.
-func (h *headlessGPU) makeSurface(depth driver.GPUTextureFormat) error {
-	gl := h.gl.gl
+// makeSurface makes the framebuffer passes that target the surface draw into: an RGBA8 color texture and, with a depth format, a depth texture, plus a 4x MSAA renderbuffer FBO when SampleCount == 4.
+func (h *headlessGPU) makeSurface(cfg driver.GPUViewConfig) error {
+	depth := cfg.DepthFormat
+	gl := h.gl.GL()
 	texture := func(format driver.GPUTextureFormat) uint32 {
-		internalFmt, pixelFmt, pixelType, _, _ := glTextureFormatInfo(format)
+		internalFmt, pixelFmt, pixelType, _, _ := glgpu.TextureFormatInfo(format)
 		t := gl.GenTexture()
-		gl.BindTexture(gpuGLTexture2D, t)
-		gl.TexImage2D(gpuGLTexture2D, 0, internalFmt, h.width, h.height, 0, pixelFmt, pixelType, nil)
-		gl.TexParameteri(gpuGLTexture2D, gpuGLTextureMinFilter, gpuGLNearest)
-		gl.TexParameteri(gpuGLTexture2D, gpuGLTextureMagFilter, gpuGLNearest)
-		gl.BindTexture(gpuGLTexture2D, 0)
+		gl.BindTexture(glgpu.GLTexture2D, t)
+		gl.TexImage2D(glgpu.GLTexture2D, 0, internalFmt, h.width, h.height, 0, pixelFmt, pixelType, nil)
+		gl.TexParameteri(glgpu.GLTexture2D, glgpu.GLTextureMinFit, glgpu.GLNearest)
+		gl.TexParameteri(glgpu.GLTexture2D, glgpu.GLTextureMagFit, glgpu.GLNearest)
+		gl.BindTexture(glgpu.GLTexture2D, 0)
 		return t
 	}
 	h.color = texture(driver.GPUFormatRGBA8Unorm)
 	h.fbo = gl.GenFramebuffer()
-	gl.BindFramebuffer(gpuGLFramebuffer, h.fbo)
-	gl.FramebufferTexture2D(gpuGLFramebuffer, gpuGLColorAttachment0, gpuGLTexture2D, h.color, 0)
+	gl.BindFramebuffer(glgpu.GLFramebuffer, h.fbo)
+	gl.FramebufferTexture2D(glgpu.GLFramebuffer, glgpu.GLColorAttachment0, glgpu.GLTexture2D, h.color, 0)
 	if depth.IsDepth() {
 		h.depth = texture(depth)
-		attach := uint32(gpuGLDepthAttachment)
+		attach := uint32(glgpu.GLDepthAttachment)
 		if depth == driver.GPUFormatDepth24PlusStencil8 {
-			attach = gpuGLDepthStencilAttach
+			attach = glgpu.GLDepthStencilAttach
 		}
-		gl.FramebufferTexture2D(gpuGLFramebuffer, attach, gpuGLTexture2D, h.depth, 0)
+		gl.FramebufferTexture2D(glgpu.GLFramebuffer, attach, glgpu.GLTexture2D, h.depth, 0)
 	}
-	if status := gl.CheckFramebufferStatus(gpuGLFramebuffer); status != gpuGLFramebufferComplete {
+	if status := gl.CheckFramebufferStatus(glgpu.GLFramebuffer); status != glgpu.GLFramebufferComplete {
 		return fmt.Errorf("OpenGL could not make the %dx%d surface (framebuffer status %#x)", h.width, h.height, status)
+	}
+	if cfg.SampleCount == 4 && h.gl.Features().MSAA4x {
+		_ = h.msaa.Ensure(gl, h.width, h.height, 4, driver.GPUFormatRGBA8Unorm, depth)
+		gl.BindFramebuffer(glgpu.GLFramebuffer, h.fbo)
 	}
 	return nil
 }
@@ -325,8 +353,9 @@ func (h *headlessGPU) makeSurface(depth driver.GPUTextureFormat) error {
 // stop lets every OpenGL object and the context go, on the render goroutine.
 func (h *headlessGPU) stop() {
 	if h.gl != nil {
-		gl := h.gl.gl
-		h.gl.destroyAll()
+		gl := h.gl.GL()
+		h.msaa.Release(gl)
+		h.gl.DestroyAll()
 		if h.fbo != 0 {
 			gl.DeleteFramebuffer(h.fbo)
 		}
@@ -375,18 +404,22 @@ func (h *headlessGPU) Submit(frame driver.GPUFrame) {
 // run executes frame and reports its readbacks and errors. OpenGL has copied what the frame holds once its calls return, so its sender may reuse that memory.
 func (h *headlessGPU) run(frame driver.GPUFrame) {
 	defer completeGPUFrames([]driver.GPUFrame{frame})
-	if frame.Generation != 0 && frame.Generation != h.gl.generation {
+	if frame.Generation != 0 && frame.Generation != h.gl.Generation() {
 		return
 	}
-	readbacks, errs := h.gl.executeFrame(frame, h.fbo, h.width, h.height)
+	drawFBO := h.fbo
+	if h.msaa.FBO() != 0 {
+		drawFBO = h.msaa.FBO()
+	}
+	readbacks, errs := h.gl.ExecuteFrameResolved(frame, drawFBO, h.fbo, h.width, h.height)
 	for _, e := range errs {
-		h.emit(&driver.GPUEvent{Kind: driver.GPUEventError, Generation: h.gl.generation, ErrorCode: e.code, Message: e.message})
+		h.emit(&driver.GPUEvent{Kind: driver.GPUEventError, Generation: h.gl.Generation(), ErrorCode: e.Code, Message: e.Message})
 	}
 	for _, rb := range readbacks {
-		h.emit(&driver.GPUEvent{Kind: driver.GPUEventReadback, Generation: h.gl.generation, ReadbackID: rb.id, Pixels: rb.pixels, Message: rb.errMsg})
+		h.emit(&driver.GPUEvent{Kind: driver.GPUEventReadback, Generation: h.gl.Generation(), ReadbackID: rb.ID, Pixels: rb.Pixels, Message: rb.ErrMsg})
 	}
-	for _, batch := range h.gl.drainTimings(false) {
-		h.emit(&driver.GPUEvent{Kind: driver.GPUEventPassTimings, Generation: h.gl.generation, PassTimings: batch})
+	for _, batch := range h.gl.DrainTimings(false) {
+		h.emit(&driver.GPUEvent{Kind: driver.GPUEventPassTimings, Generation: h.gl.Generation(), PassTimings: batch})
 	}
 }
 
@@ -396,8 +429,8 @@ func (h *headlessGPU) Wait() {
 	done := make(chan struct{})
 	h.work <- func() {
 		glFinish()
-		for _, batch := range h.gl.drainTimings(true) {
-			h.emit(&driver.GPUEvent{Kind: driver.GPUEventPassTimings, Generation: h.gl.generation, PassTimings: batch})
+		for _, batch := range h.gl.DrainTimings(true) {
+			h.emit(&driver.GPUEvent{Kind: driver.GPUEventPassTimings, Generation: h.gl.Generation(), PassTimings: batch})
 		}
 		close(done)
 	}

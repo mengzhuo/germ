@@ -3,6 +3,7 @@ package textview
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -94,6 +95,9 @@ type TextView struct {
 	RenderCustomLive func(cx *core.Scope, name string, live func() Custom) core.Node
 	// CustomSpan shows a custom node in text as a span.
 	CustomSpan func(node Custom) core.Span
+	// SpoilerTooltip, when set, is the tooltip of a hidden spoiler that
+	// gives a reason.
+	SpoilerTooltip func(reason string) core.Node
 	// RenderCodeBlock shows a code block in place of the default: the code
 	// in a horizontal scroll view.
 	RenderCodeBlock func(cx *core.Scope, code CodeBlock) core.Node
@@ -105,6 +109,14 @@ type TextView struct {
 	CodeBlockActions      []CodeAction
 	RenderCodeBlockAction func(cx *core.Scope, action CodeBlockAction) core.Node
 	OnCodeBlockAction     func(CodeActionEvent)
+	// CodeBlockMaxLines, when above 0, caps each code block at that many
+	// lines, scrolling the rest vertically. The cap is the line height
+	// StyleOf and Styles give the code (LineHeight, or LineHeightEm or
+	// LineHeightMultiple with a FontSize), scaled by Env.FontScale, from
+	// PartRoot down to PartCodeBlockCode, plus the vertical padding,
+	// borders and margins of PartCodeBlockScroll and PartCodeBlockCode;
+	// without a line height there, blocks are not capped.
+	CodeBlockMaxLines int
 	// RenderTableActions shows content above each table, in
 	// PartTableActions.
 	RenderTableActions func(cx *core.Scope, table Table) core.Node
@@ -481,7 +493,8 @@ func grown[T Block](live func() Block, b T) T {
 
 // inlineText is t at at showing content, the caret after it when caret. With live, which gives the content as it grows, t follows it in place, and its attachments keep their views while they stay. blk describes the text's semantic block for Markdown/HTML selection serialization.
 func (r *renderer) inlineText(cx *core.Scope, at TextRef, content []Inline, live func() []Inline, caret func() bool, blk core.SelectionBlock, t core.Text) core.Text {
-	if live == nil && caret == nil {
+	// A spoiler's spans change as it is revealed, so its text follows them.
+	if live == nil && caret == nil && !hasSpoiler(content) {
 		t.Spans = r.spans(nil, content, inlineContext{style: noStyle}, nil)
 		b := blk
 		b.Inlines = r.selectionInlines(content, false)
@@ -491,10 +504,12 @@ func (r *renderer) inlineText(cx *core.Scope, at TextRef, content []Inline, live
 	if live == nil {
 		live = func() []Inline { return content }
 	}
-	keep := new(keeper)
+	keep, spoilers := new(keeper), newSpoilers(cx)
 	t.SpansFunc = func() []core.Span {
 		keep.run()
-		return r.caretSpans(r.spans(nil, live(), inlineContext{style: noStyle}, keep), hasCaret(caret))
+		spoilers.next = 0
+		c := inlineContext{style: noStyle, spoilers: spoilers}
+		return r.caretSpans(r.spans(nil, live(), c, keep), hasCaret(caret))
 	}
 	t.SelectionBlockFunc = func() *core.SelectionBlock {
 		b := blk
@@ -920,8 +935,18 @@ func (r *renderer) code(cx *core.Scope, c CodeBlock, live func() CodeBlock, care
 			}
 			return &core.SelectionBlock{Kind: core.SelectionBlockCode, Language: cur.Language, Meta: cur.Meta, Inlines: inlines}
 		}})
-	children := []core.Node{core.Scroll{Horizontal: true, HideIndicator: r.tv.NoCodeBlockScrollbar,
-		Class: r.class(PartCodeBlockScroll), StyleFunc: func() core.Style { return r.style(PartCodeBlockScroll) }, Children: []core.Node{code}}}
+	var scroll core.Node = core.Scroll{Horizontal: true, HideIndicator: r.tv.NoCodeBlockScrollbar,
+		Class: r.class(PartCodeBlockScroll), StyleFunc: func() core.Style { return r.style(PartCodeBlockScroll) }, Children: []core.Node{code}}
+	if r.tv.CodeBlockMaxLines > 0 {
+		inner := scroll
+		scroll = core.Scroll{NoShrink: true, HideIndicator: r.tv.NoCodeBlockScrollbar, StyleFunc: func() core.Style {
+			if h := r.codeBlockMaxHeight(); h > 0 {
+				return core.Style{MaxHeight: core.Pt(h)}
+			}
+			return core.Style{}
+		}, Children: []core.Node{inner}}
+	}
+	children := []core.Node{scroll}
 	if len(r.tv.CodeBlockActions) > 0 {
 		// Build the actions once and read the latest code on press so a
 		// streaming code block keeps its action buttons (and copy feedback)
@@ -938,7 +963,65 @@ func (r *renderer) code(cx *core.Scope, c CodeBlock, live func() CodeBlock, care
 			Children:       actions,
 		})
 	}
-	return core.View{Class: r.class(PartCodeBlock), StyleFunc: func() core.Style { return r.style(PartCodeBlock) }, Children: children}
+	return core.View{Class: r.class(PartCodeBlock), StyleFunc: func() core.Style {
+		s := r.style(PartCodeBlock)
+		if r.tv.CodeBlockMaxLines > 0 {
+			s = core.Style{FlexShrink: core.NoShrink}.Merge(s)
+		}
+		return s
+	}, Children: children}
+}
+
+// codeBlockMaxHeight is the height of CodeBlockMaxLines lines of code
+// with PartCodeBlockScroll's and PartCodeBlockCode's vertical chrome, or 0
+// when the parts give the code no line height.
+func (r *renderer) codeBlockMaxHeight() core.Points {
+	var size, lineHeight, multiple core.Points
+	for _, p := range []Part{PartRoot, PartCodeBlock, PartCodeBlockScroll, PartCodeBlockCode} {
+		s := r.style(p)
+		if s.FontSize != 0 {
+			size = s.FontSize
+		}
+		if s.LineHeight != 0 || s.LineHeightEm != 0 || s.LineHeightMultiple != 0 {
+			lineHeight, multiple = 0, 0
+			switch {
+			case s.LineHeightMultiple > 0:
+				multiple = core.Points(s.LineHeightMultiple)
+			case s.LineHeightEm != 0:
+				if size != 0 {
+					lineHeight = core.Points(s.LineHeightEm) * size
+				}
+			case s.LineHeight != 0:
+				lineHeight = s.LineHeight
+			}
+		}
+	}
+	if multiple != 0 {
+		lineHeight = multiple * size
+	}
+	if lineHeight <= 0 {
+		return 0
+	}
+	if scale := core.Points(r.cx.Env().FontScale()); scale > 0 && scale != 1 {
+		lineHeight *= scale
+	}
+	scrollStyle := r.style(PartCodeBlockScroll)
+	codeStyle := r.style(PartCodeBlockCode)
+	extra := scrollStyle.Padding.Top + scrollStyle.Padding.Bottom + verticalBorders(scrollStyle) +
+		scrollStyle.Margin.Top + scrollStyle.Margin.Bottom +
+		codeStyle.Padding.Top + codeStyle.Padding.Bottom + verticalBorders(codeStyle) +
+		codeStyle.Margin.Top + codeStyle.Margin.Bottom
+	return core.Points(r.tv.CodeBlockMaxLines)*lineHeight + extra
+}
+
+func verticalBorders(s core.Style) core.Points {
+	if s.BorderStyle == core.BorderNone || s.BorderStyle == core.BorderHidden {
+		return 0
+	}
+	if s.Borders != (core.Edges{}) {
+		return s.Borders.Top + s.Borders.Bottom
+	}
+	return 2 * s.BorderWidth
 }
 
 // codeAction is a code block's action button.
@@ -1433,19 +1516,156 @@ func (r *renderer) footnotes(cx *core.Scope, notes []Footnote) core.Node {
 	return core.View{Class: r.class(PartFootnotes), StyleFunc: func() core.Style { return r.style(PartFootnotes) }, Children: rows}
 }
 
-// inlineContext is what inline content takes from the inline parts around it: their style and classes, the press of the link around it, if any, and trail, which names the parts and the link for a keeper.
+// inlineContext is what inline content takes from the inline parts around it: their style and classes, the press of the link around it, if any, trail, which names the parts and the link for a keeper, and the text's spoilers.
 type inlineContext struct {
-	style func() core.Style
-	class string
-	link  func(core.PressEvent)
-	trail string
+	style    func() core.Style
+	class    string
+	link     func(core.PressEvent)
+	trail    string
+	spoilers *spoilers
 }
 
 // in is c inside part p, its style over c's.
 func (c inlineContext) in(r *renderer, p Part) inlineContext {
 	style := c.style
-	return inlineContext{style: func() core.Style { return style().Merge(r.style(p)) }, class: joinClasses(c.class, r.class(p)), link: c.link,
-		trail: c.trail + "/" + strconv.Itoa(int(p))}
+	c.style = func() core.Style { return style().Merge(r.style(p)) }
+	c.class = joinClasses(c.class, r.class(p))
+	c.trail += "/" + strconv.Itoa(int(p))
+	return c
+}
+
+// spoilers are which of a text's spoilers are revealed, by their order and
+// identity in it; next counts them through a run of its spans.
+type spoilers struct {
+	revealed *core.Signal[map[int]revealedSpoiler]
+	next     int
+}
+
+type revealedSpoiler struct {
+	reason string
+	body   string
+}
+
+type hiddenAttachmentKey struct {
+	spoiler int
+	slot    int
+	key     revealedSpoiler
+}
+
+func (hiddenAttachmentKey) inline() {}
+
+func newSpoilers(cx *core.Scope) *spoilers {
+	return &spoilers{revealed: core.NewSignalFunc(cx, map[int]revealedSpoiler(nil), maps.Equal[map[int]revealedSpoiler])}
+}
+
+func (s *spoilers) isRevealed(i int, key revealedSpoiler) bool {
+	prev, ok := s.revealed.Get()[i]
+	return ok && prev.reason == key.reason && (key.body == prev.body || (prev.body != "" && strings.HasPrefix(key.body, prev.body)))
+}
+
+func (s *spoilers) reveal(i int, key revealedSpoiler) {
+	s.revealed.Update(func(m map[int]revealedSpoiler) map[int]revealedSpoiler {
+		m = maps.Clone(m)
+		if m == nil {
+			m = map[int]revealedSpoiler{}
+		}
+		m[i] = key
+		return m
+	})
+}
+
+func spoilerKey(s Spoiler) revealedSpoiler {
+	var b strings.Builder
+	writeSpoilerIdentity(&b, s.Content)
+	return revealedSpoiler{reason: s.Reason, body: b.String()}
+}
+
+func writeSpoilerIdentity(b *strings.Builder, content []Inline) {
+	for _, in := range content {
+		switch in := in.(type) {
+		case Text:
+			b.WriteString(in.Text)
+		case Code:
+			b.WriteString(in.Code)
+		case Keyboard:
+			b.WriteString(in.Text)
+		case Math:
+			b.WriteString(in.TeX)
+		case Image:
+			b.WriteByte(1)
+			b.WriteString(in.Src)
+			b.WriteByte(2)
+			b.WriteString(in.Alt)
+		case Break:
+			b.WriteByte('\n')
+		case FootnoteReference:
+			b.WriteByte('[')
+			b.WriteString(strconv.Itoa(in.Index))
+			b.WriteByte(']')
+		case Strong:
+			writeSpoilerIdentity(b, in.Content)
+		case Emphasis:
+			writeSpoilerIdentity(b, in.Content)
+		case Strikethrough:
+			writeSpoilerIdentity(b, in.Content)
+		case Underline:
+			writeSpoilerIdentity(b, in.Content)
+		case Mark:
+			writeSpoilerIdentity(b, in.Content)
+		case Span:
+			writeSpoilerIdentity(b, in.Content)
+		case Spoiler:
+			writeSpoilerIdentity(b, in.Content)
+		case Superscript:
+			writeSpoilerIdentity(b, in.Content)
+		case Subscript:
+			writeSpoilerIdentity(b, in.Content)
+		case Small:
+			writeSpoilerIdentity(b, in.Content)
+		case Link:
+			writeSpoilerIdentity(b, in.Content)
+		case Custom:
+			b.WriteByte(3)
+			b.WriteString(in.Name)
+			b.WriteByte(4)
+			in.write(b)
+		}
+	}
+}
+
+// hasSpoiler reports whether content holds a spoiler.
+func hasSpoiler(content []Inline) bool {
+	for _, in := range content {
+		var inner []Inline
+		switch in := in.(type) {
+		case Spoiler:
+			return true
+		case Strong:
+			inner = in.Content
+		case Emphasis:
+			inner = in.Content
+		case Strikethrough:
+			inner = in.Content
+		case Underline:
+			inner = in.Content
+		case Mark:
+			inner = in.Content
+		case Span:
+			inner = in.Content
+		case Superscript:
+			inner = in.Content
+		case Subscript:
+			inner = in.Content
+		case Small:
+			inner = in.Content
+		case Link:
+			inner = in.Content
+		}
+		if hasSpoiler(inner) {
+			return true
+		}
+	}
+	return false
 }
 
 // keeper keeps the attachments of a text that follows its content in place: each run of its spans gives an attachment the node the run before gave the one in its place, when it was made of the same inline in the same parts, so core keeps its view.
@@ -1508,6 +1728,25 @@ func (r *renderer) spans(out []core.Span, content []Inline, c inlineContext, kee
 				mark.trail += "#" + strconv.FormatUint(uint64(in.Color), 16)
 			}
 			out = r.spans(out, in.Content, mark, keep)
+		case Span:
+			span := c
+			if in.Color != 0 || in.Background != 0 {
+				under := span.style
+				span.style = func() core.Style {
+					s := under()
+					if in.Color != 0 {
+						s.Color = in.Color
+					}
+					if in.Background != 0 {
+						s.Background = in.Background
+					}
+					return s
+				}
+				span.trail += "#" + strconv.FormatUint(uint64(in.Color), 16) + "/" + strconv.FormatUint(uint64(in.Background), 16)
+			}
+			out = r.spans(out, in.Content, span, keep)
+		case Spoiler:
+			out = r.spoiler(out, in, c, keep)
 		case Superscript:
 			out = r.spans(out, in.Content, c.in(r, PartSuperscript), keep)
 		case Subscript:
@@ -1569,6 +1808,94 @@ func (r *renderer) spans(out []core.Span, content []Inline, c inlineContext, kee
 				custom := c.in(r, PartCustom)
 				out = append(out, core.Span{Content: b.String(), Class: custom.class, StyleFunc: custom.style, OnPress: link})
 			}
+		}
+	}
+	return out
+}
+
+// spoiler appends s's spans to out. Revealed, they are its content's. Hidden,
+// they are in PartSpoiler with their text and decorations hidden over its
+// background, their attachments unseen behind the bar and taking no presses of
+// their own, the reason's tooltip over them, and any press reveals s.
+func (r *renderer) spoiler(out []core.Span, s Spoiler, c inlineContext, keep *keeper) []core.Span {
+	var reveal func(core.PressEvent)
+	idx := -1
+	key := spoilerKey(s)
+	if sp := c.spoilers; sp != nil {
+		idx = sp.next
+		sp.next++
+		if sp.isRevealed(idx, key) {
+			return r.spans(out, s.Content, c, keep)
+		}
+		i := idx
+		reveal = func(core.PressEvent) { sp.reveal(i, key) }
+	}
+	hidden := c.in(r, PartSpoiler)
+	hidden.link = reveal
+	partClass := r.class(PartSpoiler)
+	bar := func() core.Color {
+		if ps := r.style(PartSpoiler); ps.Background != 0 {
+			return ps.Background
+		} else if ps.Color != 0 {
+			return ps.Color
+		}
+		return c.style().Color
+	}
+	var tip core.Node
+	if s.Reason != "" && r.tv.SpoilerTooltip != nil {
+		tip = r.tv.SpoilerTooltip(s.Reason)
+	}
+	from := len(out)
+	out = r.spans(out, s.Content, hidden, keep)
+	// The bar goes over what the content's own parts ask for, as a color,
+	// decoration or mark inside the spoiler would otherwise show through.
+	for i := from; i < len(out); i++ {
+		sp := &out[i]
+		sp.OnPress, sp.OnLongPress, sp.Tooltip = reveal, nil, tip
+		if sp.Attachment != nil {
+			att := sp.Attachment
+			slot := i - from
+			sp.Attachment = keep.node(hidden.trail+"/att", hiddenAttachmentKey{spoiler: idx, slot: slot, key: key}, func() core.Node {
+				return core.View{
+					Class:   partClass,
+					OnPress: reveal,
+					Tooltip: tip,
+					StyleFunc: func() core.Style {
+						var st core.Style
+						st.CornerRadius = hidden.style().CornerRadius
+						if b := bar(); b != 0 {
+							st.Background = b
+						} else if partClass == "" {
+							st.DeferredColors = &core.DeferredColors{Background: core.CurrentColor}
+						}
+						return st
+					},
+					Children: []core.Node{
+						core.View{
+							Style:    core.Style{Opacity: core.Alpha(0), PointerEvents: core.PointerEventsNone},
+							Children: []core.Node{att},
+						},
+					},
+				}
+			})
+			continue
+		}
+		style, styleFunc := sp.Style, sp.StyleFunc
+		sp.Style, sp.StyleFunc = core.Style{}, func() core.Style {
+			st := style
+			if styleFunc != nil {
+				st = st.Merge(styleFunc())
+			}
+			st.TextDecoration, st.TextDecorationColor = core.TextDecorationNone, 0
+			if b := bar(); b != 0 {
+				st.Color, st.Background, st.DeferredColors = core.SetColor(b.Faded(0)), b, nil
+			} else if partClass != "" {
+				st.Color, st.Background, st.DeferredColors = core.Transparent, 0, nil
+			} else {
+				st.Color, st.Background = 0, 0
+				st.DeferredColors = &core.DeferredColors{Background: core.CurrentColor}
+			}
+			return st
 		}
 	}
 	return out

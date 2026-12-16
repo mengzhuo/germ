@@ -28,6 +28,11 @@ type Composition struct {
 	Composing bool
 	// Text is what is being composed; empty once it ended.
 	Text string
+	// Clauses are how the input method styles Text, for a view that
+	// draws the composition itself, such as a terminal: nil where the
+	// platform does not say, which draws a solid line under the whole
+	// text. Windows reports them.
+	Clauses []CompositionClause
 }
 
 const (
@@ -43,6 +48,19 @@ func (r *Ref) SetSelection(start, end int) {
 		return
 	}
 	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemSelection, ID: r.n.id, Selection: TextRange{Start: start, End: end}})
+	r.t.changed = true
+}
+
+// InsertText replaces the current selection in the element, a text field, with
+// text, or inserts text at a collapsed caret, as one edit. It follows the
+// field's single-line, MaxLength, Readonly and Disabled rules, places the caret
+// after the inserted text, reports one OnChange when the text changes, and
+// does not trigger OnPaste.
+func (r *Ref) InsertText(text string) {
+	if r == nil || r.n == nil || r.n.deleted || r.n.input == nil {
+		return
+	}
+	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemInsertText, ID: r.n.id, Value: text})
 	r.t.changed = true
 }
 
@@ -115,7 +133,7 @@ func inputText(s string, c *driver.InputConfig) driver.AttributedText {
 	if c.Multiline {
 		at.MaxLines = 0
 		if strings.HasSuffix(s, "\n") {
-			at.Text += "​"
+			at.Text += "\u200b"
 		}
 	}
 	return at

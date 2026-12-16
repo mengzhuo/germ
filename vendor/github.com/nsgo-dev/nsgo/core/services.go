@@ -370,22 +370,48 @@ func CheckLinkURL(u string, extra ...string) error {
 	return driver.CheckLinkURL(u, all...)
 }
 
-// RegisterFont registers the font file data (TrueType, OpenType or a collection) with the platform, so text finds its families as a Style's FontFamily names them, as nsgo.Fonts' are, and prepares the text shown and records the canvases shown again once the font is available: call it before the text that uses it shows. When the file's family names can be read, only views referencing those families or relying on fallback fonts are invalidated; otherwise every tree falls back to full invalidation. Without a platform that registers fonts as the app runs (a headless test's) it does nothing.
-func (cx *Scope) RegisterFont(data []byte) error {
+// RegisterFont registers the font file data (TrueType, OpenType, a collection,
+// WOFF 1.0 or single-face WOFF2) and returns the unique registered family names
+// in a form usable directly in Style.FontFamily. Text prepared from then on
+// finds those families, as nsgo.Fonts' are, and existing text views and
+// canvases refresh once the font is available. When the file's family names can
+// be read, only views referencing those families or relying on fallback fonts
+// are invalidated; otherwise every tree falls back to full invalidation.
+// Invalid or truncated font data returns an error without replacing existing
+// faces. Without a platform that registers fonts as the app runs (a headless
+// test's), it validates the font data and returns its family names without
+// invalidating views.
+func (cx *Scope) RegisterFont(data []byte) ([]string, error) {
 	t := cx.tree()
 	if t == nil {
-		return nil
+		return nil, nil
+	}
+	if len(data) == 0 {
+		return nil, errors.New("core: empty font data")
+	}
+	if driver.IsWOFF(data) {
+		var err error
+		data, err = driver.NormalizeFontData(data)
+		if err != nil {
+			return nil, err
+		}
 	}
 	fr, ok := t.text.(driver.FontRegistrar)
 	if !ok {
-		return nil
+		fr, ok = unwrapPlatform(t.text).(driver.FontRegistrar)
+	}
+	if !ok {
+		if err := driver.ValidateSFNT(data); err != nil {
+			return nil, err
+		}
+		return driver.FontRegisteredFamilies(data), nil
 	}
 	if err := fr.RegisterFont(data); err != nil {
-		return err
+		return nil, err
 	}
-	families := driver.FontDataFamilies(data)
-	invalidateTreesForFonts(cx.rt, t, families)
-	return nil
+	invalidationFamilies := driver.FontDataFamilies(data)
+	invalidateTreesForFonts(cx.rt, t, invalidationFamilies)
+	return driver.FontRegisteredFamilies(data), nil
 }
 
 func invalidateTreesForFonts(rt *runtime, origin *Tree, families []string) {
@@ -1082,7 +1108,25 @@ type SaveOptions struct {
 // picker where the browser has one, else a download, which counts as
 // saved. An iOS or HarmonyOS save requiring preflight reports an error.
 func (cx *Scope) SaveFile(o SaveOptions, done func(saved bool, path string, err error)) {
-	cx.saveFile(o, done, false)
+	cx.saveFile(o, done, false, false)
+}
+
+// ChooseSaveDestination shows the system's save dialog as SaveFile does
+// but writes nothing, for an app that writes the file itself, such as a
+// download that shows its own progress. done gets the path the user chose,
+// having confirmed replacing any file there, or "" when they cancelled.
+// It ignores o.Path and o.Data. Only macOS, Windows and Linux answer a
+// path; elsewhere done gets an Unavailable error.
+func (cx *Scope) ChooseSaveDestination(o SaveOptions, done func(path string, err error)) {
+	cx.saveFile(o, func(chosen bool, path string, err error) {
+		if done == nil {
+			return
+		}
+		if !chosen {
+			path = ""
+		}
+		done(path, err)
+	}, false, true)
 }
 
 // PhotoSaveOptions implements mobile.PhotoSaveOptions.
@@ -1097,10 +1141,10 @@ type PhotoSaveOptions struct {
 // WRITE_EXTERNAL_STORAGE manifest permission; later Android needs none.
 // The callback runs on the engine goroutine after the library finishes.
 func (cx *Scope) SavePhoto(o PhotoSaveOptions, done func(saved bool, path string, err error)) {
-	cx.saveFile(SaveOptions{Name: o.Name, MIME: o.MIME, Path: o.Path, Data: o.Data}, done, true)
+	cx.saveFile(SaveOptions{Name: o.Name, MIME: o.MIME, Path: o.Path, Data: o.Data}, done, true, false)
 }
 
-func (cx *Scope) saveFile(o SaveOptions, done func(saved bool, path string, err error), photo bool) {
+func (cx *Scope) saveFile(o SaveOptions, done func(saved bool, path string, err error), photo, chooseOnly bool) {
 	answer := func(saved bool, path string, err error) {
 		if done != nil {
 			done(saved, path, err)
@@ -1109,6 +1153,15 @@ func (cx *Scope) saveFile(o SaveOptions, done func(saved bool, path string, err 
 	t := cx.tree()
 	if t == nil || cx.denied(servicePicker, "") {
 		return
+	}
+	if chooseOnly {
+		switch cx.Env().hostUntracked() {
+		case OSMacOS, OSWindows, OSLinux:
+		default:
+			answer(false, "", Unavailable(driver.NoSaveDestination))
+			return
+		}
+		o.Path, o.Data = "", nil
 	}
 	if photo {
 		host := cx.Env().hostUntracked()
@@ -1122,7 +1175,7 @@ func (cx *Scope) saveFile(o SaveOptions, done func(saved bool, path string, err 
 			return
 		}
 	}
-	r := driver.SaveRequest{Photo: photo, Name: o.Name, MIME: o.MIME, Path: o.Path, Data: o.Data, Preflight: o.Preflight || o.Accept != nil}
+	r := driver.SaveRequest{Photo: photo, ChooseOnly: chooseOnly, Name: o.Name, MIME: o.MIME, Path: o.Path, Data: o.Data, Preflight: o.Preflight || o.Accept != nil}
 	if filepath.IsAbs(o.Start) {
 		r.Start = o.Start
 	}
@@ -1611,12 +1664,25 @@ func (cx *Scope) Quit() { cx.rt.quit(false) }
 // restarting holds what starts the program again once an app that asked to restart has quit, for nsgo.Run: driver.AppRestarter's method, which only Restart takes, so an app that never restarts links none of it.
 var restarting atomic.Pointer[func(args []string) error]
 
+// restartArgs is the function RestartWith gave, which turns the arguments the program started with into those it starts again with; nil keeps them.
+var restartArgs atomic.Pointer[func(args []string) []string]
+
 // Restart is the core's part of desktop.Restart, which apps use: the app
 // quits as Quit ends it, and nsgo.Run starts it again.
-func (cx *Scope) Restart() {
+func (cx *Scope) Restart() { cx.restart(nil) }
+
+// RestartWith is the core's part of desktop.RestartWith, which apps use: Restart, starting the program again with the arguments args returns from those it started with.
+func (cx *Scope) RestartWith(args func(launched []string) []string) { cx.restart(args) }
+
+func (cx *Scope) restart(args func([]string) []string) {
 	start := func([]string) error { return errors.New("core: this platform cannot restart the app") }
 	if r, ok := driver.AppRestarter.(driver.Restarter); ok {
 		start = r.RestartApp
+	}
+	if args != nil {
+		restartArgs.Store(&args)
+	} else {
+		restartArgs.Store(nil)
 	}
 	restarting.Store(&start)
 	cx.rt.quit(true)
@@ -1626,15 +1692,18 @@ func (cx *Scope) Restart() {
 // nsgo.Run.
 func Restarting() bool { return restarting.Load() != nil }
 
-// StartAgain starts the program again with args, for nsgo.Run once an app that asked to restart has quit (Restarting).
+// StartAgain starts the program again with args, the arguments it started with, or those RestartWith's function makes of them, for nsgo.Run once an app that asked to restart has quit (Restarting).
 func StartAgain(args []string) error {
 	if start := restarting.Load(); start != nil {
+		if edit := restartArgs.Load(); edit != nil {
+			args = (*edit)(slices.Clone(args))
+		}
 		return (*start)(args)
 	}
 	return errors.New("core: the app did not ask to restart")
 }
 
-// ErrNoFileChooser is what PickFiles, PickDirectories and SaveFile fail with on a Linux session where GTK's GSettings schemas are not installed, so GTK cannot show its file chooser, and no desktop portal shows one either. Wrapping the app so it finds the schemas, as NixOS's wrapGAppsHook does, or running a portal fixes it.
+// ErrNoFileChooser is what PickFiles, PickDirectories, SaveFile and ChooseSaveDestination fail with on a Linux session where GTK's GSettings schemas are not installed, so GTK cannot show its file chooser, and no desktop portal shows one either. Wrapping the app so it finds the schemas, as NixOS's wrapGAppsHook does, or running a portal fixes it.
 var ErrNoFileChooser = &Error{Code: CodeUnavailable, Message: driver.NoFileChooser, Err: errors.ErrUnsupported}
 
 // filesError is the error a file picker or save dialog answered with.

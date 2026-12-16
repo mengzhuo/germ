@@ -19,9 +19,14 @@ import (
 // source language, first, its translations, and the languages other
 // packages supply. The code nsgo writes makes one per package.
 type Catalog struct {
-	mu      sync.RWMutex
-	langs   []string
-	matched map[string]string
+	mu       sync.RWMutex
+	langs    []string
+	langsGen uint64
+	matched  map[string]string
+	// Message schema registered by Define; indexed lazily on first Merge.
+	textKeys  []string
+	formatted []MessageSpec
+	schema    map[string][]Param
 }
 
 // NewCatalog returns the languages of a catalog written in source.
@@ -29,8 +34,16 @@ func NewCatalog(source string, translations ...string) *Catalog {
 	return &Catalog{langs: append([]string{source}, translations...)}
 }
 
-// Source returns the language the catalog is written in.
-func (c *Catalog) Source() string { return c.langs[0] }
+// Source returns the language the catalog is written in, or ""
+// for a catalog with no languages yet.
+func (c *Catalog) Source() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.langs) == 0 {
+		return ""
+	}
+	return c.langs[0]
+}
 
 // Languages returns the catalog's languages, the source's first.
 func (c *Catalog) Languages() []string {
@@ -47,6 +60,7 @@ func (c *Catalog) Add(lang string) {
 		return
 	}
 	c.langs = append(c.langs, lang)
+	c.langsGen++
 	c.matched = nil
 }
 
@@ -74,14 +88,14 @@ func (c *Catalog) Match(locale string) string {
 }
 
 // SetApp makes c the app's catalog: the languages it shows
-// (core.SetLanguageMatch), nil none. The code nsgo writes for the catalogs
-// of nsgo.yaml's i18n calls it.
+// (core.SetSurfaceLanguageMatch), nil none. The code nsgo writes for the
+// catalogs of nsgo.yaml's i18n calls it.
 func SetApp(c *Catalog) {
 	if c == nil {
 		core.SetLanguageMatch(nil)
 		return
 	}
-	core.SetLanguageMatch(c.Match)
+	core.SetSurfaceLanguageMatch(c.MatchFor)
 }
 
 // Language returns the language the app shows under cx

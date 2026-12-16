@@ -18,6 +18,7 @@ type imageView interface {
 	Configure(*driver.ImageConfig)
 	SetStyle(*driver.ViewStyle)
 	Layout(apple.CGSize)
+	SetScreenSpace(uintptr)
 	Start(ratio float64)
 	HitTest(driver.Point) (hit, animated bool)
 	Close()
@@ -194,12 +195,22 @@ func (s *surface) EnablePurchases() {
 
 // EnableNowPlaying implements driver.NowPlayingEnabler.
 func (*surface) EnableNowPlaying() {
-	nowPlayings.Enable((*surface).setNowPlaying)
-	nowPlayingClears.Enable((*surface).clearNowPlaying)
+	apple.EnableHTTP(macCacheDir)
+	nowPlayings.Enable(func(s *surface, revision uint32, update *driver.NowPlayingUpdate) {
+		if update == nil {
+			apple.ClearNowPlaying(s)
+			return
+		}
+		if !s.closed {
+			apple.SetNowPlaying(s, revision, update, s.engine.Dispatch)
+		}
+	})
+	nowPlayingClears.Enable(func(s *surface) { apple.ClearNowPlaying(s) })
 }
 
 // EnableNotifications implements driver.NotificationEnabler.
 func (s *surface) EnableNotifications() {
+	apple.EnableHTTP(macCacheDir)
 	macNotifyOnce.Do(func() {
 		if own != nil && own.engine != nil {
 			apple.SetNotificationPress(own.engine.Dispatch)

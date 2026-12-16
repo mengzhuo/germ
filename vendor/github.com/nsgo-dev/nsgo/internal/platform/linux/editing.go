@@ -94,6 +94,7 @@ var (
 )
 
 func bindEditing() {
+	bindEditorFont()
 	for _, f := range []struct {
 		fn   any
 		name string
@@ -201,6 +202,9 @@ func entryStyle(v *view) string {
 		caretCSS = "transparent"
 	}
 	fmt.Fprintf(&b, "%s { color: %s; caret-color: %s; }\n", all, cssColor(in.Style.Color), caretCSS)
+	// The caret's blink taken over from GTK (caret.go): the class hides the caret it draws.
+	off := name + "." + caretOffClass
+	fmt.Fprintf(&b, "%s, %s > text, %s * { caret-color: transparent; -gtk-secondary-caret-color: transparent; }\n", off, off, off)
 	if f.Family != "" {
 		fmt.Fprintf(&b, "%s { font-family: %s; }\n", all, gtkFamilies(f.Family))
 	}
@@ -325,9 +329,10 @@ func (w *window) configure(v *view, in *driver.InputConfig) {
 		gtkLabelSetText(v.hint, cstr(in.Placeholder))
 		gtkLabelSetXalign(v.hint, x)
 		setWidgetLanguage(v.hint, in.Style.Font.Language, in.Placeholder, true)
-		w.applyBufferLanguage(v)
+		text := w.editorText(v)
+		w.applyBufferStyle(v, text)
 		w.updateEditorPlaceholder(v)
-		w.updateHint(v)
+		v.showHint(text)
 	} else {
 		directTree(v.entry, dir)
 		gtkEntrySetPlaceholderText(v.entry, cstr(in.Placeholder))
@@ -350,6 +355,7 @@ func (w *window) configure(v *view, in *driver.InputConfig) {
 	if in.Disabled && w.focus == v {
 		w.focus = nil
 		w.keyMatcher.Reset()
+		w.stopCaretBlink()
 		if v.events.Has(driver.EventBlur) {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventBlur, ID: v.id})
 		}
@@ -508,6 +514,9 @@ func (w *window) dropEditor(v *view) {
 	if w.focus == v {
 		w.focus = nil
 	}
+	if w.caret.v == v {
+		w.stopCaretBlink()
+	}
 	v.preedit.Reset()
 	for k, e := range w.entries {
 		if e == v {
@@ -524,6 +533,7 @@ func (w *window) dropEditor(v *view) {
 	v.textView, v.buffer, v.vadj = 0, 0, 0
 	v.editorFocusable = false
 	v.langTag, v.keepAllTag = 0, 0
+	v.riseTags = nil
 	v.editorPlaceholder.reset()
 }
 
@@ -558,15 +568,12 @@ func setWidgetLanguage(widget uintptr, language, text string, label bool) {
 	pangoAttrListUnref(list)
 }
 
-// applyBufferLanguage applies v's Style.Language (and Korean word-break:
-// keep-all tags) across v's GtkTextBuffer.
-func (w *window) applyBufferLanguage(v *view) {
-	if v.buffer == 0 {
-		return
-	}
+// applyBufferStyle updates language, word breaks and baselines after edits and reflow.
+func (w *window) applyBufferStyle(v *view, text string) {
 	lang := v.input.Style.Font.Language
 	var start, end textIter
 	gtkTextBufferGetBounds(v.buffer, &start, &end)
+	w.alignBuffer(v, text, &start, &end)
 	if lang != "" {
 		if v.langTag == 0 {
 			tag := gtkTextTagNew(nil)
@@ -584,7 +591,7 @@ func (w *window) applyBufferLanguage(v *view) {
 		gtkTextBufferRemoveTag(v.buffer, v.keepAllTag, &start, &end)
 	}
 	if driver.KeepAllWords(lang) {
-		ranges := keepAllRuneRanges(w.editorText(v))
+		ranges := keepAllRuneRanges(text)
 		if len(ranges) > 0 {
 			if v.keepAllTag == 0 {
 				tag := gtkTextTagNew(nil)
@@ -613,6 +620,7 @@ func (w *window) releaseEditor(v *view) {
 	}
 	if v.entry != 0 {
 		w.dropEditor(v)
+		w.keyframeChanged(v)
 	}
 }
 
@@ -639,26 +647,49 @@ func (w *window) editorText(v *view) string {
 	return ""
 }
 
-// setText sets the editor's text, reporting nothing.
+// setText sets the editor's text, reporting nothing, keeping the caret
+// where it was, or at the end if it was there.
 func (w *window) setText(v *view, text string) {
-	if w.editorText(v) == text {
+	old := w.editorText(v)
+	if old == text {
 		return
 	}
+	oldLen := utf8.RuneCountInString(old)
+	_, oldEnd := w.selection(v)
 	v.setting = true
 	if v.buffer != 0 {
 		gtkTextBufferSetText(v.buffer, cstr(text), -1)
 	} else {
 		gtkEditableSetText(v.entry, cstr(text))
 	}
+	newLen := utf8.RuneCountInString(text)
+	at := min(oldEnd, newLen)
+	if oldEnd >= oldLen {
+		at = newLen
+	}
+	if v.buffer != 0 {
+		var it textIter
+		gtkTextBufferGetIterAtOffset(v.buffer, &it, int32(at))
+		gtkTextBufferSelectRange(v.buffer, &it, &it)
+		runtime.KeepAlive(&it)
+	} else {
+		gtkEditableSelectRegion(v.entry, int32(at), int32(at))
+	}
 	v.setting = false
+	u := unitsOf(text, at)
+	v.fs.SetSelection(driver.TextRange{Start: u, End: u})
 	w.updateHint(v)
 }
 
 // updateHint shows a text view's placeholder while its text and IME preedit are empty.
 func (w *window) updateHint(v *view) {
 	if v.hint != 0 {
-		gtkWidgetSetVisible(v.hint, boolInt(shouldShowHint(v.input.Placeholder, w.editorText(v), v.preedit.Active())))
+		v.showHint(w.editorText(v))
 	}
+}
+
+func (v *view) showHint(text string) {
+	gtkWidgetSetVisible(v.hint, boolInt(shouldShowHint(v.input.Placeholder, text, v.preedit.Active())))
 }
 
 // setValue sets an input's text unless the user edited it after edit
@@ -736,21 +767,26 @@ func (w *window) reportSelection(v *view) {
 
 // edited reports the user's edit.
 func (w *window) edited(v *view) {
-	w.updateHint(v)
+	text := w.editorText(v)
+	if v.buffer != 0 {
+		w.applyBufferStyle(v, text)
+		v.showHint(text)
+	}
 	if v.setting {
 		return
 	}
-	if v.fs.Edited(w.editorText(v)) {
+	if v.fs.Edited(text) {
 		v.preedit.Edited()
 	}
+	w.blinkCaret(v)
 	w.reportSelection(v)
 }
 
 // focusedEntry returns the input with keyboard focus, or nil.
 func (w *window) focusedEntry() *view { return w.focus }
 
-// focusEntry moves keyboard focus to v's editor, or away from the
-// focused one when v is nil.
+// focusEntry moves keyboard focus to v's editor without selecting a
+// single-line field's text, or away from the focused one when v is nil.
 func (w *window) focusEntry(v *view) {
 	w.setControlFocus(nil)
 	if v != nil && v.entry != 0 {
@@ -758,7 +794,7 @@ func (w *window) focusEntry(v *view) {
 		if v.textView != 0 {
 			gtkWidgetGrabFocus(v.textView)
 		} else {
-			gtkWidgetGrabFocus(v.entry)
+			gtkEntryGrabFocusWithoutSelecting(v.entry)
 		}
 		return
 	}
@@ -880,7 +916,7 @@ func (w *window) finishPreedit(v *view) {
 	if commit, _ := v.preedit.Finish(); commit != "" {
 		w.commitEditorText(v, commit)
 	}
-	if value, apply := v.fs.Compose(false, "", w.editorText(v)); apply {
+	if value, apply := v.fs.Compose(false, "", nil, w.editorText(v)); apply {
 		w.setText(v, value)
 	}
 	w.updateHint(v)
@@ -899,12 +935,12 @@ func preeditCallback(widget uintptr, preedit uintptr, data uintptr) {
 	focused := w.focus != v || w.editorHasFocus(v, widget)
 	switch v.preedit.Changed(text, focused) {
 	case preeditUpdate:
-		if value, apply := v.fs.Compose(true, text, w.editorText(v)); apply {
+		if value, apply := v.fs.Compose(true, text, nil, w.editorText(v)); apply {
 			w.setText(v, value)
 		}
 		w.updateHint(v)
 	case preeditEnd:
-		if value, apply := v.fs.Compose(false, "", w.editorText(v)); apply {
+		if value, apply := v.fs.Compose(false, "", nil, w.editorText(v)); apply {
 			w.setText(v, value)
 		}
 		w.updateHint(v)
@@ -913,7 +949,6 @@ func preeditCallback(widget uintptr, preedit uintptr, data uintptr) {
 
 func bufferChangedCallback(buffer uintptr, data uintptr) {
 	if w, v := editorOf(buffer, data); v != nil {
-		w.applyBufferLanguage(v)
 		w.edited(v)
 	}
 }
@@ -973,6 +1008,7 @@ func entryFocusEnterCallback(controller, data uintptr) {
 	w.setControlFocus(nil)
 	w.focus = v
 	w.keyMatcher.Reset()
+	w.blinkCaret(v)
 	if v.events.Has(driver.EventFocus) {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventFocus, ID: v.id})
 	}
@@ -989,6 +1025,7 @@ func entryFocusLeaveCallback(controller, data uintptr) {
 	}
 	w.focus = nil
 	w.keyMatcher.Reset()
+	w.stopCaretBlink()
 	w.finishPreedit(v)
 	if v.events.Has(driver.EventBlur) {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventBlur, ID: v.id})
@@ -1049,7 +1086,7 @@ func (w *window) scrollInputTo(v *view, p driver.Point) {
 	}
 }
 
-func (w *window) wheelInput(v *view, dy float64) bool {
+func (w *window) wheelInput(v *view, dy float64, eased bool) bool {
 	if v.textView == 0 || v.vadj == 0 || dy == 0 {
 		return false
 	}
@@ -1057,6 +1094,9 @@ func (w *window) wheelInput(v *view, dy float64) bool {
 	upper := gtkAdjustmentGetUpper(v.vadj)
 	page := gtkAdjustmentGetPageSize(v.vadj)
 	cur := gtkAdjustmentGetValue(v.vadj)
+	if eased {
+		dy *= float64(wheelNotchStep(driver.Points(page)))
+	}
 	maxY := max(upper-lower-page, 0)
 	next := lower + min(max(cur-lower+dy, 0), maxY)
 	if next == cur {
@@ -1070,4 +1110,24 @@ func inputScrollCallback(adj uintptr, data uintptr) {
 	if w, v := editorOf(adj, data); v != nil {
 		w.reportInputScroll(v, false)
 	}
+}
+
+// settleInputScroll lets multiline editor v's text view take its new
+// height b. GTK's text view leaves its vertical adjustment alone as it is
+// allocated while a scroll to the caret animates, and nothing updates
+// the adjustment after the animation: a field that grows a line as the
+// caret moves to it keeps its old page size and goes on scrolling toward
+// the caret in it, its first line out of view. Ending the animation and
+// allocating the text view again sizes the page and clamps the scroll.
+func (w *window) settleInputScroll(v *view, b driver.Bounds) {
+	if v.vadj == 0 || v.textView == 0 {
+		return
+	}
+	height := gtkWidgetGetHeight(v.textView)
+	if height <= 0 || gtkAdjustmentGetPageSize(v.vadj) == float64(height) {
+		return
+	}
+	gtkAdjustmentSetValue(v.vadj, gtkAdjustmentGetValue(v.vadj))
+	gtkWidgetQueueAllocate(v.textView)
+	allocateNative(v.entry, b)
 }

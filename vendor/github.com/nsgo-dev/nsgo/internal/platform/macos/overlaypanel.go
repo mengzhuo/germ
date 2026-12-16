@@ -59,6 +59,9 @@ type overlayPanel struct {
 	// focused says the panel's first responder has the surface's keyboard
 	// focus.
 	focused bool
+	// ordering suppresses AppKit's automatic initial key-view selection while
+	// the panel is being attached or ordered on screen.
+	ordering bool
 }
 
 // registerOverlayPanels registers the panel's and its host's classes.
@@ -67,12 +70,34 @@ func registerOverlayPanels() {
 		return
 	}
 	yes := func(objc.ID, objc.SEL) bool { return true }
-	classOverlayPanel = register("NsgoOverlayPanel", apple.Class("NSPanel"), nil, []objc.MethodDef{
+	panelSuper := apple.Class("NSPanel")
+	classOverlayPanel = register("NsgoOverlayPanel", panelSuper, nil, []objc.MethodDef{
 		{Cmd: sel("canBecomeKeyWindow"), Fn: yes},
 		{Cmd: sel("canBecomeMainWindow"), Fn: func(objc.ID, objc.SEL) bool { return false }},
+		// Ordering a panel whose firstResponder is still itself makes AppKit
+		// walk the key view loop and focus the first focusable child. Suppress
+		// that implicit focus so only explicit focus requests, AutoFocus,
+		// clicks or keyboard traversal move focus into the panel.
+		{Cmd: sel("orderWindow:relativeTo:"), Fn: func(self objc.ID, cmd objc.SEL, place int, other int) {
+			if p := overlayPanelOfWindow(self); p != nil && place != 0 {
+				prev := p.ordering
+				p.ordering = true
+				defer func() { p.ordering = prev }()
+			}
+			apple.Super(self, cmd, place, other)
+		}},
+		{Cmd: sel("makeFirstResponder:"), Fn: func(self objc.ID, cmd objc.SEL, responder objc.ID) bool {
+			if p := overlayPanelOfWindow(self); p != nil && p.ordering && responder != 0 && responder != self {
+				return false
+			}
+			return apple.SendSuper[bool](self, cmd, responder)
+		}},
+		{Cmd: sel("forwardInvocation:"), Fn: unconstrainedFrameForward},
 	})
+	installUnconstrainedFrame(classOverlayPanel, panelSuper)
 	classOverlayHost = register("NsgoOverlayHost", apple.Class("NSView"), nil, []objc.MethodDef{
 		{Cmd: sel("isFlipped"), Fn: yes},
+		{Cmd: sel("hitTest:"), Fn: overlayHostHitTest},
 		{Cmd: sel("acceptsFirstMouse:"), Fn: func(objc.ID, objc.SEL, objc.ID) bool { return true }},
 		{Cmd: sel("mouseDownCanMoveWindow"), Fn: func(objc.ID, objc.SEL) bool { return false }},
 	})
@@ -190,6 +215,10 @@ func (s *surface) openOverlayPanel(root, v *view) {
 	// A view of the overlay that has the focus already, focused as it
 	// opened, keeps it in the panel.
 	focused := s.firstResponder()
+	if objc.Send[bool](focused, sel("isKindOfClass:"), apple.Class("NSTextView")) &&
+		objc.Send[bool](focused, sel("isFieldEditor")) {
+		focused = focused.Send(sel("delegate"))
+	}
 	if !isViewIn(focused, v.native) {
 		focused = 0
 	}
@@ -198,10 +227,15 @@ func (s *surface) openOverlayPanel(root, v *view) {
 	v.reblendSubtree()
 	// A child window stays above its parent and moves with it.
 	const above = 1
+	p.ordering = true
 	s.window.Send(sel("addChildWindow:ordered:"), panel, above)
 	panel.Send(sel("orderFront:"), objc.ID(0))
+	p.ordering = false
 	if focused != 0 {
+		prev := s.focusRequest
+		s.focusRequest = true
 		s.makeFirstResponder(focused)
+		s.focusRequest = prev
 	}
 }
 
@@ -265,10 +299,15 @@ func (p *overlayPanel) place() {
 	if objc.Send[apple.CGRect](p.panel, selFrame) != on {
 		p.panel.Send(sel("setFrame:display:"), on, true)
 	}
+	// Read back the actual screen frame (AppKit may round fractional origins)
+	// so the host's bounds stay aligned with the owner window's coordinates.
+	actual := objc.Send[apple.CGRect](p.panel, selFrame)
+	actualIn := objc.Send[apple.CGRect](p.owner, sel("convertRectFromScreen:"), actual)
+	actualArea := objc.Send[apple.CGRect](root.native, sel("convertRect:fromView:"), actualIn, objc.ID(0))
 	// The host's coordinates are the root view's over the panel: the
 	// overlay keeps its frame.
-	p.host.Send(sel("setFrame:"), apple.Rect(0, 0, on.Size.Width, on.Size.Height))
-	p.host.Send(sel("setBoundsOrigin:"), area.Origin)
+	p.host.Send(sel("setFrame:"), apple.Rect(0, 0, actual.Size.Width, actual.Size.Height))
+	p.host.Send(sel("setBoundsOrigin:"), actualArea.Origin)
 	if p.v.native.Send(selSuperview) != p.host {
 		apple.Msg(p.host, selAddSubview, uintptr(p.v.native))
 	}
@@ -434,7 +473,7 @@ func (p *overlayPanel) takesPointer(loc apple.CGPoint) bool {
 	case !over || p.v.viewProps().PointerEvents == driver.PointerEventsNone:
 		return false
 	case p.v.viewProps().PointerEvents == driver.PointerEventsBoxNone:
-		return p.v.native.Send(sel("hitTest:"), at) != 0
+		return hitView(p.v, p.v.native, at, false) != 0
 	}
 	return true
 }
@@ -730,9 +769,5 @@ func (s *surface) hitOverlayPanels(loc apple.CGPoint, raw bool) (objc.ID, bool) 
 		return 0, false
 	}
 	at := fromWindow(p.host, loc)
-	if raw {
-		rawHit = true
-		defer func() { rawHit = false }()
-	}
-	return p.v.native.Send(sel("hitTest:"), at), true
+	return hitView(p.v, p.v.native, at, raw), true
 }

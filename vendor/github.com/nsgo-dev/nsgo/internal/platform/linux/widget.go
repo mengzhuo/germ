@@ -5,6 +5,7 @@ package linux
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -88,8 +89,24 @@ var (
 type widgetRef struct {
 	w *window
 	v *view
+	// scrollContent marks v's internal scroll-content container widget.
+	scrollContent bool
 	// popup is the overlay's popup a popup's painter draws (overlaypopup.go).
 	popup *overlayPopup
+}
+
+// scrollPerfObserver is a test-only hook attached to a window to measure a
+// KindScroll's native child placements, snapshot submissions and callback time.
+type scrollPerfObserver struct {
+	target        *view
+	allocs        int
+	snaps         int
+	contentAllocs int
+	contentSnaps  int
+	allocDur      time.Duration
+	snapDur       time.Duration
+	inAlloc       bool
+	inSnap        bool
 }
 
 // widgets maps NsgoView instances to their views. GTK calls the vfuncs on
@@ -134,6 +151,10 @@ func registerViewType() error {
 			viewTypeErr = fmt.Errorf("GLib did not register NsgoView")
 			return
 		}
+		if err := registerPassViewType(widget.classSize, widget.instanceSize); err != nil {
+			viewTypeErr = err
+			return
+		}
 		// Range roles expose their value to AT-SPI only on widgets that
 		// are GtkAccessibleRange; set_current_value routes Orca / AT-SPI
 		// Value.setCurrentValue calls to increment/decrement actions.
@@ -155,7 +176,6 @@ func viewClassInitCallback(class, data uintptr) {
 	setSlot(class, offSizeAllocate, cbViewSizeAllocate)
 	setSlot(class, offFocus, cbViewFocus)
 	setSlot(class, offSnapshot, cbViewSnapshot)
-	setSlot(class, offContains, cbViewContains)
 }
 
 // viewDisposeCallback unparents the children, as GTK asks of widgets
@@ -177,6 +197,8 @@ func viewSizeAllocateCallback(widget uintptr, width, height, baseline int32) {
 	}
 	if r.v == nil {
 		r.w.allocateSurface(width, height)
+	} else if r.scrollContent {
+		r.w.allocateScrollContent(r.v)
 	} else {
 		r.w.allocateView(r.v)
 	}
@@ -202,37 +224,34 @@ func viewSnapshotCallback(widget, snapshot uintptr) {
 		r.w.snapshotSurface(snapshot)
 		return
 	}
+	if r.scrollContent {
+		r.w.snapshotScrollContent(r.v, snapshot)
+		return
+	}
 	r.w.snapshotView(r.v, snapshot)
 }
 
-// viewContainsCallback picks a view inside its frame, unless it is
-// hidden.
-func viewContainsCallback(widget uintptr, x, y float64) int32 {
-	r, ok := lookupWidget(widget)
-	if !ok {
-		return 0
-	}
-	if r.v == nil {
-		return boolInt(x >= 0 && y >= 0 && x < float64(gtkWidgetGetWidth(widget)) && y < float64(gtkWidgetGetHeight(widget)))
-	}
-	v := r.v
-	if v.style.Hidden || v.deleted || v.props.PointerEvents == driver.PointerEventsNone || v.props.PointerEvents == driver.PointerEventsBoxNone {
-		return 0
-	}
-	f := v.shownFrame()
-	return boolInt(x >= 0 && y >= 0 && x < float64(f.Size.Width) && y < float64(f.Size.Height))
-}
-
-// newViewWidget makes an NsgoView for v (nil: the surface) and keeps a
-// reference to it, which dropWidget releases.
-func (w *window) newViewWidget(v *view) uintptr {
+// newViewWidget makes an NsgoView (or NsgoPassView for pass) for v (nil:
+// the surface) and keeps a reference to it, which dropWidget releases.
+func (w *window) newViewWidget(v *view, pass bool) uintptr {
 	role := int32(-1)
+	t := viewType
 	if v != nil {
-		if r, ok := w.roles[v.id]; ok {
-			role = r
+		if !v.roleSet {
+			if r, ok := w.roles[v.id]; ok {
+				v.role = r
+			} else {
+				v.role = -1
+			}
+			v.roleSet = true
+		}
+		role = v.role
+		v.passWidget = pass
+		if pass {
+			t = viewPassType
 		}
 	}
-	widget := newAccessibleWidget(viewType, role)
+	widget := newAccessibleWidget(t, role)
 	gObjectRefSink(widget)
 	setWidget(widget, widgetRef{w: w, v: v})
 	if v != nil {
@@ -241,8 +260,45 @@ func (w *window) newViewWidget(v *view) uintptr {
 	return widget
 }
 
+// newScrollContentWidget makes the internal NsgoPassView container that holds a
+// KindScroll's non-sticky direct children so offset-only scrolls translate one
+// widget instead of every child. Using NsgoPassView lets GTK's picking test its
+// children and pass through the container itself to v's widget (or below a
+// box-none scroll view).
+func (w *window) newScrollContentWidget(v *view) uintptr {
+	widget := newAccessibleWidget(viewPassType, -1)
+	gObjectRefSink(widget)
+	setWidget(widget, widgetRef{w: w, v: v, scrollContent: true})
+	if w.embedded && w.dir != 0 {
+		gtkWidgetSetDirection(widget, w.dir)
+	}
+	return widget
+}
+
+// dropScrollContent destroys v's internal scroll content container widget.
+func (w *window) dropScrollContent(v *view) {
+	sc := v.scrollContent
+	if sc == 0 {
+		return
+	}
+	for c := gtkWidgetGetFirstChild(sc); c != 0; c = gtkWidgetGetFirstChild(sc) {
+		gtkWidgetUnparent(c)
+	}
+	if gtkWidgetGetParent(sc) != 0 {
+		gtkWidgetUnparent(sc)
+	}
+	forgetWidget(sc)
+	gObjectUnref(sc)
+	v.scrollContent = 0
+	v.scrollContentSplit = 0
+	v.scrollContentPlaced = false
+	v.scrollContentAllocNeeded = false
+	v.scrollContentChildAllocNeeded = false
+}
+
 // dropWidget takes v's widget out of the tree and releases it.
 func (w *window) dropWidget(v *view) {
+	w.dropScrollContent(v)
 	if v.widget == 0 {
 		return
 	}
@@ -263,14 +319,237 @@ func (w *window) unparentWidget(widget uintptr) {
 	}
 }
 
-// insertWidget puts v's widget into p's before the widget of before, or
-// after p's other children but before the native widgets p hosts.
-func (w *window) insertWidget(p, v, before *view) {
-	if v.widget == 0 || p.widget == 0 {
+// scrollLayerEligibility returns the current scroll-layer eligibility flags for v.
+func (w *window) scrollLayerEligibility(v *view) scrollLayerEligibility {
+	hasPersp := v.style.ChildPerspective > 0
+	if !hasPersp && v.transition != nil {
+		hasPersp = v.transition.shown.ChildPerspective > 0 || v.transition.from.ChildPerspective > 0 || v.transition.to.ChildPerspective > 0
+	}
+	return scrollLayerEligibility{
+		kind:             v.kind,
+		hasChildPersp:    hasPersp,
+		hasEffect:        v.fx != nil || v.fxArea != 0,
+		hasHostedOrParts: v.entry != 0 || v.hint != 0 || len(v.parts) > 0 || v.web != nil || v.video != nil || v.native != nil || v.shader != nil || v.gpu != nil,
+		hasOverlayPopups: v.id == w.root && len(w.overlayPopups) > 0,
+		blendingChildren: v.blendingChildren,
+	}
+}
+
+// focusedWidgetIn returns the currently focused GTK widget if it is a
+// descendant of v.widget, so live reparenting can restore keyboard focus.
+func (w *window) focusedWidgetIn(v *view) uintptr {
+	top := w.toplevel()
+	if top == 0 || v == nil || v.widget == 0 {
+		return 0
+	}
+	f := gtkWindowGetFocus(top)
+	for cur := f; cur != 0; cur = gtkWidgetGetParent(cur) {
+		if cur == v.widget {
+			return f
+		}
+	}
+	return 0
+}
+
+func (w *window) restoreFocusWidget(saved uintptr) {
+	if saved == 0 {
 		return
 	}
-	if gtkWidgetGetParent(v.widget) != 0 {
-		gtkWidgetUnparent(v.widget)
+	top := w.toplevel()
+	if top == 0 || gtkWindowGetFocus(top) == saved {
+		return
+	}
+	if gtkWidgetGetRoot(saved) == top {
+		gtkWindowSetFocus(top, saved)
+	}
+}
+
+// orderChildWidgets ensures every child in children that is parented to parent
+// appears in slice order right before after. It performs no GTK calls when the
+// widgets are already ordered.
+func orderChildWidgets(parent uintptr, children []*view, after uintptr) bool {
+	moved := false
+	next := after
+	for _, c := range slices.Backward(children) {
+		cw := c.widget
+		if cw == 0 || gtkWidgetGetParent(cw) != parent {
+			continue
+		}
+		if gtkWidgetGetNextSibling(cw) != next {
+			gtkWidgetInsertBefore(cw, parent, next)
+			moved = true
+		}
+		next = cw
+	}
+	return moved
+}
+
+// teardownScrollContent moves every GTK child of v.scrollContent back into
+// v.widget in place and releases the content container.
+func (w *window) teardownScrollContent(v *view) {
+	sc := v.scrollContent
+	if sc == 0 {
+		return
+	}
+	savedFocus := w.focusedWidgetIn(v)
+	for c := gtkWidgetGetFirstChild(sc); c != 0; c = gtkWidgetGetFirstChild(sc) {
+		gtkWidgetUnparent(c)
+		gtkWidgetInsertBefore(c, v.widget, sc)
+	}
+	gtkWidgetUnparent(sc)
+	forgetWidget(sc)
+	gObjectUnref(sc)
+	v.scrollContent = 0
+	v.scrollContentSplit = 0
+	v.scrollContentPlaced = false
+	v.scrollContentAllocNeeded = false
+	v.scrollContentChildAllocNeeded = false
+	// Reconcile GTK sibling order in case a child that triggered teardown
+	// (such as a non-trailing sticky or blending view) was inserted into
+	// v.widget after sc while belonging earlier in v.children.
+	orderChildWidgets(v.widget, v.children, firstNative(v))
+	w.queueAllocate(v.widget)
+	gtkWidgetQueueDraw(v.widget)
+	w.restoreFocusWidget(savedFocus)
+}
+
+// syncScrollContent reconciles v.scrollContent with v's current children,
+// sticky cells, blend modes, perspective and effects.
+func (w *window) syncScrollContent(v *view) {
+	if v == nil || v.deleted || v.kind != driver.KindScroll || v.widget == 0 {
+		return
+	}
+	useLayer, split := planScrollLayer(
+		w.scrollLayerEligibility(v),
+		len(v.children),
+		func(i int) driver.NodeID { return v.children[i].id },
+		v.sticky,
+		func(id driver.NodeID) bool {
+			c := w.view(id)
+			return c != nil && c.parent == v
+		},
+	)
+	if !useLayer {
+		if v.scrollContent != 0 {
+			w.teardownScrollContent(v)
+		}
+		return
+	}
+	savedFocus := w.focusedWidgetIn(v)
+	created := false
+	if v.scrollContent == 0 {
+		v.scrollContent = w.newScrollContentWidget(v)
+		gtkWidgetInsertBefore(v.scrollContent, v.widget, gtkWidgetGetFirstChild(v.widget))
+		created = true
+	}
+	changedContent := created
+	changedOuter := created
+	// Ensure v.children[0:split] live in v.scrollContent in order.
+	for i := range split {
+		c := v.children[i]
+		if c.widget == 0 || gtkWidgetGetParent(c.widget) == v.scrollContent {
+			continue
+		}
+		var next uintptr
+		for j := i + 1; j < split; j++ {
+			if cw := v.children[j].widget; cw != 0 && gtkWidgetGetParent(cw) == v.scrollContent {
+				next = cw
+				break
+			}
+		}
+		if gtkWidgetGetParent(c.widget) != 0 {
+			gtkWidgetUnparent(c.widget)
+		}
+		gtkWidgetInsertBefore(c.widget, v.scrollContent, next)
+		changedContent = true
+		changedOuter = true
+	}
+	// Ensure trailing sticky children v.children[split:] live directly in v.widget after v.scrollContent.
+	for i := split; i < len(v.children); i++ {
+		c := v.children[i]
+		if c.widget == 0 || gtkWidgetGetParent(c.widget) == v.widget {
+			continue
+		}
+		next := firstNative(v)
+		for j := i + 1; j < len(v.children); j++ {
+			if cw := v.children[j].widget; cw != 0 && gtkWidgetGetParent(cw) == v.widget {
+				next = cw
+				break
+			}
+		}
+		if gtkWidgetGetParent(c.widget) != 0 {
+			gtkWidgetUnparent(c.widget)
+		}
+		gtkWidgetInsertBefore(c.widget, v.widget, next)
+		changedContent = true
+		changedOuter = true
+	}
+	if orderChildWidgets(v.scrollContent, v.children[:split], 0) {
+		changedContent = true
+		changedOuter = true
+	}
+	if orderChildWidgets(v.widget, v.children[split:], firstNative(v)) {
+		changedOuter = true
+	}
+	v.scrollContentSplit = split
+	if changedContent {
+		w.queueAllocate(v.scrollContent)
+		gtkWidgetQueueDraw(v.scrollContent)
+	}
+	if changedOuter {
+		w.queueAllocate(v.widget)
+		gtkWidgetQueueDraw(v.widget)
+	}
+	w.restoreFocusWidget(savedFocus)
+}
+
+// insertWidget puts v's widget into p's before the widget of before, or
+// after p's other children but before the native widgets p hosts. For eligible
+// KindScroll parents, non-sticky direct children insert directly into
+// p.scrollContent in O(1).
+func (w *window) insertWidget(p, v, before *view, at int) bool {
+	if v.widget == 0 || p.widget == 0 {
+		return false
+	}
+	w.unparentWidget(v.widget)
+	if p.kind == driver.KindScroll {
+		if p.scrollContent == 0 && len(p.children) == 1 && len(p.sticky) == 0 && w.scrollLayerEligibility(p).eligible() {
+			p.scrollContent = w.newScrollContentWidget(p)
+			gtkWidgetInsertBefore(p.scrollContent, p.widget, gtkWidgetGetFirstChild(p.widget))
+			gtkWidgetInsertBefore(v.widget, p.scrollContent, 0)
+			p.scrollContentSplit = 1
+			w.queueAllocate(p.scrollContent)
+			gtkWidgetQueueDraw(p.scrollContent)
+			w.queueAllocate(p.widget)
+			gtkWidgetQueueDraw(p.widget)
+			return false
+		}
+		if p.scrollContent != 0 {
+			if at <= p.scrollContentSplit && v.style.BlendMode == driver.BlendNormal && !isStickyCellID(p.sticky, v.id) {
+				beforeInLayer := before != nil && before.widget != 0 && gtkWidgetGetParent(before.widget) == p.scrollContent
+				if beforeInLayer || at == p.scrollContentSplit {
+					var next uintptr
+					if beforeInLayer {
+						next = before.widget
+					}
+					gtkWidgetInsertBefore(v.widget, p.scrollContent, next)
+					p.scrollContentSplit++
+					w.queueAllocate(p.scrollContent)
+					gtkWidgetQueueDraw(p.scrollContent)
+					return false
+				}
+			}
+			// Inserted into or past the sticky suffix, or carries BlendMode:
+			// attach under p.widget and let the caller reconcile the scroll layer.
+			next := firstNative(p)
+			if before != nil && before.widget != 0 && gtkWidgetGetParent(before.widget) == p.widget {
+				next = before.widget
+			}
+			gtkWidgetInsertBefore(v.widget, p.widget, next)
+			w.queueAllocate(p.widget)
+			gtkWidgetQueueDraw(p.widget)
+			return true
+		}
 	}
 	next := uintptr(0)
 	if before != nil && before.widget != 0 && gtkWidgetGetParent(before.widget) == p.widget {
@@ -281,6 +560,7 @@ func (w *window) insertWidget(p, v, before *view) {
 	gtkWidgetInsertBefore(v.widget, p.widget, next)
 	w.queueAllocate(p.widget)
 	gtkWidgetQueueDraw(p.widget)
+	return p.kind == driver.KindScroll
 }
 
 // firstChildView returns the first child of parent that is an NsgoView, or 0.
@@ -323,11 +603,39 @@ func (w *window) queueAllocate(widget uintptr) {
 	if r, ok := lookupWidget(widget); ok && r.w == w {
 		gtkWidgetQueueDraw(widget)
 		if r.v != nil {
-			w.markAllocNeeded(r.v)
+			if r.scrollContent {
+				r.v.scrollContentAllocNeeded = true
+				w.markChildAllocNeeded(r.v)
+			} else {
+				w.markAllocNeeded(r.v)
+			}
 		}
 		return
 	}
 	gtkWidgetQueueAllocate(widget)
+}
+
+func (w *window) markChildAllocNeeded(v *view) {
+	for cur := v; cur != nil; {
+		if cur.childAllocNeeded {
+			break
+		}
+		cur.childAllocNeeded = true
+		p := cur.parent
+		if p == nil && cur.widget != 0 && gtkWidgetGetParent != nil {
+			if pw := gtkWidgetGetParent(cur.widget); pw != 0 {
+				if r, ok := lookupWidget(pw); ok && r.w == w {
+					if r.scrollContent && r.v != nil {
+						r.v.scrollContentChildAllocNeeded = true
+					}
+					p = r.v
+				}
+			}
+		} else if p != nil && p.scrollContent != 0 && cur.widget != 0 && gtkWidgetGetParent != nil && gtkWidgetGetParent(cur.widget) == p.scrollContent {
+			p.scrollContentChildAllocNeeded = true
+		}
+		cur = p
+	}
 }
 
 func (w *window) markAllocNeeded(v *view) {
@@ -337,9 +645,14 @@ func (w *window) markAllocNeeded(v *view) {
 		if p == nil && cur.widget != 0 && gtkWidgetGetParent != nil {
 			if pw := gtkWidgetGetParent(cur.widget); pw != 0 {
 				if r, ok := lookupWidget(pw); ok && r.w == w {
+					if r.scrollContent && r.v != nil {
+						r.v.scrollContentChildAllocNeeded = true
+					}
 					p = r.v
 				}
 			}
+		} else if p != nil && p.scrollContent != 0 && cur.widget != 0 && gtkWidgetGetParent != nil && gtkWidgetGetParent(cur.widget) == p.scrollContent {
+			p.scrollContentChildAllocNeeded = true
 		}
 		if p == nil || p.childAllocNeeded {
 			break
@@ -351,6 +664,13 @@ func (w *window) markAllocNeeded(v *view) {
 
 // moved tells GTK that v's frame, transform or visibility AND its own drawing changed: its parent places it again and v re-snapshots. A tray icon's tree draws its icon again instead (queueTrayDraw), as do reposition and changed.
 func (w *window) moved(v *view) {
+	v.keyframeDrawn = v.drawKeyframe()
+	w.movedPlaced(v)
+}
+
+// movedPlaced tells GTK that v's widget's parent places it again and v
+// re-snapshots, with v's drawn-keyframe flag already recorded.
+func (w *window) movedPlaced(v *view) {
 	if v.widget == 0 {
 		return
 	}
@@ -363,6 +683,7 @@ func (w *window) moved(v *view) {
 
 // reposition tells GTK that only v's placement or transform in its parent changed: its parent re-allocates it with the new transform while GTK keeps v's cached GskRenderNode intact. Views whose own snapshot depends on their transform (BackfaceHidden or shader effects) still queue a draw.
 func (w *window) reposition(v *view) {
+	v.keyframeDrawn = v.drawKeyframe()
 	if v.widget == 0 {
 		return
 	}
@@ -377,6 +698,9 @@ func (w *window) reposition(v *view) {
 
 // changed tells GTK that something v draws changed.
 func (w *window) changed(v *view) {
+	if w.keyframeChanged(v) {
+		return
+	}
 	if v.widget != 0 {
 		w.queueTrayDraw()
 		gtkWidgetQueueDraw(v.widget)
@@ -400,7 +724,21 @@ func (w *window) invalidate(v *view, inv viewInvalidation) {
 func (w *window) showWidget(v *view) {
 	if v.widget != 0 {
 		gtkWidgetSetChildVisible(v.widget, boolInt(!v.style.Hidden))
+		w.syncCanTarget(v)
 	}
+}
+
+// syncCanTarget tells GTK that a hidden, deleted or pointer-events:none
+// view and its subtree take no pointer, so plain views keep GTK's own C
+// contains and no callback crosses into Go for each view. A box-none view
+// stays targetable so GTK reaches its children, and its NsgoPassView
+// contains returns false so the pick passes through the view itself.
+func (w *window) syncCanTarget(v *view) {
+	if v.widget == 0 || gtkWidgetSetCanTarget == nil {
+		return
+	}
+	target := !(v.style.Hidden || v.deleted || v.props.PointerEvents == driver.PointerEventsNone)
+	gtkWidgetSetCanTarget(v.widget, boolInt(target))
 }
 
 // allocateSurface reports the size GTK gave the surface and places the
@@ -446,6 +784,14 @@ func (w *window) allocateSurface(width, height int32) {
 	}
 	// GTK may have set the surface's input region as it allocated the window.
 	w.input.stale = true
+	var surfAt graphenePoint
+	if w.surface != 0 && gtkWidgetGetNative != nil && gtkWidgetComputePoint != nil {
+		if native := gtkWidgetGetNative(w.surface); native != 0 {
+			gtkWidgetComputePoint(w.surface, native, &graphenePoint{}, &surfAt)
+		}
+	}
+	surfaceMoved := w.popupSurfaceSet && (size != w.popupSurfaceSize || surfAt != w.popupSurfaceAt)
+	w.popupSurfaceSize, w.popupSurfaceAt, w.popupSurfaceSet = size, surfAt, true
 	if size.Width != w.lastWidth || size.Height != w.lastHeight {
 		w.lastWidth, w.lastHeight = size.Width, size.Height
 		if w.engine != nil {
@@ -454,6 +800,9 @@ func (w *window) allocateSurface(width, height int32) {
 	}
 	if root := w.view(w.root); root != nil && root.widget != 0 && gtkWidgetGetParent(root.widget) == w.surface {
 		w.place(root, 0, 0)
+	}
+	if surfaceMoved {
+		w.presentPopups()
 	}
 }
 
@@ -493,13 +842,52 @@ func (w *window) resize(size driver.Size) {
 // allocateView places v's children at their frames less v's scroll
 // offset, and the native widgets it hosts.
 func (w *window) allocateView(v *view) {
+	var perf *scrollPerfObserver
+	var start time.Time
+	if w.scrollPerf != nil && w.scrollPerf.target == v {
+		perf = w.scrollPerf
+		start = time.Now()
+		perf.inAlloc = true
+		defer func() {
+			perf.inAlloc = false
+			perf.allocDur += time.Since(start)
+		}()
+	}
 	v.placed = true
 	v.allocNeeded = false
 	v.childAllocNeeded = false
 	ox, oy := float32(math.Round(float64(v.offset.X))), float32(math.Round(float64(v.offset.Y)))
+	if v.scrollContent != 0 {
+		w.allocateScrollLayer(v, ox, oy)
+		for i := v.scrollContentSplit; i < len(v.children); i++ {
+			if child := v.children[i]; child.widget != 0 && gtkWidgetGetParent(child.widget) == v.widget {
+				if perf != nil {
+					perf.allocs++
+				}
+				w.place(child, ox, oy)
+			}
+		}
+		if v.dyingChildren > 0 {
+			for c := gtkWidgetGetFirstChild(v.widget); c != 0; c = gtkWidgetGetNextSibling(c) {
+				if c == v.scrollContent {
+					continue
+				}
+				if r, ok := lookupWidget(c); ok && r.v != nil && !r.scrollContent && r.v.dying {
+					if perf != nil {
+						perf.allocs++
+					}
+					w.place(r.v, ox, oy)
+				}
+			}
+		}
+		return
+	}
 	if v.plainChildren() {
 		for _, child := range v.children {
 			if child.widget != 0 {
+				if perf != nil {
+					perf.allocs++
+				}
 				w.place(child, ox, oy)
 			}
 		}
@@ -507,7 +895,10 @@ func (w *window) allocateView(v *view) {
 	}
 	for c := gtkWidgetGetFirstChild(v.widget); c != 0; c = gtkWidgetGetNextSibling(c) {
 		if r, ok := lookupWidget(c); ok {
-			if r.v != nil {
+			if r.v != nil && !r.scrollContent {
+				if perf != nil {
+					perf.allocs++
+				}
 				w.place(r.v, ox, oy)
 			}
 			continue
@@ -522,7 +913,9 @@ func (w *window) allocateView(v *view) {
 				allocateNative(c, sh.effectArea(w, v))
 			}
 		case c == v.entry && v.textView != 0:
-			allocateNative(c, editorBounds(&v.input))
+			b := editorBounds(&v.input)
+			allocateNative(c, b)
+			w.settleInputScroll(v, b)
 		case c == v.entry, c == v.hint:
 			allocateNative(c, v.input.Content)
 		case v.hosted() != nil && c == v.hosted().child:
@@ -538,15 +931,100 @@ func (w *window) allocateView(v *view) {
 	}
 }
 
+// allocateScrollLayer places v's scroll content container at (-ox, -oy) and
+// v's scroll zoom scale. When neither its size nor any child changed, GTK
+// updates only its transform without calling allocateScrollContent.
+func (w *window) allocateScrollLayer(v *view, ox, oy float32) {
+	if w.scrollPerf != nil && w.scrollPerf.target == v {
+		w.scrollPerf.allocs++
+	}
+	cw, ch := scrollLayerSize(v.shownFrame().Size, v.size)
+	var t uintptr
+	if z := v.zoomScale(); z != 1 {
+		m := driver.Translate3D(-float64(ox), -float64(oy), 0).
+			Mul(driver.Matrix3D{z, 0, 0, 0, 0, z, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1})
+		t = gskMatrixTransform(0, m)
+	} else if ox != 0 || oy != 0 {
+		pt := graphenePoint{-ox, -oy}
+		t = gskTransformTranslate(0, &pt)
+	}
+	v.scrollContentPlaced = false
+	gtkWidgetGetPreferredSize(v.scrollContent, nil, nil)
+	gtkWidgetAllocate(v.scrollContent, cw, ch, -1, t)
+	if !v.scrollContentPlaced {
+		if v.scrollContentAllocNeeded {
+			w.allocateScrollContent(v)
+		} else if v.scrollContentChildAllocNeeded {
+			w.allocateDirtyScrollContentChildren(v)
+		}
+	}
+}
+
+// allocateScrollContent places the direct children hosted inside
+// v.scrollContent at their un-scrolled frames; v.scrollContent itself carries
+// the scroll offset and zoom transform.
+func (w *window) allocateScrollContent(v *view) {
+	var perf *scrollPerfObserver
+	var start time.Time
+	if w.scrollPerf != nil && w.scrollPerf.target == v {
+		perf = w.scrollPerf
+		if !perf.inAlloc {
+			start = time.Now()
+			defer func() { perf.allocDur += time.Since(start) }()
+		}
+	}
+	v.scrollContentPlaced = true
+	v.scrollContentAllocNeeded = false
+	v.scrollContentChildAllocNeeded = false
+	if v.dyingChildren == 0 {
+		limit := min(v.scrollContentSplit, len(v.children))
+		for i := range limit {
+			if child := v.children[i]; child.widget != 0 {
+				if perf != nil {
+					perf.allocs++
+					perf.contentAllocs++
+				}
+				w.placeInScrollContent(child)
+			}
+		}
+		return
+	}
+	for c := gtkWidgetGetFirstChild(v.scrollContent); c != 0; c = gtkWidgetGetNextSibling(c) {
+		if r, ok := lookupWidget(c); ok && r.v != nil && !r.scrollContent {
+			if perf != nil {
+				perf.allocs++
+				perf.contentAllocs++
+			}
+			w.placeInScrollContent(r.v)
+		}
+	}
+}
+
 // place allocates v's widget at the frame it shows, less its parent's
 // scroll offset ox, oy (and scaled by its parent's scroll zoom when set), with its transform around its center and the scale of a layout animation after it.
 func (w *window) place(v *view, ox, oy float32) {
+	w.placeWith(v, ox, oy, true)
+}
+
+// placeInScrollContent allocates v's widget inside its parent scroll view's
+// scrollContent container, which already applies the scroll offset and zoom.
+func (w *window) placeInScrollContent(v *view) {
+	w.placeWith(v, 0, 0, false)
+}
+
+func (w *window) placeWith(v *view, ox, oy float32, applyParentZoom bool) {
 	if v.style.Hidden {
 		return
 	}
 	f := v.shownFrame()
 	var t uintptr
-	if !v.hasTransform() {
+	hasXform := v.hasOwnTransform() && !v.drawKeyframe()
+	if applyParentZoom && !hasXform {
+		if p := v.parent; p != nil && p.kind == driver.KindScroll && p.zoomScale() != 1 {
+			hasXform = true
+		}
+	}
+	if !hasXform {
 		tx, ty := float32(f.Origin.X)-ox, float32(f.Origin.Y)-oy
 		if tx != 0 || ty != 0 {
 			pt := graphenePoint{tx, ty}
@@ -554,13 +1032,13 @@ func (w *window) place(v *view, ox, oy float32) {
 		}
 	} else {
 		var m driver.Matrix3D
-		if p := v.parent; p != nil && p.kind == driver.KindScroll && p.zoomScale() != 1 {
+		if p := v.parent; applyParentZoom && p != nil && p.kind == driver.KindScroll && p.zoomScale() != 1 {
 			z := p.zoomScale()
 			m = driver.Translate3D(-float64(ox), -float64(oy), 0).
 				Mul(driver.Matrix3D{z, 0, 0, 0, 0, z, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}).
-				Mul(v.placement(0, 0))
+				Mul(v.placedMatrix(0, 0))
 		} else {
-			m = v.placement(ox, oy)
+			m = v.placedMatrix(ox, oy)
 		}
 		t = gskMatrixTransform(0, m)
 	}
@@ -573,6 +1051,7 @@ func (w *window) place(v *view, ox, oy float32) {
 	gtkWidgetGetPreferredSize(v.widget, nil, nil)
 	gtkWidgetAllocate(v.widget, width, height, -1, t)
 	v.allocated = width > 0 || height > 0
+	v.allocOrigin = f.Origin
 	if !v.placed {
 		if v.allocNeeded {
 			w.allocateView(v)
@@ -588,9 +1067,21 @@ func (w *window) place(v *view, ox, oy float32) {
 func (w *window) allocateDirtyChildren(v *view) {
 	v.childAllocNeeded = false
 	ox, oy := float32(math.Round(float64(v.offset.X))), float32(math.Round(float64(v.offset.Y)))
+	if v.scrollContent != 0 && (v.scrollContentAllocNeeded || v.scrollContentChildAllocNeeded) {
+		w.allocateScrollLayer(v, ox, oy)
+	}
 	for c := gtkWidgetGetFirstChild(v.widget); c != 0; c = gtkWidgetGetNextSibling(c) {
-		if r, ok := lookupWidget(c); ok && r.v != nil && (r.v.allocNeeded || r.v.childAllocNeeded) {
+		if r, ok := lookupWidget(c); ok && r.v != nil && !r.scrollContent && (r.v.allocNeeded || r.v.childAllocNeeded) {
 			w.place(r.v, ox, oy)
+		}
+	}
+}
+
+func (w *window) allocateDirtyScrollContentChildren(v *view) {
+	v.scrollContentChildAllocNeeded = false
+	for c := gtkWidgetGetFirstChild(v.scrollContent); c != 0; c = gtkWidgetGetNextSibling(c) {
+		if r, ok := lookupWidget(c); ok && r.v != nil && !r.scrollContent && (r.v.allocNeeded || r.v.childAllocNeeded) {
+			w.placeInScrollContent(r.v)
 		}
 	}
 }
@@ -693,6 +1184,7 @@ var (
 	gskTextNodeNew                  func(uintptr, uintptr, *gdkRGBA, *graphenePoint) uintptr
 	gskRenderNodeDraw               func(uintptr, uintptr)
 	gskRenderNodeUnref              func(uintptr)
+	gskRenderNodeRef                func(uintptr) uintptr
 	gskTransformTranslate           func(uintptr, *graphenePoint) uintptr
 	gtkEventControllerLegacyNew     func() uintptr
 	gdkEventGetEventType            func(uintptr) int32
@@ -755,6 +1247,7 @@ func bindWidget() {
 	bindSyscall(&gskTextNodeNew, gtkLib, "gsk_text_node_new")
 	bindSyscall(&gskRenderNodeDraw, gtkLib, "gsk_render_node_draw")
 	bindSyscall(&gskRenderNodeUnref, gtkLib, "gsk_render_node_unref")
+	bindSyscall(&gskRenderNodeRef, gtkLib, "gsk_render_node_ref")
 	bindSyscall(&gskTransformTranslate, gtkLib, "gsk_transform_translate")
 	gtk(&gtkEventControllerLegacyNew, "gtk_event_controller_legacy_new")
 	gtk(&gdkEventGetEventType, "gdk_event_get_event_type")

@@ -29,18 +29,6 @@ var (
 	ErrTooComplex = errors.New("imagedecode: image too complex")
 )
 
-type Format uint8
-
-const (
-	Unknown Format = iota
-	PNG
-	JPEG
-	GIF
-	WebP
-	SVG
-	KTX2
-)
-
 type Layout uint8
 
 const (
@@ -69,10 +57,32 @@ type Frame struct {
 	Delay time.Duration
 }
 
+type WebPAnimation struct {
+	Width, Height int
+	Plays         int
+	Frames        [][]byte
+}
+
+type WebPFrame struct {
+	Data           []byte
+	Rect           image.Rectangle
+	Delay          time.Duration
+	Blend, Dispose bool
+}
+
+func ParseWebPAnimation([]byte, bool) (*WebPAnimation, error) { return nil, ErrFormat }
+func ParseWebPFrame([]byte) (WebPFrame, error)                { return WebPFrame{}, ErrFormat }
+func LimitGIF([]byte, bool) ([]byte, error)                   { return nil, ErrFormat }
+func FrameDelay(d time.Duration) time.Duration                { return d }
+func AnimationOutputSize(w, h, keep int) (int, int)           { return w, h }
+
 func Sniff([]byte) Format                                            { return Unknown }
 func Plays([]byte) int                                               { return 0 }
+func PlaysFile(string) int                                           { return 0 }
+func IsAnimatedPNGFile(string) bool                                  { return false }
 func Decode([]byte, Options) (*Image, error)                         { return nil, ErrFormat }
 func Size([]byte) (driver.Size, error)                               { return driver.Size{}, ErrFormat }
+func SizeFile(string) (driver.Size, error)                           { return driver.Size{}, ErrFormat }
 func SVGSize([]byte) (driver.Size, error)                            { return driver.Size{}, ErrFormat }
 func Wait(context.Context) (func(), error)                           { return func() {}, nil }
 func FromPixels(*image.RGBA, Layout) *Image                          { return nil }
@@ -103,3 +113,9 @@ func BuildGPUTextureUploadOps(driver.GPUID, driver.GPUTextureSourceDesc, GPUText
 func FitPremultiplied([]byte, int, int, int, int) []byte { return nil }
 func TintPremultiplied([]byte, Layout, driver.Color)     {}
 func EncodePNG([]byte, int, int, Layout) ([]byte, error) { return nil, ErrFormat }
+func NotificationRGBA(driver.ImageSource, func(driver.ImageSource) ([]byte, error), int) (int, int, []byte) {
+	return 0, 0, nil
+}
+func NotificationEncoded(driver.ImageSource, func(driver.ImageSource) ([]byte, error), bool) ([]byte, string) {
+	return nil, ""
+}

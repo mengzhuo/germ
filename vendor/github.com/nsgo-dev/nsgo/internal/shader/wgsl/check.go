@@ -3,10 +3,17 @@ package wgsl
 import (
 	"go/constant"
 	"go/token"
+	"slices"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 )
+
+// maxExprDepth bounds checker recursion on nested expressions. The
+// source-size cap admits ~240k one-byte operators, whose checker
+// frames overflow the goroutine stack (a fatal error, not a bail)
+// long before the cap matters, so nesting fails as an error first.
+const maxExprDepth = 10000
 
 // checker checks a module and writes it as the IR, one function at a
 // time.
@@ -16,6 +23,7 @@ type checker struct {
 	// lies past it may use the intrinsics and names starting with __.
 	user     int
 	pipeline bool
+	rayQuery bool
 	prog     *shaderir.Program
 	global   *scope
 	scope    *scope
@@ -32,6 +40,8 @@ type checker struct {
 	// inInit is true while evaluating module-scope var<private> initializers.
 	inInit   bool
 	initPriv *shaderir.Func
+	// depth is the expression nesting checker.expr is inside.
+	depth int
 }
 
 type uniformInfo struct {
@@ -59,6 +69,7 @@ type symbol struct {
 	local     int
 	binding   int
 	addrSpace string
+	root      ptrRoot
 	expr      shaderir.Expr
 	mutable   bool
 	// val is a const's value, or nil for one written again where it is
@@ -106,17 +117,26 @@ func (c *checker) declare(name string, pos int, sym *symbol) {
 	c.scope.names[name] = sym
 }
 
+type privatePtrCall struct {
+	callee  *fnInfo
+	privIdx int
+	name    string
+	pos     int
+}
+
 // fnInfo is a function's signature and what it reads, for the program's
 // inputs and whether it animates.
 type fnInfo struct {
-	decl          *fnDecl
-	index         int
-	params        []ty
-	ret           ty
-	readsTime     bool
-	usesWorkgroup bool
-	textures      uint8 // the pictures it samples, a bit each
-	calls         []*fnInfo
+	decl            *fnDecl
+	index           int
+	params          []ty
+	ret             ty
+	readsTime       bool
+	usesWorkgroup   bool
+	textures        uint8 // the pictures it samples, a bit each
+	calls           []*fnInfo
+	privates        map[int]bool
+	privatePtrCalls []privatePtrCall
 }
 
 // fnState is the function being written: its IR block, which holds all
@@ -271,15 +291,24 @@ func (c *checker) check() {
 		f := info.decl
 		for _, prm := range f.params {
 			t := c.resolveType(prm.typ)
-			if t.k == kArray {
-				fail(prm.pos, "a function takes no arrays")
+			if hasRuntimeSizedArray(t) {
+				fail(prm.pos, "a function cannot take a runtime-sized array")
+			}
+			if t.k != kPtr && !isConstructible(t) {
+				fail(prm.pos, "a function cannot take %s", t)
 			}
 			info.params = append(info.params, t)
 		}
 		if f.ret != nil {
 			info.ret = c.resolveType(f.ret)
-			if info.ret.k == kArray {
-				fail(f.ret.pos, "a function returns no arrays")
+			if hasRuntimeSizedArray(info.ret) {
+				fail(f.ret.pos, "a function cannot return a runtime-sized array")
+			}
+			if info.ret.k == kPtr {
+				fail(f.ret.pos, "a function cannot return a pointer")
+			}
+			if !isConstructible(info.ret) {
+				fail(f.ret.pos, "a function cannot return %s", info.ret)
 			}
 		}
 	}
@@ -332,6 +361,7 @@ func (c *checker) check() {
 		p.Funcs = append(p.Funcs, *initPriv)
 	}
 	c.recursion()
+	c.checkPrivateAlias(c.fns)
 
 	entry := c.global.names["__nsh_fragment"].fn
 	var stmts []shaderir.Stmt
@@ -387,6 +417,9 @@ func (c *checker) resolveStruct(st *structType) {
 		}
 		seen[m.name] = true
 		t := c.resolveType(m.typ)
+		if t.k == kPtr {
+			fail(m.pos, "struct %s member %s cannot have a pointer type", st.name, m.name)
+		}
 		st.fields = append(st.fields, structField{name: m.name, t: t})
 	}
 	st.state = 2
@@ -442,11 +475,18 @@ func (c *checker) initPrivates(syms []*symbol) (*shaderir.Func, []*fnInfo) {
 		if t.k == kNone {
 			fail(g.pos, "var %s has no value", g.name)
 		}
+		if t.k == kPtr {
+			fail(g.pos, "var %s cannot have a pointer type", g.name)
+		}
+		if holdsRayTracing(t) {
+			fail(g.pos, "var<private> %s cannot hold %s", g.name, t)
+		}
 		pIdx := len(p.Privates)
 		p.Privates = append(p.Privates, t.ir())
 		sym.t = t
 		sym.local = pIdx
 		sym.mutable = true
+		sym.addrSpace = "private"
 		sym.state = 2
 		if g.init != nil {
 			if t.k == kArray {
@@ -517,6 +557,11 @@ func (c *checker) uniformsOf() {
 // constSymbol checks a const's value: a constant when it folds into one,
 // else its expression, written again where it is used.
 func (c *checker) constSymbol(d *declStmt) *symbol {
+	if d.typ != nil {
+		if t := c.resolveType(d.typ); t.k == kPtr {
+			fail(d.pos, "const %s cannot have a pointer type", d.name)
+		}
+	}
 	if v, ok := c.tryConstant(d.init); ok {
 		if d.typ != nil {
 			v = c.convert(v, c.resolveType(d.typ), d.init.at())
@@ -586,12 +631,18 @@ func (c *checker) resolveType(t *typeExpr) ty {
 	case "array":
 		if len(t.args) == 1 && c.pipeline {
 			e := c.templateType(t.args[0], t.pos)
+			if e.k == kPtr {
+				fail(t.pos, "array element cannot have a pointer type")
+			}
 			return ty{k: kArray, n: 0, arr: &e}
 		}
 		if len(t.args) != 2 {
 			fail(t.pos, "array takes its elements' type and its length")
 		}
 		e := c.templateType(t.args[0], t.pos)
+		if e.k == kPtr {
+			fail(t.pos, "array element cannot have a pointer type")
+		}
 		n := c.templateLength(t.args[1], t.pos)
 		return ty{k: kArray, n: n, arr: &e}
 	case "f16":
@@ -601,7 +652,50 @@ func (c *checker) resolveType(t *typeExpr) ty {
 			fail(t.pos, "%s is a struct of the shader's inputs, not a type to use", t.name)
 		}
 	case "ptr":
-		fail(t.pos, "a shader takes no %s", t.name)
+		if len(t.args) < 2 || len(t.args) > 3 {
+			fail(t.pos, "ptr takes address space, store type, and optional access mode")
+		}
+		spaceArg, ok := t.args[0].(*typeExpr)
+		if !ok || spaceArg.args != nil {
+			fail(t.pos, "ptr first template argument must be an address space")
+		}
+		space := spaceArg.name
+		switch space {
+		case "function", "private":
+		case "storage", "uniform", "workgroup":
+			fail(spaceArg.pos, "pointer parameters only support function and private address spaces, not %s", space)
+		default:
+			fail(spaceArg.pos, "unsupported pointer address space %s", space)
+		}
+		elem := c.templateType(t.args[1], t.pos)
+		if elem.k == kPtr {
+			fail(t.pos, "cannot form a pointer to a pointer")
+		}
+		if isHandleType(elem) {
+			fail(t.pos, "cannot form a pointer to %s", elem)
+		}
+		if containsAtomic(elem) {
+			fail(t.pos, "pointer in %s address space cannot point to atomic type %s", space, elem)
+		}
+		if elem.k == kRayQuery && space != "function" {
+			fail(t.pos, "a ray_query lives in the function address space, not %s", space)
+		}
+		if elem.k != kRayQuery && holdsRayTracing(elem) {
+			fail(t.pos, "cannot form a pointer to %s", elem)
+		}
+		if hasRuntimeSizedArray(elem) {
+			fail(t.pos, "pointer in %s address space cannot point to runtime-sized array", space)
+		}
+		if len(t.args) == 3 {
+			accArg, ok := t.args[2].(*typeExpr)
+			if !ok || accArg.args != nil {
+				fail(t.pos, "ptr third template argument must be an access mode")
+			}
+			if accArg.name != "read_write" {
+				fail(accArg.pos, "pointer in %s address space must have read_write access mode, not %s", space, accArg.name)
+			}
+		}
+		return ty{k: kPtr, arr: &elem, ptrSpace: space}
 	case "atomic":
 		if !c.pipeline {
 			fail(t.pos, "a shader takes no %s", t.name)
@@ -614,6 +708,20 @@ func (c *checker) resolveType(t *typeExpr) ty {
 			fail(t.pos, "atomic element type must be i32 or u32, not %s", e)
 		}
 		return ty{k: kAtomic, elem: e.k}
+	case "acceleration_structure", "ray_query":
+		if !c.pipeline {
+			fail(t.pos, "a shader takes no %s", t.name)
+		}
+		if !c.rayQuery {
+			fail(t.pos, "%s needs the wgpu_ray_query extension: write enable wgpu_ray_query; first", t.name)
+		}
+		if t.args != nil {
+			fail(t.pos, "%s takes no template", t.name)
+		}
+		if t.name == "ray_query" {
+			return ty{k: kRayQuery}
+		}
+		return ty{k: kAccelerationStructure}
 	case "sampler":
 		if !c.pipeline {
 			fail(t.pos, "a shader takes no %s", t.name)
@@ -723,8 +831,14 @@ func (c *checker) function(f *fnInfo) shaderir.Func {
 	c.push()
 	var in []shaderir.Type
 	for i, prm := range d.params {
-		c.declare(prm.name, prm.pos, &symbol{kind: symLocal, t: f.params[i], local: i})
-		in = append(in, f.params[i].ir())
+		pt := f.params[i]
+		sym := &symbol{kind: symLocal, t: pt, local: i}
+		if pt.k == kPtr {
+			sym.mutable = true
+			sym.addrSpace = pt.ptrSpace
+		}
+		c.declare(prm.name, prm.pos, sym)
+		in = append(in, pt.ir())
 	}
 	c.stmts(d.body.stmts, &top.Stmts)
 	if f.ret.k != kNone && !returns(d.body.stmts) {
@@ -738,38 +852,92 @@ func (c *checker) function(f *fnInfo) shaderir.Func {
 	return shaderir.Func{Index: f.index, InParams: in, Return: f.ret.ir(), Block: top}
 }
 
+type behavior uint8
+
+const (
+	behNext behavior = 1 << iota
+	behReturn
+	behBreak
+	behContinue
+)
+
 // returns reports whether stmts end on every path, as WGSL's behaviors
 // require of a function returning a value.
 func returns(stmts []stmt) bool {
-	if len(stmts) == 0 {
-		return false
-	}
-	switch s := stmts[len(stmts)-1].(type) {
-	case *returnStmt:
-		return true
-	case *branchStmt:
-		return s.kind == "discard"
-	case *block:
-		return returns(s.stmts)
-	case *ifStmt:
-		if s.els == nil || !returns(s.then.stmts) {
-			return false
+	return stmtsBehavior(stmts)&behNext == 0
+}
+
+// stmtsBehavior computes WGSL's statement behavior set for stmts.
+func stmtsBehavior(stmts []stmt) behavior {
+	b := behNext
+	for _, st := range stmts {
+		if b&behNext == 0 {
+			break
 		}
-		return returns([]stmt{s.els})
+		b = (b &^ behNext) | stmtBehavior(st)
+	}
+	return b
+}
+
+func stmtBehavior(st stmt) behavior {
+	switch s := st.(type) {
+	case *returnStmt:
+		return behReturn
+	case *branchStmt:
+		switch s.kind {
+		case "break":
+			return behBreak
+		case "continue":
+			return behContinue
+		case "discard":
+			return behReturn
+		}
+		return behNext
+	case *block:
+		return stmtsBehavior(s.stmts)
+	case *ifStmt:
+		b := stmtsBehavior(s.then.stmts)
+		if s.els != nil {
+			return b | stmtsBehavior([]stmt{s.els})
+		}
+		return b | behNext
 	case *switchStmt:
+		var b behavior
 		hasDefault := false
 		for _, cs := range s.cases {
 			hasDefault = hasDefault || cs.hasDefault
-			if !returns(cs.body.stmts) {
-				return false
-			}
+			b |= stmtsBehavior(cs.body.stmts)
 		}
-		return hasDefault
+		if !hasDefault {
+			b |= behNext
+		}
+		if b&behBreak != 0 {
+			b = (b &^ behBreak) | behNext
+		}
+		return b
 	case *loopStmt:
-		// A loop that never breaks ends only by returning.
-		return s.breakIf == nil && !hasBranch(s.body.stmts, "break", false)
+		body := stmtsBehavior(s.body.stmts)
+		b := body &^ (behNext | behBreak | behContinue)
+		if body&behBreak != 0 {
+			b |= behNext
+		}
+		if s.breakIf != nil && body&(behNext|behContinue) != 0 {
+			b |= behNext
+		}
+		return b
+	case *forStmt:
+		body := stmtsBehavior(s.body.stmts)
+		b := body &^ (behNext | behBreak | behContinue)
+		if s.cond != nil || body&behBreak != 0 {
+			b |= behNext
+		}
+		return b
+	case *whileStmt:
+		body := stmtsBehavior(s.body.stmts)
+		return (body &^ (behBreak | behContinue)) | behNext
+	default:
+		return behNext
 	}
-	return false
 }
 
 // hasBranch reports whether stmts break or continue the loop or switch
@@ -823,6 +991,38 @@ func (c *checker) recursion() {
 	for _, f := range c.fns {
 		visit(f)
 	}
+}
+
+// checkPrivateAlias enforces WGSL's alias rule for module-scope var<private>:
+// a call passing a pointer rooted at a private variable cannot call a function
+// that directly (or transitively) accesses that same private variable.
+func (c *checker) checkPrivateAlias(fns []*fnInfo) {
+	for _, f := range fns {
+		if f == nil {
+			continue
+		}
+		for _, pc := range f.privatePtrCalls {
+			if reachPrivate(pc.callee, pc.privIdx) {
+				fail(pc.pos, "pointer argument &%s aliases private variable %s accessed by %s", pc.name, pc.name, pc.callee.decl.name)
+			}
+		}
+	}
+}
+
+func reachPrivate(f *fnInfo, privIdx int) bool {
+	seen := map[*fnInfo]bool{}
+	var walk func(cur *fnInfo) bool
+	walk = func(cur *fnInfo) bool {
+		if cur == nil || seen[cur] {
+			return false
+		}
+		seen[cur] = true
+		if cur.privates[privIdx] {
+			return true
+		}
+		return slices.ContainsFunc(cur.calls, walk)
+	}
+	return walk(f)
 }
 
 // reach returns what f and the functions it calls read: the time and the
@@ -947,12 +1147,18 @@ func (c *checker) decl(s *declStmt, out *[]shaderir.Stmt) {
 		saved := c.scope
 		sym := c.constSymbol(s)
 		c.scope = saved
+		if sym.t.k == kPtr {
+			fail(s.pos, "const %s cannot have a pointer type", s.name)
+		}
 		if sym.val == nil {
 			// A local const that does not fold reads the function's
 			// scope where it is written.
 			v := c.expr(s.init, out)
 			if s.typ != nil {
 				v = c.convert(v, sym.t, s.init.at())
+			}
+			if v.t.k == kPtr {
+				fail(s.pos, "const %s cannot have a pointer type", s.name)
 			}
 			v = c.concrete(v, s.init.at())
 			idx := c.newLocal(v.t)
@@ -972,12 +1178,21 @@ func (c *checker) decl(s *declStmt, out *[]shaderir.Stmt) {
 		if v.t.k == kPtr {
 			if s.name != "_" {
 				expr := c.freezePointerExpr(v.e, out)
-				c.declare(s.name, s.pos, &symbol{kind: symExpr, t: v.t, expr: expr, mutable: v.mutable})
+				c.declare(s.name, s.pos, &symbol{kind: symExpr, t: v.t, expr: expr, mutable: v.mutable, addrSpace: v.t.ptrSpace, root: v.root})
 			}
 			return
 		}
 		if containsAtomic(v.t) {
 			fail(s.init.at(), "cannot read an atomic value directly; use atomicLoad")
+		}
+		if v.t.k == kRayQuery {
+			fail(s.init.at(), "a ray_query cannot be copied: pass a pointer to it")
+		}
+		if v.t.k == kAccelerationStructure {
+			if s.name != "_" {
+				c.declare(s.name, s.pos, &symbol{kind: symExpr, t: v.t, expr: v.e})
+			}
+			return
 		}
 		v = c.concrete(v, s.init.at())
 		if s.name == "_" {
@@ -1027,6 +1242,13 @@ func (c *checker) decl(s *declStmt, out *[]shaderir.Stmt) {
 		if t.k == kArray && t.n == 0 {
 			fail(s.pos, "var %s cannot have a runtime-sized array type", s.name)
 		}
+		if t.k == kRayQuery {
+			if s.init != nil {
+				fail(s.init.at(), "a ray_query var takes no value: initialize it with rayQueryInitialize")
+			}
+		} else if holdsRayTracing(t) {
+			fail(s.pos, "var %s cannot hold %s", s.name, t)
+		}
 		idx := c.newLocal(t)
 		if s.init != nil {
 			if t.k == kArray {
@@ -1036,7 +1258,7 @@ func (c *checker) decl(s *declStmt, out *[]shaderir.Stmt) {
 		} else {
 			*out = append(*out, shaderir.Stmt{Type: shaderir.Init, InitIndex: idx})
 		}
-		c.declare(s.name, s.pos, &symbol{kind: symLocal, t: t, local: idx, mutable: true})
+		c.declare(s.name, s.pos, &symbol{kind: symLocal, t: t, local: idx, mutable: true, addrSpace: "function"})
 	}
 }
 
@@ -1052,7 +1274,15 @@ func (c *checker) assign(s *assignStmt, out *[]shaderir.Stmt) {
 	if containsAtomic(lhs.t) {
 		fail(s.pos, "cannot assign directly to an atomic; use atomicStore")
 	}
-	rhs := c.expr(s.rhs, out)
+	if holdsRayTracing(lhs.t) {
+		fail(s.pos, "cannot assign a %s", lhs.t)
+	}
+	var rhsPre []shaderir.Stmt
+	rhs := c.expr(s.rhs, &rhsPre)
+	if len(rhsPre) > 0 {
+		lhs.e = c.freezePointerExpr(lhs.e, out)
+		*out = append(*out, rhsPre...)
+	}
 	if containsAtomic(rhs.t) {
 		fail(s.rhs.at(), "cannot read an atomic directly; use atomicLoad")
 	}
@@ -1180,7 +1410,7 @@ func (c *checker) emitBreak(pos int, out *[]shaderir.Stmt) {
 	if len(flows) == 0 {
 		fail(pos, "break is not in a loop or a switch")
 	}
-	if f := flows[len(flows)-1]; f.kind == flowBody {
+	if f := flows[len(flows)-1]; f.kind == flowBody && f.brk >= 0 {
 		*out = append(*out, assign(local(f.brk, tBool), boolConst(true)))
 	}
 	*out = append(*out, shaderir.Stmt{Type: shaderir.Break})
@@ -1343,7 +1573,7 @@ func (c *checker) retreat(s *forStmt, out *[]shaderir.Stmt) bool {
 	return true
 }
 
-// assigns reports whether stmts assign name.
+// assigns reports whether stmts assign name or take its address.
 func assigns(stmts []stmt, name string) bool {
 	is := func(e expr) bool {
 		for {
@@ -1359,17 +1589,50 @@ func assigns(stmts []stmt, name string) bool {
 			}
 		}
 	}
+	var takesAddr func(e expr) bool
+	takesAddr = func(e expr) bool {
+		if e == nil {
+			return false
+		}
+		switch x := e.(type) {
+		case *unaryExpr:
+			if x.op == "&" && is(x.x) {
+				return true
+			}
+			return takesAddr(x.x)
+		case *binaryExpr:
+			return takesAddr(x.x) || takesAddr(x.y)
+		case *callExpr:
+			return slices.ContainsFunc(x.args, takesAddr)
+		case *memberExpr:
+			return takesAddr(x.x)
+		case *indexExpr:
+			return takesAddr(x.x) || takesAddr(x.i)
+		}
+		return false
+	}
 	for _, st := range stmts {
 		switch s := st.(type) {
 		case *assignStmt:
-			if s.lhs != nil && is(s.lhs) {
+			if (s.lhs != nil && (is(s.lhs) || takesAddr(s.lhs))) || takesAddr(s.rhs) {
 				return true
 			}
 		case *incStmt:
-			if is(s.lhs) {
+			if is(s.lhs) || takesAddr(s.lhs) {
+				return true
+			}
+		case *callStmt:
+			if takesAddr(s.call) {
+				return true
+			}
+		case *returnStmt:
+			if takesAddr(s.x) {
 				return true
 			}
 		case *declStmt:
+			if takesAddr(s.init) {
+				return true
+			}
 			if s.name == name {
 				return false // shadowed from here
 			}
@@ -1378,10 +1641,13 @@ func assigns(stmts []stmt, name string) bool {
 				return true
 			}
 		case *ifStmt:
-			if assigns(s.then.stmts, name) || s.els != nil && assigns([]stmt{s.els}, name) {
+			if takesAddr(s.cond) || assigns(s.then.stmts, name) || s.els != nil && assigns([]stmt{s.els}, name) {
 				return true
 			}
 		case *forStmt:
+			if takesAddr(s.cond) {
+				return true
+			}
 			var head []stmt
 			if s.init != nil {
 				head = append(head, s.init)
@@ -1393,14 +1659,17 @@ func assigns(stmts []stmt, name string) bool {
 				return true
 			}
 		case *whileStmt:
-			if assigns(s.body.stmts, name) {
+			if takesAddr(s.cond) || assigns(s.body.stmts, name) {
 				return true
 			}
 		case *loopStmt:
-			if assigns(s.body.stmts, name) || s.continuing != nil && assigns(s.continuing.stmts, name) {
+			if takesAddr(s.breakIf) || assigns(s.body.stmts, name) || s.continuing != nil && assigns(s.continuing.stmts, name) {
 				return true
 			}
 		case *switchStmt:
+			if takesAddr(s.x) {
+				return true
+			}
 			for _, cs := range s.cases {
 				if assigns(cs.body.stmts, name) {
 					return true
@@ -1432,16 +1701,20 @@ func (c *checker) loop(cond expr, body *block, update *block, breakIf expr, out 
 	// its declarations.
 	c.push()
 	if tail && hasBranch(body.stmts, "continue", false) {
-		f := &flow{kind: flowBody}
-		f.brk = c.flag(&outer.Stmts)
+		f := &flow{kind: flowBody, brk: -1}
+		if stmtsBehavior(body.stmts)&behBreak != 0 {
+			f.brk = c.flag(&outer.Stmts)
+		}
 		inner := c.newBlock()
 		c.cur.flows = append(c.cur.flows, f)
 		c.stmts(body.stmts, &inner.Stmts)
 		c.cur.flows = c.cur.flows[:len(c.cur.flows)-1]
 		outer.Stmts = append(outer.Stmts, c.onePass(inner))
-		brk := c.newBlock()
-		brk.Stmts = []shaderir.Stmt{{Type: shaderir.Break}}
-		outer.Stmts = append(outer.Stmts, shaderir.Stmt{Type: shaderir.If, Exprs: []shaderir.Expr{local(f.brk, tBool)}, Blocks: []*shaderir.Block{brk}})
+		if f.brk >= 0 {
+			brk := c.newBlock()
+			brk.Stmts = []shaderir.Stmt{{Type: shaderir.Break}}
+			outer.Stmts = append(outer.Stmts, shaderir.Stmt{Type: shaderir.If, Exprs: []shaderir.Expr{local(f.brk, tBool)}, Blocks: []*shaderir.Block{brk}})
+		}
 	} else {
 		c.stmts(body.stmts, &outer.Stmts)
 	}

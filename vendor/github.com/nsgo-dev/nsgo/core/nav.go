@@ -539,6 +539,13 @@ func (t *Tree) markNextScreen(n *node) {
 func (t *Tree) screenConfig(n *node) driver.ScreenConfig {
 	sn := n.screen
 	s := sn.screen
+	header := sn.headerClass.Merge(sn.headerStyle)
+	hdc := header.deferred()
+	titleColor := header.Color
+	if hdc.Color.IsSet() {
+		titleColor = hdc.Color.Resolve(n.color)
+	}
+	ink := cmpOr(titleColor, n.color)
 	c := driver.ScreenConfig{
 		Title:             sn.title,
 		HeaderHidden:      s.HeaderHidden,
@@ -548,9 +555,9 @@ func (t *Tree) screenConfig(n *node) driver.ScreenConfig {
 		OwnBackTitle:      s.HeaderBackTitle,
 		NoPopOnSwipe:      s.NoPopOnSwipe,
 		NoPopOnBack:       s.NoPopOnBack,
-		Background:        cmpOr(sn.headerStyle.Background, sn.headerClass.Background),
-		TitleColor:        cmpOr(sn.headerStyle.Color, sn.headerClass.Color),
-		TintColor:         cmpOr(sn.headerStyle.TintColor, sn.headerClass.TintColor),
+		Background:        resolveColorPair(header.Background, hdc.Background, ink),
+		TitleColor:        titleColor,
+		TintColor:         resolveColorPair(header.TintColor, hdc.TintColor, ink),
 		Animation:         s.Animation,
 		Left:              headerID(sn.left),
 		Right:             headerID(sn.right),
@@ -675,13 +682,25 @@ func (t *Tree) backTaken() bool {
 	if t.topmostCancel(t.view) != nil || t.topOverlay(t.view) != nil || t.framedCancel(t.view) != nil {
 		return true
 	}
+	// Read only the places of the handlers that may take back, and of the
+	// scopes around them that shows looks through: on every commit, the
+	// tree's other owners need no entry.
 	var places *keyPlaces
 	for _, b := range t.backs {
 		if b.owner.Disposed() || !t.focusWithin(b.within) || !t.backTakes(b) {
 			continue
 		}
 		if places == nil {
-			places = t.keyPlaces()
+			round, mark := t.markKeyPlaces()
+			for _, h := range t.backs {
+				if h.owner.Disposed() {
+					continue
+				}
+				for s := h.owner; s != nil; s = s.parent {
+					mark(s)
+				}
+			}
+			places = t.keyPlacesOf(round)
 		}
 		if places.shows(b.owner, true) {
 			return true

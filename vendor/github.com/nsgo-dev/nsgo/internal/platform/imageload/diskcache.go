@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,9 +37,10 @@ import (
 //     refreshes its headers, 4xx drops it, and a failed request or a 5xx
 //     serves it unless it said must-revalidate or no-cache.
 //
-// Entries are keyed by URL alone, since sources carry no request
-// headers. Each is one file named by a digest of its URL, written under
-// a temporary name and renamed, so readers on any goroutine or process
+// Entries are keyed by URL plus a SHA-256 digest of any normalized custom
+// request headers (never writing plaintext header values to disk); requests with
+// sensitive headers bypass the disk cache altogether. Each entry is one file
+// named by a digest of its key, written under a temporary name and renamed, so readers on any goroutine or process
 // see a whole entry or none; one that does not read back whole is a miss
 // and is deleted. The least recently used go first: a hit refreshes the
 // file's time at most every 10 minutes, and past the limit a scan
@@ -100,61 +102,92 @@ func (c *diskCache) path(url string) string {
 	return filepath.Join(c.dir, hex.EncodeToString(sum[:16]))
 }
 
+func diskCacheKey(url string, headers map[string]string) string {
+	if len(headers) == 0 {
+		return url
+	}
+	if hk := driver.ImageHeadersKey(headers); hk != "" {
+		return url + "\x00hdr:" + hk
+	}
+	return url
+}
+
 // fetch returns the bytes at url, from the cache when a fresh copy is
 // there, else from the network through the cache.
 func (c *diskCache) fetch(ctx context.Context, url string, progress Progress) ([]byte, error) {
-	e := c.read(url)
+	return c.fetchWithHeaders(ctx, url, nil, progress)
+}
+
+func (c *diskCache) fetchWithHeaders(ctx context.Context, url string, headers map[string]string, progress Progress) ([]byte, error) {
+	norm := driver.NormalizeImageHeaders(headers)
+	if shouldSkipDiskCache(norm) {
+		resp, hops, _, _, err := getWithHeadersAndRedirects(ctx, url, norm, nil, nil, progress)
+		if err != nil {
+			return nil, err
+		}
+		if resp.Status != 200 && resp.Status != 203 {
+			return nil, fmt.Errorf("imageload: %s: status %d", hops[len(hops)-1], resp.Status)
+		}
+		return resp.Body, nil
+	}
+	key := diskCacheKey(url, norm)
+	e := c.read(key)
 	now := c.now()
 	if e != nil && e.fresh(now) {
 		c.touch(e, now)
 		return e.body, nil
 	}
-	header := Header{}
+	condHeader := Header{}
 	if e != nil {
 		if tag := e.header.Get("Etag"); tag != "" {
-			header.Set("If-None-Match", tag)
+			condHeader.Set("If-None-Match", tag)
 		}
 		if lm := e.header.Get("Last-Modified"); lm != "" {
-			header.Set("If-Modified-Since", lm)
+			condHeader.Set("If-Modified-Since", lm)
 		}
 	}
-	resp, err := get(ctx, url, header, progress)
+	var (
+		resp *Response
+		err  error
+	)
+	if len(norm) > 0 {
+		resp, _, _, _, err = getWithHeadersAndRedirects(ctx, url, norm, condHeader, nil, progress)
+	} else {
+		resp, err = get(ctx, url, condHeader, progress)
+	}
 	if err != nil {
 		if e != nil && e.servesStale() && ctx.Err() == nil {
 			return e.body, nil
 		}
 		return nil, err
 	}
+	var fresh *cached
 	switch {
 	case resp.Status == 304 && e != nil:
-		for _, k := range keptHeaders {
-			if v := resp.Header.Values(k); len(v) > 0 {
-				e.header[k] = v
-			}
-		}
-		e.stored = c.now()
-		c.write(e)
-		return e.body, nil
+		fresh = e
+		delete(fresh.header, "Age")
 	case resp.Status == 200 || resp.Status == 203:
-		body := resp.Body
-		fresh := &cached{url: url, stored: c.now(), header: Header{}, body: body}
-		for _, k := range keptHeaders {
-			if v := resp.Header.Values(k); len(v) > 0 {
-				fresh.header[k] = v
-			}
-		}
-		if fresh.storable(c.limit) {
-			c.write(fresh)
-		} else if e != nil {
-			c.remove(e.path)
-		}
-		return body, nil
+		fresh = &cached{url: key, header: Header{}, body: resp.Body}
 	case resp.Status >= 500 && e != nil && e.servesStale():
 		return e.body, nil
-	case resp.Status >= 400 && resp.Status < 500 && e != nil:
+	default:
+		if resp.Status >= 400 && resp.Status < 500 && e != nil {
+			c.remove(e.path)
+		}
+		return nil, fmt.Errorf("imageload: %s: status %d", url, resp.Status)
+	}
+	fresh.stored = c.now()
+	for _, k := range keptHeaders {
+		if v := resp.Header.Values(k); len(v) > 0 {
+			fresh.header[k] = v
+		}
+	}
+	if fresh.storable(c.limit) {
+		c.write(fresh)
+	} else if e != nil {
 		c.remove(e.path)
 	}
-	return nil, fmt.Errorf("imageload: %s: status %d", url, resp.Status)
+	return fresh.body, nil
 }
 
 // directives returns the Cache-Control directives of h, lower-cased, with
@@ -178,11 +211,47 @@ func (e *cached) storable(limit int64) bool {
 		return false
 	}
 	for _, v := range e.header.Values("Vary") {
-		if strings.TrimSpace(v) == "*" {
-			return false
+		for part := range strings.SplitSeq(v, ",") {
+			if strings.TrimSpace(part) == "*" {
+				return false
+			}
 		}
 	}
 	return int64(len(e.body)) <= limit/8
+}
+
+const (
+	maxDuration        = time.Duration(math.MaxInt64)
+	maxDurationSeconds = math.MaxInt64 / int64(time.Second)
+)
+
+// parseDeltaSeconds parses an RFC 9111 delta-seconds value (1*DIGIT),
+// saturating at the largest time.Duration instead of overflowing.
+func parseDeltaSeconds(s string) (time.Duration, bool) {
+	if s == "" {
+		return 0, false
+	}
+	var secs int64
+	saturated := false
+	for i := range len(s) {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		if saturated {
+			continue
+		}
+		d := int64(c - '0')
+		if secs > (maxDurationSeconds-d)/10 {
+			saturated = true
+			continue
+		}
+		secs = secs*10 + d
+	}
+	if saturated {
+		return maxDuration, true
+	}
+	return time.Duration(secs) * time.Second, true
 }
 
 // lifetime is how long e is fresh for from when it was made.
@@ -192,8 +261,8 @@ func (e *cached) lifetime() time.Duration {
 		return 0
 	}
 	if v, ok := d["max-age"]; ok {
-		if s, err := strconv.ParseInt(v, 10, 64); err == nil && s > 0 {
-			return time.Duration(s) * time.Second
+		if dur, ok := parseDeltaSeconds(v); ok {
+			return dur
 		}
 		return 0
 	}
@@ -216,9 +285,15 @@ func (e *cached) lifetime() time.Duration {
 
 // fresh reports whether e may be served at now without asking the server.
 func (e *cached) fresh(now time.Time) bool {
-	age := now.Sub(e.stored)
-	if s, err := strconv.ParseInt(e.header.Get("Age"), 10, 64); err == nil && s > 0 {
-		age += time.Duration(s) * time.Second
+	age := max(now.Sub(e.stored), 0)
+	if raw := e.header.Get("Age"); raw != "" {
+		first, _, _ := strings.Cut(raw, ",")
+		if d, ok := parseDeltaSeconds(strings.Trim(first, " \t")); ok {
+			if d > maxDuration-age {
+				return false
+			}
+			age += d
+		}
 	}
 	life := e.lifetime()
 	return life > 0 && age < life

@@ -62,6 +62,13 @@ func TestGermSynchronizedCursorWaitsForRestore(t *testing.T) {
 	if got := paintedCursor(t, app, ref.v); !got.Visible || got.X != 3 || got.Y != 5 {
 		t.Fatalf("held cursor was painted at %d,%d, want it kept at 3,5", got.X, got.Y)
 	}
+	// A later write that does not touch the cursor must not release the
+	// hold and show the settled cursor at the stale cell.
+	term.Feed([]byte("\x1b[?2004h"))
+	app.Settle()
+	if got := paintedCursor(t, app, ref.v); !got.Visible || got.X != 3 || got.Y != 5 {
+		t.Fatalf("unrelated write released the held cursor to %d,%d, want 3,5", got.X, got.Y)
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		term.mu.Lock()
