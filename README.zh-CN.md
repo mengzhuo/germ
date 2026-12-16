@@ -50,7 +50,7 @@ $ CGO_ENABLED=0 go build ./...        # 通过
 ```
 
 > govt 后端目前为实验性：不支持 Kitty 图形协议，终端状态镜像也不等同于完整的 Ghostty VT 状态镜像。Ghostty 仍用于主题集与主题文件格式。
-> vendor 里的 govt 是 v0.8.0 加上 `CursorVisibility` 回调接线；nsgo 带着纯 Go 终端后端，并有 `frameRate` 上限、输出突发合并，以及同步帧在显示光标后结束时先保留上一个稳定光标、等 ConPTY 把帧尾剩下的移动送来（最多等 60 ms）的本地补丁。数据见 [docs/performance.md](docs/performance.md)。
+> vendor 里的 govt 是 v0.8.0 加上 `CursorVisibility` 回调接线；nsgo 带着纯 Go 终端后端，并有 `frameRate` 上限、输出突发合并，同步帧在显示光标后结束时先保留上一个稳定光标、等 ConPTY 把帧尾剩下的移动送来（最多等 60 ms），以及 Windows 输入法把 Ctrl/Alt 组合键标成 `VK_PROCESSKEY` 时取回原键再匹配快捷键的本地补丁。数据见 [docs/performance.md](docs/performance.md)。
 
 ## 安装
 

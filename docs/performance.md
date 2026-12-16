@@ -150,6 +150,11 @@ Kitty 图像的 file/temp/shm 传输通道、OSC 22 鼠标形状、Kitty 动画 
 （最多 60 ms）；纯 Go 端口在离开备用屏时清掉在该备用屏内打开的鼠标上报，避免全屏程序退出后
 滚轮把 SGR 序列发进 shell 提示符（进入备用屏前就已打开的鼠标上报保持不动）。
 
+Windows 键盘再补一条：输入法把 Ctrl/Alt 组合键标成 `VK_PROCESSKEY` 时，先用 `ImmGetVirtualKey`
+取回真实键（失败则用扫描码），再交给 nsgo 的快捷键匹配。这样输入法激活时终端自己的
+`Ctrl+B`、`Ctrl+O` 以及 `Ctrl+B` 后再按 `o` 这类 tmux 序列不会被吞掉；普通字符仍走输入法。
+真实输入法和 tmux 序列**未在本机无窗口验证**，需要人工确认。
+
 本机实测：单个 `Germ.exe` 20.3 MB（上一版 19.3 MB）；`germ.exe -selfcheck` 的 cmd 会话
 prompt 104ms、echo round-trip 25ms（单次，波动范围内）。
 验证：`go vet ./...`、`go test ./...`、

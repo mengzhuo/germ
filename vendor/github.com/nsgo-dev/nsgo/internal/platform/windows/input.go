@@ -49,6 +49,7 @@ var (
 	immSetCompositionWindow  = imm32.NewProc("ImmSetCompositionWindow")
 	immSetCandidateWindow    = imm32.NewProc("ImmSetCandidateWindow")
 	immGetCompositionStringW = imm32.NewProc("ImmGetCompositionStringW")
+	immGetVirtualKey         = imm32.NewProc("ImmGetVirtualKey")
 
 	getCaretBlinkTime          = user32.NewProc("GetCaretBlinkTime")
 	isClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")

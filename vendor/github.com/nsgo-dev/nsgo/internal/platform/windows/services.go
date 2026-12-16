@@ -43,6 +43,7 @@ const (
 	vkMenu         = 0x12
 	vkLWin         = 0x5B
 	vkRWin         = 0x5C
+	vkProcessKey   = 0xE5
 	vkLShift       = 0xA0
 	vkRShift       = 0xA1
 	scanLeftShift  = 0x2A
@@ -413,6 +414,12 @@ func (w *window) shortcut(vk, lParam uintptr) bool {
 	if len(w.keys) == 0 && len(w.chrome.keys) == 0 {
 		return false
 	}
+	if vk == vkProcessKey {
+		var ok bool
+		if vk, ok = w.imeVirtualKey(lParam); !ok {
+			return false
+		}
+	}
 	name := keyName(vk)
 	if name == "" {
 		return false
@@ -443,6 +450,32 @@ func (w *window) shortcut(vk, lParam uintptr) bool {
 		return true
 	}
 	return slices.ContainsFunc(names, w.menuShortcut)
+}
+
+// imeVirtualKey gives a Control or Alt shortcut its key when the input method
+// marked the press VK_PROCESSKEY. The IME keeps the keys it handles; a binding
+// the app makes, such as a terminal's Ctrl+B, still runs instead of being
+// swallowed while the IME is active.
+func (w *window) imeVirtualKey(lParam uintptr) (uintptr, bool) {
+	ctrl := keyDown(vkControl)
+	alt := keyMessageAlt(lParam)
+	if !ctrl && !alt || ctrl && alt {
+		return 0, false
+	}
+	vk := uintptr(0)
+	if w.hwnd != 0 {
+		vk, _, _ = immGetVirtualKey.Call(w.hwnd)
+		vk &= 0xff
+	}
+	if vk == 0 {
+		// MAPVK_VSC_TO_VK recovers the key from the scan code.
+		vk, _, _ = mapVirtualKeyW.Call((lParam>>16)&0xff, 1)
+		vk &= 0xff
+	}
+	if vk == 0 || vk == vkProcessKey {
+		return 0, false
+	}
+	return vk, true
 }
 
 func keyDown(vk uintptr) bool {

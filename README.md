@@ -55,7 +55,8 @@ $ CGO_ENABLED=0 go build ./...        # passes
 > still the source of the theme set and its file format. The vendored govt is v0.8.0 plus `CursorVisibility`
 > callback plumbing, and nsgo carries the pure-Go terminal backend plus local patches for the configured
 > frame-rate cap, burst coalescing, and keeping the last settled cursor when a synchronized frame ends just after
-> showing it until ConPTY delivers the rest of its tail (at most 60 ms).
+> showing it until ConPTY delivers the rest of its tail (at most 60 ms), and recovering Control or Alt shortcuts
+> that a Windows input method marks `VK_PROCESSKEY`.
 > Numbers and method: [docs/performance.md](docs/performance.md).
 
 ## Installation
