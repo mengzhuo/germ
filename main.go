@@ -417,7 +417,7 @@ func writeHeapSnapshot(path string) error {
 		return err
 	}
 	defer f.Close()
-	_, err = fmt.Fprintf(f, "heap_alloc=%d\nheap_sys=%d\nheap_idle=%d\nheap_released=%d\nnext_gc=%d\nnum_gc=%d\ntotal_alloc=%d\ngc_cpu_fraction=%g\ncanvas_pool_hits=%d\ncanvas_pool_misses=%d\n",
-		ms.HeapAlloc, ms.HeapSys, ms.HeapIdle, ms.HeapReleased, ms.NextGC, ms.NumGC, ms.TotalAlloc, ms.GCCPUFraction, pool.Hits, pool.Misses)
+	_, err = fmt.Fprintf(f, "heap_alloc=%d\nheap_sys=%d\nheap_idle=%d\nheap_released=%d\nnext_gc=%d\nnum_gc=%d\ntotal_alloc=%d\ngc_cpu_fraction=%g\ncanvas_pool_hits=%d\ncanvas_pool_misses=%d\ncanvas_pool_grow=%d\ncanvas_pool_full=%d\n",
+		ms.HeapAlloc, ms.HeapSys, ms.HeapIdle, ms.HeapReleased, ms.NextGC, ms.NumGC, ms.TotalAlloc, ms.GCCPUFraction, pool.Hits, pool.Misses, pool.Grow, pool.Full)
 	return err
 }

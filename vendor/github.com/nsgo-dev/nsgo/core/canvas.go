@@ -166,7 +166,7 @@ type pixelKey struct {
 	version uint64
 }
 
-const maxCanvasPool = 4
+const maxCanvasPool = 8
 
 // nextDrawing returns an idle pooled drawing reset for the next frame, or
 // creates a new pooled drawing when none is free (e.g. first two frames or
@@ -180,6 +180,11 @@ func (cn *canvasNode) nextDrawing(text driver.TextEngine, metrics *driver.TextMe
 		}
 	}
 	canvasPoolMisses.Add(1)
+	if len(cn.pool) < maxCanvasPool {
+		canvasPoolGrow.Add(1)
+	} else {
+		canvasPoolFull.Add(1)
+	}
 	d := driver.NewPooledDrawing(text, metrics)
 	if len(cn.pool) < maxCanvasPool {
 		cn.pool = append(cn.pool, d)
