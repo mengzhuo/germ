@@ -174,10 +174,12 @@ const maxCanvasPool = 4
 func (cn *canvasNode) nextDrawing(text driver.TextEngine, metrics *driver.TextMetricsCache) *Drawing {
 	for _, d := range cn.pool {
 		if d != cn.drawing && !d.InUse() {
+			canvasPoolHits.Add(1)
 			d.Reset()
 			return d
 		}
 	}
+	canvasPoolMisses.Add(1)
 	d := driver.NewPooledDrawing(text, metrics)
 	if len(cn.pool) < maxCanvasPool {
 		cn.pool = append(cn.pool, d)

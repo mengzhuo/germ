@@ -267,7 +267,7 @@ func main() {
 			for {
 				select {
 				case <-ticker.C:
-					if err := writeHeapProfile(*memprofileFlag); err != nil {
+					if err := writeHeapSnapshot(*memprofileFlag); err != nil {
 						fmt.Fprintf(os.Stderr, "germ: %v\n", err)
 					}
 				case <-stop:
@@ -278,7 +278,7 @@ func main() {
 		defer func() {
 			close(stop)
 			<-done
-			if err := writeHeapProfile(*memprofileFlag); err != nil {
+			if err := writeHeapSnapshot(*memprofileFlag); err != nil {
 				fmt.Fprintf(os.Stderr, "germ: %v\n", err)
 			}
 		}()
@@ -401,4 +401,23 @@ func listShells(out *os.File, found []shell.Shell, cfg config.Config) {
 	if cfg.Shell != "" {
 		fmt.Printf("  configured: %s\n", cfg.Shell)
 	}
+}
+
+// writeHeapSnapshot writes the heap profile and the runtime and canvas pool
+// counters beside it for the latest snapshot.
+func writeHeapSnapshot(path string) error {
+	if err := writeHeapProfile(path); err != nil {
+		return err
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	pool := core.CanvasPoolStats()
+	f, err := os.Create(path + ".stats")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = fmt.Fprintf(f, "heap_alloc=%d\nheap_sys=%d\nheap_idle=%d\nheap_released=%d\nnext_gc=%d\nnum_gc=%d\ntotal_alloc=%d\ngc_cpu_fraction=%g\ncanvas_pool_hits=%d\ncanvas_pool_misses=%d\n",
+		ms.HeapAlloc, ms.HeapSys, ms.HeapIdle, ms.HeapReleased, ms.NextGC, ms.NumGC, ms.TotalAlloc, ms.GCCPUFraction, pool.Hits, pool.Misses)
+	return err
 }
