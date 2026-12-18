@@ -79,7 +79,11 @@ stats 里同时记录堆计数、`num_gc`、`total_alloc`、canvas pool 的 hits
 `heap_released` 只有 18.9 MB——Go 运行时仍握着 76 MB 已空闲的 span 没有还给系统；`heap_sys` 只从 112.7 降到 100.1 MB。
 继续削 `total_alloc` 不会让已经长出来的高水位自动下降。因此入口处加了 Go 软内存上限：
 `debug.SetMemoryLimit(64 << 20)`（环境已设 GOMEMLIMIT 时尊重用户值），让 runtime 在接近上限时更积极地 GC 和 scavenge。
-`writeHeapSnapshot` 的 stats 增加 `memory_limit=` 字段。**设置 64 MiB 后的整段运行峰值未测**，等下一次 `-memprofile`。
+18:39 复测：`heap_released` 18.9 → 45.1 MB，但 `heap_sys` 95.8 MB、`heap_alloc` 2.7 MB、`heap_idle` 91.1 MB。
+64 MiB 没压住，是因为 Go 的 limit 比较的是 `MemStats.Sys - HeapReleased`；45 MB 已归还后这个差值约在 64 MiB 附近，
+`heap_sys` 里还有 46 MB 没还的 idle。把 limit 降到 **32 MiB**，并在 stats 加 `sys/heap_inuse/stack_sys/gc_sys/other_sys` 来核对。
+同批加入 `working_set` / `peak_working_set`（`K32GetProcessMemoryInfo`，与任务管理器相同的口径），以后的统计直接对齐用户看到的数字。
+**32 MiB 后的整段运行峰值未测**。
 
 已测：`go test -count=1 -p 1 ./...`、vendored 终端 / vt / windows / driver 测试、`go vet ./...`。## 2026-12-07：发布产物的体积
 

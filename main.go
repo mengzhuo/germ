@@ -249,10 +249,12 @@ func main() {
 		}
 	}
 	// A few MB is all that is live between frames. Without a limit the Go heap
-	// holds its high-water mark after per-frame rendering allocations; a soft
-	// 64 MiB limit makes the runtime GC and scavenge that idle space back to
-	// Windows sooner. An explicit GOMEMLIMIT from the environment still wins.
-	const memoryLimit = 64 << 20
+	// holds its high-water mark after per-frame rendering allocations. The
+	// limit is Sys - HeapReleased: 64 MiB left that under the cap after the
+	// scavenger freed 45 MB, so heap_sys stayed at 96 MB. 32 MiB makes the
+	// runtime return most of the idle heap to Windows. An explicit GOMEMLIMIT
+	// from the environment still wins.
+	const memoryLimit = 32 << 20
 	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
 		debug.SetMemoryLimit(memoryLimit)
 	}
@@ -422,12 +424,13 @@ func writeHeapSnapshot(path string) error {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	pool := core.CanvasPoolStats()
+	workingSet, peakWorkingSet, _ := processMemory()
 	f, err := os.Create(path + ".stats")
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	_, err = fmt.Fprintf(f, "heap_alloc=%d\nheap_sys=%d\nheap_idle=%d\nheap_released=%d\nnext_gc=%d\nnum_gc=%d\ntotal_alloc=%d\ngc_cpu_fraction=%g\ncanvas_pool_hits=%d\ncanvas_pool_misses=%d\ncanvas_pool_grow=%d\ncanvas_pool_full=%d\nmemory_limit=%d\n",
-		ms.HeapAlloc, ms.HeapSys, ms.HeapIdle, ms.HeapReleased, ms.NextGC, ms.NumGC, ms.TotalAlloc, ms.GCCPUFraction, pool.Hits, pool.Misses, pool.Grow, pool.Full, debug.SetMemoryLimit(-1))
+	_, err = fmt.Fprintf(f, "heap_alloc=%d\nheap_sys=%d\nheap_idle=%d\nheap_released=%d\nnext_gc=%d\nnum_gc=%d\ntotal_alloc=%d\ngc_cpu_fraction=%g\ncanvas_pool_hits=%d\ncanvas_pool_misses=%d\ncanvas_pool_grow=%d\ncanvas_pool_full=%d\nmemory_limit=%d\nsys=%d\nheap_inuse=%d\nstack_sys=%d\ngc_sys=%d\nother_sys=%d\nworking_set=%d\npeak_working_set=%d\n",
+		ms.HeapAlloc, ms.HeapSys, ms.HeapIdle, ms.HeapReleased, ms.NextGC, ms.NumGC, ms.TotalAlloc, ms.GCCPUFraction, pool.Hits, pool.Misses, pool.Grow, pool.Full, debug.SetMemoryLimit(-1), ms.Sys, ms.HeapInuse, ms.StackSys, ms.GCSys, ms.OtherSys, workingSet, peakWorkingSet)
 	return err
 }
