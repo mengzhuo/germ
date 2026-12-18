@@ -91,7 +91,7 @@ func (a *App) updateConfig(change func(*config.Config)) {
 	// rebuild, the panel's controls re-read their value, and only a new
 	// language rebuilds the panel itself.
 	a.mu.Lock()
-	cx, cfgRev, langRev, rev := a.cx, a.cfgRev, a.langRev, a.rev
+	cx, cfgRev, langRev, rev, bodyRev := a.cx, a.cfgRev, a.langRev, a.rev, a.bodyRev
 	a.mu.Unlock()
 	if cx == nil || rev == nil {
 		return // no window yet: the change stands for when it builds
@@ -108,6 +108,9 @@ func (a *App) updateConfig(change func(*config.Config)) {
 			langRev.Update(func(n int) int { return n + 1 })
 		}
 		rev.Update(func(n int) int { return n + 1 })
+		if bodyRev != nil {
+			bodyRev.Update(func(n int) int { return n + 1 })
+		}
 	})
 }
 

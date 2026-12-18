@@ -76,6 +76,9 @@ type App struct {
 	msgs     messages.Messages
 
 	rev *core.Signal[int]
+	// bodyRev rebuilds the active session view, unlike rev which also redraws
+	// the tab strip; a title or exit notice must not rebuild the terminal.
+	bodyRev *core.Signal[int]
 	// menuOpen survives terminal redraws, whose body rebuilds the menu node.
 	menuOpen *core.Signal[bool]
 	// menuOrigin is the current radial menu's requested click center in surface points.
@@ -135,6 +138,7 @@ func (a *App) ThemeError() error { return a.themeErr }
 // the settings panel over both.
 func (a *App) Root(cx *core.Scope) core.Node {
 	a.rev = core.NewSignal(cx, 0)
+	a.bodyRev = core.NewSignal(cx, 0)
 	a.menuOpen = core.NewSignal(cx, false)
 	a.cx = cx
 	a.cfgRev = core.NewSignal(cx, 0)
@@ -272,7 +276,7 @@ func (a *App) bindKeys(cx *core.Scope) {
 
 // body shows the active session, or what to do when there is none.
 func (a *App) body(cx *core.Scope) core.Node {
-	a.rev.Get()
+	a.bodyRev.Get()
 	a.mu.Lock()
 	var tb *tab
 	if a.active >= 0 && a.active < len(a.tabs) {
@@ -478,7 +482,7 @@ func (a *App) setTitle(tb *tab, title string) {
 	}
 	tb.title = title
 	a.mu.Unlock()
-	a.notify()
+	a.notifyTabs()
 }
 
 // setExited records that a session's program ended.
@@ -490,19 +494,30 @@ func (a *App) setExited(tb *tab) {
 	}
 	tb.exited = true
 	a.mu.Unlock()
-	a.notify()
+	a.notifyTabs()
 }
 
 // notify asks the engine for a frame after a change made on another
-// goroutine; the signal's readers redraw.
-func (a *App) notify() {
+// goroutine. The tab strip and the session view both redraw.
+func (a *App) notify() { a.notifyView(true) }
+
+// notifyTabs redraws the tab strip alone: a session title or exit notice
+// must not rebuild the terminal view and lose its canvas buffers.
+func (a *App) notifyTabs() { a.notifyView(false) }
+
+func (a *App) notifyView(rebuildBody bool) {
 	a.mu.Lock()
-	cx, rev := a.cx, a.rev
+	cx, rev, bodyRev := a.cx, a.rev, a.bodyRev
 	a.mu.Unlock()
 	if cx == nil || rev == nil {
 		return
 	}
-	cx.Post(func() { rev.Update(func(n int) int { return n + 1 }) })
+	cx.Post(func() {
+		rev.Update(func(n int) int { return n + 1 })
+		if rebuildBody && bodyRev != nil {
+			bodyRev.Update(func(n int) int { return n + 1 })
+		}
+	})
 }
 
 // tabView is what the strip draws for a session.
