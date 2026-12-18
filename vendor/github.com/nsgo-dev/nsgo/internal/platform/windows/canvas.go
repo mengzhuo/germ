@@ -128,6 +128,9 @@ type canvasPlayer struct {
 	// pixelScale is the pixels a DIP of the context it plays on covers,
 	// when not the painter's (canvasOffscreen).
 	pixelScale float32
+	// bezier is scratch input for addGeometry, kept on the player so its
+	// address does not escape at each cubic segment.
+	bezier bezierSegment
 }
 
 // changedCanvases draws again what the bound arguments of canvases
@@ -551,44 +554,65 @@ func (c *canvasPlayer) geometry(evenOdd bool) *comObject {
 	if evenOdd {
 		mode = d2dFillAlternate
 	}
-	return c.p.pathGeometry(mode, func(sink *comObject) {
-		open := false
-		var start pointF
-		for i := range c.path {
-			s := &c.path[i]
-			switch s.kind {
-			case segMove:
-				if open {
-					sink.call(sinkEndFigure, d2dFigureOpen)
-				}
-				start = s.pts[0]
-				sink.callPoint(sinkBeginFigure, start.x, start.y, d2dFigureFilled)
-				open = true
-			case segLine:
-				if open {
-					sink.call(sinkAddLines, uintptr(unsafe.Pointer(&s.pts[0])), 1)
-				}
-			case segCubic:
-				if open {
-					b := bezierSegment{s.pts[0], s.pts[1], s.pts[2]}
-					sink.call(sinkAddBeziers, uintptr(unsafe.Pointer(&b)), 1)
-				}
-			case segClose:
-				if open {
-					sink.call(sinkEndFigure, d2dFigureClosed)
-					open = false
-					// What follows a close starts where the figure did.
-					if i+1 < len(c.path) && c.path[i+1].kind != segMove {
-						sink.callPoint(sinkBeginFigure, start.x, start.y, d2dFigureFilled)
-						open = true
-					}
+	p := c.p
+	var path, sink *comObject
+	if failed(p.g.factory.call(d2dFactoryCreatePathGeometry, uintptr(unsafe.Pointer(&path)))) {
+		return nil
+	}
+	if failed(path.call(pathOpen, uintptr(unsafe.Pointer(&sink)))) {
+		path.release()
+		return nil
+	}
+	sink.call(sinkSetFillMode, mode)
+	c.addGeometry(sink)
+	hr := sink.call(sinkClose)
+	sink.release()
+	if failed(hr) {
+		path.release()
+		return nil
+	}
+	return path
+}
+
+// addGeometry fills sink with c.path, keeping the bezier input in c so its
+// address does not escape and allocate on every cubic segment.
+func (c *canvasPlayer) addGeometry(sink *comObject) {
+	open := false
+	var start pointF
+	for i := range c.path {
+		s := &c.path[i]
+		switch s.kind {
+		case segMove:
+			if open {
+				sink.call(sinkEndFigure, d2dFigureOpen)
+			}
+			start = s.pts[0]
+			sink.callPoint(sinkBeginFigure, start.x, start.y, d2dFigureFilled)
+			open = true
+		case segLine:
+			if open {
+				sink.call(sinkAddLines, uintptr(unsafe.Pointer(&s.pts[0])), 1)
+			}
+		case segCubic:
+			if open {
+				c.bezier = bezierSegment{s.pts[0], s.pts[1], s.pts[2]}
+				sink.call(sinkAddBeziers, uintptr(unsafe.Pointer(&c.bezier)), 1)
+			}
+		case segClose:
+			if open {
+				sink.call(sinkEndFigure, d2dFigureClosed)
+				open = false
+				// What follows a close starts where the figure did.
+				if i+1 < len(c.path) && c.path[i+1].kind != segMove {
+					sink.callPoint(sinkBeginFigure, start.x, start.y, d2dFigureFilled)
+					open = true
 				}
 			}
 		}
-		if open {
-			sink.call(sinkEndFigure, d2dFigureOpen)
-		}
-	})
+	}
+	if open {
+		sink.call(sinkEndFigure, d2dFigureOpen)
+	}
 }
 
 // color applies the global alpha to col.

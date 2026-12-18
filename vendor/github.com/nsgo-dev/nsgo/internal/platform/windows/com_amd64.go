@@ -4,6 +4,7 @@ package windows
 
 import (
 	"math"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -25,11 +26,23 @@ func callProcF(fn uintptr, floats uint32, args ...uintptr) uintptr {
 	return r
 }
 
+var callPointBufs = sync.Pool{New: func() any { return new([16]uintptr) }}
+
 // callPoint calls method with a D2D1_POINT_2F by value first, which x64
 // passes in one register, then args.
 //
 //go:uintptrescapes
 func (o *comObject) callPoint(method int, x, y float32, args ...uintptr) uintptr {
+	n := len(args) + 2
+	if n <= 16 {
+		p := callPointBufs.Get().(*[16]uintptr)
+		p[0] = uintptr(unsafe.Pointer(o))
+		p[1] = f32(x) | f32(y)<<32
+		copy(p[2:n], args)
+		r, _, _ := syscall.SyscallN(o.vtbl[method], p[:n]...)
+		callPointBufs.Put(p)
+		return r
+	}
 	var buf [8]uintptr
 	all := append(buf[:0], f32(x)|f32(y)<<32)
 	return o.call(method, append(all, args...)...)
