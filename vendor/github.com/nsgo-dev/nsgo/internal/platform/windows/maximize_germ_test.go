@@ -43,8 +43,8 @@ func TestGermMaximizeGrowsTheTerminal(t *testing.T) {
 				return core.View{
 					Style: core.Style{Direction: core.Column, Width: core.Pct(100), Height: core.Pct(100)},
 					Children: []core.Node{
-						core.View{Style: core.Style{Height: core.Pt(max(40, desktop.TitleBar(cx).Top)), FlexShrink: 0}},
-						core.View{Style: core.Style{Direction: core.Column, Width: core.Pct(100), FlexGrow: 1, FlexShrink: 1},
+						core.View{Style: core.Style{Height: core.Pt(max(40, desktop.TitleBar(cx).Top)), FlexShrink: core.NoShrink}},
+						core.View{Style: core.Style{Direction: core.Column, Width: core.Pct(100), FlexGrow: 1, FlexShrink: core.Shrink(1)},
 							Children: []core.Node{terminal.View{Terminal: term, TestID: "terminal", Style: core.Style{
 								Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0),
 							}}}},
