@@ -35,6 +35,8 @@ $ ./germ.exe -selfcheck
 
 ## 2026-12-18：TUI 刷新时的堆分配
 
+上游 issue 候选与本地剩余优化清单见 [docs/memory-audit.md](memory-audit.md)。
+
 **症状**：tmux / opencode / btop 这类 TUI 在刷新时，Germ 的 `heap_sys` 到 200 MB 左右，GC 持续跑；
 而 `heap_alloc` 只有 3 MB 上下，滚动缓冲并不在堆上反复分配。
 
