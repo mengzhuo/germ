@@ -49,7 +49,8 @@ stats 里同时记录堆计数、`num_gc`、`total_alloc`、canvas pool 的 hits
 | 16:21（BindCanvas / setDrawing 保留缓冲） | 205 MB | 10.34 GB | 224 | 2329 | Drawing.op 3.07 GB、withPath 2.94 GB、captureInto 1.04 GB |
 | 16:24（canvas pool 从 4 扩到 8） | 234.4 MB | 6.20 GB | 123 | 3073 | Path.op 1.46 GB、captureInto 1.42 GB、CanvasOps 0.58 GB |
 | 16:35（rect Path 复用、BufferedTracker、slotless CanvasOps） | 188.2 MB | 2.52 GB | 59 | 3496 | 转到 Windows Direct2D 播放路径 |
-| 16:58（callPoint 池化、去 geometry 闭包；`redrawRate=10`） | **112.7 MB** | **668 MB** | 55 | 406 | addGeometry 66 MB、Screen.HistoryRow 61 MB、brush 52.5 MB |
+| 16:58（callPoint 池化、去 geometry 闭包；`redrawRate=10`） | 112.7 MB | 668 MB | 55 | 406 | addGeometry 66 MB、Screen.HistoryRow 61 MB、brush 52.5 MB |
+| 17:11（固定参数 call、brush/pushLayer/geometry scratch、HistoryRowRef） | **100.1 MB** | **371 MB** | 28 | 385 | Drawing.op 57.8 MB、withPath 33.4 MB、changedCanvases.func1 24.4 MB、brush 23 MB |
 
 关键根因都与滚动缓冲无关，是每帧重建的绘制中间对象：
 
@@ -71,9 +72,16 @@ stats 里同时记录堆计数、`num_gc`、`total_alloc`、canvas pool 的 hits
 - `redrawRate` 设置（2–240 Hz，默认 60，最低 2）：每次输出触发的 `view.draw` 按间隔排队，间隔内的输出合并等待；
   view 首次 layout 之前的请求仍然立即重绘。10 Hz 下重绘次数从 3496 降到 406。
 
-以上为已实现的分配修复；**最后这组（固定参数 call、brush/pushLayer scratch、geometry scratch、HistoryRowRef）的整段运行 profile 尚未复测**。
-已测：`go test -count=1 -p 1 ./...`、vendored 终端 / vt / windows / driver 测试、`go vet ./...`。
-## 2026-12-07：发布产物的体积
+17:11 复测证实这组带来的分配下降：`total_alloc` 668 → 371 MB，`num_gc` 55 → 28；
+`addGeometry`（66 MB）和 `Screen.HistoryRow`（61 MB）已经不在 top，`brush` 52.5 → 23 MB，`pushLayerRaw`/geometry 也消失。
+
+**但用户的任务管理器峰值仍是 128 MB**。这是下一个问题：17:11 的 `heap_alloc` 只有 2.95 MB，`heap_idle` 95.3 MB，
+`heap_released` 只有 18.9 MB——Go 运行时仍握着 76 MB 已空闲的 span 没有还给系统；`heap_sys` 只从 112.7 降到 100.1 MB。
+继续削 `total_alloc` 不会让已经长出来的高水位自动下降。因此入口处加了 Go 软内存上限：
+`debug.SetMemoryLimit(64 << 20)`（环境已设 GOMEMLIMIT 时尊重用户值），让 runtime 在接近上限时更积极地 GC 和 scavenge。
+`writeHeapSnapshot` 的 stats 增加 `memory_limit=` 字段。**设置 64 MiB 后的整段运行峰值未测**，等下一次 `-memprofile`。
+
+已测：`go test -count=1 -p 1 ./...`、vendored 终端 / vt / windows / driver 测试、`go vet ./...`。## 2026-12-07：发布产物的体积
 
 `dist/Germ.exe` 已经是符号剥离后的产物：nsgo 的 build 命令固定带 `-trimpath -buildvcs=false` 与
 `-s -w`（`cmd/nsgo/commands.go`），产物里 `.symtab` 为 0、没有 DWARF。实测再压缩的余地：
