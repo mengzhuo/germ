@@ -58,6 +58,9 @@ type View struct {
 	Padding Padding
 	// PaddingColor chooses the background outside the grid.
 	PaddingColor PaddingColor
+	// RedrawRate caps output-driven redraws per second; zero leaves them
+	// uncapped. A write that misses the current slot waits for the next.
+	RedrawRate int
 	// MinimumContrast is the minimum text-to-cell contrast ratio, 1 to
 	// 21. Zero preserves colors. Graphics, emoji and images are unchanged.
 	MinimumContrast float64
@@ -206,16 +209,15 @@ func (p View) Render(cx *core.Scope) core.Node {
 		v.bindClipboard()
 		draw := func() {
 			if !v.pending.Swap(true) {
-				cx.Post(func() {
-					if v.lastSize == (core.Size{}) {
-						v.pending.Store(false)
-					}
-					v.rev.Update(func(n int) int { return n + 1 })
-				})
+				cx.Post(v.redrawRequested)
 			}
 		}
 		v.t.draw.Store(&draw)
 		cx.Cleanup(func() {
+			if v.redrawTimer != nil {
+				v.redrawTimer.Stop()
+				v.redrawTimer = nil
+			}
 			v.t.draw.CompareAndSwap(&draw, nil)
 			v.t.mu.Lock()
 			if v.gesture != nil {
@@ -269,6 +271,34 @@ func (p View) Render(cx *core.Scope) core.Node {
 	}
 }
 
+// redrawRequested runs on the graph goroutine when a terminal write asks for
+// a frame. It drops the request into a free RedrawRate slot, or waits for the
+// next one while pending keeps later writes coalesced.
+func (v *view) redrawRequested() {
+	if v.lastSize == (core.Size{}) {
+		// Before the first layout there is no slot to pace yet; keep the old
+		// restartable request so startup cannot wait half a second.
+		v.pending.Store(false)
+		v.rev.Update(func(n int) int { return n + 1 })
+		return
+	}
+	if rate := v.p.RedrawRate; rate > 0 && !v.lastRedraw.IsZero() {
+		if wait := time.Second/time.Duration(rate) - time.Since(v.lastRedraw); wait > 0 {
+			if v.redrawTimer == nil {
+				v.redrawTimer = time.AfterFunc(wait, func() {
+					v.cx.Post(func() {
+						v.redrawTimer = nil
+						v.redrawRequested()
+					})
+				})
+			}
+			return
+		}
+	}
+	v.lastRedraw = time.Now()
+	v.rev.Update(func(n int) int { return n + 1 })
+}
+
 // view is a View's state, on the engine's goroutine.
 type view struct {
 	graphics   []graphic
@@ -284,9 +314,13 @@ type view struct {
 	cx *core.Scope
 	// rev changes when the terminal asks for a frame; pending is a frame
 	// asked for and not yet posted.
-	rev       *core.Signal[int]
-	pending   atomic.Bool
-	clipboard *clipboardHost
+	rev     *core.Signal[int]
+	pending atomic.Bool
+	// lastRedraw and redrawTimer pace output-driven redraws to RedrawRate.
+	// They are touched only on the graph goroutine.
+	lastRedraw  time.Time
+	redrawTimer *time.Timer
+	clipboard   *clipboardHost
 	// sink is what the sink holds, composing what an input method
 	// composes in it, and sent the sink's text the program has.
 	sink, composing *core.Signal[string]

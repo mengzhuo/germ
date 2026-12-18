@@ -196,6 +196,12 @@ func TestEverySettingsControl(t *testing.T) {
 	if got := a.config().FrameRate; got != 120 {
 		t.Errorf("frame rate = %d, want 120", got)
 	}
+	app.Clear("id:set-redraw-rate")
+	app.Type("id:set-redraw-rate", "2")
+	app.Submit("id:set-redraw-rate")
+	if got := a.config().RedrawRate; got != 2 {
+		t.Errorf("redraw rate = %d, want 2", got)
+	}
 	app.Clear("id:set-contrast")
 	app.Type("id:set-contrast", "7")
 	app.Submit("id:set-contrast")
@@ -283,6 +289,7 @@ func TestEverySettingsControl(t *testing.T) {
 		{"hide scrollbar", loaded.HideScrollbar, true},
 		{"scrollback", loaded.Scrollback, 32000},
 		{"frame rate", loaded.FrameRate, 120},
+		{"redraw rate", loaded.RedrawRate, 2},
 		{"wheel speed", loaded.WheelSpeed, 2.5},
 		{"wheel direction", loaded.WheelDirection, "inverted"},
 		{"cursor image", loaded.CursorImage, ""},

@@ -455,6 +455,13 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 								func(c *config.Config, v float64) { c.FrameRate = int(v) }),
 						},
 						{
+							ID: "redraw-rate", Title: m.RedrawRate, Description: m.RedrawRateNote,
+							Keywords: []string{"redraw", "refresh", "rate", "hz", "终端", "刷新率"},
+							Control: number("redraw-rate", m.RedrawRate, config.RedrawRateMin, config.RedrawRateMax, 1,
+								func() float64 { return float64(a.configLive().RedrawRate) },
+								func(c *config.Config, v float64) { c.RedrawRate = int(v) }),
+						},
+						{
 							ID: "scrollback", Title: m.Scrollback, Description: m.ScrollbackNote + " " + m.NewSessionsNote,
 							Keywords: []string{"scrollback", "回滚"},
 							Control: number("scrollback", m.Scrollback, 1, 200, 1,

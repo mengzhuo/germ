@@ -105,6 +105,8 @@ type SettingsText struct {
 	Scrollback            string
 	FrameRate             string
 	FrameRateNote         string
+	RedrawRate            string
+	RedrawRateNote        string
 	WheelSpeed            string
 	WheelSpeedNote        string
 	WheelDirection        string
@@ -230,6 +232,8 @@ var english = Messages{
 		MoveDown:              "Move down",
 		FrameRate:             "Frame rate",
 		FrameRateNote:         "Frames drawn a second: 30, 60 or 120. The display caps it.",
+		RedrawRate:            "Terminal refresh rate",
+		RedrawRateNote:        "Most terminal redraws a second (2–240 Hz). Dense output is coalesced into the next slot.",
 		WheelSpeed:            "Wheel speed",
 		WheelSpeedNote:        "Scrolling multiplier for the mouse wheel and touchpad; 1 is the normal speed.",
 		WheelDirection:        "Wheel direction",
@@ -354,6 +358,8 @@ var chinese = Messages{
 		MoveDown:              "下移",
 		FrameRate:             "渲染帧率",
 		FrameRateNote:         "每秒绘制的帧数：30 / 60 / 120，超过显示器刷新率不会有额外效果。",
+		RedrawRate:            "终端刷新率",
+		RedrawRateNote:        "终端输出每秒最多重绘几次（2–240 Hz）；更密集的输出会合并到下一帧。",
 		WheelSpeed:            "滚轮速度",
 		WheelSpeedNote:        "鼠标滚轮与触控板滚动的倍率；1 为正常速度。",
 		WheelDirection:        "滚轮方向",

@@ -325,6 +325,7 @@ func (a *App) terminalView(tb *tab, term *terminal.Terminal) core.Node {
 		Padding:         padding(cfg.Padding),
 		MinimumContrast: cfg.MinimumContrast,
 		Glow:            float32(cfg.Glow) / 100,
+		RedrawRate:      cfg.RedrawRate,
 		HideIndicator:   cfg.HideScrollbar,
 		CopyOnSelect:    cfg.CopyOnSelect,
 		// OSC 52 lets tmux, vim and remote programs copy through Germ.

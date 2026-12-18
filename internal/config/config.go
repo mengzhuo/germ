@@ -40,6 +40,12 @@ const (
 	FrameRateMin = 15
 	FrameRateMax = 240
 
+	// RedrawRateDefault is the most terminal redraws a second a session asks
+	// for; RedrawRateMin and RedrawRateMax bound the setting.
+	RedrawRateDefault = 60
+	RedrawRateMin     = 2
+	RedrawRateMax     = 240
+
 	// WheelSpeedDefault is the multiplier for wheel and touchpad scrolling;
 	// WheelSpeedMin and WheelSpeedMax bound it.
 	WheelSpeedDefault = 1.0
@@ -165,6 +171,8 @@ type Config struct {
 	Scrollback int `json:"scrollback,omitempty"`
 	// FrameRate caps the frames drawn a second; the display caps it too.
 	FrameRate int `json:"frameRate,omitempty"`
+	// RedrawRate caps terminal redraw requests a second; zero restores the default.
+	RedrawRate int `json:"redrawRate,omitempty"`
 	// WheelSpeed scales wheel and touchpad scrolling; 1 is the normal rate.
 	WheelSpeed float64 `json:"wheelSpeed,omitempty"`
 	// WheelDirection is "normal" or "inverted".
@@ -267,6 +275,7 @@ func Default() Config {
 		Padding:         Padding{X: 6, Y: 4},
 		Scrollback:      ScrollbackLinesDefault,
 		FrameRate:       FrameRateDefault,
+		RedrawRate:      RedrawRateDefault,
 		WheelSpeed:      WheelSpeedDefault,
 		WheelDirection:  WheelDirectionNormal,
 		MCPEnabled:      true,
@@ -374,6 +383,10 @@ func (c *Config) Normalize() {
 		c.FrameRate = def.FrameRate
 	}
 	c.FrameRate = min(max(c.FrameRate, FrameRateMin), FrameRateMax)
+	if c.RedrawRate <= 0 {
+		c.RedrawRate = def.RedrawRate
+	}
+	c.RedrawRate = min(max(c.RedrawRate, RedrawRateMin), RedrawRateMax)
 	if c.WheelSpeed <= 0 || math.IsNaN(c.WheelSpeed) || math.IsInf(c.WheelSpeed, 0) {
 		c.WheelSpeed = def.WheelSpeed
 	}

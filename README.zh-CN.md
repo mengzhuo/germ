@@ -294,6 +294,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
   "glow": 0,
   "scrollback": 10000,
   "frameRate": 60,
+  "redrawRate": 60,
   "wheelSpeed": 1,
   "wheelDirection": "normal",
   "mcpEnabled": true,
@@ -329,6 +330,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
 | `glow` | 0–100 | 文字辉光强度，0 关闭 |
 | `scrollback` | 行 | 默认 10000 行；任何宽度下都是这个行数。旧版按字节写的文件会在加载时按 120 列换算 |
 | `frameRate` | 30–240 Hz | 每秒最多画多少帧，默认 60；显示器刷新率仍是上限，改完下次启动生效 |
+| `redrawRate` | 2–240 Hz | 终端输出触发的重绘上限，默认 60；低于这个间隔的输出会合并，最低 2 Hz，立即生效 |
 | `wheelSpeed` | 0.1–10 | 滚轮与触控板滚动倍率，默认 1；滚轮、触控板、普通回滚和鼠标上报程序都生效，立即生效 |
 | `wheelDirection` | `normal` `inverted` | 滚轮方向，默认 `normal`；`inverted` 反向，立即生效 |
 | `mcpEnabled` | 布尔 | 外部控制开关，默认 `true`；改完下次启动生效 |
