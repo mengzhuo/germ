@@ -51,7 +51,9 @@ type canvasCache struct {
 // setDrawing takes v's new drawing.
 func (c *canvasCache) setDrawing(d *driver.Drawing) {
 	c.release()
-	c.drawing, c.split, c.atlas, c.mixes, c.shaded, c.last = d, driver.CanvasSplit{}, false, false, false, nil
+	c.drawing, c.split, c.atlas, c.mixes, c.shaded = d, driver.CanvasSplit{}, false, false, false
+	clear(c.last)
+	c.last = c.last[:0]
 	if d == nil {
 		return
 	}

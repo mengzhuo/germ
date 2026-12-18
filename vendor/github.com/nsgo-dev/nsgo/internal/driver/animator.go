@@ -758,7 +758,24 @@ func (a *Animator) BindCanvas(view NodeID, slots []DrawSlot) {
 		delete(a.canvases, view)
 		return
 	}
-	a.canvases[view] = &acanvas{slots: slots, nums: make([]float64, len(slots)), cols: make([]Color, len(slots))}
+	c := a.canvases[view]
+	if c == nil {
+		c = &acanvas{}
+		a.canvases[view] = c
+	}
+	// A redraw replaces the slots; keep c.ops, the previous recording's
+	// argument-applied copy, so CanvasOps can reuse its capacity.
+	c.slots = slots
+	c.nums = c.nums[:0]
+	c.cols = c.cols[:0]
+	if cap(c.nums) < len(slots) {
+		c.nums = make([]float64, len(slots))
+		c.cols = make([]Color, len(slots))
+	} else {
+		c.nums = c.nums[:len(slots)]
+		c.cols = c.cols[:len(slots)]
+	}
+	c.sent = false
 	a.canvasesStale = true
 }
 
