@@ -18,10 +18,10 @@ func menuIDVisible(items []string, id string) bool {
 	return false
 }
 
-// menuEditorOrder lists visible actions in configured order, then hidden defaults.
+// menuEditorOrder lists visible actions in configured order, then every hidden built-in action.
 func menuEditorOrder(cfg config.Config) []string {
 	out := append([]string(nil), cfg.MenuItems...)
-	for _, id := range config.DefaultMenuItems() {
+	for _, id := range config.AllMenuItems() {
 		if !menuIDVisible(out, id) {
 			out = append(out, id)
 		}
@@ -120,7 +120,7 @@ func (a *App) menuSettingsEditor(m messages.SettingsText) core.Node {
 		for _, action := range actions {
 			byID[action.id] = action
 		}
-		rows := make([]core.Node, 0, len(config.DefaultMenuItems()))
+		rows := make([]core.Node, 0, len(config.AllMenuItems()))
 		visibleIndex := 0
 		for _, id := range menuEditorOrder(cfg) {
 			action := byID[id]

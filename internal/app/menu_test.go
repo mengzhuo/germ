@@ -39,7 +39,7 @@ func TestMenuAllowedForMouseCapture(t *testing.T) {
 func TestMenuActionRegistryMatchesConfig(t *testing.T) {
 	a := New(Options{Config: config.Default()})
 	actions := a.menuActions(&tab{})
-	if got, want := actionIDs(actions), config.DefaultMenuItems(); !reflect.DeepEqual(got, want) {
+	if got, want := actionIDs(actions), config.AllMenuItems(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("registry IDs = %v, want %v", got, want)
 	}
 	for _, action := range actions {

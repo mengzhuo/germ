@@ -41,6 +41,7 @@ func testContextMenuLifecycle(t *testing.T, style string) {
 	}
 	cfg := config.Default()
 	cfg.MenuStyle = style
+	cfg.MenuItems = config.AllMenuItems()
 	a := New(Options{Config: cfg, Shell: uiShell(t), Dir: "."})
 	t.Cleanup(a.Close)
 	app := nsgotest.Start(t, a.Root,
@@ -48,7 +49,7 @@ func testContextMenuLifecycle(t *testing.T, style string) {
 		nsgotest.Size(1200, 800))
 	app.WaitUntil(15*time.Second, func() bool { return app.Exists("id:terminal") })
 	app.RightClick("id:terminal")
-	for _, id := range config.DefaultMenuItems() {
+	for _, id := range config.AllMenuItems() {
 		app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:germ-menu-" + id) })
 	}
 	if style == config.MenuStyleRadial {

@@ -116,7 +116,10 @@ func TestThemeNameFor(t *testing.T) {
 // TestMenuHasTheTerminalsActions checks the styled secondary-click menu:
 // its groups, icons, the session's actions and the settings panel's way in.
 func TestMenuHasTheTerminalsActions(t *testing.T) {
-	a := New(Options{Config: config.Default(), Shell: shell.Shell{Name: "Bash"}})
+	cfg := config.Default()
+	cfg.MenuStyle = config.MenuStyleList
+	cfg.MenuItems = config.AllMenuItems()
+	a := New(Options{Config: cfg, Shell: shell.Shell{Name: "Bash"}})
 	node := a.menu(&tab{ref: &terminal.Ref{}}, terminal.View{})
 	cm, ok := node.(ui.ContextMenu)
 	if !ok {
@@ -165,7 +168,9 @@ func TestMenuHasTheTerminalsActions(t *testing.T) {
 // TestMenuCopyNeedsASelection checks that copy is disabled with nothing
 // selected, as a terminal's is.
 func TestMenuCopyNeedsASelection(t *testing.T) {
-	a := New(Options{Config: config.Default(), Shell: shell.Shell{Name: "Bash"}})
+	cfg := config.Default()
+	cfg.MenuStyle = config.MenuStyleList
+	a := New(Options{Config: cfg, Shell: shell.Shell{Name: "Bash"}})
 	cm := a.menu(&tab{ref: &terminal.Ref{}}, terminal.View{}).(ui.ContextMenu)
 	for _, child := range cm.Children {
 		item, ok := child.(ui.MenuItem)

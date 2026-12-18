@@ -547,6 +547,7 @@ func startRadialUI(t *testing.T) (*App, *nsgotest.App) {
 	}
 	cfg := config.Default()
 	cfg.MenuStyle = config.MenuStyleRadial
+	cfg.MenuItems = config.AllMenuItems()
 	a := New(Options{Config: cfg, Shell: uiShell(t), Dir: "."})
 	t.Cleanup(a.Close)
 	app := nsgotest.Start(t, a.Root, nsgotest.Environment(core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop}), nsgotest.Size(1200, 800))
@@ -554,6 +555,29 @@ func startRadialUI(t *testing.T) (*App, *nsgotest.App) {
 	app.RightClick("id:terminal")
 	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:germ-menu-canvas") })
 	return a, app
+}
+
+// A new installation opens the radial menu with only the four default actions.
+func TestDefaultMenuIsRadialWithFourActions(t *testing.T) {
+	t.Helper()
+	if err := terminal.Load(); err != nil {
+		t.Skipf("the emulator does not load here: %v", err)
+	}
+	a := New(Options{Config: config.Default(), Shell: uiShell(t), Dir: "."})
+	t.Cleanup(a.Close)
+	app := nsgotest.Start(t, a.Root, nsgotest.Environment(core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop}), nsgotest.Size(1200, 800))
+	app.WaitUntil(15*time.Second, func() bool { return app.Exists("id:terminal") })
+	app.RightClick("id:terminal")
+	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:germ-menu-canvas") })
+	defaults := config.DefaultMenuItems()
+	for _, id := range defaults {
+		app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:germ-menu-" + id) })
+	}
+	for _, id := range config.AllMenuItems() {
+		if !menuIDVisible(defaults, id) && app.Exists("id:germ-menu-"+id) {
+			t.Errorf("default menu shows %s", id)
+		}
+	}
 }
 
 func canvasNodeCenter(t *testing.T, app *nsgotest.App, id string) core.Point {
@@ -594,7 +618,7 @@ func radialSurfaceFills(t *testing.T, app *nsgotest.App) []core.Color {
 			recorded = append(recorded, op.Color)
 		}
 	}
-	sectors := len(config.DefaultMenuItems())
+	sectors := len(config.AllMenuItems())
 	// The center records its base and hover colors separately when hovered.
 	if len(recorded) != 2*sectors+2 && len(recorded) != 2*sectors+3 {
 		t.Fatalf("recorded %d fill colors, want %d or %d", len(recorded), 2*sectors+2, 2*sectors+3)
@@ -621,7 +645,7 @@ func TestRadialHoverAndPressedFillsStayOpaque(t *testing.T) {
 		}
 		return fills
 	}
-	if got := assertOpaque("initial center hover")[len(config.DefaultMenuItems())]; got != palette.Hover.Over(palette.Raised) {
+	if got := assertOpaque("initial center hover")[len(config.AllMenuItems())]; got != palette.Hover.Over(palette.Raised) {
 		t.Fatalf("center hover = %08x, want lightly mixed opaque color %08x", uint32(got), uint32(palette.Hover.Over(palette.Raised)))
 	}
 	point := canvasNodeCenter(t, app, "germ-menu-new-tab")
@@ -647,7 +671,7 @@ func TestRadialHoverAndPressedFillsStayOpaque(t *testing.T) {
 
 func TestRadialCanvasNodesAndCenterClose(t *testing.T) {
 	a, app := startRadialUI(t)
-	for _, id := range config.DefaultMenuItems() {
+	for _, id := range config.AllMenuItems() {
 		view := app.Find("id:germ-menu-" + id)
 		if view.Node == nil || view.Node.Role != core.RoleMenuItem || view.Node.Label == "" {
 			t.Errorf("%s has invalid accessibility node %+v", id, view.Node)
@@ -690,7 +714,7 @@ func TestRadialArrowTabEnterAndSpace(t *testing.T) {
 	// A key event can land a pass after the press returns on a loaded
 	// machine, so wait for its effect rather than read it at once.
 	app.WaitUntil(2*time.Second, func() bool { return app.Find("id:germ-menu-new-tab").Node.Selected })
-	for range config.DefaultMenuItems() {
+	for range config.AllMenuItems() {
 		app.Key("right")
 	}
 	if !app.Find("id:germ-menu-new-tab").Node.Selected {
@@ -743,6 +767,7 @@ func TestRadialTinyWindowKeepsEveryActionKeyboardReachable(t *testing.T) {
 	}
 	cfg := config.Default()
 	cfg.MenuStyle, cfg.RadialSize = config.MenuStyleRadial, 560
+	cfg.MenuItems = config.AllMenuItems()
 	a := New(Options{Config: cfg, Shell: uiShell(t), Dir: "."})
 	t.Cleanup(a.Close)
 	app := nsgotest.Start(t, a.Root, nsgotest.Environment(core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop}), nsgotest.Size(180, 140))
@@ -750,7 +775,7 @@ func TestRadialTinyWindowKeepsEveryActionKeyboardReachable(t *testing.T) {
 	app.RightClick("id:terminal")
 	app.WaitUntil(2*time.Second, func() bool { return app.Exists("id:germ-menu-radial") })
 	app.Focus("id:germ-menu-input")
-	for i, id := range config.DefaultMenuItems() {
+	for i, id := range config.AllMenuItems() {
 		app.Key("down")
 		if !app.Find("id:germ-menu-" + id).Node.Selected {
 			t.Fatalf("action %d %s is not keyboard reachable", i, id)
@@ -762,7 +787,9 @@ func TestRadialTinyWindowKeepsEveryActionKeyboardReachable(t *testing.T) {
 
 func startRadialOverlayForMotion(t *testing.T) (*App, *nsgotest.App) {
 	t.Helper()
-	a := New(Options{Config: config.Default(), Open: func(o terminal.Options) (Session, error) {
+	cfg := config.Default()
+	cfg.MenuItems = config.AllMenuItems()
+	a := New(Options{Config: cfg, Open: func(o terminal.Options) (Session, error) {
 		return &fakeSession{lastOpt: o}, nil
 	}})
 	t.Cleanup(a.Close)

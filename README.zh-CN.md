@@ -152,7 +152,7 @@ germ -config path.json   用别的配置文件
 设为 `ignore` 才把中键交给程序（此时程序会按 mouse reporting 收到它）。
 
 **右键**默认是 Germ 自己的菜单；程序启用 mouse reporting（tmux、vim、opencode 这类 TUI）时，右键先归程序：圆盘样式按住 **Shift+右键**才打开 Germ 的菜单，列表样式此时不打开（需要菜单可切到圆盘样式）。`rightClick` 改成 `paste` / `copy` / `copy-or-paste` / `ignore` 则换成一个动作。
-`menuStyle` 可选 `list`（默认）或 `radial`。空间足够时，圆形菜单以此次右键点为圆心，十项默认等角排列，
+`menuStyle` 可选 `radial`（默认）或 `list`。新安装默认只显示复制、粘贴、全选、清屏，其余内置操作可在设置里开启。空间足够时，圆形菜单以此次右键点为圆心，已配置的操作等角排列，
 图标和名称位于一体式扇区内，中心 X、外部点击或 Escape 关闭；方向键循环操作，Tab 包含中心按钮。
 `menuItems` 按给定顺序列出要显示的内置 ID，未知和重复项会剔除，空结果恢复默认；隐藏项不会自动补回。
 `radialSize` 是圆盘的用户最小外径，默认 230 点，配置范围 1–560；几何层把最小外半径提升到当前终端字号，图标、文字和内边距仍可继续撑大实际外径，因此实际外径可以超过 560 点。默认 13 点字号下实际外径为 230 点。它只影响圆形样式。右键点始终是圆心，靠近边缘时只保留窗口内的可见角度，
@@ -185,8 +185,8 @@ germ -config path.json   用别的配置文件
 光标、回滚缓冲、Shell 路径这类会话创建时才读取的项标注了「对新会话生效」。
 面板里改和手改 JSON 等价，未知值与越界数字同样会被自愈规则夹回合法范围。
 
-「终端」分类可设置滚轮速度与方向、选中后自动复制和中键行为；「右键」后可选择菜单样式、调整圆盘大小和内边距、显示或隐藏十个内置操作、上移/下移可见项并恢复默认操作。
-隐藏项仍留在编辑器中；显示后可排序。恢复默认只还原操作及顺序，不改变菜单样式、圆盘大小、内边距或右键行为。
+「终端」分类可设置滚轮速度与方向、选中后自动复制和中键行为；「右键」后可选择菜单样式、调整圆盘大小和内边距、显示或隐藏十个内置操作（默认只开启复制、粘贴、全选、清屏）、上移/下移可见项并恢复默认操作。
+隐藏项仍留在编辑器中；显示后可排序。恢复默认还原操作及顺序（复制、粘贴、全选、清屏），不改变菜单样式、圆盘大小、内边距或右键行为。
 所有修改立即保存并生效。
 
 ## MCP 外部控制
@@ -285,7 +285,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
   "copyOnSelect": true,
   "middleClick": "paste",
   "menuStyle": "radial",
-  "menuItems": ["new-tab", "close-tab", "copy", "paste", "select-all", "clear", "zoom-in", "zoom-out", "zoom-reset", "settings"],
+  "menuItems": ["copy", "paste", "select-all", "clear"],
   "radialSize": 230,
   "radialPadding": 8,
   "padding": { "x": 6, "y": 4 },
@@ -319,8 +319,8 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
 | `copyOnSelect` | 布尔 | 默认 `true`；旧配置省略也为 `true`，显式 `false` 会保留 |
 | `clipboardWrite` | 布尔 | 默认 `true`：允许程序用 OSC 52 写系统剪贴板（tmux/vim/ssh 里的复制）；关掉则只有终端自己的选区会进剪贴板 |
 | `middleClick` | `paste` `ignore` | 默认 `paste`；mouse reporting 优先，Shift 中键绕过上报 |
-| `menuStyle` | `list` `radial` | 仅 `rightClick=menu` 时有效，默认 `list` |
-| `menuItems` | 内置操作 ID 数组 | 显示与顺序；未知/重复剔除，空结果恢复默认 |
+| `menuStyle` | `list` `radial` | 仅 `rightClick=menu` 时有效，默认 `radial` |
+| `menuItems` | 内置操作 ID 数组 | 显示与顺序；默认 copy、paste、select-all、clear，未知/重复剔除，空结果恢复默认 |
 | `radialSize` | 1–560 点 | 用户最小外径，默认 230；最小外半径随当前字号，内容和 padding 可继续扩展，0 恢复默认，手工值不吸附 |
 | `radialPadding` | 0–64 点 | 扇区内容的最小留白，默认 8；0 合法并持久化，有限越界值夹回范围，NaN／Inf 回退默认 |
 | `padding.x` / `y` | 点 | 网格外留白 |

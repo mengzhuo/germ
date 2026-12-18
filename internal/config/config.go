@@ -67,10 +67,20 @@ var menuItemIDs = []string{
 	"zoom-in", "zoom-out", "zoom-reset", "settings",
 }
 
-// DefaultMenuItems returns the built-in actions in their original order.
+// defaultMenuItemIDs is the menu a new installation shows. The other
+// built-in actions stay available in the menu editor.
+var defaultMenuItemIDs = []string{"copy", "paste", "select-all", "clear"}
+
+// AllMenuItems returns every built-in action in its canonical order.
+// The copy keeps a caller from changing the shared list.
+func AllMenuItems() []string {
+	return append([]string(nil), menuItemIDs...)
+}
+
+// DefaultMenuItems returns the actions a new installation shows, in order.
 // The copy keeps a caller from changing later defaults.
 func DefaultMenuItems() []string {
-	return append([]string(nil), menuItemIDs...)
+	return append([]string(nil), defaultMenuItemIDs...)
 }
 
 // ValidMenuItem reports whether id names a built-in menu action.
@@ -250,7 +260,7 @@ func Default() Config {
 		CopyOnSelect:    true,
 		ClipboardWrite:  true,
 		MiddleClick:     "paste",
-		MenuStyle:       MenuStyleList,
+		MenuStyle:       MenuStyleRadial,
 		MenuItems:       DefaultMenuItems(),
 		RadialSize:      RadialSizeDefault,
 		RadialPadding:   RadialPaddingDefault,

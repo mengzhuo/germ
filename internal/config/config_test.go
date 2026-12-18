@@ -165,21 +165,21 @@ func TestNormalizeKeepsKnownChoices(t *testing.T) {
 
 func TestRadialMenuDefaults(t *testing.T) {
 	cfg := Default()
-	if cfg.Version != 1 || cfg.MenuStyle != MenuStyleList || cfg.RadialSize != 230 || cfg.RadialPadding != 8 {
+	if cfg.Version != 1 || cfg.MenuStyle != MenuStyleRadial || cfg.RadialSize != 230 || cfg.RadialPadding != 8 {
 		t.Fatalf("defaults = version %d, style %q, size %v, padding %v", cfg.Version, cfg.MenuStyle, cfg.RadialSize, cfg.RadialPadding)
 	}
-	want := []string{
-		"new-tab", "close-tab", "copy", "paste", "select-all", "clear",
-		"zoom-in", "zoom-out", "zoom-reset", "settings",
-	}
+	want := []string{"copy", "paste", "select-all", "clear"}
 	if !reflect.DeepEqual(cfg.MenuItems, want) {
 		t.Fatalf("menu items = %v, want %v", cfg.MenuItems, want)
 	}
 	first := DefaultMenuItems()
 	first[0] = "settings"
 	second := DefaultMenuItems()
-	if second[0] != "new-tab" || cfg.MenuItems[0] != "new-tab" {
+	if second[0] != "copy" || cfg.MenuItems[0] != "copy" {
 		t.Fatal("a caller changed the shared default menu order")
+	}
+	if all := AllMenuItems(); len(all) != 10 || all[0] != "new-tab" || all[9] != "settings" {
+		t.Fatalf("all menu items = %v", all)
 	}
 }
 
@@ -214,8 +214,8 @@ func TestRadialMenuStyleAndSizeNormalize(t *testing.T) {
 		wantS string
 		wantN float64
 	}{
-		{style: "", size: 0, wantS: "list", wantN: 230},
-		{style: "pie", size: 100, wantS: "list", wantN: 100},
+		{style: "", size: 0, wantS: "radial", wantN: 230},
+		{style: "pie", size: 100, wantS: "radial", wantN: 100},
 		{style: "radial", size: 1, wantS: "radial", wantN: 1},
 		{style: "radial", size: 0.5, wantS: "radial", wantN: 1},
 		{style: "radial", size: -2, wantS: "radial", wantN: 1},
@@ -409,4 +409,3 @@ func TestScrollbackLegacyBytesBecomeLines(t *testing.T) {
 		t.Fatalf("a line count changed to %d", cfg.Scrollback)
 	}
 }
-

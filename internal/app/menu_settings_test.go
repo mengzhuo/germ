@@ -11,9 +11,11 @@ import (
 func TestMenuSettingsStyleSizeAndPersistence(t *testing.T) {
 	a, app, path := settingsControlApp(t)
 	page(app, "terminal")
-	if app.Enabled("id:set-radial-size") {
-		t.Fatal("radial size is enabled for list style")
+	if !app.Enabled("id:set-radial-size") {
+		t.Fatal("radial size is disabled for the default radial style")
 	}
+	choose(t, app, "set-menu-style", 0)
+	app.WaitUntil(2*time.Second, func() bool { return !app.Enabled("id:set-radial-size") })
 	choose(t, app, "set-menu-style", 1)
 	if got := a.config().MenuStyle; got != config.MenuStyleRadial {
 		t.Fatalf("style = %q", got)
@@ -42,9 +44,11 @@ func TestMenuSettingsStyleSizeAndPersistence(t *testing.T) {
 func TestMenuSettingsRadialPaddingPersistence(t *testing.T) {
 	a, app, path := settingsControlApp(t)
 	page(app, "terminal")
-	if app.Enabled("id:set-radial-padding") {
-		t.Fatal("radial padding is enabled for list style")
+	if !app.Enabled("id:set-radial-padding") {
+		t.Fatal("radial padding is disabled for the default radial style")
 	}
+	choose(t, app, "set-menu-style", 0)
+	app.WaitUntil(2*time.Second, func() bool { return !app.Enabled("id:set-radial-padding") })
 	choose(t, app, "set-menu-style", 1)
 	app.WaitUntil(2*time.Second, func() bool { return app.Enabled("id:set-radial-padding") })
 	app.Clear("id:set-radial-padding")
@@ -69,6 +73,8 @@ func TestMenuSettingsRadialPaddingPersistence(t *testing.T) {
 
 func TestMenuSettingsHideShowReorderAndRestore(t *testing.T) {
 	a, app, path := settingsControlApp(t)
+	a.updateConfig(func(c *config.Config) { c.MenuItems = config.AllMenuItems() })
+	app.Settle()
 	page(app, "terminal")
 	choose(t, app, "set-menu-style", 1)
 	app.Clear("id:set-radial-size")
@@ -105,7 +111,7 @@ func TestMenuSettingsHideShowReorderAndRestore(t *testing.T) {
 		t.Fatalf("last visible item %s can move down", last)
 	}
 
-	for _, id := range config.DefaultMenuItems() {
+	for _, id := range config.AllMenuItems() {
 		if id != "settings" {
 			app.Press("id:menu-item-" + id)
 		}

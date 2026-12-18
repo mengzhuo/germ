@@ -140,11 +140,12 @@ so a copy in tmux, vim or SSH reaches the system clipboard.
 click belongs to it: with the radial menu **Shift+right-click** opens Germ's menu; the list menu leaves the click
 to the program. `rightClick` can also be `paste`, `copy`, `copy-or-paste` or `ignore`.
 
-`menuStyle` is `list` (default) or `radial`. The radial menu centres on the click, spaces its ten actions at equal
-angles and keeps the visible arc at an edge (a half disc at an edge, a quarter in a corner) without panning or
-scaling; `radialSize` is the user's minimum diameter (1–560 points) and `radialPadding` the minimum sector padding
-(0–64 points). The menu's open state survives terminal repaints; Escape, an outside click, an action or a tab
-switch close it and return focus to the terminal.
+`menuStyle` is `radial` (default) or `list`. A new installation shows only Copy, Paste, Select All and Clear; the
+other built-in actions can be enabled in settings. The radial menu centres on the click, spaces its configured
+actions at equal angles and keeps the visible arc at an edge (a half disc at an edge, a quarter in a corner) without
+panning or scaling; `radialSize` is the user's minimum diameter (1–560 points) and `radialPadding` the minimum
+sector padding (0–64 points). The menu's open state survives terminal repaints; Escape, an outside click, an action
+or a tab switch close it and return focus to the terminal.
 
 | Action | Shortcut |
 | --- | --- |

@@ -82,7 +82,7 @@ func TestApplyConfigPatchNormalizesRadialMenu(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.MenuStyle != "list" || got.RadialSize != 560 || !reflect.DeepEqual(got.MenuItems, config.DefaultMenuItems()) {
+	if got.MenuStyle != config.MenuStyleRadial || got.RadialSize != 560 || !reflect.DeepEqual(got.MenuItems, config.DefaultMenuItems()) {
 		t.Fatalf("normalized patch = %+v", got)
 	}
 }
