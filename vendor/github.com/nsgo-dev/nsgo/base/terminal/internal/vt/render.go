@@ -12,7 +12,7 @@ import (
 // RenderState is an immutable viewport snapshot with incremental dirty rows.
 type RenderState struct {
 	frame    govtrender.Frame
-	tracker  govtrender.Tracker
+	tracker  govtrender.BufferedTracker
 	term     *Terminal
 	row      int
 	cells    []Cell

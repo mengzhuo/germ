@@ -240,6 +240,31 @@ func (tr *Tracker) Capture(t govt.SnapshotSource) Frame {
 	return f
 }
 
+// BufferedTracker captures frames into two reusable FrameBuffers. It returns
+// the same incremental dirty rows as Tracker while reusing row and cell
+// storage. A frame it returns is valid until the next Capture that uses its
+// buffer (two captures later), so callers must not retain old frames.
+type BufferedTracker struct {
+	prev    Frame
+	hasPrev bool
+	bufs    [2]FrameBuffer
+	next    int
+}
+
+// Capture snapshots t into the next buffer and diffs it against the last.
+func (tr *BufferedTracker) Capture(t govt.SnapshotSource) Frame {
+	f := tr.bufs[tr.next].Capture(t)
+	tr.next ^= 1
+	if tr.hasPrev {
+		f = Diff(&tr.prev, f)
+	} else {
+		f = Diff(nil, f)
+		tr.hasPrev = true
+	}
+	tr.prev = f
+	return f
+}
+
 type paletteSource interface {
 	PaletteRef() *govt.Palette
 }

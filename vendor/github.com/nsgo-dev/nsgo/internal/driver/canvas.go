@@ -73,6 +73,9 @@ type Drawing struct {
 	// (core's scaled/Painted/copyDrawingFrames) share the lease without
 	// copying an atomic value.
 	lease *atomic.Int32
+	// rectPath is scratch space for FillRect and StrokeRect; FillPath and StrokePath
+	// copy its ops, so the next rectangle can reuse its slice.
+	rectPath Path
 	// fontFamilies records the distinct raw Font.Family strings drawn or
 	// measured during this recording, used by core for scoped font invalidation.
 	fontFamilies []string
@@ -1736,12 +1739,16 @@ func (c *TextMetricsCache) firstLine(engine TextEngine, text string, font Font) 
 // FillRect fills a rectangle with the fill paint, leaving the current
 // path as it is.
 func (d *Drawing) FillRect(x, y, w, h float32) *Drawing {
-	return d.FillPath(new(Path).Rect(x, y, w, h), NonZero)
+	p := &d.rectPath
+	p.ops = p.ops[:0]
+	return d.FillPath(p.Rect(x, y, w, h), NonZero)
 }
 
 // StrokeRect strokes a rectangle, leaving the current path as it is.
 func (d *Drawing) StrokeRect(x, y, w, h float32) *Drawing {
-	return d.StrokePath(new(Path).Rect(x, y, w, h))
+	p := &d.rectPath
+	p.ops = p.ops[:0]
+	return d.StrokePath(p.Rect(x, y, w, h))
 }
 
 // Clear makes a rectangle transparent.

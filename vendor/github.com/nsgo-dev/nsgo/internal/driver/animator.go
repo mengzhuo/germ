@@ -754,11 +754,16 @@ func (a *Animator) ChangedShaders(fn func(view NodeID)) {
 // slots name, replacing what it bound before (Drawing.Slots).
 // ChangedCanvases reports the view next.
 func (a *Animator) BindCanvas(view NodeID, slots []DrawSlot) {
+	c := a.canvases[view]
 	if len(slots) == 0 {
-		delete(a.canvases, view)
+		if c != nil {
+			// Keep c.ops for a later bound recording; CanvasOps returns d.Ops
+			// while no slots exist, without copying it.
+			c.slots = nil
+			c.sent = false
+		}
 		return
 	}
-	c := a.canvases[view]
 	if c == nil {
 		c = &acanvas{}
 		a.canvases[view] = c
@@ -780,7 +785,10 @@ func (a *Animator) BindCanvas(view NodeID, slots []DrawSlot) {
 }
 
 // CanvasBound reports whether view's drawing has bound arguments.
-func (a *Animator) CanvasBound(view NodeID) bool { return a.canvases[view] != nil }
+func (a *Animator) CanvasBound(view NodeID) bool {
+	c := a.canvases[view]
+	return c != nil && len(c.slots) > 0
+}
 
 // ChangedCanvases calls fn with each canvas view whose bound arguments
 // changed since the last call, for the backend to draw again.
@@ -790,6 +798,9 @@ func (a *Animator) ChangedCanvases(fn func(view NodeID)) {
 	}
 	a.canvasesStale = false
 	for id, c := range a.canvases {
+		if len(c.slots) == 0 {
+			continue
+		}
 		changed := !c.sent
 		c.sent = true
 		for i, s := range c.slots {
@@ -813,10 +824,10 @@ func (a *Animator) ChangedCanvases(fn func(view NodeID)) {
 // the next call for the view.
 func (a *Animator) CanvasOps(view NodeID, d *Drawing) []DrawOp {
 	c := a.canvases[view]
-	if c == nil || d == nil {
-		if d == nil {
-			return nil
-		}
+	if d == nil {
+		return nil
+	}
+	if c == nil || len(c.slots) == 0 {
 		return d.Ops
 	}
 	c.ops = append(c.ops[:0], d.Ops...)
