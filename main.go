@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"runtime/pprof"
 	"sort"
 	"strings"
@@ -44,19 +45,20 @@ const homepage = "https://github.com/mengzhuo/germ"
 
 func main() {
 	var (
-		shellFlag   = flag.String("shell", "", "program a session runs, by path or name")
-		argsFlag    = flag.String("args", "", "arguments for the program, space separated")
-		dirFlag     = flag.String("dir", "", "directory a session starts in")
-		configFlag  = flag.String("config", "", "settings file")
-		shellsFlag  = flag.Bool("shells", false, "list the shells found on this machine, then exit")
-		checkFlag   = flag.Bool("selfcheck", false, "prove the emulator and the console without a window, then exit")
-		writeFlag   = flag.Bool("write-config", false, "write the settings file, then exit")
-		themesFlag  = flag.Bool("themes", false, "list the terminal themes, then exit")
-		libFlag     = flag.Bool("lib", false, "print the terminal emulator backend in use, then exit")
-		dumpFlag    = flag.Bool("dump-config", false, "print the settings in effect, then exit")
-		versionFlag = flag.Bool("version", false, "print the version, then exit")
-		mcpFlag     = flag.Bool("mcp", false, "bridge an MCP client's stdio to the running Germ window")
-		profileFlag = flag.String("cpuprofile", "", "write a CPU profile of the window to this file")
+		shellFlag      = flag.String("shell", "", "program a session runs, by path or name")
+		argsFlag       = flag.String("args", "", "arguments for the program, space separated")
+		dirFlag        = flag.String("dir", "", "directory a session starts in")
+		configFlag     = flag.String("config", "", "settings file")
+		shellsFlag     = flag.Bool("shells", false, "list the shells found on this machine, then exit")
+		checkFlag      = flag.Bool("selfcheck", false, "prove the emulator and the console without a window, then exit")
+		writeFlag      = flag.Bool("write-config", false, "write the settings file, then exit")
+		themesFlag     = flag.Bool("themes", false, "list the terminal themes, then exit")
+		libFlag        = flag.Bool("lib", false, "print the terminal emulator backend in use, then exit")
+		dumpFlag       = flag.Bool("dump-config", false, "print the settings in effect, then exit")
+		versionFlag    = flag.Bool("version", false, "print the version, then exit")
+		mcpFlag        = flag.Bool("mcp", false, "bridge an MCP client's stdio to the running Germ window")
+		profileFlag    = flag.String("cpuprofile", "", "write a CPU profile of the window to this file")
+		memprofileFlag = flag.String("memprofile", "", "write a heap profile of the window to this file when it closes")
 	)
 	flag.Parse()
 
@@ -258,6 +260,26 @@ func main() {
 	nsgo.Run(a.Root,
 		nsgo.WindowSize(core.Points(cfg.Window.Width), core.Points(cfg.Window.Height)),
 		nsgo.FrameRate(cfg.FrameRate))
+	if *memprofileFlag != "" {
+		if err := writeHeapProfile(*memprofileFlag); err != nil {
+			fmt.Fprintf(os.Stderr, "germ: %v\n", err)
+		}
+	}
+}
+
+// writeHeapProfile writes a post-GC heap profile, including all allocations.
+func writeHeapProfile(path string) (err error) {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}()
+	runtime.GC()
+	return pprof.WriteHeapProfile(f)
 }
 
 // mcpEndpoint is the file the running window writes its MCP address and
