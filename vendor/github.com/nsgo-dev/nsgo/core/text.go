@@ -257,6 +257,43 @@ func (a approxText) attachmentAt(i int) int {
 	return attachmentAt(a.t.Attachments, i, a.attsUnsorted)
 }
 
+// chunk fits a prefix of a wide word, always consuming one character and keeping a spacer joined to its neighboring character on either side.
+func (a approxText) chunk(word string, at int, limit Points) (fit, chunk int) {
+	var w Points
+	cw := a.charWidth()
+	for i := 0; i < len(word); {
+		advance := Points(0)
+		end, count := i, 0
+		for end < len(word) {
+			r, n := utf8.DecodeRuneInString(word[end:])
+			switch r {
+			case '\u2060':
+			case driver.AttachmentRune:
+				if k := a.attachmentAt(at + end); k >= 0 {
+					advance += a.t.Attachments[k].Size.Width
+				} else {
+					advance += cw
+				}
+			default:
+				advance += cw
+			}
+			end += n
+			count++
+			if r != '\u2060' && !strings.HasPrefix(word[end:], driver.PaddingGlue) {
+				break
+			}
+		}
+		if i > 0 && w+advance > limit {
+			break
+		}
+		fit = end
+		chunk += count
+		w += advance
+		i = end
+	}
+	return
+}
+
 // wordExceedsWidth reports whether word, which starts at byte offset at,
 // is wider than limit. It stops as soon as the running sum passes limit,
 // so breaking a long word checks each chunk's prefix once instead of
@@ -274,6 +311,9 @@ func (a approxText) wordExceedsWidth(word string, at int, limit Points) bool {
 	cw := a.charWidth()
 	var w Points
 	for i, r := range word {
+		if r == '\u2060' {
+			continue
+		}
 		rw := cw
 		if k := a.attachmentAt(at + i); r == driver.AttachmentRune && k >= 0 {
 			rw = a.t.Attachments[k].Size.Width
@@ -293,7 +333,9 @@ func (a approxText) wordWidth(word string, at int) Points {
 		if k := a.attachmentAt(at + i); r == driver.AttachmentRune && k >= 0 {
 			w += a.t.Attachments[k].Size.Width
 		} else {
-			w += a.charWidth()
+			if r != '\u2060' {
+				w += a.charWidth()
+			}
 		}
 	}
 	return w
@@ -342,7 +384,7 @@ func (a approxText) appendLines(out []approxLine, maxWidth Points) []approxLine 
 			if k := a.attachmentAt(at + i); r == driver.AttachmentRune && k >= 0 {
 				line.atts = append(line.atts, approxAtt{index: k, x: line.width})
 				line.width += a.t.Attachments[k].Size.Width
-			} else {
+			} else if r != '\u2060' {
 				line.width += cw
 			}
 		}
@@ -372,24 +414,7 @@ func (a approxText) appendLines(out []approxLine, maxWidth Points) []approxLine 
 			if ww > maxWidth+0.01 {
 				runes := utf8.RuneCountInString(word)
 				for runes > 1 && a.wordExceedsWidth(word, at, maxWidth+0.01) {
-					fit, w, chunk := 0, Points(0), 0
-					for k := 0; k < len(word); {
-						r, size := utf8.DecodeRuneInString(word[k:])
-						rw := cw
-						if n := a.attachmentAt(at + k); r == driver.AttachmentRune && n >= 0 {
-							rw = a.t.Attachments[n].Size.Width
-						}
-						if k > 0 && w+rw > maxWidth+0.01 {
-							break
-						}
-						w += rw
-						// size, not RuneLen(r): an invalid byte decodes
-						// as RuneError of size 1, and RuneLen would cut
-						// the break inside the following rune.
-						fit = k + size
-						chunk++
-						k += size
-					}
+					fit, chunk := a.chunk(word, at, maxWidth+0.01)
 					if fit >= len(word) {
 						break
 					}
@@ -501,7 +526,7 @@ func (a *approxText) measureLines(maxWidth Points) Size {
 					above, below := att.Extent(font)
 					lineAscent = max(lineAscent, above)
 					lineBelow = max(lineBelow, below)
-				} else {
+				} else if r != '\u2060' {
 					lineW += cw
 				}
 			}
@@ -533,24 +558,7 @@ func (a *approxText) measureLines(maxWidth Points) Size {
 			if ww > maxWidth+0.01 {
 				runes := utf8.RuneCountInString(word)
 				for runes > 1 && a.wordExceedsWidth(word, at, maxWidth+0.01) {
-					fit, w, chunk := 0, Points(0), 0
-					for k := 0; k < len(word); {
-						r, size := utf8.DecodeRuneInString(word[k:])
-						rw := cw
-						if n := a.attachmentAt(at + k); r == driver.AttachmentRune && n >= 0 {
-							rw = a.t.Attachments[n].Size.Width
-						}
-						if k > 0 && w+rw > maxWidth+0.01 {
-							break
-						}
-						w += rw
-						// size, not RuneLen(r): an invalid byte decodes
-						// as RuneError of size 1, and RuneLen would cut
-						// the break inside the following rune.
-						fit = k + size
-						chunk++
-						k += size
-					}
+					fit, chunk := a.chunk(word, at, maxWidth+0.01)
 					if fit >= len(word) {
 						break
 					}
@@ -683,6 +691,9 @@ func buildApproxCarets(text string, cw Points, atts []driver.TextAttachment, lin
 		x, unit, space := Points(0), start, false
 		for k, r := range text[line.start:line.end] {
 			w := cw
+			if r == '\u2060' {
+				w = 0
+			}
 			if r == driver.AttachmentRune {
 				if idx := attachmentAt(atts, line.start+k, unsorted); idx >= 0 {
 					w = atts[idx].Size.Width
@@ -707,56 +718,12 @@ func (a *approxText) Release() {
 	approxTextPool.Put(a)
 }
 
-// TextCaretAt returns the caret nearest p, a point in the text's frame, after
-// the last commit: its UTF-16 offset, and upstream when it stays at the end
-// of a wrapped line. False while the text is not laid out.
-func (r *Ref) TextCaretAt(p Point) (offset int, upstream, ok bool) {
-	tn := r.laidOut()
-	if tn == nil {
-		return 0, false, false
+// nextViewAttachment skips the width-only boxes in a text's layout. Only real attachments have child views.
+func nextViewAttachment(attachments []driver.TextAttachment, i int) int {
+	for i < len(attachments) && attachments[i].Spacer {
+		i++
 	}
-	c := driver.HitTest(tn.layout, Point{X: p.X - tn.shownBox.Origin.X, Y: p.Y - tn.shownBox.Origin.Y})
-	return c.Offset, c.Affinity == driver.Upstream, true
-}
-
-// TextCaretBox returns the caret's box at UTF-16 offset, a box of no width
-// as tall as its line, in the text's frame; upstream takes the earlier line
-// where one offset is at both.
-func (r *Ref) TextCaretBox(offset int, upstream bool) (Bounds, bool) {
-	tn := r.laidOut()
-	if tn == nil {
-		return Bounds{}, false
-	}
-	affinity := driver.Downstream
-	if upstream {
-		affinity = driver.Upstream
-	}
-	b, ok := driver.CaretRect(tn.layout, driver.Caret{Offset: offset, Affinity: affinity})
-	b.Origin.X += tn.shownBox.Origin.X
-	b.Origin.Y += tn.shownBox.Origin.Y
-	return b, ok
-}
-
-// TextRangeBoxes returns the line-high boxes of the UTF-16 range from start
-// to end, in the text's frame.
-func (r *Ref) TextRangeBoxes(start, end int) []Bounds {
-	tn := r.laidOut()
-	if tn == nil {
-		return nil
-	}
-	boxes := driver.RangeRects(tn.layout, start, end, nil)
-	for i := range boxes {
-		boxes[i].Origin.X += tn.shownBox.Origin.X
-		boxes[i].Origin.Y += tn.shownBox.Origin.Y
-	}
-	return boxes
-}
-
-func (r *Ref) laidOut() *textNode {
-	if r == nil || r.n == nil || r.n.deleted || r.n.text == nil || r.n.text.layout == nil {
-		return nil
-	}
-	return r.n.text
+	return i
 }
 
 // WordRange returns the UTF-16 range [start, end) of the word at offset in

@@ -47,6 +47,7 @@ var (
 	safeArrayCreateVector                  = oleaut32.NewProc("SafeArrayCreateVector")
 	safeArrayAccessData                    = oleaut32.NewProc("SafeArrayAccessData")
 	safeArrayUnaccessData                  = oleaut32.NewProc("SafeArrayUnaccessData")
+	safeArrayDestroy                       = oleaut32.NewProc("SafeArrayDestroy")
 	iidRawElementProviderSimple            = parseGUID("d6dd68d1-86fd-4332-8666-9abedea2d24c")
 	iidRawElementProviderFragment          = parseGUID("f7063da8-8359-439c-9297-bbc5299a7d87")
 	iidRawElementProviderFragRoot          = parseGUID("620ce2a5-ab8f-40a9-86cb-de3c75599b58")
@@ -57,6 +58,8 @@ var (
 	iidSelectionItemProvider               = parseGUID("2acad808-b2d4-452d-a407-91ff1ad167b2")
 	iidSelectionProvider                   = parseGUID("fb8b03af-3bdf-48d4-bd36-1a65793be168")
 	iidValueProvider                       = parseGUID("c7935180-6fb3-4201-b174-7df73adbf64a")
+	iidTextProvider                        = parseGUID("3589c92c-63f3-4367-99bb-ada653b77cf2")
+	iidTextRangeProvider                   = parseGUID("5347ad7b-c355-46f8-aff5-909033582f63")
 )
 
 const (
@@ -72,14 +75,19 @@ const (
 	vtBSTR    = 8
 	vtBool    = 11
 	vtUnknown = 13
+	vtArray   = 0x2000
 
-	patternInvoke         = 10000
-	patternValue          = 10002
-	patternRangeValue     = 10003
-	patternExpandCollapse = 10005
-	patternSelectionItem  = 10010
-	patternSelection      = 10001
-	patternToggle         = 10015
+	patternInvoke             = 10000
+	patternValue              = 10002
+	patternRangeValue         = 10003
+	patternExpandCollapse     = 10005
+	patternSelectionItem      = 10010
+	patternSelection          = 10001
+	patternToggle             = 10015
+	patternText               = 10014
+	propTextPatternAvailable  = 30040
+	eventTextSelectionChanged = 20014
+	eventTextChanged          = 20015
 
 	propRuntimeID             = 30000
 	propBoundingRectangle     = 30001
@@ -107,6 +115,7 @@ const (
 	propIsDialog              = 30174
 	propFullDescription       = 30159
 	propIsDataValidForForm    = 30103
+	propControllerFor         = 30104
 	propValueValue            = 30045
 	propRangeValueValue       = 30047
 	propExpandCollapseState   = 30070
@@ -185,7 +194,7 @@ type uiaIface struct {
 // uiaElement is one provider: the window and the view, or a canvas's
 // part of it (part 1 is the first), or the root (no view).
 type uiaElement struct {
-	simple, fragment, root, invoke, toggle, rangeValue, expand, selection, selectionProvider, value uiaIface
+	simple, fragment, root, invoke, toggle, rangeValue, expand, selection, selectionProvider, value, text uiaIface
 
 	refs         atomic.Int32
 	disconnected atomic.Bool
@@ -247,7 +256,7 @@ func (w *window) element(id driver.NodeID, part int) *uiaElement {
 		vtbl *[16]uintptr
 	}{{&e.simple, &uiaSimpleVtbl}, {&e.fragment, &uiaFragmentVtbl}, {&e.root, &uiaRootVtbl},
 		{&e.invoke, &uiaInvokeVtbl}, {&e.toggle, &uiaToggleVtbl}, {&e.rangeValue, &uiaRangeVtbl},
-		{&e.expand, &uiaExpandVtbl}, {&e.selection, &uiaSelectionVtbl}, {&e.selectionProvider, &uiaSelectionProviderVtbl}, {&e.value, &uiaValueVtbl}} {
+		{&e.expand, &uiaExpandVtbl}, {&e.selection, &uiaSelectionVtbl}, {&e.selectionProvider, &uiaSelectionProviderVtbl}, {&e.value, &uiaValueVtbl}, {&e.text, &uiaTextVtbl}} {
 		f.i.vtbl, f.i.el = f.vtbl, e
 	}
 	w.uia[k] = e
@@ -345,6 +354,8 @@ func (e *uiaElement) pattern(iid guid) *uiaIface {
 		return &e.selection
 	case iid == iidSelectionProvider && s.multiselectable:
 		return &e.selectionProvider
+	case iid == iidTextProvider && e.part == 0 && v.field != nil && !v.field.masked():
+		return &e.text
 	case iid == iidValueProvider && ((v.field != nil && e.part == 0) || (e.part > 0 && s.valueText != "")):
 		return &e.value
 	}
@@ -353,6 +364,8 @@ func (e *uiaElement) pattern(iid guid) *uiaIface {
 
 func patternIID(id uintptr) (guid, bool) {
 	switch id {
+	case patternText:
+		return iidTextProvider, true
 	case patternInvoke:
 		return iidInvokeProvider, true
 	case patternToggle:
@@ -600,6 +613,34 @@ func (e *uiaElement) language() string {
 	return e.w.language
 }
 
+type uiaChildList struct {
+	order []*uiaElement
+	index map[*uiaElement]int
+}
+
+// navigationChildren indexes the flattened order once per parent between mount batches. UIA callbacks during a mount can observe intermediate trees, so never cache those.
+func (e *uiaElement) navigationChildren() uiaChildList {
+	w := e.w
+	if list, ok := w.uiaChildren[e]; ok {
+		return list
+	}
+	list := uiaChildList{order: e.children()}
+	if len(list.order) == 0 {
+		return list
+	}
+	list.index = make(map[*uiaElement]int, len(list.order))
+	for i, child := range list.order {
+		list.index[child] = i
+	}
+	if !w.uiaMounting && !w.destroying {
+		if w.uiaChildren == nil {
+			w.uiaChildren = make(map[*uiaElement]uiaChildList)
+		}
+		w.uiaChildren[e] = list
+	}
+	return list
+}
+
 // children returns the elements inside element e: its view's, flattened, and a canvas's parts.
 func (e *uiaElement) children() []*uiaElement {
 	v, ok := e.alive()
@@ -710,6 +751,8 @@ func uiaGetPropertyValue(i *uiaIface, id uintptr, out *variant) uintptr {
 	}
 	s := e.spec(v)
 	switch id {
+	case propTextPatternAvailable:
+		out.setBool(e.part == 0 && v.field != nil && !v.field.masked())
 	case propLabeledBy:
 		if e.part == 0 && v.props.LabelledBy != nil {
 			for _, id := range *v.props.LabelledBy {
@@ -719,6 +762,33 @@ func uiaGetPropertyValue(i *uiaIface, id uintptr, out *variant) uintptr {
 					out.vt, out.val = vtUnknown, uint64(uintptr(unsafe.Pointer(provider)))
 					break
 				}
+			}
+		}
+	case propControllerFor:
+		if e.part == 0 {
+			var targets []*uiaElement
+			for _, tid := range v.props.ControlsList() {
+				if target := e.w.view(tid); target != nil && !target.deleted {
+					targets = append(targets, e.w.element(tid, 0))
+				}
+			}
+			if len(targets) > 0 {
+				arr, _, _ := safeArrayCreateVector.Call(vtUnknown, 0, uintptr(len(targets)))
+				if arr == 0 {
+					return 0x8007000E // E_OUTOFMEMORY
+				}
+				var slotsPtr *uintptr
+				if ret, _, _ := safeArrayAccessData.Call(arr, uintptr(unsafe.Pointer(&slotsPtr))); ret != 0 {
+					safeArrayDestroy.Call(arr)
+					return 0x80004005 // E_FAIL
+				}
+				slots := unsafe.Slice(slotsPtr, len(targets))
+				for n, target := range targets {
+					target.addRef()
+					slots[n] = uintptr(unsafe.Pointer(&target.simple))
+				}
+				safeArrayUnaccessData.Call(arr)
+				out.vt, out.val = vtUnknown|vtArray, uint64(arr)
 			}
 		}
 	case propControlType:
@@ -811,7 +881,7 @@ func uiaNavigate(i *uiaIface, dir uintptr, out *unsafe.Pointer) uintptr {
 	case navParent:
 		to = e.parent()
 	case navFirst, navLast:
-		if kids := e.children(); len(kids) > 0 {
+		if kids := e.navigationChildren().order; len(kids) > 0 {
 			to = kids[0]
 			if dir == navLast {
 				to = kids[len(kids)-1]
@@ -819,15 +889,12 @@ func uiaNavigate(i *uiaIface, dir uintptr, out *unsafe.Pointer) uintptr {
 		}
 	case navNext, navPrevious:
 		if p := e.parent(); p != nil {
-			kids := p.children()
-			for k, c := range kids {
-				if c != e {
-					continue
-				}
-				if dir == navNext && k+1 < len(kids) {
-					to = kids[k+1]
+			kids := p.navigationChildren()
+			if k, ok := kids.index[e]; ok {
+				if dir == navNext && k+1 < len(kids.order) {
+					to = kids.order[k+1]
 				} else if dir == navPrevious && k > 0 {
-					to = kids[k-1]
+					to = kids.order[k-1]
 				}
 			}
 		}
@@ -1225,7 +1292,7 @@ func uiaFieldValue(i *uiaIface, out *uintptr) uintptr {
 	if v.field.masked() {
 		return sOK // assistive technology must not read it
 	}
-	b, _, _ := sysAllocString.Call(uintptr(unsafe.Pointer(wide(v.field.model.text))))
+	b, _, _ := sysAllocString.Call(uintptr(unsafe.Pointer(wide(v.field.uiaDocument().Text))))
 	*out = b
 	return sOK
 }
@@ -1236,6 +1303,9 @@ func uiaSetFieldValue(i *uiaIface, text *uint16) uintptr {
 		return uiaElementGone
 	}
 	in := v.field
+	if v.props.Document != nil {
+		return eNotImpl
+	}
 	in.selectAll()
 	in.insert(syscall.UTF16ToString(unsafe.Slice(text, wcslen(text))))
 	return sOK
@@ -1397,11 +1467,12 @@ func (w *window) uiaChanged(held []uiaShown) {
 
 // uiaValueChanged tells clients field in's text changed, by the user or the app; a masked field's text is not read, and the text before is not kept.
 func (w *window) uiaValueChanged(in *textInput) {
-	if in.masked() || w.uia == nil || in.v == nil || !uiaListening() {
+	if in.masked() || w.uia == nil || in.v == nil || in.v.props.Document != nil || !uiaListening() {
 		return
 	}
 	if e := w.uia[uiaKey(in.v.id, 0)]; e != nil {
 		e.raiseString(propValueValue, "", in.model.text)
+		uiaRaiseAutomationEvent.Call(uintptr(unsafe.Pointer(&e.simple)), eventTextChanged)
 	}
 }
 
@@ -1493,6 +1564,40 @@ func (w *window) uiaFocusChanged(v *view) {
 	uiaRaiseAutomationEvent.Call(uintptr(unsafe.Pointer(&e.simple)), eventFocusChanged)
 }
 
+// uiaNotifyHook, when set by tests, intercepts active-descendant UIA notification events.
+var uiaNotifyHook func(provider *uiaElement, text, activity string)
+
+// uiaAnnounceActiveDescendant announces a newly active option from its own UIA
+// provider with NotificationProcessing_MostRecent so rapid arrowing speaks the
+// latest option without moving keyboard focus or changing committed selection.
+func (w *window) uiaAnnounceActiveDescendant(v *view, batchAnnounced map[string]bool) {
+	if v == nil || v.deleted || v.props.ActiveDescendant == 0 {
+		return
+	}
+	target := w.view(v.props.ActiveDescendant)
+	if target == nil || target.deleted {
+		return
+	}
+	el := w.element(target.id, 0)
+	text := el.spec(target).name
+	if text == "" || batchAnnounced[text] {
+		return
+	}
+	if uiaNotifyHook != nil {
+		uiaNotifyHook(el, text, "nsgo.activeDescendant")
+		return
+	}
+	if uiaRaiseNotificationEvent.Find() != nil || !uiaListening() {
+		return
+	}
+	msg, _, _ := sysAllocString.Call(uintptr(unsafe.Pointer(wide(text))))
+	activity, _, _ := sysAllocString.Call(uintptr(unsafe.Pointer(wide("nsgo.activeDescendant"))))
+	const kindItemCompleted, processingMostRecent = 3, 3
+	uiaRaiseNotificationEvent.Call(uintptr(unsafe.Pointer(&el.simple)), kindItemCompleted, processingMostRecent, msg, activity)
+	sysFreeString.Call(msg)
+	sysFreeString.Call(activity)
+}
+
 // uiaAnnounce has assistive technology read text, as a notification.
 func (w *window) uiaAnnounce(text string) {
 	if text == "" || uiaRaiseNotificationEvent.Find() != nil || !uiaListening() {
@@ -1542,6 +1647,7 @@ func (w *window) forgetParts(id driver.NodeID, from, to int) {
 // the root provider (key 0), and clears w.uia. Providers with outstanding COM
 // references remain pinned in uiaElements until uiaRelease drops their count to 0.
 func (w *window) forgetUIA() {
+	w.uiaChildren = nil
 	if len(w.uia) == 0 {
 		return
 	}

@@ -148,10 +148,11 @@ type candidateForm struct {
 
 // textInput is an input view's editor.
 type textInput struct {
-	w      *window
-	v      *view
-	model  editModel
-	config driver.InputConfig
+	w            *window
+	v            *view
+	model        editModel
+	uiaSelection driver.TextRange
+	config       driver.InputConfig
 	// fs reports the edits, selections, keys and compositions, and holds
 	// a value that comes while the IME composes until it ends.
 	fs field.State
@@ -1316,7 +1317,9 @@ func (w *window) windowFocus(focused bool) {
 	w.inactive = !focused
 	if !focused {
 		w.releaseKeys()
-		w.releaseMouseButtons()
+		if !hasActiveWinValueDrag() {
+			w.releaseMouseButtons()
+		}
 	}
 	if focused {
 		w.focused = true
@@ -1730,6 +1733,7 @@ func (in *textInput) afterEdit(changed bool) {
 
 // reportSelection reports the selection in UTF-16 units, if it moved.
 func (in *textInput) reportSelection() {
+	in.uiaSelectionMoved()
 	if in.fs.Events.Has(driver.EventSelectionChange) {
 		in.fs.Selected(in.selectionUnits())
 	}
@@ -1768,6 +1772,7 @@ func (in *textInput) insert(text string) {
 
 // selectRange is ItemSelection: start to end in UTF-16 units, clamped.
 func (in *textInput) selectRange(r driver.TextRange) {
+	defer in.uiaSelectionMoved()
 	if re := in.ensureRichEdit(); re != nil {
 		in.syncFromRichEdit()
 		maxU := driver.UTF16Len(in.model.text)
@@ -1793,6 +1798,105 @@ func (in *textInput) selectRange(r driver.TextRange) {
 		in.w.placeIME()
 	}
 	in.w.invalidate()
+}
+
+// insertText is ItemInsertText: replaces the current selection (or inserts at
+// a collapsed caret) with text as one undoable edit obeying single-line,
+// MaxLength, Readonly and Disabled rules without firing EventKeyPress or
+// EventPaste.
+func (in *textInput) insertText(text string) {
+	if in == nil || !in.editable() {
+		return
+	}
+	if in.focused && in.isComposing() {
+		if in.w != nil {
+			in.w.notifyComposition(cpsComplete)
+		}
+		if in.re != nil {
+			in.re.terminateTSFComposition()
+			in.applyTSFComposition(true)
+			in.syncFromRichEdit()
+			in.reportRichEditText()
+		}
+		in.model.composition = nil
+		in.compose()
+	}
+	if re := in.ensureRichEdit(); re != nil {
+		in.syncFromRichEdit()
+		sel := in.selectionUnits()
+		edit, ok := driver.ApplyInsert(in.model.text, sel, text, in.config)
+		if !ok {
+			return
+		}
+		re.suppressNotify++
+		if s, e := re.getSel(); s != edit.Start || e != edit.End {
+			re.setSel(edit.Start, edit.End)
+		}
+		re.stopGroupTyping()
+		re.replaceSel(edit.Text, true)
+		re.stopGroupTyping()
+		re.suppressNotify--
+		changed, _ := in.syncFromRichEdit()
+		if changed {
+			in.relayout()
+		}
+		in.reportRichEditText()
+		if in.fs.Events.Has(driver.EventSelectionChange) {
+			in.reportSelection()
+		} else {
+			in.fs.SetSelection(in.selectionUnits())
+		}
+		if in.focused {
+			in.wakeCaret()
+			in.reveal()
+			if in.w != nil {
+				in.w.followCaretIME()
+			}
+		}
+		if in.w != nil {
+			if in.v != nil {
+				in.w.redrawView(in.v)
+			} else {
+				in.w.invalidate()
+			}
+		}
+		return
+	}
+	sel := in.selectionUnits()
+	edit, ok := driver.ApplyInsert(in.model.text, sel, text, in.config)
+	if !ok {
+		return
+	}
+	left := driver.UTF16Offset(in.model.text, edit.Start)
+	right := driver.UTF16Offset(in.model.text, edit.End)
+	in.model.selectRange(left, right)
+	in.model.last = editNone
+	changed := in.model.insert(edit.Text)
+	in.model.last = editNone
+	if changed {
+		in.relayout()
+		in.fs.Edited(in.model.text)
+		if in.w != nil {
+			in.w.uiaValueChanged(in)
+		}
+	}
+	if in.fs.Events.Has(driver.EventSelectionChange) {
+		in.reportSelection()
+	} else {
+		in.fs.SetSelection(in.selectionUnits())
+	}
+	if in.w != nil {
+		if in.focused {
+			in.wakeCaret()
+			in.reveal()
+			in.w.followCaretIME()
+		}
+		if in.v != nil {
+			in.w.redrawView(in.v)
+		} else {
+			in.w.invalidate()
+		}
+	}
 }
 
 // compose follows the IME's composition once the model has it, applying

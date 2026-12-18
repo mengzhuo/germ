@@ -76,7 +76,8 @@ type Env struct {
 	notificationIcon, notificationImage            *Signal[bool]
 	transparent, taskbar                           *Signal[bool]
 	excludeCapture                                 *Signal[bool]
-	fontScale, ratio                               *Signal[float32]
+	systemFontScale, forcedFontScale, ratio        *Signal[float32]
+	fontScale                                      *Memo[float32]
 	// locale and systemRTL are the platform's or the host's; forced is
 	// the locale Scope.SetLocale forces.
 	locale, forced *Signal[string]
@@ -111,6 +112,7 @@ type Env struct {
 	canReadFrontmost  *Signal[bool]
 	canReadIdleTime   *Signal[bool]
 	canWatchPointer   *Signal[bool]
+	canStartDrag      *Signal[bool]
 	customCursor      *Signal[bool]
 	canRenderDrawings *Signal[bool]
 	wideColor         *Signal[bool]
@@ -229,7 +231,7 @@ func newEnv(cx *Scope, app *Env) *Env {
 		transparent:               f(),
 		taskbar:                   f(),
 		excludeCapture:            f(),
-		fontScale:                 NewSignal(cx, float32(1)),
+		systemFontScale:           NewSignal(cx, float32(1)),
 		ratio:                     NewSignal(cx, float32(1)),
 		locale:                    NewSignal(cx, ""),
 		forced:                    NewSignal(cx, ""),
@@ -253,6 +255,7 @@ func newEnv(cx *Scope, app *Env) *Env {
 		canReadFrontmost:          f(),
 		canReadIdleTime:           f(),
 		canWatchPointer:           f(),
+		canStartDrag:              f(),
 		customCursor:              f(),
 		canRenderDrawings:         f(),
 		wideColor:                 f(),
@@ -269,10 +272,12 @@ func newEnv(cx *Scope, app *Env) *Env {
 	}
 	if app != nil {
 		e.forced, e.appearance, e.tokens = app.forced, app.appearance, app.tokens
+		e.forcedFontScale = app.forcedFontScale
 		e.network = app.network
 		e.systemWakes = app.systemWakes
 	} else {
 		e.network = newNetworkState(cx)
+		e.forcedFontScale = NewSignal(cx, float32(0))
 		e.systemWakes = NewSignal(cx, 0)
 	}
 	e.shown = NewMemoFunc(cx, func() Geometry {
@@ -293,8 +298,13 @@ func newEnv(cx *Scope, app *Env) *Env {
 		}
 		return ""
 	})
-	// The app lays out in the direction of the language it shows, else of
-	// the locale it forces, else as the system does.
+	e.fontScale = NewMemo(cx, func() float32 {
+		if scale := e.forcedFontScale.Get(); scale > 0 {
+			return scale
+		}
+		return e.systemFontScale.Get()
+	})
+	// The app lays out in the direction of the language it shows, else of the locale it forces, else as the system does.
 	e.rtl = NewMemo(cx, func() bool {
 		if lang := e.language.Get(); lang != "" {
 			return rightToLeft(lang)
@@ -402,7 +412,7 @@ func (e *Env) set(v Environment) {
 	e.transparent.Set(v.CanMakeWindowsTransparent)
 	e.taskbar.Set(v.CanSkipTaskbar)
 	e.excludeCapture.Set(v.CanExcludeFromCapture)
-	e.fontScale.Set(v.FontScale)
+	e.systemFontScale.Set(v.FontScale)
 	e.ratio.Set(v.PixelRatio)
 	e.locale.Set(v.Locale)
 	e.settings.Set(v.LocaleSettings)
@@ -433,6 +443,7 @@ func (e *Env) set(v Environment) {
 	e.canReadFrontmost.Set(v.CanReadFrontmostApp)
 	e.canReadIdleTime.Set(v.CanReadIdleTime && !v.Simulated)
 	e.canWatchPointer.Set(v.CanWatchPointer && !v.Simulated)
+	e.canStartDrag.Set(supportsDragSession(v))
 	e.customCursor.Set(supportsCustomCursor(v))
 	e.canRenderDrawings.Set(v.CanRenderDrawings)
 	e.wideColor.Set(v.WideColor)
@@ -738,7 +749,7 @@ func sameDynamicColors(a, b *DynamicColors) bool {
 // AppearanceSystem.
 func (e *Env) Appearance() Appearance { return e.appearance.Get() }
 
-// FontScale returns the user's text size multiplier.
+// FontScale returns the app's text size multiplier, following its host or the system unless SetFontScale overrides it.
 func (e *Env) FontScale() float32 { return e.fontScale.Get() }
 
 // ReduceMotion reports whether the user asked for less motion.
@@ -989,6 +1000,21 @@ func (e *Env) WideColor() bool { return e.wideColor.Get() }
 // HasSecureRandom reports whether crypto/rand, and everything seeded from it (keys, nonces, tokens, math/rand/v2's default source), reads cryptographically secure bytes here. It is true on every target but a mini program or mini game on a host without a secure random source: Alipay, Douyin's sandbox, a Douyin base library before 2.87.0, and Douyin mini games, whose API documents none. There the app still starts, but crypto/rand serves ChaCha20 seeded from weak entropy (the time, performance.now and Math.random), which an attacker who can guess when the app started may reproduce; an app that makes secrets should make them on its server, or refuse the feature, when this is false.
 func (e *Env) HasSecureRandom() bool { return e.secureRandom.Get() }
 
+// CanStartDrag reports whether desktop.StartDrag can begin an explicit native
+// desktop value drag session on this surface: true on macOS and Linux, false
+// on Windows (pending OLE), mobile targets, the web and simulated environments.
+func (e *Env) CanStartDrag() bool { return e.canStartDrag.Get() }
+
+func supportsDragSession(v Environment) bool {
+	if v.Simulated {
+		return false
+	}
+	if v.CanStartDrag {
+		return true
+	}
+	return v.OS == OSMacOS || v.OS == OSLinux
+}
+
 func supportsCustomCursor(v Environment) bool {
 	if v.CustomCursor {
 		return true
@@ -1020,9 +1046,7 @@ func (e *Env) Locale() string {
 	return e.locale.Get()
 }
 
-// LocaleSettings returns how the user reads weeks, times and measures,
-// apart from the language, where the platform says: zero where it does
-// not. Package i18n's Regional fills them in from the locale's region.
+// LocaleSettings reports the user's preferences for weeks, dates, times and measures. i18n.Regional fills missing values from the locale.
 func (e *Env) LocaleSettings() LocaleSettings { return e.settings.Get() }
 
 // Displays returns the reported displays in screen coordinates. Frame is the

@@ -45,12 +45,13 @@ const longPressDelay = 500 * time.Millisecond
 
 // view is the Go side of one native view.
 type view struct {
-	surface *surface
-	id      driver.NodeID
-	kind    driver.ViewKind
-	native  objc.ID
-	layer   objc.ID // cached backing layer of native
-	events  driver.EventMask
+	surface  *surface
+	id       driver.NodeID
+	kind     driver.ViewKind
+	native   objc.ID
+	layer    objc.ID // cached backing layer of native
+	events   driver.EventMask
+	viewDrag objc.ID
 	// contentLayer draws a text's or a canvas's content;
 	// selectionLayer highlights selected text ranges behind contentLayer;
 	// bgLayers draw inline span backgrounds behind selectionLayer.
@@ -183,6 +184,7 @@ type view struct {
 }
 
 type surface struct {
+	viewDrop bool
 	// shareWake schedules the App Group inbox when the containing app activates.
 	shareWake func()
 
@@ -191,8 +193,10 @@ type surface struct {
 	sensors   apple.Sensors
 	discovery apple.Discovery
 
-	batch       uint64 // batches applied
-	devGeometry driver.GeometryObserver
+	batch          uint64 // batches applied
+	inBatch        bool
+	batchAnnounced map[string]bool
+	devGeometry    driver.GeometryObserver
 	// hinge is the latest a UIHingeInteraction reported (watchHinge).
 	hinge hingeReading
 	// regionClock follows the sizes the reserved regions are read at (geometry).
@@ -1157,6 +1161,22 @@ func (s *surface) environmentLazy() driver.Environment {
 	return s.buildEnvironment(true)
 }
 
+func tintAccent(view, traits objc.ID) driver.Color {
+	tint := view.Send(sel("tintColor"))
+	if tint == 0 {
+		return 0
+	}
+	if objc.Send[bool](tint, sel("respondsToSelector:"), sel("resolvedColorWithTraitCollection:")) {
+		tint = tint.Send(sel("resolvedColorWithTraitCollection:"), traits)
+	}
+	var r, g, b, a float64
+	if !objc.Send[bool](tint, sel("getRed:green:blue:alpha:"), &r, &g, &b, &a) || a <= 0 {
+		return 0
+	}
+	channel := func(c float64) uint32 { return uint32(max(0, min(1, c))*255 + 0.5) }
+	return driver.RGB(channel(r)<<16 | channel(g)<<8 | channel(b))
+}
+
 func (s *surface) buildEnvironment(lazy bool) driver.Environment {
 	in := objc.Send[edgeInsets](s.native, sel("safeAreaInsets"))
 	traits := s.native.Send(sel("traitCollection"))
@@ -1254,6 +1274,7 @@ func (s *surface) buildEnvironment(lazy bool) driver.Environment {
 		KeyboardHeight:            s.keyboard,
 		KeyboardDuration:          s.keyboardDuration,
 		Dark:                      objc.Send[int](traits, sel("userInterfaceStyle")) == dark,
+		AccentColor:               tintAccent(s.native, traits),
 		FontScale:                 float32(objc.Send[float64](body, sel("pointSize")) / 17),
 		ReduceMotion:              uiReduceMotion(),
 		IncreaseContrast:          uiDarkerColors(),
@@ -1697,6 +1718,17 @@ func (s *surface) foreground() bool {
 func (s *surface) apply(b *driver.MountBatch) {
 	s.devGeometry.Begin(b.GeometryVersion)
 	defer func() { s.devGeometry.End(); s.reportGeometry() }()
+	s.inBatch = true
+	clear(s.batchAnnounced)
+	defer func() {
+		s.inBatch = false
+		clear(s.batchAnnounced)
+	}()
+	type activeChange struct {
+		v    *view
+		prev driver.NodeID
+	}
+	var activeChanged []activeChange
 	var restored []func()
 	keysChanged := false
 	defer func() {
@@ -1710,6 +1742,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 		lb = &layoutBatch{Animation: b.LayoutAnimation, Created: map[driver.NodeID]bool{}, Deleted: map[objc.ID]bool{}}
 	}
 	s.coverScreens(b.Items)
+	var transitions map[*view]uint32
 	for i := range b.Items {
 		it := &b.Items[i]
 		switch it.Kind {
@@ -1971,6 +2004,12 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 			continue
 		case driver.ItemAnnounce:
+			if it.Value != "" {
+				if s.batchAnnounced == nil {
+					s.batchAnnounced = make(map[string]bool)
+				}
+				s.batchAnnounced[it.Value] = true
+			}
 			uiAccessibilityPost(announcement, apple.NSString(it.Value))
 			continue
 		case driver.ItemBlockNative:
@@ -2089,6 +2128,12 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemScreen:
 			s.configureScreen(v, it.Screen())
+			if it.Count != 0 {
+				if transitions == nil {
+					transitions = make(map[*view]uint32)
+				}
+				transitions[v] = it.Count
+			}
 		case driver.ItemViewStyle:
 			prev := v.viewStyle()
 			if v.bar != nil && it.ViewStyle.Hidden != prev.Hidden {
@@ -2243,7 +2288,11 @@ func (s *surface) apply(b *driver.MountBatch) {
 				v.setSticky(it.Sticky())
 			}
 		case driver.ItemViewProps:
+			wasActive := v.viewProps().ActiveDescendant
 			v.setProps(it.ViewProps)
+			if it.ViewProps != nil && it.ViewProps.ActiveDescendant != wasActive && it.ViewProps.ActiveDescendant != 0 {
+				activeChanged = append(activeChanged, activeChange{v: v, prev: wasActive})
+			}
 			v.setScrollTarget(it.ViewProps.ScrollTarget)
 			p := it.ViewProps
 			if isTopmostCaptureProps(*v.viewProps()) {
@@ -2270,6 +2319,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 			v.updateOwnSelection()
 		case driver.ItemEvents:
 			v.events = it.Events
+			v.setViewDrag(it.Events.Has(driver.EventViewDrag))
 			if v.input != nil {
 				v.input.fs.Events = it.Events
 			}
@@ -2347,7 +2397,19 @@ func (s *surface) apply(b *driver.MountBatch) {
 		s.directTree(root.native)
 	}
 	s.slideStacks()
+	for page, request := range transitions {
+		if sl := s.slides[s.stackOf(page)]; sl != nil && !sl.swipe {
+			sl.request = request
+		} else {
+			s.engine.Dispatch(driver.Event{Kind: driver.EventAnimation, Count: request, Finished: true})
+		}
+	}
 	s.finish()
+	for _, ac := range activeChanged {
+		if int(ac.v.id) < len(s.views) && s.views[ac.v.id] == ac.v {
+			ac.v.announceActiveDescendant(ac.prev)
+		}
+	}
 	if keysChanged {
 		s.refreshKeyCommands()
 	}

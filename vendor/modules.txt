@@ -85,7 +85,7 @@ github.com/modelcontextprotocol/go-sdk/internal/xcontext
 github.com/modelcontextprotocol/go-sdk/jsonrpc
 github.com/modelcontextprotocol/go-sdk/mcp
 github.com/modelcontextprotocol/go-sdk/oauthex
-# github.com/nsgo-dev/nsgo v0.6.1-nightly.20261216
+# github.com/nsgo-dev/nsgo v0.7.0
 ## explicit; go 1.27.5
 github.com/nsgo-dev/nsgo
 github.com/nsgo-dev/nsgo/audio/voice
@@ -196,6 +196,7 @@ github.com/nsgo-dev/nsgo/internal/platform/updates
 github.com/nsgo-dev/nsgo/internal/platform/videoalpha
 github.com/nsgo-dev/nsgo/internal/platform/videoplay
 github.com/nsgo-dev/nsgo/internal/platform/viewtree
+github.com/nsgo-dev/nsgo/internal/platform/vkgpu
 github.com/nsgo-dev/nsgo/internal/platform/wasmhost
 github.com/nsgo-dev/nsgo/internal/platform/watchos
 github.com/nsgo-dev/nsgo/internal/platform/web
@@ -215,6 +216,7 @@ github.com/nsgo-dev/nsgo/internal/shaderir
 github.com/nsgo-dev/nsgo/internal/shaderir/glsl
 github.com/nsgo-dev/nsgo/internal/shaderir/hlsl
 github.com/nsgo-dev/nsgo/internal/shaderir/msl
+github.com/nsgo-dev/nsgo/internal/shaderir/spirv
 github.com/nsgo-dev/nsgo/internal/shaderir/wgsl
 github.com/nsgo-dev/nsgo/internal/testhost
 github.com/nsgo-dev/nsgo/internal/updatemanifest

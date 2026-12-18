@@ -151,6 +151,8 @@ const (
 	// EventFirstFrame reports that video ID's first video frame is ready to
 	// display, once per source after EventLoad.
 	EventFirstFrame
+	// EventViewDrag marks an in-window drag source. A native drag interaction reports its source ID, gesture Phase and surface Point. The value never leaves the engine.
+	EventViewDrag
 
 	// eventMaskEnd is one past the last view-subscribable EventKind; it
 	// must stay <= 64 so every maskable kind has its own bit in EventMask.
@@ -371,22 +373,24 @@ const (
 	// EventMask bit.
 	EventScreenSearch
 	// EventValueDragEnter, EventValueDragMove and EventValueDragLeave follow a
-	// desktop DragValue moving over view ID: Text is the payload's Type, Point
-	// is in the view's local coordinates and Page is in its root view's. They
-	// have no EventMask bits; ViewProps.AcceptsValueDrop enables value drops.
+	// desktop value drag moving over view ID: Text is the payload's Type, Data
+	// is a *ValueDragPayload (carrying SessionID, offered Actions, negotiated
+	// Operation, and in-process Data bytes), Point is in the view's local
+	// coordinates and Page is in its root view's. They have no EventMask bits;
+	// ViewProps.AcceptsValueDrop enables value drops.
 	EventValueDragEnter
 	EventValueDragMove
 	EventValueDragLeave
-	// EventValueDrop delivers a desktop DragValue dropped on view ID: Text is
-	// the payload's Type, Data is the copied []byte payload, Point is in the
-	// view's local coordinates and Page is in its root view's. It has no
-	// EventMask bit.
+	// EventValueDrop delivers a desktop value drag dropped on view ID: Text is
+	// the payload's Type, Data is a *ValueDragPayload (with Data bytes), Point
+	// is in the view's local coordinates and Page is in its root view's. It has
+	// no EventMask bit.
 	EventValueDrop
-	// EventDragValueEnd reports that a desktop value drag started from view ID
-	// (ViewProps.DragValue) ended: Index is the DragOperation the destination
-	// took, or DragOperationNone when cancelled or dropped where nothing
-	// accepted it. It has no EventMask bit.
-	EventDragValueEnd
+	// EventDragSessionEnd reports that an explicit desktop drag session started
+	// by ItemStartDrag ended: Data is a *DragSessionEnd carrying SessionID, the
+	// negotiated Operation and Reason. It names no view and has no EventMask
+	// bit.
+	EventDragSessionEnd
 	// EventBackProgress reports a predictive back gesture's progress move on
 	// Android 14 and later: Phase is GestureChanged, Index is BackEdgeLeft
 	// or BackEdgeRight, and Value is the normalized progress in [0, 1]. It
@@ -395,6 +399,10 @@ const (
 	// EventSystemWake reports that the system woke from sleep. It names no
 	// view and has no EventMask bit.
 	EventSystemWake
+	// EventLaunchData delivers app-defined launch payload bytes produced by
+	// nsgo.LaunchData (Data, a []byte) on first launch and desktop
+	// single-instance handoffs. It names no view and has no EventMask bit.
+	EventLaunchData
 )
 
 // BackEdge values carried in Index of predictive back events
@@ -682,6 +690,9 @@ func Reach(frame Bounds, props *ViewProps, area Bounds, p Point) (self, children
 	}
 	return self, children
 }
+
+// ViewDragExit in EventViewDrag.Index marks a GestureChanged outside the source surface. A later change inside resumes the same session.
+const ViewDragExit = 1
 
 // GesturePhase is where a gesture is in its course.
 type GesturePhase uint8

@@ -143,7 +143,7 @@ type Style struct {
 	Shadows []BoxShadow
 	// Filters change what the node and its children draw, in order.
 	Filters []Filter
-	// BackdropFilters change what is behind the node, seen through its background, as CSS's backdrop-filter does: Blur frosts it by its radius, and brightness, contrast, grayscale, hue rotation, invert, opacity, saturate and sepia change its colors; a drop shadow draws nothing. A blur without color filters on iOS draws the system material BackdropMaterial (or a view's IOS.BackdropMaterial) names; a blur with a material other than BackdropUltraThin draws that material on iOS and AppKit's closest one on macOS, leaving color filters out, and in a transparent window, panel or anchored overlay panel on macOS it blends behind the window within the view's corners. Android draws the blur and color filters from Android 12 and only the background before it. GlassEffect draws Liquid Glass in its place on iOS and macOS 26; give a glass view a blur to fall back to. GlassInteractive turns on the system's press response for Liquid Glass on macOS 27 and iOS 26.
+	// BackdropFilters change what is behind the node, seen through its background, as CSS's backdrop-filter does: Blur frosts it by its radius, and brightness, contrast, grayscale, hue rotation, invert, opacity, saturate and sepia change its colors; a drop shadow draws nothing. A blur without color filters on iOS draws the system material BackdropMaterial (or a view's IOS.BackdropMaterial) names; a blur with a material other than BackdropUltraThin draws that material on iOS and AppKit's closest one on macOS, leaving color filters out, and in a transparent window, panel or anchored overlay panel on macOS it blends behind the window within the view's corners. Android draws the blur and color filters from Android 12 and only the background before it. GlassEffect replaces the filters with glass on iOS and macOS 26 and Android 13 or later. Set a blur as a fallback. GlassInteractive enables press feedback on macOS 27, iOS 26 and Android 13 or later.
 	BackdropFilters  []Filter
 	BackdropMaterial BackdropMaterial
 	GlassEffect      GlassEffect
@@ -167,9 +167,10 @@ type Style struct {
 	// ObjectPosition places an image in its view once ResizeMode has
 	// sized it; centered when unset.
 	ObjectPosition ObjectPosition
-	// VerticalAlign places an attachment in its text's line, set on the
-	// span or on the attachment's view.
+	// VerticalAlign places an attachment in its line or moves a text span to a subscript or superscript baseline.
 	VerticalAlign VerticalAlign
+	// BaselineShift raises a span by a length in points or a percentage of its line height. Negative values lower it. An explicit length takes precedence over VerticalAlignSub and VerticalAlignSuper.
+	BaselineShift Length
 	// Transform is CSS's translate, rotate and scale, each set on its own
 	// by Merge, and the fixed functions of its transform property.
 	Transform Transform
@@ -242,9 +243,7 @@ type Style struct {
 	// color when 0.
 	TextDecorationStyle TextDecorationStyle
 	TextDecorationColor Color
-	// TextDecorationThickness is how thick the decoration's lines are,
-	// and TextUnderlineOffset how far below the baseline an underline's
-	// top is; percentages are of the font size, and auto is the font's.
+	// TextDecorationThickness sets the stroke width. TextUnderlineOffset positions its top below the baseline. Percentages use the font size. By default native underlines clear descenders.
 	TextDecorationThickness Length
 	TextUnderlineOffset     Length
 	// TextTransform changes the case of the characters, as written in the
@@ -1032,6 +1031,7 @@ func (s Style) Merge(o Style) Style {
 	}
 	set(&s.ObjectPosition, o.ObjectPosition)
 	set(&s.VerticalAlign, o.VerticalAlign)
+	set(&s.BaselineShift, o.BaselineShift)
 	s.Transform, s.Transforms = mergeTransforms(s.Transform, s.Transforms, o.Transform, o.Transforms)
 	set(&s.TransformOrigin, o.TransformOrigin)
 	set(&s.TransformOriginZ, o.TransformOriginZ)

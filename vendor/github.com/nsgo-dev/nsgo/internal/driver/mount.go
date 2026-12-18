@@ -17,6 +17,34 @@ import (
 // are reused after a Delete.
 type NodeID uint32
 
+// DetachBatch coalesces consecutive ItemRemove and ItemDelete operations on slice-backed view trees. The zero value is ready to use.
+type DetachBatch[V any] struct {
+	parents map[*V]struct{}
+}
+
+// Detach clears a child's parent immediately, saving the parent for a single pass over its children.
+func (b *DetachBatch[V]) Detach(parent **V) {
+	if *parent == nil {
+		return
+	}
+	if b.parents == nil {
+		b.parents = make(map[*V]struct{})
+	}
+	b.parents[*parent] = struct{}{}
+	*parent = nil
+}
+
+// Flush compacts each affected parent once, before another operation reads the order or reattaches a view.
+func (b *DetachBatch[V]) Flush(compact func(*V)) {
+	if len(b.parents) == 0 {
+		return
+	}
+	for parent := range b.parents {
+		compact(parent)
+	}
+	clear(b.parents)
+}
+
 // ViewKind is the kind of native view a node mounts.
 type ViewKind uint8
 
@@ -172,9 +200,7 @@ const (
 	// ItemAccessibilityFocus moves the screen reader's focus to ID, or to
 	// the CanvasNode whose ID matches Value when Value is non-empty.
 	ItemAccessibilityFocus
-	// ItemScreen configures a screen's system header (Screen) on the
-	// platforms that report header heights, before the screen is
-	// inserted and when it changes.
+	// ItemScreen configures a screen's system header (Screen) before insertion and when it changes. On iOS a nonzero Count requests EventAnimation when the native transition to this screen ends.
 	ItemScreen
 	// ItemOverflow gives the area ID's children cover outside its bounds by their layout frames (Frame, in its own coordinates), or zero Bounds when they stay inside, for platforms to look for a touch's target there; see Reach. Transformed says a child, or one of theirs, has been drawn transformed and may show anywhere, so a hit test looks in the children wherever the point is; see ReachView. Sent only when either changes.
 	ItemOverflow
@@ -452,6 +478,13 @@ const (
 	// inserts Value at a collapsed caret, as one edit obeying the field's
 	// single-line, MaxLength, Readonly and Disabled rules.
 	ItemInsertText
+	// ItemStartDrag begins an explicit desktop drag session configured by
+	// DragSession (*DragSessionConfig). The platform reports completion once
+	// with EventDragSessionEnd carrying the same SessionID.
+	ItemStartDrag
+	// ItemCancelDrag cancels the active desktop drag session identified by
+	// DragSession (*DragSessionConfig, SessionID).
+	ItemCancelDrag
 )
 
 // EditAction is an editing action of an input's touch edit menu (ItemEditMenu, EventEditAction).
@@ -675,6 +708,10 @@ func (m MountItem) Shader() *Shader               { v, _ := m.Payload.(*Shader);
 func (m MountItem) GPU() *GPUViewConfig           { v, _ := m.Payload.(*GPUViewConfig); return v }
 func (m MountItem) Keys() []KeyBinding            { v, _ := m.Payload.([]KeyBinding); return v }
 func (m MountItem) Window() *WindowCommand        { v, _ := m.Payload.(*WindowCommand); return v }
+func (m MountItem) DragSession() *DragSessionConfig {
+	v, _ := m.Payload.(*DragSessionConfig)
+	return v
+}
 
 // TrayMenu is ItemTrayMenu's payload: the tray icon's identity and the menu to show.
 type TrayMenu struct {
@@ -873,7 +910,7 @@ type ViewStyle struct {
 	// system's shadow under it where the style casts none.
 	Elevation Points
 	Glass     GlassEffect
-	// GlassInteractive lets Liquid Glass answer presses on platforms that support it (macOS 27 and iOS 26).
+	// GlassInteractive lets glass answer presses on Android 13, macOS 27 and iOS 26 or later.
 	GlassInteractive bool
 	// Effects are shadows, gradients, filters and masks, nil without any.
 	Effects *Effects
@@ -1384,6 +1421,8 @@ type ViewProps struct {
 	Position AccessibilityPosition
 	// Value is a range's or a textual element's value.
 	Value AccessibilityValue
+	// Document is the displayed text and selection of an editor backed by an input.
+	Document *AccessibilityDocument
 	// Accessible makes the view one element, or none.
 	Accessible Accessible
 	// ElementsHidden hides the view and its subtree from assistive
@@ -1445,11 +1484,9 @@ type ViewProps struct {
 	// DragFiles are the absolute paths of the local files a drag on the view carries out of the app, on the desktops (core.DesktopViewProps.DragFiles), nil for none; the view's events then hold EventDragFilesEnd. The list is shared and never changed, as Actions is; read it with DragFileList. DragFilesMove lets the destination move them rather than copy them.
 	DragFiles     *[]string
 	DragFilesMove bool
-	// DragValue is the application-defined payload a drag on the view carries across desktop windows (core.DesktopViewProps.DragValue), nil for none. Both the struct and its Data slice are immutable snapshots. DragValueMove lets the destination move the value rather than copy it.
-	DragValue     *DragValue
-	DragValueMove bool
-	// AcceptsValueDrop reports whether the view accepts desktop value drops (core.DesktopViewProps.OnValueDrop != nil). DropValueTypes, when non-nil and non-empty, restricts accepted DragValue.Type names; read it with DropValueTypeList.
+	// AcceptsValueDrop reports whether the view accepts desktop value drops (core.DesktopViewProps.OnValueDrop != nil). DropValueTypes, when non-nil and non-empty, restricts accepted payload Type names; read it with DropValueTypeList. DropValueActions, when non-zero, restricts accepted DragActions.
 	AcceptsValueDrop bool
+	DropValueActions DragActions
 	DropValueTypes   *[]string
 }
 
@@ -2027,6 +2064,7 @@ const (
 	ScreenSlide
 	ScreenFade
 	ScreenNone
+	ScreenShared
 )
 
 // ModalAnimation is how a modal appears.

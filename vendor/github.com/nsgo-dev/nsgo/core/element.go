@@ -179,6 +179,12 @@ type View struct {
 	// OnRotation.
 	PinchValue    *AnimatedValue
 	RotationValue *AnimatedValue
+	// DragValue makes the view a drag source in its window. A nil value disables the source. DragPreview follows the pointer in a noninteractive overlay, defaulting to the view's label.
+	DragValue   any
+	DragPreview Node
+	// OnDrop makes the view a target. CanDrop, when set, is asked once per drag when the pointer reaches the target.
+	CanDrop                                      func(value any) bool
+	OnDragEnter, OnDragOver, OnDragLeave, OnDrop func(DragEvent)
 	// OnFileDrop receives the URLs of files dropped on the view from another app, on desktops and the web: file: URLs on desktops, and on the web, which hides paths, blob: URLs with each file's name as the fragment; FileFromURL opens either. OnFileDragEnter and OnFileDragLeave follow them while they are dragged over it. The innermost view with OnFileDrop under the pointer takes them, unless it is Disabled.
 	OnFileDrop      func(uris []string)
 	OnFileDragEnter func()
@@ -431,7 +437,7 @@ type Span struct {
 	Class       string
 	Content     string
 	ContentFunc func() string
-	// Style's text fields merge over the Text's. Background and CornerRadius draw a box behind the span's characters on each line, and BackgroundInsetTop and BackgroundInsetBottom inset that box vertically. Cursor overrides the containing Text's cursor over these characters when it is not Auto. Opacity fades the span's characters, their decorations and background, as a reply's new words fade in, without laying the text out again. Hover merges over the rest while the mouse is on the span's characters, on whichever of its lines.
+	// Style's text fields merge over the Text's. Padding.Left and Padding.Right stay with the first and last characters as they wrap. VerticalAlignSub, VerticalAlignSuper and BaselineShift move the text off its parent's baseline. Background and CornerRadius draw a box behind the span's characters on each line, and BackgroundInsetTop and BackgroundInsetBottom inset that box vertically. Cursor overrides the containing Text's cursor over these characters when it is not Auto. Opacity fades the span's characters, their decorations and background, as a reply's new words fade in, without laying the text out again. Hover merges over the rest while the mouse is on the span's characters, on whichever of its lines.
 	Style     Style
 	StyleFunc func() Style
 	// OnPress and OnLongPress take the presses on the span's characters,
@@ -594,7 +600,9 @@ type Input struct {
 	KeyboardTypeFunc func() KeyboardType
 	// AccessibilityValue, AccessibilityActions and OnAccessibilityAction
 	// are as a View's, for a field that is a spin button.
-	AccessibilityValue       func() AccessibilityValue
+	AccessibilityValue func() AccessibilityValue
+	// AccessibilityDocument reports a custom editor's displayed text and selection to macOS and Windows screen readers. Masked inputs ignore it.
+	AccessibilityDocument    func() AccessibilityDocument
 	AccessibilityActions     []AccessibilityAction
 	AccessibilityActionsFunc func() []AccessibilityAction
 	OnAccessibilityAction    func(name string)
@@ -790,6 +798,90 @@ func (n *node) layoutContentBox() Bounds {
 		Origin: Point{X: Points(l.Border.Left + l.Padding.Left), Y: Points(l.Border.Top + l.Padding.Top)},
 		Size:   Size{Width: Points(max(s.Width, 0)), Height: Points(max(s.Height, 0))},
 	}
+}
+
+// paddingOffset maps a UTF-16 caret between the app's text and the engine's text. The two extra code units at each padded edge collapse to the same logical caret. Its affinity chooses which side of the edge it belongs to.
+func (tn *textNode) paddingOffset(offset int, toLayout, upstream bool) int {
+	if len(tn.text.Attachments) == tn.attachments {
+		return offset
+	}
+	text := tn.text.Text
+	last, units, removed := 0, 0, 0
+	for _, sp := range tn.text.Spans {
+		if !sp.Padded {
+			continue
+		}
+		start, end := sp.ContentRange(text)
+		for _, edge := range [][2]int{{sp.Start, start}, {end, sp.End}} {
+			if edge[0] == edge[1] {
+				continue
+			}
+			units += driver.UTF16Units(text[last:], edge[0]-last)
+			last = edge[0]
+			if toLayout {
+				if offset < units || offset == units && upstream {
+					return offset
+				}
+				offset += 2
+			} else {
+				if offset <= units {
+					return offset - removed
+				}
+				if offset < units+2 {
+					return units - removed
+				}
+				removed += 2
+			}
+		}
+	}
+	return offset - removed
+}
+
+// TextCaretAt returns the nearest caret's UTF-16 offset for a point in the text's frame after the last commit. Upstream places it at the end of a wrapped line. The last result is false before layout.
+func (r *Ref) TextCaretAt(p Point) (offset int, upstream, ok bool) {
+	tn := r.laidOut()
+	if tn == nil {
+		return 0, false, false
+	}
+	c := driver.HitTest(tn.layout, Point{X: p.X - tn.shownBox.Origin.X, Y: p.Y - tn.shownBox.Origin.Y})
+	return tn.paddingOffset(c.Offset, false, false), c.Affinity == driver.Upstream, true
+}
+
+// TextCaretBox returns the caret's box at a UTF-16 offset in the text's frame. It has no width and is as tall as its line. Upstream takes the earlier line when the offset belongs to both.
+func (r *Ref) TextCaretBox(offset int, upstream bool) (Bounds, bool) {
+	tn := r.laidOut()
+	if tn == nil {
+		return Bounds{}, false
+	}
+	affinity := driver.Downstream
+	if upstream {
+		affinity = driver.Upstream
+	}
+	b, ok := driver.CaretRect(tn.layout, driver.Caret{Offset: tn.paddingOffset(offset, true, upstream), Affinity: affinity})
+	b.Origin.X += tn.shownBox.Origin.X
+	b.Origin.Y += tn.shownBox.Origin.Y
+	return b, ok
+}
+
+// TextRangeBoxes returns the line-high boxes of the UTF-16 range from start to end, in the text's frame.
+func (r *Ref) TextRangeBoxes(start, end int) []Bounds {
+	tn := r.laidOut()
+	if tn == nil {
+		return nil
+	}
+	boxes := driver.RangeRects(tn.layout, tn.paddingOffset(start, true, false), tn.paddingOffset(end, true, true), nil)
+	for i := range boxes {
+		boxes[i].Origin.X += tn.shownBox.Origin.X
+		boxes[i].Origin.Y += tn.shownBox.Origin.Y
+	}
+	return boxes
+}
+
+func (r *Ref) laidOut() *textNode {
+	if r == nil || r.n == nil || r.n.deleted || r.n.text == nil || r.n.text.layout == nil {
+		return nil
+	}
+	return r.n.text
 }
 
 // Frame returns the element's frame in its parent after the last commit,
@@ -1340,9 +1432,10 @@ type Screen struct {
 	HeaderTitleStyleFunc, HeaderLargeTitleStyleFunc func() Style
 	// HeaderClass gives the system header its colors as classes: bg-*, text-* for the title, tint-* for the buttons. HeaderStyle wins over them. The header has no siblings: peer-* variants are logged and ignored.
 	HeaderClass string
-	// Animation is how the screen enters and leaves (iOS slides it by
-	// default).
+	// Animation is how the screen enters and leaves. ScreenShared fades between pages and moves views with matching MatchIDs between their frames.
 	Animation ScreenAnimation
+	// OnTransitionStart and OnTransitionEnd bracket a push or pop. Without motion both run together. A cancelled interactive pop reports OnGestureCancel instead of OnTransitionEnd.
+	OnTransitionStart, OnTransitionEnd, OnGestureCancel func(ScreenTransitionEvent)
 	// TransitionShader, when set, is how it enters and leaves instead,
 	// where the platform draws it.
 	TransitionShader *TransitionShader

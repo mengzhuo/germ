@@ -71,6 +71,8 @@ type Options struct {
 	InstanceKey string
 	// LaunchFiles replaces the command-line file scan (nsgo.LaunchFiles).
 	LaunchFiles func(args []string) []string
+	// LaunchData parses app-defined launch payload bytes (nsgo.LaunchData).
+	LaunchData func(args []string) ([]byte, error)
 	// SkipSingleInstance disables the single-instance lock, as nsgo dev builds do so they do not hand off to an installed copy or an overlapping reload.
 	SkipSingleInstance bool
 	// StrictSingleInstance claims the lock even where SkipSingleInstance is set, quitting there rather than handing the launch to a running copy, and keeps the app from starting when the lock cannot be taken (nsgo.yaml's single_instance: strict).
@@ -270,11 +272,9 @@ type window struct {
 	applying bool
 	// reapply says a drain was asked for while applying: what it would have taken waits for the applying one, as the queue wakes once per drain.
 	reapply bool
-	// allocating counts the surface's size allocations in progress, which drain mount batches as they resize (resize).
+	// allocating counts the surface's size allocations in progress so requestDestroy defers tearing down the surface until GTK returns.
 	allocating int
-	// deferAllocate counts synchronous resize drains inside allocateSurface: while positive, queueAllocate marks the Go view tree for immediate placement in the same size_allocate pass instead of calling gtk_widget_queue_allocate on widgets GTK is allocating.
-	deferAllocate int
-	// destroyPending is a WindowDestroy applied during an allocation, which the main loop carries out once GTK has returned from it (requestDestroy).
+	// destroyPending is a WindowDestroy requested during an allocation, which the main loop carries out once GTK has returned from it (requestDestroy).
 	destroyPending bool
 	// releasing guards releaseSurface against re-entry when closeTasks drains a pending destroy.
 	releasing bool
@@ -320,6 +320,7 @@ type window struct {
 	heldMouse            bool                                // the app follows every mouse button going down and up (driver.MountItem.HeldMouseButtons)
 	mouseHeld            map[driver.MouseButton]heldMouseBtn // mouse buttons reported going down and not yet up
 	mouseClicks          map[driver.MouseButton]buttonClicks
+	lastPointerDevice    uintptr // last GdkDevice seen on pointer press/motion (for gdk_drag_begin)
 	keyLayoutGroup       int32
 	animating            []*view
 	ticking              bool
@@ -410,20 +411,18 @@ type window struct {
 	wlParentWaiters   []func(string)
 	// previewRequests counts QuickLook's requests and closes, so one waiting for its parent opens only while it is the latest.
 	previewRequests uint64
-	// resized is a commit the main thread stopped waiting for during a busy allocation. The next allocation observes its completion before waiting for the newer size.
-	resized       <-chan struct{}
-	started       bool
-	handle        uintptr
-	windowed      bool
-	textGate      textWaitGate
-	fontExtents   fontExtentCache
-	measureMap    [2]uintptr                    // Pango contexts (LTR and RTL), on GTK's main thread (windowed) or under headlessPangoMu (windowless)
-	extents       map[fontKey]driver.FontExtent // cached font metrics
-	capHeights    map[fontKey]driver.Points     // and capital heights
-	lineMetrics   map[fontKey]lineMetrics       // and decoration lines
-	fontDescs     map[uintptr]string            // windowless PangoFont -> absolute description string
-	pressConsumed bool
-	pressedDown   bool
+	started         bool
+	handle          uintptr
+	windowed        bool
+	textGate        textWaitGate
+	fontExtents     fontExtentCache
+	measureMap      [2]uintptr                    // Pango contexts (LTR and RTL), on GTK's main thread (windowed) or under headlessPangoMu (windowless)
+	extents         map[fontKey]driver.FontExtent // cached font metrics
+	capHeights      map[fontKey]driver.Points     // and capital heights
+	lineMetrics     map[fontKey]lineMetrics       // and decoration lines
+	fontDescs       map[uintptr]string            // windowless PangoFont -> absolute description string
+	pressConsumed   bool
+	pressedDown     bool
 	// pressFrom is the press target (pressTarget) under the last press, which its release clicks only over that view.
 	pressFrom *view
 	// windowMove is a press on a window drag region that has not moved the window yet (input.go).
@@ -529,7 +528,11 @@ func ResolveUpdates(c updates.Config, decide func(driver.UpdateOrigin) driver.Up
 // Run opens a window showing app and runs GTK's main loop. Call it from
 // main; it returns when the window closes.
 func Run(app engine.App, opts Options) {
-	args := engine.Launched(opts.LaunchFiles)
+	args, err := engine.Launched(opts.LaunchFiles, opts.LaunchData)
+	if err != nil {
+		engine.FailLaunch(err)
+		return
+	}
 	// One copy runs per app ID; an app without one, a test's window, or a dev build of an app without single_instance: strict runs as many as it is started.
 	instance, alreadyRunning := claimRunInstance(opts, args)
 	if alreadyRunning {
@@ -547,6 +550,9 @@ func Run(app engine.App, opts Options) {
 		instance.SetDelivery(func(args engine.Launch) { w.post(func() { w.launched(args) }) })
 	}
 	// The core keeps them until the app's first handlers register.
+	if len(args.Data) > 0 {
+		w.engine.Dispatch(driver.Event{Kind: driver.EventLaunchData, Data: args.Data})
+	}
 	if len(args.Files) > 0 {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventOpenFiles, Data: args.Files})
 	}
@@ -572,14 +578,17 @@ func claimRunInstance(opts Options, args engine.Launch) (*instance, bool) {
 	return claimInstance(opts.ID, opts.InstanceKey, args)
 }
 
-// launched hands the running app what a second launch asked of it: a launch to open links alone brings the app's window to the front, as opening a link does on macOS, any other launch reopens the app, and the files and links it names open.
+// launched hands the running app what a second launch asked of it: non-empty Data delivers EventLaunchData before any files or links and suppresses EventReopen, a launch to open links alone brings the app's window to the front, as opening a link does on macOS, any other launch reopens the app, and the files and links it names open.
 func (w *window) launched(args engine.Launch) {
-	if len(args.Links) > 0 && len(args.Files) == 0 {
+	switch {
+	case len(args.Data) > 0:
+		w.engine.Dispatch(driver.Event{Kind: driver.EventLaunchData, Data: args.Data})
+	case len(args.Links) > 0 && len(args.Files) == 0:
 		// A window the app hid stays hidden: the app's handler shows what the link asks for.
 		if gtkWidgetGetVisible(w.win) != 0 {
 			w.windowCommand(&driver.WindowCommand{Action: driver.WindowOrderFront})
 		}
-	} else {
+	default:
 		w.engine.Dispatch(driver.Event{Kind: driver.EventReopen})
 	}
 	if len(args.Files) > 0 {
@@ -649,7 +658,7 @@ func newWindow(opts Options, embedded bool) *window {
 		textGate: newTextWaitGate(),
 
 		actionRefs: map[uintptr]menuRef{},
-		env:        driver.Environment{OS: driver.OSLinux, Idiom: driver.IdiomDesktop, CustomCursor: true, HardwareKeyboard: true, Gamepads: true},
+		env:        driver.Environment{OS: driver.OSLinux, Idiom: driver.IdiomDesktop, CanStartDrag: true, CustomCursor: true, HardwareKeyboard: true, Gamepads: true},
 		components: opts.Components,
 		epoch:      time.Now(),
 		embedded:   embedded,
@@ -833,6 +842,7 @@ func NewView(app engine.App, opts Options) (*View, error) {
 	if !gtkDisplayReady() {
 		return nil, errors.New("no display")
 	}
+	hostLoop = true
 	if err := registerViewType(); err != nil {
 		return nil, fmt.Errorf("the Linux backend needs GTK 4: %w", err)
 	}
@@ -976,12 +986,14 @@ func (w *window) run() {
 	serveLoop(func() bool {
 		drainPangoWork(false)
 		loopCalls.drain()
+		dispatchWaylandQueues()
 		if w.closing.Load() {
 			return false
 		}
 		gMainContextIteration(0, 1)
 		drainPangoWork(false)
 		loopCalls.drain()
+		dispatchWaylandQueues()
 		return !w.closing.Load()
 	})
 }
@@ -1313,7 +1325,7 @@ func (w *window) schedulePresent() {
 	}
 }
 
-// applyBatches applies every mount batch currently queued for the window. A resize may call this from GTK's allocation callback while it waits for the engine's matching commit, so keep the drain re-entrancy safe.
+// applyBatches applies every mount batch currently queued for the window, keeping the drain re-entrancy safe if applying a batch triggers another wakeup.
 func (w *window) applyBatches() {
 	if w.applying {
 		w.reapply = true
@@ -1519,7 +1531,7 @@ func (w *window) destroy() {
 	w.releaseSurface()
 }
 
-// requestDestroy carries out WindowDestroy: at once, or, while GTK allocates the surface and a resize drains its batches, from the main loop after the allocation returns, as destroying the window would free the surface under GTK's own call. A destroy already pending is not posted again, and one whose window went first (stop) finds no handle to run on.
+// requestDestroy carries out WindowDestroy: at once, or, while GTK allocates the surface, from the main loop after the allocation returns, as destroying the window would free the surface under GTK's own call. A destroy already pending is not posted again, and one whose window went first (stop) finds no handle to run on.
 func (w *window) requestDestroy() {
 	if w.allocating == 0 {
 		w.destroy()
@@ -1539,6 +1551,7 @@ func (w *window) releaseSurface() {
 	w.releasing = true
 	w.closing.Store(true)
 	w.clearDragOut()
+	w.clearValueDropController()
 	w.stopMemoryPressure()
 	w.cancelPinchTimeout()
 	w.stopCaretBlink()
@@ -1631,6 +1644,7 @@ func (w *window) apply(b *driver.MountBatch) {
 	defer func() { w.devGeometry.End(); w.reportGeometry() }()
 	w.batch++
 	var rescroll, loads, labels, removed, scrollSync []*view
+	var deletedIDs map[driver.NodeID]bool
 	queueScrollSync := func(sv *view) {
 		if sv != nil && !sv.deleted && sv.kind == driver.KindScroll && !slices.Contains(scrollSync, sv) {
 			scrollSync = append(scrollSync, sv)
@@ -1853,6 +1867,14 @@ func (w *window) apply(b *driver.MountBatch) {
 		case driver.ItemWatchPointer:
 			w.setPointerWatch(it.On)
 			continue
+		case driver.ItemStartDrag:
+			w.startDragSession(it.DragSession())
+			continue
+		case driver.ItemCancelDrag:
+			if cfg := it.DragSession(); cfg != nil {
+				w.cancelDragSession(cfg.SessionID)
+			}
+			continue
 		case driver.ItemLaunchAtLogin, driver.ItemSetLaunchAtLogin:
 			w.launchAtLoginItem(it)
 			continue
@@ -2038,6 +2060,10 @@ func (w *window) apply(b *driver.MountBatch) {
 			oldParent := v.parent
 			hadBlend := v.style.BlendMode != driver.BlendNormal
 			id := v.id
+			if deletedIDs == nil {
+				deletedIDs = make(map[driver.NodeID]bool)
+			}
+			deletedIDs[id] = true
 			switch {
 			case v.parent != nil && v.parent.dying:
 				w.retireInner(v)
@@ -2161,6 +2187,12 @@ func (w *window) apply(b *driver.MountBatch) {
 				selections = make(map[*view]bool)
 			}
 			selections[v] = true
+		case driver.ItemInsertText:
+			w.insertText(v, it.Value)
+			if selections == nil {
+				selections = make(map[*view]bool)
+			}
+			selections[v] = true
 		case driver.ItemEvents:
 			oldEvents := v.events
 			oldStop := v.focusStopSelf()
@@ -2185,7 +2217,9 @@ func (w *window) apply(b *driver.MountBatch) {
 				oldSel := v.props.Selectable
 				oldArea := v.props.SelectionArea
 				oldAcceptsValue := v.props.AcceptsValueDrop
-				if v.props.LabelledBy != it.ViewProps.LabelledBy {
+				if v.props.LabelledBy != it.ViewProps.LabelledBy ||
+					v.props.ActiveDescendant != it.ViewProps.ActiveDescendant ||
+					v.props.Controls != it.ViewProps.Controls {
 					labels = append(labels, v)
 				}
 				v.props = *it.ViewProps
@@ -2346,8 +2380,41 @@ func (w *window) apply(b *driver.MountBatch) {
 	for _, v := range scrollSync {
 		w.syncScrollContent(v)
 	}
-	for _, v := range labels {
-		w.updateLabelRelation(v)
+	if len(deletedIDs) > 0 {
+		for _, v := range w.views {
+			if v == nil || v.deleted {
+				continue
+			}
+			stale := v.props.ActiveDescendant != 0 && deletedIDs[v.props.ActiveDescendant]
+			if !stale && v.props.Controls != nil {
+				for _, cid := range *v.props.Controls {
+					if deletedIDs[cid] {
+						stale = true
+						break
+					}
+				}
+			}
+			if !stale && v.props.LabelledBy != nil {
+				for _, lid := range *v.props.LabelledBy {
+					if deletedIDs[lid] {
+						stale = true
+						break
+					}
+				}
+			}
+			if stale {
+				labels = append(labels, v)
+			}
+		}
+	}
+	if len(labels) > 0 {
+		seen := make(map[*view]bool, len(labels))
+		for _, v := range labels {
+			if !seen[v] {
+				seen[v] = true
+				w.updateLabelRelation(v)
+			}
+		}
 	}
 	// Bindings change with the batch, and its views exist now.
 	w.showAnimated()

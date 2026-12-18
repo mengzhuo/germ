@@ -345,6 +345,9 @@ type Options struct {
 	// main thread: a platform whose scheduler would put it on slower
 	// cores raises its priority here.
 	Thread func()
+	// BeforeDispose runs on the engine goroutine after the last commit,
+	// before the app's scope cleanups, including when a fault aborts the graph.
+	BeforeDispose func()
 	// Observe sees each batch of every surface before the platform does, Event each event the platform reports, and FrameRate each preferred frame rate change, with the surface's number (0 for the first), as a test host follows the app; Pin turns each environment the platform reports into the app's. None may block.
 	Observe func(surface uint32, b *driver.MountBatch)
 	// AllViews keeps view pacing and culling off, as Observe does, for a platform's own native tests.
@@ -779,6 +782,9 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 		}
 		if fault != nil {
 			if root != nil {
+				if opts.BeforeDispose != nil {
+					faultCleanup(opts.BeforeDispose)
+				}
 				faultCleanup(root.Abort)
 			}
 			for _, s := range surfaces {
@@ -940,7 +946,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 		Tray:              opts.Tray,
 		Updater: core.UpdaterState{Managed: core.UpdaterManaged(opts.Updater.Managed), Store: opts.Updater.Store,
 			NativePreferences: opts.Updater.NativePreferences, ReadsManifest: opts.Updater.ReadsManifest, AutomaticChecks: opts.Updater.AutomaticChecks,
-			AutomaticDownloads: opts.Updater.AutomaticDownloads, Channel: opts.Updater.Channel, Available: opts.Updater.Available, Notes: opts.Updater.Notes,
+			AutomaticDownloads: opts.Updater.AutomaticDownloads, Channel: opts.Updater.Channel, Releases: coreReleases(opts.Updater.Releases),
 			LastCheck: opts.Updater.LastCheck, CheckInterval: opts.Updater.CheckInterval, Origin: opts.Updater.Origin, Legacy: (*core.UpdaterPreferences)(opts.Updater.Legacy)},
 		UpdaterMirrors: opts.Updater.Mirrors,
 		NetworkWatcher: opts.NetworkWatcher,
@@ -1102,6 +1108,10 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 		case shutdownHidden:
 			close(e.quitted)
 		}
+		if fn := opts.BeforeDispose; fn != nil {
+			opts.BeforeDispose = nil // A panic during disposal must not run it again.
+			fn()
+		}
 		root.Dispose()
 	}
 	// start is when a wake-up began, for the app's time before its commit: measured while a monitor or a trace hears it.
@@ -1253,6 +1263,10 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				continue
 			}
 			s := surfaces[m.surface]
+			if s == nil && m.event.Kind == driver.EventDragSessionEnd {
+				// Drag sessions outlive the source surface if a drop closes the source window.
+				s = surfaces[0]
+			}
 			if s == nil {
 				if m.keyDown != nil {
 					req := m.keyDown
@@ -1722,38 +1736,63 @@ func (e *Engine) InputModality(m uint32) {
 	}
 }
 
-// Launch is what a launch of the app on Windows or Linux asks it to open, which a second launch hands the running copy over the one-instance claim: the files (EventOpenFiles) and the links (EventOpenLinks) its command line names.
+// Launch is what a launch of the app on macOS, Windows or Linux asks it to
+// open, which a second launch hands the running copy over the one-instance
+// claim: app-defined payload bytes (EventLaunchData), files (EventOpenFiles),
+// and links (EventOpenLinks) its command line names.
 type Launch struct {
 	Files []string `json:"files,omitempty"`
 	Links []string `json:"links,omitempty"`
+	Data  []byte   `json:"data,omitempty"`
 }
 
 // Launched returns what this process's command line asks the app to open,
 // after the backend has removed engine flags. A nil parseFiles uses the
-// default file scan.
-func Launched(parseFiles func([]string) []string) Launch {
-	return parseLaunch(os.Args[1:], parseFiles, runtime.GOOS == "windows")
+// default file scan; a non-nil parseData parses app-defined launch payload
+// bytes from all remaining arguments (including "--" and what follows it).
+// Returning a non-nil error from parseData fails the launch without handing
+// off to a running instance.
+func Launched(parseFiles func([]string) []string, parseData func([]string) ([]byte, error)) (Launch, error) {
+	return parseLaunch(os.Args[1:], parseFiles, parseData, runtime.GOOS == "windows")
 }
 
-func parseLaunch(args []string, parseFiles func([]string) []string, preferLinks bool) Launch {
+// FailLaunch reports a launch-argument parse error to stderr and exits the
+// launching process with a non-zero status without starting the engine or
+// handing off to a running instance.
+func FailLaunch(err error) {
+	_, _ = os.Stderr.WriteString(err.Error() + "\n")
+	os.Exit(1)
+}
+
+func parseLaunch(args []string, parseFiles func([]string) []string, parseData func([]string) ([]byte, error), preferLinks bool) (Launch, error) {
 	launch := Launch{Links: launchLinks(args)}
 	// The Windows shell inserts a link into a quoted argument. If the
-	// link breaks out of the quotes, it still cannot name files to open.
+	// link breaks out of the quotes, it still cannot name files or app
+	// launch data.
 	if preferLinks && len(launch.Links) > 0 {
-		return launch
+		return launch, nil
+	}
+	if len(args) > 0 && parseData != nil {
+		data, err := parseData(slices.Clone(args))
+		if err != nil {
+			return Launch{}, err
+		}
+		if len(data) > 0 {
+			launch.Data = slices.Clone(data)
+		}
 	}
 	if i := slices.Index(args, "--"); i >= 0 {
 		args = args[:i]
 	}
 	if len(args) == 0 {
-		return launch
+		return launch, nil
 	}
 	if parseFiles != nil {
 		launch.Files = parsedFiles(args, parseFiles)
 	} else {
 		launch.Files = launchFiles(args)
 	}
-	return launch
+	return launch, nil
 }
 
 // parsedFiles runs the app's parser on a copy of args in which local file URLs, as a Linux desktop entry's %U passes them, are already paths, and resolves the relative paths it returns against this process's working directory, since a running instance the launch is handed to may have another.
@@ -2132,3 +2171,21 @@ func (e *Engine) Hide() {
 // quitGrace is how long Close waits past core.QuitTimeout for the
 // engine to end once its quit handlers' context is done.
 const quitGrace = 100 * time.Millisecond
+
+// coreReleases are releases a platform reported, as the core keeps them.
+func coreReleases(releases []driver.UpdateRelease) []core.UpdateRelease {
+	var out []core.UpdateRelease
+	for _, r := range releases {
+		out = append(out, core.UpdateRelease(r))
+	}
+	return out
+}
+
+// driverReleases are releases the core keeps, as a platform reports them.
+func driverReleases(releases []core.UpdateRelease) []driver.UpdateRelease {
+	var out []driver.UpdateRelease
+	for _, r := range releases {
+		out = append(out, driver.UpdateRelease(r))
+	}
+	return out
+}

@@ -199,7 +199,7 @@ func NewRoot(opts RootOptions) *Scope {
 	if devtools.Enabled {
 		rt.dev = newDevState()
 	}
-	rt.updater = NewSignal(rt.root, opts.Updater)
+	rt.updater = NewSignalFunc(rt.root, opts.Updater, sameUpdaterState)
 	rt.updaterMirrors = opts.UpdaterMirrors
 	if opts.Host != nil {
 		rt.attachHost(opts.Host)
@@ -321,6 +321,7 @@ type runtime struct {
 	disposing        bool // true while root.Dispose tears down the entire graph
 	checkCommits     bool
 	classCache       parse.Cache[classSource, *classList]
+	resolvedClasses  parse.Cache[resolvedClassKey, *nodeClasses]
 	templates        parse.Cache[GridTracks, *gridTemplate]
 	reported         parse.Cache[string, bool]
 	styles           styleIntern
@@ -454,6 +455,8 @@ type runtime struct {
 	// updateStaged is the update a download staged, which waits to be installed, and updateOnQuit hears it installed as the app quits (InstallStagedUpdateOnQuit).
 	updateStaged *stagedUpdate
 	updateOnQuit func(app *Scope, update UpdateCheck, path string, err error)
+	// updateNotes are the release notes files LoadUpdateNotes read, by their SHA-256.
+	updateNotes map[string]string
 	// windows are the main window's options where the platform opens
 	// windows (RootOptions.Windows); surfaces the trees of the windows,
 	// panels and tray views opened, keyed those opened with a key.
@@ -482,8 +485,9 @@ type runtime struct {
 	rootView        func(cx *Scope) Node
 	reopens         []*reopenHandler
 	memoryPressures []*memoryPressureHandler
-	// opens hear the files the system opens with the app, and links the app's own links (desktop.OnOpenLinks).
+	// opens hear the files the system opens with the app, links the app's own links (desktop.OnOpenLinks), and launchData app-defined launch payloads (desktop.OnLaunchData).
 	opens, links openQueue[string]
+	launchData   openQueue[[]byte]
 	address      *appAddress
 	shares       openQueue[driver.SharedDelivery]
 	// authLinks claim the private redirect URIs whose callbacks arrive as open links, including sessions started in an opened surface.
@@ -501,6 +505,12 @@ type runtime struct {
 	// pointerWatchers hear global pointer events across other apps (Scope.WatchPointer).
 	pointerWatchers []*pointerWatcher
 	pointerWatchOn  bool
+	// dragSessions tracks active desktop value drag sessions (Scope.StartDrag)
+	// across all surfaces of this runtime so drop targets resolve in-process
+	// payloads synchronously and OnEnd fires even if the source view or window
+	// is removed during drop.
+	dragSessions    map[DragSessionID]*DragSession
+	nextDragSession uint64
 	// theme is DefaultTheme's, made on first use; accentTheme caches DefaultTheme
 	// derived for accentColor; subtreeTheme and subtreeAppearance say whether any
 	// scope has forced one.

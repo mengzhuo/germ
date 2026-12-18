@@ -37,6 +37,8 @@ import (
 const (
 	appKitPath             = "/System/Library/Frameworks/AppKit.framework/AppKit"
 	axAttrInvalid          = "AXInvalid"
+	axAttrActiveElement    = "AXActiveElement"
+	axAttrLinkedUIElements = "AXLinkedUIElements"
 	axInvalidStatusChanged = "AXInvalidStatusChanged"
 )
 
@@ -99,17 +101,34 @@ func accessMethods() []objc.MethodDef {
 			if v == nil || !v.axElement || names == 0 {
 				return names
 			}
-			return axAddAttr(names, axAttrInvalid)
+			names = axAddAttr(names, axAttrInvalid)
+			if v.activeDescendantElement() != 0 {
+				names = axAddAttr(names, axAttrActiveElement)
+			}
+			if len(v.controlledElements()) > 0 {
+				names = axAddAttr(names, axAttrLinkedUIElements)
+			}
+			return names
 		}},
 		{Cmd: sel("accessibilityAttributeValue:"), Fn: func(self objc.ID, cmd objc.SEL, name objc.ID) objc.ID {
-			if v := views[self]; v != nil && v.axElement && apple.GoString(name) == axAttrInvalid {
-				return axInvalidValue(v.viewProps().Invalid)
+			if v := views[self]; v != nil && v.axElement {
+				switch apple.GoString(name) {
+				case axAttrInvalid:
+					return axInvalidValue(v.viewProps().Invalid)
+				case axAttrActiveElement:
+					return v.activeDescendantElement()
+				case axAttrLinkedUIElements:
+					return nsArray(v.controlledElements())
+				}
 			}
 			return apple.SendSuper[objc.ID](self, cmd, name)
 		}},
 		{Cmd: sel("accessibilityIsAttributeSettable:"), Fn: func(self objc.ID, cmd objc.SEL, name objc.ID) bool {
-			if v := views[self]; v != nil && v.axElement && apple.GoString(name) == axAttrInvalid {
-				return false
+			if v := views[self]; v != nil && v.axElement {
+				switch apple.GoString(name) {
+				case axAttrInvalid, axAttrActiveElement, axAttrLinkedUIElements:
+					return false
+				}
 			}
 			return apple.SendSuper[bool](self, cmd, name)
 		}},
@@ -132,6 +151,12 @@ func accessMethods() []objc.MethodDef {
 				return v.viewProps().Position.RowCount
 			}
 			return 0
+		}},
+		{Cmd: sel("accessibilityLinkedUIElements"), Fn: func(self objc.ID, _ objc.SEL) objc.ID {
+			if v := views[self]; v != nil {
+				return nsArray(v.controlledElements())
+			}
+			return nsArray(nil)
 		}},
 		{Cmd: sel("accessibilityTitleUIElement"), Fn: func(self objc.ID, _ objc.SEL) objc.ID {
 			if v := views[self]; v != nil {
@@ -322,6 +347,64 @@ func (v *view) titleUIElement() objc.ID {
 	return 0
 }
 
+// controlledElements returns the exposed accessibility elements for ViewProps.Controls in declared order.
+func (v *view) controlledElements() []objc.ID {
+	if v.surface == nil {
+		return nil
+	}
+	ids := v.viewProps().ControlsList()
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]objc.ID, 0, len(ids))
+	for _, id := range ids {
+		if int(id) < len(v.surface.views) {
+			if target := v.surface.views[id]; target != nil {
+				if el := target.accessElement(); el != 0 {
+					out = append(out, el)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// activeDescendantView returns the live mounted view referenced by ViewProps.ActiveDescendant, or nil.
+func (v *view) activeDescendantView() *view {
+	if v.surface == nil {
+		return nil
+	}
+	id := v.viewProps().ActiveDescendant
+	if id == 0 || int(id) >= len(v.surface.views) {
+		return nil
+	}
+	return v.surface.views[id]
+}
+
+// activeDescendantElement returns the exposed accessibility element for ViewProps.ActiveDescendant, or 0.
+func (v *view) activeDescendantElement() objc.ID {
+	if target := v.activeDescendantView(); target != nil {
+		return target.accessElement()
+	}
+	return 0
+}
+
+// announceActiveDescendant speaks the newly active option through VoiceOver without moving keyboard focus.
+func (v *view) announceActiveDescendant() {
+	target := v.activeDescendantView()
+	if target == nil {
+		return
+	}
+	text := target.spokenLabel()
+	if text == "" {
+		return
+	}
+	if v.surface != nil && v.surface.batchAnnounced[text] {
+		return
+	}
+	announceWith(text, driver.LiveRegionPolite)
+}
+
 // nsArray returns an autoreleased array of items.
 func nsArray(items []objc.ID) objc.ID {
 	class := objc.ID(apple.Class("NSArray"))
@@ -347,6 +430,22 @@ func (v *view) setProps(p *driver.ViewProps) {
 		apple.Msg(v.native, selSetAppearance, uintptr(nsAppearance(p.Appearance)))
 	}
 	v.updateAccessibility()
+	if v.propsSet && p.Document != old.Document && v.input != nil && !v.input.masked && v.input.field != 0 {
+		now, before := p.Document, old.Document
+		if now == nil || before == nil || now.Text != before.Text {
+			axPost()(v.accessElement(), apple.NSString("AXValueChanged"), 0)
+		}
+		if now == nil || before == nil || now.Selection != before.Selection {
+			axPost()(v.accessElement(), apple.NSString("AXSelectedTextChanged"), 0)
+			// VoiceOver can keep the typing field's insertion point after the document selection changes.
+			if now != nil && before != nil && now.Selection.Start < now.Selection.End && v.input.focused && !p.ElementsHidden && objc.Send[bool](v.input.field.Send(selWindow), sel("isKeyWindow")) {
+				selected, _ := documentAttribute(now, "AXSelectedText")
+				if text := apple.GoString(selected); text != "" {
+					announce(text)
+				}
+			}
+		}
+	}
 	if v.propsSet && p.Invalid != old.Invalid {
 		if el := v.invalidElement(); el != 0 {
 			axPost()(el, apple.NSString(axInvalidStatusChanged), 0)
@@ -354,6 +453,9 @@ func (v *view) setProps(p *driver.ViewProps) {
 	}
 	if v.propsSet && p.Label != old.Label {
 		v.announceLive(p.Label)
+	}
+	if p.ActiveDescendant != old.ActiveDescendant && p.ActiveDescendant != 0 && (v.surface == nil || !v.surface.inBatch) {
+		v.announceActiveDescendant()
 	}
 	v.propsSet = true
 }
@@ -461,6 +563,12 @@ func editorAccessMethods(cell bool) []objc.MethodDef {
 		return nil
 	}
 	return []objc.MethodDef{
+		{Cmd: sel("accessibilityLinkedUIElements"), Fn: func(self objc.ID, cmd objc.SEL) objc.ID {
+			if v := owner(self); v != nil {
+				return nsArray(v.controlledElements())
+			}
+			return apple.SendSuper[objc.ID](self, cmd)
+		}},
 		{Cmd: sel("accessibilityTitleUIElement"), Fn: func(self objc.ID, cmd objc.SEL) objc.ID {
 			if v := owner(self); v != nil {
 				return v.titleUIElement()
@@ -473,6 +581,30 @@ func editorAccessMethods(cell bool) []objc.MethodDef {
 			}
 			return apple.SendSuper[objc.ID](self, cmd)
 		}},
+		{Cmd: sel("accessibilityValue"), Fn: func(self objc.ID, cmd objc.SEL) objc.ID {
+			if v := owner(self); v != nil && v.editorDocument() != nil {
+				return apple.NSString(v.editorDocument().Text)
+			}
+			return apple.SendSuper[objc.ID](self, cmd)
+		}},
+		{Cmd: sel("accessibilityParameterizedAttributeNames"), Fn: func(self objc.ID, cmd objc.SEL) objc.ID {
+			names := apple.SendSuper[objc.ID](self, cmd)
+			if v := owner(self); v != nil && v.editorDocument() != nil {
+				if names == 0 {
+					names = nsArray(nil)
+				}
+				for _, name := range []string{"AXStringForRange", "AXAttributedStringForRange", "AXBoundsForRange", "AXRangeForLine", "AXLineForIndex"} {
+					names = axAddAttr(names, name)
+				}
+			}
+			return names
+		}},
+		{Cmd: sel("accessibilityAttributeValue:forParameter:"), Fn: func(self objc.ID, cmd objc.SEL, name, arg objc.ID) objc.ID {
+			if v := owner(self); v != nil && v.editorDocument() != nil {
+				return v.editorParameter(apple.GoString(name), arg)
+			}
+			return apple.SendSuper[objc.ID](self, cmd, name, arg)
+		}},
 		{Cmd: sel("accessibilityAttributeValue:"), Fn: func(self objc.ID, cmd objc.SEL, name objc.ID) objc.ID {
 			if v := owner(self); v != nil {
 				if value, ok := v.editorAttribute(apple.GoString(name)); ok {
@@ -482,8 +614,15 @@ func editorAccessMethods(cell bool) []objc.MethodDef {
 			return apple.SendSuper[objc.ID](self, cmd, name)
 		}},
 		{Cmd: sel("accessibilityIsAttributeSettable:"), Fn: func(self objc.ID, cmd objc.SEL, name objc.ID) bool {
-			if v := owner(self); v != nil && apple.GoString(name) == axAttrInvalid {
-				return false
+			if v := owner(self); v != nil {
+				switch apple.GoString(name) {
+				case "AXValue", "AXSelectedText", "AXSelectedTextRange", "AXSelectedTextRanges":
+					if v.editorDocument() != nil {
+						return false
+					}
+				case axAttrInvalid, axAttrActiveElement, axAttrLinkedUIElements:
+					return false
+				}
 			}
 			return apple.SendSuper[bool](self, cmd, name)
 		}},
@@ -493,11 +632,22 @@ func editorAccessMethods(cell bool) []objc.MethodDef {
 			if v == nil || names == 0 {
 				return names
 			}
+			if v.editorDocument() != nil {
+				for _, name := range []string{"AXValue", "AXSelectedText", "AXSelectedTextRange", "AXSelectedTextRanges", "AXNumberOfCharacters", "AXVisibleCharacterRange", "AXInsertionPointLineNumber"} {
+					names = axAddAttr(names, name)
+				}
+			}
 			for _, name := range []string{"AXSubrole", "AXDescription", "AXIdentifier", "AXExpanded", "AXValueDescription", "AXPlaceholderValue", "AXTitleUIElement", axAttrInvalid} {
 				if _, ok := v.editorAttribute(name); !ok {
 					continue
 				}
 				names = axAddAttr(names, name)
+			}
+			if v.activeDescendantElement() != 0 {
+				names = axAddAttr(names, axAttrActiveElement)
+			}
+			if len(v.controlledElements()) > 0 {
+				names = axAddAttr(names, axAttrLinkedUIElements)
 			}
 			return names
 		}},
@@ -533,6 +683,11 @@ func editorAccessMethods(cell bool) []objc.MethodDef {
 
 // editorAttribute is what the editor of v, an input whose view is no element, answers for an attribute, or false for what its class answers.
 func (v *view) editorAttribute(name string) (objc.ID, bool) {
+	if d := v.editorDocument(); d != nil {
+		if value, ok := documentAttribute(d, name); ok {
+			return value, true
+		}
+	}
 	p := v.viewProps()
 	combobox := p.Role == driver.RoleCombobox
 	role, subrole := "", ""
@@ -586,6 +741,10 @@ func (v *view) editorAttribute(name string) (objc.ID, bool) {
 		}
 	case axAttrInvalid:
 		return axInvalidValue(p.Invalid), true
+	case axAttrActiveElement:
+		return v.activeDescendantElement(), true
+	case axAttrLinkedUIElements:
+		return nsArray(v.controlledElements()), true
 	}
 	return 0, false
 }

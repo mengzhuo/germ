@@ -778,6 +778,8 @@ type GPUFeatures struct {
 	Texture3D bool
 	// RayQuery reports support for acceleration structures (BLAS/TLAS) and ray queries.
 	RayQuery bool
+	// RayQueryHardware reports that dedicated hardware traces ray queries, rather than shader cores; implies RayQuery.
+	RayQueryHardware bool
 }
 
 // SupportsImport reports whether f supports GPUOpImportTexture of kind.
@@ -1573,6 +1575,7 @@ const (
 	GPUAPIDirect3D11 = "direct3d11"
 	GPUAPIOpenGL     = "opengl"
 	GPUAPIOpenGLES   = "opengles"
+	GPUAPIVulkan     = "vulkan"
 	GPUAPIWebGPU     = "webgpu"
 	GPUAPIWebGL2     = "webgl2"
 )

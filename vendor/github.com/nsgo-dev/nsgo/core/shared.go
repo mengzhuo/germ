@@ -29,6 +29,8 @@ type (
 	// AccessibilityValue is a range's or a textual element's value
 	// (accessibilityValue).
 	AccessibilityValue = driver.AccessibilityValue
+	// AccessibilityDocument is a custom editor's text, UTF-16 selection and selection bounds relative to the input's parent.
+	AccessibilityDocument = driver.AccessibilityDocument
 	// AccessibilityPosition is where a view is among the rows or items
 	// around it, rendered or not (View.AccessibilityPosition).
 	AccessibilityPosition = driver.AccessibilityPosition
@@ -1140,6 +1142,7 @@ const (
 	ScreenSlide   = driver.ScreenSlide
 	ScreenFade    = driver.ScreenFade
 	ScreenNone    = driver.ScreenNone
+	ScreenShared  = driver.ScreenShared
 	ModalSlide    = driver.ModalSlide
 	ModalFade     = driver.ModalFade
 	ModalNone     = driver.ModalNone
@@ -1204,6 +1207,8 @@ const (
 	VerticalAlignTextBottom = driver.VerticalAlignTextBottom
 	VerticalAlignMiddle     = driver.VerticalAlignMiddle
 	VerticalAlignCenter     = driver.VerticalAlignCenter
+	VerticalAlignSub        = driver.VerticalAlignSub
+	VerticalAlignSuper      = driver.VerticalAlignSuper
 )
 
 const (

@@ -551,6 +551,12 @@ func open(app engine.App, opts Options, test *testOpen) *surface {
 		Environment:       s.env,
 		NetworkWatcher:    networkWatcher{},
 		Appearance:        opts.Appearance,
+		// Chrome can hang when a scope cleanup removes an iframe while
+		// the HTML-in-Canvas stage is still in the document (or on the
+		// same JS turn after removing it on SwiftShader). This hook
+		// covers engine teardown only, not mid-session dynamic iframe
+		// unmounts while glass remains active.
+		BeforeDispose: s.prepareDispose,
 	}
 	if opts.Storage == "indexeddb" {
 		s.indexedStorage = newIndexedStorage(opts.ID)
@@ -574,6 +580,11 @@ func open(app engine.App, opts Options, test *testOpen) *surface {
 		}
 	} else {
 		eopts.UseTest(test.options, &test.pin)
+		if eopts.TestCleanup != nil {
+			// Register before engine.Start so the remaining DOM listeners and
+			// frame callbacks are released after the engine stops, before Go exits.
+			eopts.TestCleanup(s.close)
+		}
 		s.envPin = eopts.Pin
 		// The page's size, which the test sets, is the surface's.
 		eopts.Size = s.size()
@@ -837,7 +848,7 @@ func fontStyle(t driver.TextStyle) map[string]string {
 	}
 	return map[string]string{
 		"font-family": family, "font-size": webstyle.Px(t.Font.Size), "font-weight": fmt.Sprint(t.Font.Weight),
-		"font-style": italic, "line-height": lineHeight, "letter-spacing": webstyle.Px(t.LetterSpacing),
+		"vertical-align": webstyle.Px(t.BaselineShift), "font-style": italic, "line-height": lineHeight, "letter-spacing": webstyle.Px(t.LetterSpacing),
 		"color": webstyle.Color(t.Color), "text-align": align, "text-decoration-line": decoration,
 		"text-decoration-style": webstyle.DecorationStyles[t.DecorationStyle], "text-decoration-color": decorationColor,
 		"text-decoration-thickness": thickness, "text-underline-offset": offset,
@@ -1270,8 +1281,23 @@ func (r *richText) appendText(doc, el js.Value, start, end int) {
 		if a.Offset < start || a.Offset >= end {
 			continue
 		}
-		if a.Offset > start {
-			el.Call("append", r.text[start:a.Offset])
+		before := a.Offset
+		leading := a.Spacer && a.Offset == start
+		if a.Spacer && !leading {
+			before -= len(driver.PaddingGlue)
+		}
+		if before > start {
+			el.Call("append", r.text[start:before])
+		}
+		glue := func() {
+			g := doc.Call("createElement", "span")
+			g.Call("setAttribute", "data-hidden", "")
+			g.Call("setAttribute", "aria-hidden", "true")
+			g.Call("append", driver.PaddingGlue)
+			el.Call("appendChild", g)
+		}
+		if a.Spacer && !leading {
+			glue()
 		}
 		align := verticalAligns[a.Align]
 		if align == "" {
@@ -1298,6 +1324,10 @@ func (r *richText) appendText(doc, el js.Value, start, end int) {
 		})
 		el.Call("appendChild", ph)
 		start = a.Offset + len(string(driver.AttachmentRune))
+		if leading {
+			glue()
+			start += len(driver.PaddingGlue)
+		}
 	}
 	if start < end {
 		el.Call("append", r.text[start:end])
@@ -2997,6 +3027,9 @@ func (v *view) pressable() bool {
 }
 
 func (s *surface) setEvents(v *view, m driver.EventMask) {
+	if m.Has(driver.EventViewDrag) != v.events.Has(driver.EventViewDrag) {
+		v.el.Set("draggable", m.Has(driver.EventViewDrag))
+	}
 	v.events = m
 	if v.input != nil {
 		v.input.fs.Events = m
@@ -3268,6 +3301,54 @@ func (s *surface) windowCommand(c *driver.WindowCommand) {
 		js.Global().Call("close")
 	case driver.WindowDestroy:
 		s.close()
+	}
+}
+
+// glassTeardownYieldTimeout caps how long prepareDispose waits for the browser
+// event loop after tearing down an active Liquid Glass stage so disposal stays
+// well within core.QuitTimeout even if timers are throttled.
+const glassTeardownYieldTimeout = 50 * time.Millisecond
+
+// prepareDispose tears down an active Liquid Glass stage before scope cleanups
+// run on engine shutdown or fault abort (it does not cover mid-session dynamic
+// iframe unmounts while glass remains active). On software-rendered Chrome
+// (SwiftShader), removing an iframe in the same JS turn as tearing down the
+// HTML-in-Canvas stage still hangs the renderer, so yield one macrotask when
+// an active stage was actually removed.
+func (s *surface) prepareDispose() {
+	hadGlass := s.glass != nil && s.glass.active
+	s.teardownGlass()
+	if !hadGlass {
+		return
+	}
+	g := js.Global()
+	if g.Get("setTimeout").Type() != js.TypeFunction {
+		return
+	}
+	done := make(chan struct{}, 1)
+	var id js.Value
+	fired := false
+	cb := js.FuncOf(func(js.Value, []js.Value) any {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+		return nil
+	})
+	defer func() {
+		if !fired && !id.IsUndefined() && !id.IsNull() && g.Get("clearTimeout").Type() == js.TypeFunction {
+			g.Call("clearTimeout", id)
+		}
+		cb.Release()
+	}()
+	id = g.Call("setTimeout", cb, 0)
+	timer := time.NewTimer(glassTeardownYieldTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		fired = true
+	case <-s.done:
+	case <-timer.C:
 	}
 }
 
@@ -3603,6 +3684,7 @@ func (s *surface) listen() {
 	s.listenTouches(ls)
 	s.listenFocus(ls)
 	s.listenFiles(ls)
+	s.listenViewDrags(ls)
 	// Captured, so shortcuts come before what has focus.
 	ls.add(s.doc, "keydown", true, func(e js.Value) {
 		if !s.watch.hardwareKeyboard && isHardwareKeyDown(e.Get("key").String(), e.Get("code").String(), e.Get("isComposing").Bool(), s.env.KeyboardHeight) {

@@ -384,13 +384,16 @@ func writeStyle(w *writer, t *driver.TextStyle, prepareSurface bool) {
 	hasFeatures := len(t.Font.Features) > 0
 	w.flags(t.Font.Italic,
 		t.Decoration&driver.TextDecorationUnderline != 0,
-		t.Decoration&driver.TextDecorationLineThrough != 0, t.RTL, prepareSurface, hasAxes, hasFeatures)
+		t.Decoration&driver.TextDecorationLineThrough != 0, t.RTL, prepareSurface, hasAxes, hasFeatures, t.BaselineShift != 0)
 	w.byte(byte(t.Font.Variant))
 	if hasAxes {
 		w.str(variations)
 	}
 	if hasFeatures {
 		w.str(driver.FontAndroidFeatureSettings(t.Font))
+	}
+	if t.BaselineShift != 0 {
+		w.points(t.BaselineShift)
 	}
 }
 
@@ -404,6 +407,10 @@ func writeViewPropsWith(w *writer, p *driver.ViewProps, sendScrollTarget bool) {
 }
 
 func writeViewPropsCaps(w *writer, p *driver.ViewProps, sendScrollTarget, sendPanScrollHandoff bool) {
+	writeViewPropsFull(w, p, sendScrollTarget, sendPanScrollHandoff, false)
+}
+
+func writeViewPropsFull(w *writer, p *driver.ViewProps, sendScrollTarget, sendPanScrollHandoff, sendActiveDescendant bool) {
 	role := p.Role
 	if role == driver.RoleAlertDialog {
 		// The runtime knows a dialog, which names its pane alike.
@@ -469,6 +476,14 @@ func writeViewPropsCaps(w *writer, p *driver.ViewProps, sendScrollTarget, sendPa
 	}
 	if sendPanScrollHandoff {
 		w.flags(p.PanScrollHandoff)
+	}
+	if sendActiveDescendant {
+		w.u32(uint32(p.ActiveDescendant))
+		controls := p.ControlsList()
+		w.u32(uint32(len(controls)))
+		for _, id := range controls {
+			w.u32(uint32(id))
+		}
 	}
 }
 
@@ -638,8 +653,22 @@ func readEnvironment(r *reader) driver.Environment {
 	env.WideColor = sixth&capWideColor != 0
 	env.Purchases = purchasesSupported(third, sixth)
 	readSeventhCapabilities(r)
-	env.DynamicColors = readDynamicColors(r)
+	readEnvironmentAppearance(r, &env)
 	return env
+}
+
+// Both environment messages and resizes carry this optional tail. Older runtimes stop after the palette or an earlier capability byte.
+func readEnvironmentAppearance(r *reader, env *driver.Environment) {
+	env.DynamicColors = readDynamicColors(r)
+	if colors := env.DynamicColors; colors != nil {
+		env.AccentColor = colors.Light.Primary
+		if env.Dark {
+			env.AccentColor = colors.Dark.Primary
+		}
+	}
+	if len(r.buf) >= 4 {
+		env.LocaleSettings.ShortDatePattern = r.str()
+	}
 }
 
 // The third capability byte's bits, kept in sync with Protocol.java's CAP_* constants.
@@ -838,7 +867,10 @@ const capNotificationImage = 2
 // capPanScrollHandoff is the seventh capability byte's bit for a runtime that reads ViewProps.PanScrollHandoff after ScrollTarget and shares vertical drags between an enclosing pan and an inner vertical Scroll or List (Protocol.CAP_PAN_SCROLL_HANDOFF).
 const capPanScrollHandoff = 4
 
-// readSeventhCapabilities reads the seventh capability byte, which follows the sixth, whose bits are all taken, and comes before the dynamic colors (readDynamicColors); older runtimes leave it absent and read as 0. Its bits: capFolderWrite, capNotificationImage, capPanScrollHandoff.
+// capActiveDescendant is the seventh capability byte's bit for a runtime that reads ViewProps.ActiveDescendant and ViewProps.Controls after PanScrollHandoff and announces active-descendant changes without moving keyboard focus (Protocol.CAP_ACTIVE_DESCENDANT).
+const capActiveDescendant = 8
+
+// readSeventhCapabilities reads the seventh capability byte, which follows the sixth, whose bits are all taken, and comes before the dynamic colors (readDynamicColors); older runtimes leave it absent and read as 0. Its bits: capFolderWrite, capNotificationImage, capPanScrollHandoff, capActiveDescendant.
 func readSeventhCapabilities(r *reader) byte {
 	if len(r.buf) > 0 {
 		return r.byte()

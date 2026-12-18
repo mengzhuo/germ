@@ -264,7 +264,7 @@ func sameStyle(a, b *Style) bool {
 		a.ShadowColor != b.ShadowColor || a.ShadowOffset != b.ShadowOffset || a.ShadowRadius != b.ShadowRadius ||
 		a.BackdropMaterial != b.BackdropMaterial || a.GlassEffect != b.GlassEffect || a.GlassInteractive != b.GlassInteractive ||
 		a.BlendMode != b.BlendMode || a.TintColor != b.TintColor || a.Cursor != b.Cursor ||
-		a.ObjectPosition != b.ObjectPosition || a.VerticalAlign != b.VerticalAlign ||
+		a.ObjectPosition != b.ObjectPosition || a.VerticalAlign != b.VerticalAlign || a.BaselineShift != b.BaselineShift ||
 		a.Transform != b.Transform || a.TransformOrigin != b.TransformOrigin || a.TransformOriginZ != b.TransformOriginZ ||
 		a.Perspective != b.Perspective || a.BackfaceHidden != b.BackfaceHidden ||
 		a.Transition != b.Transition || !a.Animation.Equal(b.Animation) ||
@@ -468,6 +468,7 @@ func writeStyleHash(h *maphash.Hash, s *Style) {
 	maphash.WriteComparable(h, s.Cursor)
 	maphash.WriteComparable(h, s.ObjectPosition)
 	maphash.WriteComparable(h, s.VerticalAlign)
+	maphash.WriteComparable(h, s.BaselineShift)
 	maphash.WriteComparable(h, s.Transform)
 	maphash.WriteComparable(h, s.TransformOrigin)
 	maphash.WriteComparable(h, s.TransformOriginZ)
@@ -800,4 +801,87 @@ func (rt *runtime) internTextFields(tf textFields) *textFields {
 	cp := tf
 	rt.textFieldCache.Put(tf, &cp)
 	return &cp
+}
+
+// StyleState names a per-state style slot on an Element, matching Style's
+// state fields and NSH's activeStyle / hoverStyle / focusStyle / ... props.
+type StyleState uint8
+
+const (
+	StyleChecked StyleState = iota
+	StyleIndeterminate
+	StyleSelected
+	StyleFocusWithin
+	StyleHover
+	StyleFocus
+	StyleFocusVisible
+	StyleActive
+	StyleAriaBusy
+	StyleAriaChecked
+	StyleExpanded
+	StyleAriaInvalid
+	StylePressed
+	StyleAriaSelected
+	StyleDisabled
+)
+
+func (s StyleState) valid() bool { return int(s) < stateCount }
+
+// SharedStyle is an immutable Style snapshot that can be shared across many
+// elements and surfaces without copying or re-interning its fields on each
+// node. Create one with ShareStyle (or Style.Share); nil represents the zero
+// Style.
+type SharedStyle struct {
+	style Style
+}
+
+var zeroSharedStyle SharedStyle
+
+// ShareStyle returns an immutable SharedStyle snapshot of s. Slices, maps,
+// nested pointers and state styles are detached so later edits to s cannot
+// affect elements sharing the returned value.
+func ShareStyle(s Style) *SharedStyle {
+	if isZeroStyle(&s) {
+		return &zeroSharedStyle
+	}
+	var intern styleIntern
+	cp := intern.cloneImmutable(&s)
+	if ci := cp.CursorImage; ci != nil {
+		c := *ci
+		if len(c.Image.Headers) > 0 {
+			c.Image.Headers = driver.NormalizeImageHeaders(c.Image.Headers)
+		} else {
+			c.Image.Headers = nil
+		}
+		if len(c.Image2x.Headers) > 0 {
+			c.Image2x.Headers = driver.NormalizeImageHeaders(c.Image2x.Headers)
+		} else {
+			c.Image2x.Headers = nil
+		}
+		cp.CursorImage = &c
+	}
+	return &SharedStyle{style: *cp}
+}
+
+// Share returns an immutable SharedStyle snapshot of s.
+func (s Style) Share() *SharedStyle { return ShareStyle(s) }
+
+// Style returns a copy of s's underlying Style value (the zero Style for nil).
+func (s *SharedStyle) Style() Style {
+	if s == nil {
+		return Style{}
+	}
+	return s.style
+}
+
+// IsZero reports whether s is nil or has every field at its zero value.
+func (s *SharedStyle) IsZero() bool {
+	return s == nil || s == &zeroSharedStyle || isZeroStyle(&s.style)
+}
+
+func (s *SharedStyle) ptr() *Style {
+	if s == nil || s == &zeroSharedStyle {
+		return &zeroStyle
+	}
+	return &s.style
 }

@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/mengzhuo/govt v0.8.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
-	github.com/nsgo-dev/nsgo v0.6.1-nightly.20261216
+	github.com/nsgo-dev/nsgo v0.7.0
 	golang.org/x/sys v0.51.0
 )
 
