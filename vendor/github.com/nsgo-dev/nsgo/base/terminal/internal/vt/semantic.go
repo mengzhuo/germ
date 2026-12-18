@@ -145,7 +145,7 @@ func (t *Terminal) ScreenRowInfo(y int) (RowPrompt, bool) {
 	if t == nil || t.core == nil || y < 0 || y >= t.core.HistoryLen() {
 		return NoPrompt, false
 	}
-	row := t.core.HistoryRow(y)
+	row := t.core.HistoryRowRef(y)
 	switch row.Prompt {
 	case govt.SemanticPromptStartKind:
 		return PromptStart, row.Wrapped

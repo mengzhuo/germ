@@ -188,6 +188,9 @@ type painter struct {
 	emojiBakeBudget time.Duration
 	emojiScrolling  bool
 	emojiView       *view
+	// layerParams is scratch input for pushLayerRaw: D2D copies it during
+	// the call, so a heap-escaped local need not be allocated per layer.
+	layerParams layerParameters1
 }
 
 // composed is a web view or HDR GPU view a pass reached.
@@ -285,7 +288,8 @@ func (p *painter) pushLayerBrush(opacity float32, brush *comObject) {
 }
 
 func (p *painter) pushLayerRaw(opacity float32, mask, brush *comObject, bounds rectF) {
-	params := layerParameters1{contentBounds: bounds, maskAntialias: d2dAntialiasPerPrimitive,
+	params := &p.layerParams
+	*params = layerParameters1{contentBounds: bounds, maskAntialias: d2dAntialiasPerPrimitive,
 		maskTransform: identity.d2d(), opacity: opacity}
 	if mask != nil {
 		params.mask = mask.ptr()
@@ -293,7 +297,7 @@ func (p *painter) pushLayerRaw(opacity float32, mask, brush *comObject, bounds r
 	if brush != nil {
 		params.opacityBrush = brush.ptr()
 	}
-	p.dc.call(dcPushLayer, uintptr(unsafe.Pointer(&params)), 0)
+	p.dc.call2(dcPushLayer, uintptr(unsafe.Pointer(params)), 0)
 }
 
 // pushClipRect clips what follows to r, in the current coordinates:

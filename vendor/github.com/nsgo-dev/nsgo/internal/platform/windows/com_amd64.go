@@ -48,6 +48,51 @@ func (o *comObject) callPoint(method int, x, y float32, args ...uintptr) uintptr
 	return o.call(method, append(all, args...)...)
 }
 
+var callArgBufs = sync.Pool{New: func() any { return new([16]uintptr) }}
+
+// call1, call2 and call3 take fixed argument counts so the call site does
+// not build an escaping variadic uintptr slice.
+//
+//go:uintptrescapes
+func (o *comObject) call1(method int, a uintptr) uintptr {
+	p := callArgBufs.Get().(*[16]uintptr)
+	p[0], p[1] = uintptr(unsafe.Pointer(o)), a
+	r, _, _ := syscall.SyscallN(o.vtbl[method], p[:2]...)
+	callArgBufs.Put(p)
+	return r
+}
+
+//go:uintptrescapes
+func (o *comObject) call2(method int, a, b uintptr) uintptr {
+	p := callArgBufs.Get().(*[16]uintptr)
+	p[0], p[1], p[2] = uintptr(unsafe.Pointer(o)), a, b
+	r, _, _ := syscall.SyscallN(o.vtbl[method], p[:3]...)
+	callArgBufs.Put(p)
+	return r
+}
+
+//go:uintptrescapes
+func (o *comObject) call3(method int, a, b, c uintptr) uintptr {
+	p := callArgBufs.Get().(*[16]uintptr)
+	p[0], p[1], p[2], p[3] = uintptr(unsafe.Pointer(o)), a, b, c
+	r, _, _ := syscall.SyscallN(o.vtbl[method], p[:4]...)
+	callArgBufs.Put(p)
+	return r
+}
+
+// callPoint1 is callPoint with exactly one following argument.
+//
+//go:uintptrescapes
+func (o *comObject) callPoint1(method int, x, y float32, a uintptr) uintptr {
+	p := callPointBufs.Get().(*[16]uintptr)
+	p[0] = uintptr(unsafe.Pointer(o))
+	p[1] = f32(x) | f32(y)<<32
+	p[2] = a
+	r, _, _ := syscall.SyscallN(o.vtbl[method], p[:3]...)
+	callPointBufs.Put(p)
+	return r
+}
+
 // callSize calls method with a struct of two 32-bit integers by value
 // first, such as D2D1_SIZE_U: one register.
 //

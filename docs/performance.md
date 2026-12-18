@@ -33,6 +33,46 @@ $ ./germ.exe -selfcheck
 76 ms 这个数字包含：写管道、ConPTY 转发、bash 执行 `echo`、回显、VT 解析、下一次绘制。
 它不是终端「渲染延迟」的纯净度量（没有单独插桩 Direct2D 帧），只说明交互手感这个量级没有问题。
 
+## 2026-12-18：TUI 刷新时的堆分配
+
+**症状**：tmux / opencode / btop 这类 TUI 在刷新时，Germ 的 `heap_sys` 到 200 MB 左右，GC 持续跑；
+而 `heap_alloc` 只有 3 MB 上下，滚动缓冲并不在堆上反复分配。
+
+**测法**：新增 `-memprofile <path>`，运行中每 5 秒原子写一份 heap profile 和一行 stats（关窗再写一次）。
+stats 里同时记录堆计数、`num_gc`、`total_alloc`、canvas pool 的 hits/misses/grow/full。
+分析工具：`go install github.com/google/pprof@latest`（仓库 `.tmp/pprof.exe`）。数据来自带 `-memprofile` 的
+真实 TUI 运行；各次运行时长并不完全相同，看量级、分配源与前后同项比较。
+
+| 采样 | heap_sys | total_alloc | num_gc | canvas 重绘（hits+misses） | 当时主要分配源 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 16:15（标题修复后，CanvasOps 复用之前） | 238.5 MB | 40.33 GB | 918 | 2746 | changedCanvases.func1 10.27 GB、CanvasOps 9.97 GB、Drawing.op 7.11 GB、withPath 6.98 GB |
+| 16:21（BindCanvas / setDrawing 保留缓冲） | 205 MB | 10.34 GB | 224 | 2329 | Drawing.op 3.07 GB、withPath 2.94 GB、captureInto 1.04 GB |
+| 16:24（canvas pool 从 4 扩到 8） | 234.4 MB | 6.20 GB | 123 | 3073 | Path.op 1.46 GB、captureInto 1.42 GB、CanvasOps 0.58 GB |
+| 16:35（rect Path 复用、BufferedTracker、slotless CanvasOps） | 188.2 MB | 2.52 GB | 59 | 3496 | 转到 Windows Direct2D 播放路径 |
+| 16:58（callPoint 池化、去 geometry 闭包；`redrawRate=10`） | **112.7 MB** | **668 MB** | 55 | 406 | addGeometry 66 MB、Screen.HistoryRow 61 MB、brush 52.5 MB |
+
+关键根因都与滚动缓冲无关，是每帧重建的绘制中间对象：
+
+- nsgo `Drawing.FillRect/StrokeRect` 每个矩形 `new(Path).Rect`（`Path.op` 1.46 GB）。
+  改为每个 `Drawing` 一个 scratch `rectPath`，`FillPath` 拷贝 ops 后可复用它的容量。
+- govt `render.Tracker.Capture` 每次重读 rows/cells 并 make 新片（`captureInto` 1.42 GB）。
+  新增 `render.BufferedTracker`，用两个 `FrameBuffer` 交替捕获；`vt.RenderState` 改用它，dirty 行语义不变。
+- 动画 canvas 无 slot 时 `BindCanvas` 删除整个 `acanvas`，丢掉 `c.ops`（`CanvasOps` 0.58 GB）；保留它，`CanvasOps` 在无 slot 时直接返回 `d.Ops`。
+- Windows 的 COM 封装每次调用把 `uintptr` 参数切片逃逸到堆：`callPoint` 的 473 MB（`//go:uintptrescapes` + variadic）。
+  用 `sync.Pool` 的 `[16]uintptr` 做参数缓冲，并新增固定参数个数的 `call1/call2/call3`、`callPoint1`。
+  临时基准（`testing.AllocsPerRun(200)`，用 `GetCurrentProcessId` 的函数指针当 vtbl）：`call` 1.0 alloc/op，
+  `call1`/`call3` 0.0 alloc/op。
+- `canvasPlayer.geometry` 的捕获闭包改成 `canvasPlayer.addGeometry`，cubic 的 `bezierSegment` 与 geometry 输出指针
+  改为 `canvasPlayer` 的 scratch 字段，不再每个路径逃逸一组局部变量。
+- `canvasPlayer.brush` 的 `props` 只放进 gradient 分支（solid brush 不再分配），solid brush 创建改 `call3`；
+  `pushLayerRaw` 的 `layerParameters1` 改成 `painter.layerParams`，改 `call2`。
+- `vt.Terminal` 的 `ScreenRowText`、`ScreenRowWraps`、`cell`、`historyRef` 等只读访问改用 `govt` 已有的
+  `HistoryRowRef`（它本来就是给 `render.FrameBuffer` 省拷贝用的）；原先每个 `HistoryRow` 都复制整行 cells（61 MB）。
+- `redrawRate` 设置（2–240 Hz，默认 60，最低 2）：每次输出触发的 `view.draw` 按间隔排队，间隔内的输出合并等待；
+  view 首次 layout 之前的请求仍然立即重绘。10 Hz 下重绘次数从 3496 降到 406。
+
+以上为已实现的分配修复；**最后这组（固定参数 call、brush/pushLayer scratch、geometry scratch、HistoryRowRef）的整段运行 profile 尚未复测**。
+已测：`go test -count=1 -p 1 ./...`、vendored 终端 / vt / windows / driver 测试、`go vet ./...`。
 ## 2026-12-07：发布产物的体积
 
 `dist/Germ.exe` 已经是符号剥离后的产物：nsgo 的 build 命令固定带 `-trimpath -buildvcs=false` 与

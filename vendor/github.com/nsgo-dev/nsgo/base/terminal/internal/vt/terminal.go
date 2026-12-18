@@ -609,7 +609,7 @@ func (t *Terminal) historyRef(row, col int) (GridRef, bool) {
 	if t == nil || t.core == nil || row < 0 || row >= t.core.HistoryLen() {
 		return GridRef{}, false
 	}
-	r := t.core.HistoryRow(row)
+	r := t.core.HistoryRowRef(row)
 	if col < 0 || col >= len(r.Cells) {
 		return GridRef{}, false
 	}
@@ -633,14 +633,14 @@ func (t *Terminal) RowText(y int) (text []rune, cols []int) {
 	if t == nil || t.core == nil {
 		return nil, nil
 	}
-	return rowRunes(t.core.HistoryRow(t.core.TopHistoryRow() + y))
+	return rowRunes(t.core.HistoryRowRef(t.core.TopHistoryRow() + y))
 }
 
 func (t *Terminal) ScreenRowText(y int) (text []rune, cols []int) {
 	if t == nil || t.core == nil {
 		return nil, nil
 	}
-	return rowRunes(t.core.HistoryRow(y))
+	return rowRunes(t.core.HistoryRowRef(y))
 }
 
 func rowRunes(row govt.RowView) (text []rune, cols []int) {
@@ -675,7 +675,7 @@ func (t *Terminal) Row(y int) (prompt RowPrompt, wrap bool) {
 	if t == nil || t.core == nil {
 		return NoPrompt, false
 	}
-	row := t.core.HistoryRow(t.core.TopHistoryRow() + y)
+	row := t.core.HistoryRowRef(t.core.TopHistoryRow() + y)
 	if t.core.PromptMark() == 'A' {
 		_, cy := t.Cursor()
 		if y == cy {
@@ -686,14 +686,14 @@ func (t *Terminal) Row(y int) (prompt RowPrompt, wrap bool) {
 }
 
 func (t *Terminal) ScreenRowWraps(y int) bool {
-	return t != nil && t.core != nil && t.core.HistoryRow(y).Wrapped
+	return t != nil && t.core != nil && t.core.HistoryRowRef(y).Wrapped
 }
 
 func (t *Terminal) cell(ref GridRef) (govt.Cell, bool) {
 	if t == nil || t.core == nil || ref.row < 0 || ref.row >= t.core.HistoryLen() {
 		return govt.Cell{}, false
 	}
-	row := t.core.HistoryRow(ref.row)
+	row := t.core.HistoryRowRef(ref.row)
 	if ref.col < 0 || ref.col >= len(row.Cells) {
 		return govt.Cell{}, false
 	}
@@ -773,7 +773,7 @@ func (t *Terminal) SelectAll() (Selection, bool) {
 	}
 	last := t.core.HistoryLen() - 1
 	start, ok1 := t.historyRef(0, 0)
-	end, ok2 := t.historyRef(last, len(t.core.HistoryRow(last).Cells)-1)
+	end, ok2 := t.historyRef(last, len(t.core.HistoryRowRef(last).Cells)-1)
 	return Selection{start: start, end: end}, ok1 && ok2
 }
 
@@ -797,7 +797,7 @@ func rectangleText(core *govt.Terminal, s Selection) string {
 	}
 	var lines []string
 	for y := start.row; y <= end.row; y++ {
-		row := core.HistoryRow(y)
+		row := core.HistoryRowRef(y)
 		var b strings.Builder
 		for x := start.col; x <= end.col && x < len(row.Cells); x++ {
 			c := row.Cells[x]
@@ -826,7 +826,7 @@ func (t *Terminal) Text() string {
 	}
 	var lines []string
 	for y := 0; y < t.core.HistoryLen(); y++ {
-		row := t.core.HistoryRow(y)
+		row := t.core.HistoryRowRef(y)
 		line := strings.TrimRight(row.Text(), " ")
 		if row.Wrapped && len(lines) > 0 {
 			lines[len(lines)-1] += line

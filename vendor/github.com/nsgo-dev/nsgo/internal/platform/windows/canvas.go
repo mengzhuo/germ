@@ -131,6 +131,9 @@ type canvasPlayer struct {
 	// bezier is scratch input for addGeometry, kept on the player so its
 	// address does not escape at each cubic segment.
 	bezier bezierSegment
+	// geomPath and geomSink give the geometry factory and sink opener an
+	// output address on the already heap-allocated player.
+	geomPath, geomSink *comObject
 }
 
 // changedCanvases draws again what the bound arguments of canvases
@@ -555,15 +558,18 @@ func (c *canvasPlayer) geometry(evenOdd bool) *comObject {
 		mode = d2dFillAlternate
 	}
 	p := c.p
-	var path, sink *comObject
-	if failed(p.g.factory.call(d2dFactoryCreatePathGeometry, uintptr(unsafe.Pointer(&path)))) {
+	c.geomPath, c.geomSink = nil, nil
+	if failed(p.g.factory.call1(d2dFactoryCreatePathGeometry, uintptr(unsafe.Pointer(&c.geomPath)))) {
 		return nil
 	}
-	if failed(path.call(pathOpen, uintptr(unsafe.Pointer(&sink)))) {
+	path := c.geomPath
+	if failed(path.call1(pathOpen, uintptr(unsafe.Pointer(&c.geomSink)))) {
 		path.release()
 		return nil
 	}
-	sink.call(sinkSetFillMode, mode)
+	sink := c.geomSink
+	c.geomPath, c.geomSink = nil, nil
+	sink.call1(sinkSetFillMode, mode)
 	c.addGeometry(sink)
 	hr := sink.call(sinkClose)
 	sink.release()
@@ -584,34 +590,34 @@ func (c *canvasPlayer) addGeometry(sink *comObject) {
 		switch s.kind {
 		case segMove:
 			if open {
-				sink.call(sinkEndFigure, d2dFigureOpen)
+				sink.call1(sinkEndFigure, d2dFigureOpen)
 			}
 			start = s.pts[0]
-			sink.callPoint(sinkBeginFigure, start.x, start.y, d2dFigureFilled)
+			sink.callPoint1(sinkBeginFigure, start.x, start.y, d2dFigureFilled)
 			open = true
 		case segLine:
 			if open {
-				sink.call(sinkAddLines, uintptr(unsafe.Pointer(&s.pts[0])), 1)
+				sink.call2(sinkAddLines, uintptr(unsafe.Pointer(&s.pts[0])), 1)
 			}
 		case segCubic:
 			if open {
 				c.bezier = bezierSegment{s.pts[0], s.pts[1], s.pts[2]}
-				sink.call(sinkAddBeziers, uintptr(unsafe.Pointer(&c.bezier)), 1)
+				sink.call2(sinkAddBeziers, uintptr(unsafe.Pointer(&c.bezier)), 1)
 			}
 		case segClose:
 			if open {
-				sink.call(sinkEndFigure, d2dFigureClosed)
+				sink.call1(sinkEndFigure, d2dFigureClosed)
 				open = false
 				// What follows a close starts where the figure did.
 				if i+1 < len(c.path) && c.path[i+1].kind != segMove {
-					sink.callPoint(sinkBeginFigure, start.x, start.y, d2dFigureFilled)
+					sink.callPoint1(sinkBeginFigure, start.x, start.y, d2dFigureFilled)
 					open = true
 				}
 			}
 		}
 	}
 	if open {
-		sink.call(sinkEndFigure, d2dFigureOpen)
+		sink.call1(sinkEndFigure, d2dFigureOpen)
 	}
 }
 
@@ -625,10 +631,6 @@ func (c *canvasPlayer) color(col driver.Color) driver.Color {
 // alpha, its space mapped to the view's points by to; the caller
 // releases it. Nil paints nothing.
 func (c *canvasPlayer) brush(col driver.Color, g *driver.CanvasGradient, to matrix) *comObject {
-	props := struct {
-		opacity   float32
-		transform matrix3x2
-	}{opacity: c.st.alpha, transform: identity.d2d()}
 	if g == nil {
 		col = c.color(col)
 		if !visible(col) {
@@ -636,9 +638,13 @@ func (c *canvasPlayer) brush(col driver.Color, g *driver.CanvasGradient, to matr
 		}
 		cf := colorOf(col)
 		var b *comObject
-		c.p.dc.call(rtCreateSolidColorBrush, uintptr(unsafe.Pointer(&cf)), 0, uintptr(unsafe.Pointer(&b)))
+		c.p.dc.call3(rtCreateSolidColorBrush, uintptr(unsafe.Pointer(&cf)), 0, uintptr(unsafe.Pointer(&b)))
 		return b
 	}
+	props := struct {
+		opacity   float32
+		transform matrix3x2
+	}{opacity: c.st.alpha, transform: identity.d2d()}
 	m := g.Matrix()
 	gm := matrix{float64(m[0]), float64(m[1]), float64(m[2]), float64(m[3]), float64(m[4]), float64(m[5])}
 	props.transform = gm.then(to).d2d()
