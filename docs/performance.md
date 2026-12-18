@@ -83,7 +83,9 @@ stats 里同时记录堆计数、`num_gc`、`total_alloc`、canvas pool 的 hits
 64 MiB 没压住，是因为 Go 的 limit 比较的是 `MemStats.Sys - HeapReleased`；45 MB 已归还后这个差值约在 64 MiB 附近，
 `heap_sys` 里还有 46 MB 没还的 idle。把 limit 降到 **32 MiB**，并在 stats 加 `sys/heap_inuse/stack_sys/gc_sys/other_sys` 来核对。
 同批加入 `working_set` / `peak_working_set`（`K32GetProcessMemoryInfo`，与任务管理器相同的口径），以后的统计直接对齐用户看到的数字。
-**32 MiB 后的整段运行峰值未测**。
+18:44 复测（32 MiB）：`num_gc` 32 → **4745**、`gc_cpu_fraction` 0.00046 → **0.0325**，`heap_released` 94.6 MB、`heap_sys` 99.9 MB、`working_set` 83.3 MB，**`peak_working_set` 183.7 MB**。
+限制设得太低会让 GC 抖到每秒几十次，峰值反而更高；已回退到 64 MiB（18:39 时 `num_gc` 32，与无限制的 17:11 持平）。
+下一步不能继续调 limit；stats 的 working_set 才对齐任务管理器，后续按这个指标分解。
 
 已测：`go test -count=1 -p 1 ./...`、vendored 终端 / vt / windows / driver 测试、`go vet ./...`。## 2026-12-07：发布产物的体积
 

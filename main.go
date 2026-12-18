@@ -249,12 +249,11 @@ func main() {
 		}
 	}
 	// A few MB is all that is live between frames. Without a limit the Go heap
-	// holds its high-water mark after per-frame rendering allocations. The
-	// limit is Sys - HeapReleased: 64 MiB left that under the cap after the
-	// scavenger freed 45 MB, so heap_sys stayed at 96 MB. 32 MiB makes the
-	// runtime return most of the idle heap to Windows. An explicit GOMEMLIMIT
-	// from the environment still wins.
-	const memoryLimit = 32 << 20
+	// holds its high-water mark after per-frame rendering allocations. 32 MiB
+	// was too tight: it ran 4745 GCs in three minutes and peak working set rose
+	// to 184 MB. Keep the 64 MiB limit, which stayed at 32 GCs like no limit.
+	// An explicit GOMEMLIMIT from the environment still wins.
+	const memoryLimit = 64 << 20
 	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
 		debug.SetMemoryLimit(memoryLimit)
 	}
