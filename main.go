@@ -24,6 +24,7 @@ import (
 	"runtime/pprof"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/nsgo-dev/nsgo"
 	"github.com/nsgo-dev/nsgo/base/terminal"
@@ -58,7 +59,7 @@ func main() {
 		versionFlag    = flag.Bool("version", false, "print the version, then exit")
 		mcpFlag        = flag.Bool("mcp", false, "bridge an MCP client's stdio to the running Germ window")
 		profileFlag    = flag.String("cpuprofile", "", "write a CPU profile of the window to this file")
-		memprofileFlag = flag.String("memprofile", "", "write a heap profile of the window to this file when it closes")
+		memprofileFlag = flag.String("memprofile", "", "write a heap profile of the window to this file periodically and when it closes")
 	)
 	flag.Parse()
 
@@ -257,14 +258,34 @@ func main() {
 			}
 		}
 	}
+	if *memprofileFlag != "" {
+		stop, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					if err := writeHeapProfile(*memprofileFlag); err != nil {
+						fmt.Fprintf(os.Stderr, "germ: %v\n", err)
+					}
+				case <-stop:
+					return
+				}
+			}
+		}()
+		defer func() {
+			close(stop)
+			<-done
+			if err := writeHeapProfile(*memprofileFlag); err != nil {
+				fmt.Fprintf(os.Stderr, "germ: %v\n", err)
+			}
+		}()
+	}
 	nsgo.Run(a.Root,
 		nsgo.WindowSize(core.Points(cfg.Window.Width), core.Points(cfg.Window.Height)),
 		nsgo.FrameRate(cfg.FrameRate))
-	if *memprofileFlag != "" {
-		if err := writeHeapProfile(*memprofileFlag); err != nil {
-			fmt.Fprintf(os.Stderr, "germ: %v\n", err)
-		}
-	}
 }
 
 // writeHeapProfile writes a post-GC heap profile, including all allocations.
