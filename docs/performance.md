@@ -130,6 +130,19 @@ $ ./germ.exe -selfcheck
 复测命令：`go test ./tools/gbench -bench 'ColouredOutput|Erase|Scroll' -count 3`。
 验证：`go vet ./...`、`go test ./...`、`go test github.com/nsgo-dev/nsgo/base/terminal github.com/nsgo-dev/nsgo/base/terminal/internal/vt github.com/mengzhuo/govt`、`germ.exe -selfcheck`。
 
+## 2026-12-18：TUI 里的 Ctrl+点击链接
+
+**症状**：tmux/opencode 这类全屏 TUI 里带颜色的下划线链接，按住 Ctrl 悬停时鼠标会变成手型，但点击不打开。
+
+**根因**：链接按下时只记下目标 URL，松开时重新在当前屏幕查找同一格的链接，并要求目标相同。TUI 会在按下与松开之间重绘；
+尤其是程序开启 any-event mouse tracking 时，鼠标移动会收到 motion report 并重绘，链接格在重绘中短暂消失或改变，
+松开时的比较失败，于是静默不打开。
+
+**修复**（vendored nsgo `base/terminal/view.go`）：按下时同时记录链接所在格，松开仍在同一格时直接打开按下时记下的目标；
+松开在不同格仍要求当前链接目标一致，保留移开后不打开、拖选的语义。headless 测试覆盖纯文本/OSC 8 链接、滚动历史、
+备用屏、鼠标捕获、真实 `mouse-down → press-down` 事件顺序，以及按下后 TUI 重绘再松开。
+验证：`go test ./...` 与 vendored 终端包测试；真实 tmux/opencode 点击打开浏览器仍需人工确认。
+
 ## 2026-12-18：nsgo v0.7.0（正式版）
 
 nsgo 出了正式版 `v0.7.0`（2026-12-17），从 `v0.6.1-nightly.20261216` 升级过来，不再跟 nightly。

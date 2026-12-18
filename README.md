@@ -56,7 +56,8 @@ $ CGO_ENABLED=0 go build ./...        # passes
 > callback plumbing, and nsgo carries the pure-Go terminal backend plus local patches for the configured
 > frame-rate cap, burst coalescing, and keeping the last settled cursor when a synchronized frame ends just after
 > showing it until ConPTY delivers the rest of its tail (at most 60 ms), and recovering Control or Alt shortcuts
-> that a Windows input method marks `VK_PROCESSKEY`.
+> that a Windows input method marks `VK_PROCESSKEY`. A link pressed with Control still opens when a TUI repaints
+> its cell before the release.
 > Numbers and method: [docs/performance.md](docs/performance.md).
 
 ## Installation

@@ -323,6 +323,7 @@ type view struct {
 	armed                        bool
 	linkOn                       *core.Signal[bool]
 	pressedLink                  Link
+	pressedLinkCell              gridCell
 	promptPress                  gridCell
 	promptPressed, promptDragged bool
 
@@ -1595,6 +1596,7 @@ func (v *view) pressDown(e core.PressEvent) {
 	if v.opensLinks(e.Modifiers) {
 		if l := v.linkAt(col, row); l.url != "" {
 			v.pressedLink = l.target()
+			v.pressedLinkCell = gridCell{col, row}
 			return
 		}
 	}
@@ -1745,6 +1747,8 @@ func (v *view) pressUp(e core.PressEvent) {
 	}
 	if pressed := v.pressedLink; pressed.URL != "" && t != nil {
 		v.pressedLink = Link{}
+		pressCell := v.pressedLinkCell
+		v.pressedLinkCell = gridCell{}
 		col, row, _, _ := v.cellAt(e.Position)
 		t.mu.Lock()
 		var target link
@@ -1753,8 +1757,11 @@ func (v *view) pressUp(e core.PressEvent) {
 		}
 		same := target.target() == pressed
 		t.mu.Unlock()
-		if same {
-			v.openLink(target.target())
+		// A TUI can repaint between the press and the release, leaving the
+		// same cell without the link it showed. A release on the pressed cell
+		// still opens the link pressed there.
+		if same || pressCell == (gridCell{col, row}) {
+			v.openLink(pressed)
 		}
 		return
 	}

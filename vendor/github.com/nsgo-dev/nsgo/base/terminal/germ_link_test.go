@@ -95,7 +95,7 @@ func TestGermControlClickOpensLinkWithMouseTracking(t *testing.T) {
 // URLs shown by a full-screen program on the alternate screen open too.
 func TestGermControlClickOpensLinkOnAlternateScreen(t *testing.T) {
 	app, term, _, ref := behaviorMouseApp(t)
-	term.Feed([]byte("\x1b[?1049h\x1b[2J\x1b[H" +
+	term.Feed([]byte("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[2J\x1b[H" +
 		"https://alt.example/doc\r\n" +
 		"\x1b]8;;https://alt-osc8.example\x1b\\altlink\x1b]8;;\x1b\\"))
 	app.Settle()
@@ -111,6 +111,56 @@ func TestGermControlClickOpensLinkOnAlternateScreen(t *testing.T) {
 	app.PressAtWith("id:terminal-screen", behaviorMouseAt(app, ref, 2, 1), mods)
 	app.WaitUntil(3*time.Second, func() bool { return len(app.OpenedURLs) == 2 })
 	if len(app.OpenedURLs) != 2 || app.OpenedURLs[0] != "https://alt.example/doc" || app.OpenedURLs[1] != "https://alt-osc8.example" {
+		t.Fatalf("opened URLs = %v", app.OpenedURLs)
+	}
+}
+
+// Windows sends the mouse-button event before the press events; a link click
+// must open in that order too, even while the program captures the mouse.
+func TestGermMouseDownThenPressOpensLink(t *testing.T) {
+	app, term, _, ref := behaviorMouseApp(t)
+	term.Feed([]byte("\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H" +
+		"\x1b]8;;https://order.example\x1b\\ordered\x1b]8;;\x1b\\"))
+	app.Settle()
+	point := behaviorMouseAt(app, ref, 2, 0)
+	app.Post(func() {
+		mods := core.Modifiers{Control: true}
+		mouse := core.MouseButtonEvent{Position: point, Button: core.MouseButtonLeft, Modifiers: mods, Clicks: 1}
+		press := core.PressEvent{Position: point, Modifiers: mods, Clicks: 1}
+		ref.v.mouseDown(mouse)
+		ref.v.pressDown(press)
+		ref.v.mouseUp(mouse)
+		ref.v.pressUp(press)
+	})
+	app.Settle()
+	if len(app.OpenedURLs) != 1 || app.OpenedURLs[0] != "https://order.example" {
+		t.Fatalf("opened URLs = %v", app.OpenedURLs)
+	}
+}
+
+// A TUI can repaint between the press and the release; the link pressed is
+// still the link the click activates.
+func TestGermLinkPressSurvivesScreenRedraw(t *testing.T) {
+	app, term, _, ref := behaviorMouseApp(t)
+	term.Feed([]byte("\x1b[?1049h\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[2J\x1b[H" +
+		"\x1b]8;;https://redraw.example\x1b\\redrawn\x1b]8;;\x1b\\"))
+	app.Settle()
+	point := behaviorMouseAt(app, ref, 2, 0)
+	mods := core.Modifiers{Control: true}
+	app.Post(func() {
+		ref.v.mouseDown(core.MouseButtonEvent{Position: point, Button: core.MouseButtonLeft, Modifiers: mods, Clicks: 1})
+		ref.v.pressDown(core.PressEvent{Position: point, Modifiers: mods, Clicks: 1})
+	})
+	app.Settle()
+	// The program keeps drawing while the button is down.
+	term.Feed([]byte("\x1b[2J\x1b[Hworking..."))
+	app.Settle()
+	app.Post(func() {
+		ref.v.mouseUp(core.MouseButtonEvent{Position: point, Button: core.MouseButtonLeft, Modifiers: mods, Clicks: 1})
+		ref.v.pressUp(core.PressEvent{Position: point, Modifiers: mods, Clicks: 1})
+	})
+	app.Settle()
+	if len(app.OpenedURLs) != 1 || app.OpenedURLs[0] != "https://redraw.example" {
 		t.Fatalf("opened URLs = %v", app.OpenedURLs)
 	}
 }
