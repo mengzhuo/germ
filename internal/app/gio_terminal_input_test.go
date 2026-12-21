@@ -178,3 +178,43 @@ func TestGioFontFamilySelectionLoadsIntoTerminalShaper(t *testing.T) {
 		t.Fatalf("missing family resolved to %q, want Go Mono", st.fontFamily)
 	}
 }
+
+// TestGioSnapshotKeepsProgramColors guards the priority rule: a cell whose
+// program set an ANSI palette or a 24-bit colour must keep exactly that
+// colour. The theme is only the fallback for cells that request the default
+// colour, not a filter over explicit output.
+func TestGioSnapshotKeepsProgramColors(t *testing.T) {
+	term := gioTestTerminal(t)
+	th := &terminal.Theme{
+		Foreground: terminal.RGB(0xabcdef),
+		Background: terminal.RGB(0x101112),
+	}
+	th.Palette[1] = terminal.RGB(0x123456)
+	term.ApplyTheme(th)
+	term.Feed([]byte("\x1b[31mR\x1b[38;2;1;2;3;48;2;4;5;6mX\x1b[0m"))
+	var snap terminal.ScreenSnapshot
+	if err := term.Snapshot(&snap); err != nil {
+		t.Fatal(err)
+	}
+	var gotR, gotX *terminal.ScreenCell
+	for i := range snap.Cells {
+		switch snap.Cells[i].Text {
+		case "R":
+			gotR = &snap.Cells[i]
+		case "X":
+			gotX = &snap.Cells[i]
+		}
+	}
+	if gotR == nil || gotX == nil {
+		t.Fatalf("test setup: did not find R/X cells (rows=%d)", snap.Rows)
+	}
+	if want := (terminal.ScreenColor{R: 0x12, G: 0x34, B: 0x56}); gotR.FG != want {
+		t.Fatalf("ANSI red/theme palette 1 = %+v, want %+v", gotR.FG, want)
+	}
+	if want := (terminal.ScreenColor{R: 1, G: 2, B: 3}); gotX.FG != want {
+		t.Fatalf("24-bit foreground = %+v, want %+v", gotX.FG, want)
+	}
+	if want := (terminal.ScreenColor{R: 4, G: 5, B: 6}); gotX.BG != want {
+		t.Fatalf("24-bit background = %+v, want %+v", gotX.BG, want)
+	}
+}
