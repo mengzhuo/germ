@@ -137,10 +137,12 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
 - `Padding.X/Y` 现在是网格的真正内边距；背景仍铺满整个区域。
 - 单元格 run 按 FG/BG/Selected/bold/italic/underline/strikethrough/faint/invisible/overline
   分组，不再是「同色就拼一样」；粗体/斜体取所选字体家族的对应变体（默认 Go Mono）。
-- **终端文字颜色不经过这套 UI token**：普通格直接使用 snapshot 的 `ScreenCell.FG` / `BG`，
-  不做对比度修正；`Faint` 按旧 terminal 视图的 50% 淡出。选区背景取终端主题的
-  `Selection`（未设为前景 30% 透明），选区文字取 `SelectionText`；块光标字色取
-  `CursorText`（未设为背景色）。光标支持 block / bar / underline、闪烁和宽字符。
+- **终端文字颜色不经过这套 UI token**：普通格使用 snapshot 的 `ScreenCell.FG` / `BG`，
+  但像旧 terminal 视图一样应用 `minimumContrast`（>1）：在该格真实背景上把前景朝白/黑移动，
+  直到达到 WCAG 比例；`Faint` 先与该格背景 50% 混合，选区先合成 `Selection` 背景，
+  文字取 `SelectionText`（未设时用原前景）；方块/边框/emoji 沿用旧 `graphicsRune`/`emojiRune` 范围不调整。
+  `minimumContrast<=1` 保留程序原色。块光标字色取 `CursorText`（未设时用背景）；
+  光标支持 block / bar / underline、闪烁和宽字符。
 - 有滚动历史时右侧画 4 dp 的滚动条；离开底部变 `accent`，回到底部变 muted。
 - 滚动条/选区坐标都已计入 padding / termLeft。
 - 滚轮按 Windows 约定：向下滚看较新的输出，向上滚看历史；`wheelDirection=inverted` 反转方向，`wheelSpeed` 缩放步长，触控板的小数增量会累积。
@@ -211,5 +213,5 @@ go test -tags uipreview ./internal/app -run TestUIPreview -v -count=1
 ## 这次没做的
 
 - 径向菜单的 Gio 绘制（`MenuStyle=radial` 仍是选择器里的一个值，画面还是列表菜单）。
-- `Glow`、`MinimumContrast`、光标图片实际绘制等终端高级外观项。
+- `Glow`、光标图片实际绘制等终端高级外观项。
 - 片状/滚动条拖动、搜索高亮；无障碍语义树。

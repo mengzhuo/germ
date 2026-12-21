@@ -110,27 +110,65 @@ func TestGioTerminalWheelDirection(t *testing.T) {
 func TestGioTerminalInkUsesTerminalColors(t *testing.T) {
 	bg := gioRGB(0x1e, 0x1e, 0x1e)
 	srgbfg := terminal.ScreenColor{R: 0x55, G: 0x55, B: 0x55}
-	c := terminal.ScreenCell{FG: srgbfg}
+	screenbg := terminal.ScreenColor{R: 0x1e, G: 0x1e, B: 0x1e}
+	c := terminal.ScreenCell{FG: srgbfg, BG: screenbg}
 	want := gioScreenColor(srgbfg)
-	if got := gioTerminalCellInk(c, bg, color.NRGBA{}, false); got != want {
+	if got := gioTerminalCellInk(c, color.NRGBA{}, color.NRGBA{}, false, 0); got != want {
 		t.Fatalf("plain ink = %v, want the snapshot colour %v", got, want)
 	}
 	if ui := gioEnsureContrast(want, bg, 7); ui == want {
 		t.Fatal("test setup: the low-contrast foreground should differ from the UI text token")
 	}
 	c.Faint = true
-	if got, mix := gioTerminalCellInk(c, bg, color.NRGBA{}, false), gioMix(want, bg, 0.5); got != mix {
+	if got, mix := gioTerminalCellInk(c, color.NRGBA{}, color.NRGBA{}, false, 0), gioMix(want, bg, 0.5); got != mix {
 		t.Fatalf("faint ink = %v, want the 50%% fade %v", got, mix)
 	}
 	c.Faint, c.Selected = false, true
 	sel := gioRGB(0x10, 0x20, 0x30)
-	if got := gioTerminalCellInk(c, bg, sel, true); got != sel {
+	if got := gioTerminalCellInk(c, color.NRGBA{}, sel, true, 0); got != sel {
 		t.Fatalf("selected ink = %v, want themed SelectionText %v", got, sel)
 	}
-	if got := gioTerminalCellInk(c, bg, sel, false); got != want {
+	if got := gioTerminalCellInk(c, color.NRGBA{}, sel, false, 0); got != want {
 		t.Fatalf("selected ink without SelectionText = %v, want %v", got, want)
 	}
 }
+
+// TestGioTerminalInkAppliesMinimumContrast restores a behavior the old
+// terminal view had and the Gio port dropped: low-contrast text is moved
+// toward white/black against its actual cell background. Box/block graphics
+// and emoji stay untouched so meters and borders keep the program's colors.
+func TestGioTerminalInkAppliesMinimumContrast(t *testing.T) {
+	c := terminal.ScreenCell{
+		FG: terminal.ScreenColor{R: 0x87, G: 0x5f, B: 0x5f},
+		BG: terminal.ScreenColor{R: 0x26, G: 0x24, B: 0x27},
+	}
+	plain := gioTerminalCellInk(c, color.NRGBA{}, color.NRGBA{}, false, 0)
+	got := gioTerminalCellInk(c, color.NRGBA{}, color.NRGBA{}, false, 4.5)
+	want := gioScreenColor(terminal.MinimumContrast(c.FG, c.BG, 4.5))
+	if got != want {
+		t.Fatalf("minimum-contrast ink = %v, want %v from its cell background", got, want)
+	}
+	if got == plain {
+		t.Fatal("minimumContrast 4.5 did not change a low-contrast foreground")
+	}
+	// The old renderer deliberately keeps geometry glyphs at the program's color.
+	for _, text := range []string{"─", "█", "\ue0b0", "✓"} {
+		g := c
+		g.Text = text
+		if got := gioTerminalCellInk(g, color.NRGBA{}, color.NRGBA{}, false, 4.5); got != plain {
+			t.Fatalf("graphics/emoji %q was contrast-adjusted to %v", text, got)
+		}
+	}
+	// Faint uses the cell background (not the screen default) before contrast.
+	f := c
+	f.Faint = true
+	adj := gioMix(plain, gioScreenColor(c.BG), 0.5)
+	wantFaint := gioScreenColor(terminal.MinimumContrast(screenColorFromNRGBA(adj), c.BG, 4.5))
+	if got := gioTerminalCellInk(f, color.NRGBA{}, color.NRGBA{}, false, 4.5); got != wantFaint {
+		t.Fatalf("faint+contrast ink = %v, want %v", got, wantFaint)
+	}
+}
+
 func TestGioUIThemeIndependentOfTerminalSnapshot(t *testing.T) {
 	st, _ := newGioInputHarness(t)
 	st.a.mu.Lock()

@@ -65,3 +65,15 @@ func minimumContrast(fg, bg Color, ratio float64) Color {
 	}
 	return mix(hi)
 }
+
+// MinimumContrast adjusts fg toward white or black until it reaches ratio
+// against bg, leaving a colour that already passes unchanged. It is the same
+// WCAG rule the old terminal view applied to text: opaque input colours,
+// ratio capped at 21, 0 or 1 means keep the program's colour.
+func MinimumContrast(fg, bg ScreenColor, ratio float64) ScreenColor {
+	toColor := func(c ScreenColor) Color {
+		return RGB(uint32(c.R)<<16 | uint32(c.G)<<8 | uint32(c.B))
+	}
+	got := minimumContrast(toColor(fg), toColor(bg), ratio)
+	return ScreenColor{R: uint8(got >> 24), G: uint8(got >> 16), B: uint8(got >> 8)}
+}

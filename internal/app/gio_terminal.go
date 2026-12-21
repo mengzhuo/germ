@@ -49,19 +49,56 @@ func (st *gioState) measureCell(shaper *text.Shaper, face gfont.Font, px int) (f
 	return advance, line
 }
 
-// gioTerminalCellInk is the ink for one cell. It is the snapshot's own
-// foreground, not a UI-palette colour: no contrast adjustment is applied.
-// Faint is blended 50% into the background like the old terminal view, and a
-// selected cell with a themed SelectionText takes that colour.
-func gioTerminalCellInk(c terminal.ScreenCell, background, selText color.NRGBA, hasSelText bool) color.NRGBA {
+// gioTerminalCellInk is the ink for one cell. It uses the snapshot's own
+// foreground and background, never the UI palette. Faint is blended 50%
+// into the cell's actual background (not the screen default), a selected cell
+// takes SelectionText and a composite selection background, and the configured
+// WCAG minimumContrast is applied to text but not to box graphics or emoji,
+// matching the old terminal view. A zero minimum contrast leaves colours as
+// the program chose them.
+func gioTerminalCellInk(c terminal.ScreenCell, selection, selText color.NRGBA, hasSelText bool, minimumContrast float64) color.NRGBA {
 	fg := gioScreenColor(c.FG)
+	bg := gioScreenColor(c.BG)
 	if c.Faint {
-		fg = gioMix(fg, background, 0.5)
+		fg = gioMix(fg, bg, 0.5)
 	}
-	if c.Selected && hasSelText {
-		fg = selText
+	if c.Selected {
+		bg = gioOver(selection, bg)
+		if hasSelText {
+			fg = selText
+		}
+	}
+	if minimumContrast > 1 && !gioContrastExempt(gioFirstRune(c.Text)) {
+		want := terminal.MinimumContrast(screenColorFromNRGBA(fg), screenColorFromNRGBA(bg), minimumContrast)
+		fg = color.NRGBA{R: want.R, G: want.G, B: want.B, A: 0xff}
 	}
 	return fg
+}
+
+func screenColorFromNRGBA(c color.NRGBA) terminal.ScreenColor {
+	return terminal.ScreenColor{R: c.R, G: c.G, B: c.B}
+}
+
+func gioFirstRune(s string) rune {
+	for _, r := range s {
+		return r
+	}
+	return 0
+}
+
+// gioContrastExempt lists glyphs whose ink is geometry/colour, not a text
+// colour: box drawing and block elements, powerline separators, and emoji.
+// The old NSGo renderer drew the first two groups itself and excluded all of
+// them from minimum-contrast adjustment.
+func gioContrastExempt(r rune) bool {
+	return r >= 0x2500 && r <= 0x259f || r >= 0xe0b0 && r <= 0xe0b7 ||
+		r >= 0x1f000 && r <= 0x1faff || r >= 0x2600 && r <= 0x27bf
+}
+
+// gioOver composites an alpha colour over an opaque background. It is used
+// for measuring minimum contrast against the colours actually painted.
+func gioOver(fg, bg color.NRGBA) color.NRGBA {
+	return gioMix(bg, fg, float64(fg.A)/255)
 }
 
 func gioSameScreenStyle(a, b terminal.ScreenCell) bool {
@@ -218,7 +255,7 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 			if c.Selected {
 				paint.FillShape(gtx.Ops, selection, clip.Rect(bgRect).Op())
 			}
-			fg := gioTerminalCellInk(c, background, selText, hasSelText)
+			fg := gioTerminalCellInk(c, selection, selText, hasSelText, cfg.MinimumContrast)
 			if !c.Invisible && strings.TrimSpace(text) != "" {
 				off := op.Offset(image.Pt(l, ty)).Push(gtx.Ops)
 				lbl := material.Label(st.th, unit.Sp(float32(fontSize)), text)
