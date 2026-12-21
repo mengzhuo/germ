@@ -183,3 +183,16 @@ func (t *Terminal) ScrollToTop() {
 	t.mu.Unlock()
 	t.redraw()
 }
+
+// ApplyTheme installs the configured terminal theme (same path as the View).
+func (t *Terminal) ApplyTheme(th *Theme) {
+	if t == nil || th == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.term != nil {
+		t.useTheme(th)
+	}
+	t.mu.Unlock()
+	t.redraw()
+}

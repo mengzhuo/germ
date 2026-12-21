@@ -68,6 +68,7 @@ type gioState struct {
 	cellH      float32
 	measuredPx int
 	title      string
+	lastTheme  *terminal.Theme
 }
 
 // RunGio opens the Gio-driven window and blocks until it closes.
@@ -591,11 +592,21 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 	if term == nil {
 		return
 	}
+	cfg := st.a.config()
+	// Apply the configured light/dark theme through the same terminal path
+	// the old View used, before Snapshot reads its resolved colors.
+	th := st.a.darkTheme
+	if cfg.Appearance == "light" {
+		th = st.a.lightTheme
+	}
+	if th != nil && th != st.lastTheme {
+		term.ApplyTheme(th)
+		st.lastTheme = th
+	}
 	if err := term.Snapshot(&st.snap); err != nil {
 		return
 	}
 	st.termTop = top
-	cfg := st.a.config()
 	fontSize := cfg.Font.Size
 	if fontSize <= 0 {
 		fontSize = 13

@@ -32,6 +32,10 @@
 
 仍未做：search/link hover、光标形状/闪烁、wide/Cont、颜色样式、主题字体配置、radial 菜单/menu settings、IME、部分 settings 自定义控件（palette/cursor-image/menu-content/license/About 链接）、旧 nsgo UI 清理。
 
+## 2026-12-21 13:xx 进展（主题）
+
+- Gio 终端现在通过 Terminal.ApplyTheme（调用旧 View 同一个 useTheme 路径）应用 a.lightTheme / a.darkTheme，颜色快照因此跟随主题设置；Appearance=light 用浅色，其余用深色。
+
 ## 用户现存反馈（先按用户看到的现象记）
 
 1. 快捷键没有了（Gio 窗口里怎么按都没反应/只有少数）
