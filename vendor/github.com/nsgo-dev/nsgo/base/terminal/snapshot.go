@@ -14,6 +14,7 @@ type ScreenCell struct {
 	Text                                                                      string
 	FG, BG                                                                    ScreenColor
 	Bold, Italic, Underline, Strikethrough, Blink, Faint, Invisible, Overline bool
+	Selected                                                                  bool
 }
 
 // ScreenSnapshot is a copy of the terminal viewport, reusable between frames.
@@ -79,6 +80,7 @@ func (t *Terminal) Snapshot(out *ScreenSnapshot) error {
 			break
 		}
 		t.rs.RowCells()
+		selStart, selEnd, hasSel := t.rs.RowSelection()
 		for x := 0; x < cols; x++ {
 			runeBuf = t.rs.CellGraphemes(x, runeBuf[:0])
 			text := " "
@@ -91,7 +93,7 @@ func (t *Terminal) Snapshot(out *ScreenSnapshot) error {
 			if st.Inverse {
 				fg, bg = bg, fg
 			}
-			out.Cells = append(out.Cells, ScreenCell{Text: text, FG: fg, BG: bg,
+			out.Cells = append(out.Cells, ScreenCell{Text: text, FG: fg, BG: bg, Selected: hasSel && x >= selStart && x <= selEnd,
 				Bold: st.Bold, Italic: st.Italic, Underline: st.Underline != 0,
 				Strikethrough: st.Strikethrough, Blink: st.Blink, Faint: st.Faint,
 				Invisible: st.Invisible, Overline: st.Overline})

@@ -23,6 +23,15 @@
 - 打开设置时不再把焦点抢回终端；Esc / Ctrl+, 关闭。
 - 新增 TestGioSettingsDrawsEveryCategory / TestGioSettingsSelectCycles；快捷键测试补了 Ctrl+, 开与 Esc 关。
 
+## 2026-12-21 13:xx 进展（Phase 1 第一批）
+
+- Gio 鼠标选区：pointer Press/Move/Drag/Release 接 vt.Gesture（通过新增 terminal.SelectionGesture），拖拽/双击词/三击行沿用 govt selection；ScreenSnapshot 带 Selected，Gio 画选区高亮。
+- 滚轮：pointer.Scroll 调 Terminal.ScrollByLines；settings 打开时滚轮滚设置；Page Up/Down 仍在。
+- 剪贴板：Ctrl+Shift+C 写 Gio clipboard (application/text)，Ctrl+Shift+V 发 clipboard.ReadCmd 并接 transfer.DataEvent → Terminal.Paste；copyOnSelect 在释放后复制；菜单 copy/paste/select-all/clear 在 Gio 里改走 Terminal 直接实现（不再用没有 View 的 terminal.Ref）。
+- 新增 terminal 的选中/滚动辅助函数 gio_input.go 与 TestGioTerminalSelectionAndScroll。
+
+仍未做：search/link hover、光标形状/闪烁、wide/Cont、颜色样式、主题字体配置、radial 菜单/menu settings、IME、部分 settings 自定义控件（palette/cursor-image/menu-content/license/About 链接）、旧 nsgo UI 清理。
+
 ## 用户现存反馈（先按用户看到的现象记）
 
 1. 快捷键没有了（Gio 窗口里怎么按都没反应/只有少数）
