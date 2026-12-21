@@ -73,6 +73,8 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
   放不下时整体压到 72 dp，再放不下就按激活标签对齐做水平窗口化，不把激活标签留在屏幕外。
 - 关闭键只在激活 / 悬停时出现，22 dp 圆角热区；`+`、设置图标各 30 dp，悬停有背景与快捷键 tooltip。
 - 激活标签文字 medium 字重，非激活 muted；悬停提亮。
+- **窗口无原生标题栏**：`gio.Decorated(false)`，标签栏就是标题栏（Chrome 式 title-less）。最右侧是 40 dp 宽的自绘 `−` / `□`（最大化后变还原）/ `×` 按钮，走 Gio `Perform(ActionMinimize/Maximize/Unmaximize/Close)`；最大化状态由 `ConfigEvent.Mode` 更新。
+  标签条空白区（最后一个标签后始终留 20 dp）是 `ActionInputOp(ActionMove)` 拖动区，双击最大化/还原；标签、关闭、新建、设置和三个窗口按钮都在拖动区之外，点击不会被 `HTCAPTION` 吃掉。设置/菜单打开时不注册拖动区。Gio 的 custom-decoration hit test 仍保留边缘缩放；任务栏/Alt+Tab 的窗口标题仍随活动标签更新。
 
 ![浅色终端](ui/terminal-light.png)
 

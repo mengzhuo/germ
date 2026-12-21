@@ -6,8 +6,10 @@ package app
 
 import (
 	"image"
+	"image/color"
 
 	gfont "gioui.org/font"
+	"gioui.org/io/system"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -49,16 +51,26 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 	gioFillRect(gtx.Ops, image.Rect(0, 0, maxW, barH), t.bar)
 	gioHairline(gtx.Ops, 0, maxW, barH-1, 1, t.border)
 
-	// Right-facing controls: settings icon, then new-tab.
+	// The native title bar is off (gio.Decorated(false)); this strip is the
+	// titlebar. Chrome-style window buttons sit at the far right, then the
+	// app controls (new tab, settings) to their left.
 	btn := gtx.Dp(unit.Dp(30))
-	sbX := maxW - gtx.Dp(unit.Dp(8)) - btn
+	winW := gtx.Dp(unit.Dp(40))
+	closeX := maxW - winW
+	maxX := closeX - winW
+	minX := maxX - winW
+	sbX := minX - gtx.Dp(unit.Dp(6)) - btn
 	sbY := (barH - btn) / 2
 	plusX := sbX - gtx.Dp(unit.Dp(2)) - btn
 	plusY := sbY
 
 	left := gtx.Dp(unit.Dp(8))
 	gutter := gtx.Dp(unit.Dp(4))
-	avail := plusX - gutter - left
+	dragGutter := gtx.Dp(unit.Dp(20)) // always leave a grab strip after the last tab
+	avail := plusX - gutter - left - dragGutter
+	if avail < gtx.Dp(unit.Dp(48)) {
+		avail = plusX - gutter - left
+	}
 	gap := gtx.Dp(unit.Dp(2))
 
 	widths := make([]int, len(views))
@@ -109,17 +121,26 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 		}
 	}
 
+	var blocked []image.Rectangle // horizontal space reserved for real controls
 	clipArea := clip.Rect(image.Rect(left, 0, avail+left, barH)).Push(gtx.Ops)
 	clickedTab, clickedClose := -1, -1
 	x := left - offset
 	for i := range views {
 		w := widths[i]
 		if x+w > left && x < avail+left {
+			blocked = append(blocked, image.Rect(max(x, left), 0, min(x+w, avail+left), barH))
 			st.tabButton(gtx, views[i], i, i == active, x, gtx.Dp(unit.Dp(5)), w, barH-gtx.Dp(unit.Dp(5)), &clickedTab, &clickedClose, t)
 		}
 		x += w + gap
 	}
 	clipArea.Pop()
+	blocked = append(blocked,
+		image.Rect(plusX, 0, plusX+btn, barH),
+		image.Rect(sbX, 0, sbX+btn, barH),
+		image.Rect(minX, 0, maxX, barH),
+		image.Rect(maxX, 0, closeX, barH),
+		image.Rect(closeX, 0, maxW, barH),
+	)
 
 	// New tab.
 	plusGtx := gtx
@@ -155,6 +176,52 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 	st.settingsButton.Layout(sbGtx, func(layout.Context) layout.Dimensions { return layout.Dimensions{Size: image.Pt(btn, btn)} })
 	sbOff.Pop()
 
+	// Window buttons: real Gio clickables plus an ActionInputOp so the OS hit
+	// test recognises them as client areas (not as the draggable caption).
+	windowButton := func(c *widget.Clickable, x int, action system.Action, close bool, icon func(*op.Ops, image.Rectangle, color.NRGBA)) bool {
+		ctx := gtx
+		ctx.Constraints = layout.Exact(image.Pt(winW, barH))
+		clicked := c.Clicked(ctx)
+		hovered := c.Hovered()
+		off := op.Offset(image.Pt(x, 0)).Push(gtx.Ops)
+		if hovered {
+			if close {
+				gioFillRect(gtx.Ops, image.Rect(0, 0, winW, barH), gioWindowCloseHover)
+			} else {
+				gioFillRect(gtx.Ops, image.Rect(0, 0, winW, barH), t.hover)
+			}
+		}
+		iconColor := t.text
+		if close && hovered {
+			iconColor = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
+		}
+		c.Layout(ctx, func(layout.Context) layout.Dimensions {
+			system.ActionInputOp(action).Add(gtx.Ops)
+			sz := gtx.Dp(unit.Dp(28))
+			icon(gtx.Ops, image.Rect((winW-sz)/2, (barH-sz)/2, (winW+sz)/2, (barH+sz)/2), iconColor)
+			return layout.Dimensions{Size: image.Pt(winW, barH)}
+		})
+		off.Pop()
+		return clicked
+	}
+	minClicked := windowButton(&st.windowMinClick, minX, system.ActionMinimize, false, gioIconMinimize)
+	maxAction := system.ActionMaximize
+	maxIcon := gioIconMaximize
+	if st.maximized {
+		maxAction, maxIcon = system.ActionUnmaximize, gioIconRestore
+	}
+	maxClicked := windowButton(&st.windowMaxClick, maxX, maxAction, false, maxIcon)
+	closeClicked := windowButton(&st.windowCloseClick, closeX, system.ActionClose, true, gioIconClose)
+	if minClicked && st.w != nil {
+		st.w.Perform(system.ActionMinimize)
+	}
+	if maxClicked && st.w != nil {
+		st.w.Perform(maxAction)
+	}
+	if closeClicked && st.w != nil {
+		st.w.Perform(system.ActionClose)
+	}
+
 	if plusHover {
 		st.tipText = m.NewTab + "  " + gioShortcutText("ctrl+shift+t")
 		st.tipX = plusX + btn/2
@@ -174,8 +241,40 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 	if sbClicked {
 		st.openGioSettings()
 	}
+
+	// Blank parts of the titlebar drag the window. Tabs and buttons are blocked
+	// above, so their clicks still reach Gio instead of becoming HTCAPTION.
+	if st.settings == nil && !st.menuOpen {
+		cursor := 0
+		for _, b := range blocked {
+			if b.Min.X > cursor {
+				gioTitlebarDrag(gtx, image.Rect(cursor, 0, b.Min.X, barH))
+			}
+			if b.Max.X > cursor {
+				cursor = b.Max.X
+			}
+		}
+		if cursor < maxW {
+			gioTitlebarDrag(gtx, image.Rect(cursor, 0, maxW, barH))
+		}
+	}
 	return barH
 }
+
+// gioTitlebarDrag turns a blank titlebar rectangle into a system move area.
+// Windows returns HTCAPTION for it: dragging moves the window and a double
+// click maximises/restores it. Callers must keep it clear of clickable chrome.
+func gioTitlebarDrag(gtx layout.Context, r image.Rectangle) {
+	if r.Empty() {
+		return
+	}
+	defer clip.Rect(r).Push(gtx.Ops).Pop()
+	system.ActionInputOp(system.ActionMove).Add(gtx.Ops)
+}
+
+// gioWindowCloseHover is the Windows-style hover background for the close
+// button. It is not a UI theme token: close is conventionally red everywhere.
+var gioWindowCloseHover = color.NRGBA{R: 0xc4, G: 0x2b, B: 0x1c, A: 0xff}
 
 func (st *gioState) tabButton(gtx layout.Context, tv tabView, index int, active bool, x, y, w, h int, clickedTab, clickedClose *int, t gioColors) {
 	click := &st.tabClicks[index]

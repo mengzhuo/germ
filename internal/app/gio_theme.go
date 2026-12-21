@@ -404,6 +404,31 @@ func gioIconCheck(ops *op.Ops, r image.Rectangle, c color.NRGBA, w float32) {
 	gioLine(ops, float32(b.X), float32(b.Y), float32(d.X), float32(d.Y), w, c)
 }
 
+// gioIconMinimize / gioIconMaximize / gioIconRestore / gioIconClose draw the
+// custom title-bar buttons. They take the same 28 dp icon box as the other
+// tab-strip glyphs.
+func gioIconMinimize(ops *op.Ops, r image.Rectangle, c color.NRGBA) {
+	cx, cy := (r.Min.X+r.Max.X)/2, (r.Min.Y+r.Max.Y)/2
+	gioLine(ops, float32(cx-7), float32(cy), float32(cx+7), float32(cy), 1.4, c)
+}
+
+func gioIconMaximize(ops *op.Ops, r image.Rectangle, c color.NRGBA) {
+	cx, cy := (r.Min.X+r.Max.X)/2, (r.Min.Y+r.Max.Y)/2
+	gioStrokeRound(ops, image.Rect(cx-7, cy-7, cx+7, cy+7), 2, 1.4, c)
+}
+
+func gioIconRestore(ops *op.Ops, r image.Rectangle, c color.NRGBA) {
+	cx, cy := (r.Min.X+r.Max.X)/2, (r.Min.Y+r.Max.Y)/2
+	// Back window: top/right edges; the front window covers the rest.
+	gioLine(ops, float32(cx-5), float32(cy-8), float32(cx+7), float32(cy-8), 1.4, c)
+	gioLine(ops, float32(cx+7), float32(cy-8), float32(cx+7), float32(cy+4), 1.4, c)
+	gioStrokeRound(ops, image.Rect(cx-8, cy-4, cx+4, cy+8), 2, 1.4, c)
+}
+
+func gioIconClose(ops *op.Ops, r image.Rectangle, c color.NRGBA) {
+	gioIconCross(ops, r, c, 1.4)
+}
+
 // gioKeycap draws a shortcut in a small outlined keycap.
 func gioKeycap(gtx layout.Context, th *material.Theme, t gioColors, text string, at image.Point, h int) int {
 	if text == "" {

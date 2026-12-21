@@ -134,6 +134,8 @@ focused, scaled to the cell and chosen in Settings with the system's file picker
 behind it in its own colour) and `hideScrollbar` round out
 the look. **Language** is `en` or `zh`; a first run follows the Windows UI language.
 
+**Window and tabs** use a title-less, Chrome-like frame: the tab strip is the titlebar. Blank strip space (always at least a 20 dp grab strip after the last tab) drags the window and double-click maximises or restores it; tabs, close, new-tab, settings and the custom minimize / maximize-restore / close buttons keep their clicks. Edge resizing and Windows snap remain; the taskbar / Alt-Tab title follows the active tab. Tab colours follow `appearance` and the system theme.
+
 **Mouse and clipboard**: `copyOnSelect` (default true) copies a released non-empty drag, and a click that selects
 nothing keeps the clipboard. `middleClick` is `paste` (the default: on a desktop the middle button pastes even where a
 program captures the mouse) or `ignore` (the click goes to the program). `clipboardWrite` (default true) lets programs

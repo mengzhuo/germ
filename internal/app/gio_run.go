@@ -197,9 +197,11 @@ type gioState struct {
 	termTop   int
 	termLeft  int
 
-	settings       *gioSettings
-	settingsButton widget.Clickable
-	emptyNewClick  widget.Clickable
+	settings                                         *gioSettings
+	settingsButton                                   widget.Clickable
+	windowMinClick, windowMaxClick, windowCloseClick widget.Clickable
+	maximized                                        bool
+	emptyNewClick                                    widget.Clickable
 
 	tabClicks   []widget.Clickable
 	closeClicks []widget.Clickable
@@ -217,6 +219,16 @@ type gioState struct {
 	lastTheme     *terminal.Theme
 }
 
+// gioWindowOptions creates the window without the native title bar: the tab
+// strip is the title bar and fills the top of the window like a browser.
+func gioWindowOptions() []gio.Option {
+	return []gio.Option{
+		gio.Title("Germ"),
+		gio.Size(unit.Dp(1180), unit.Dp(760)),
+		gio.Decorated(false),
+	}
+}
+
 // RunGio opens the Gio-driven window and blocks until it closes.
 func (a *App) RunGio() error {
 	th := material.NewTheme()
@@ -224,7 +236,7 @@ func (a *App) RunGio() error {
 	st.syncGioFonts()
 	st.filters = gioKeyFilters(&st.keyTag)
 	st.w = new(gio.Window)
-	st.w.Option(gio.Title("Germ"), gio.Size(unit.Dp(1180), unit.Dp(760)))
+	st.w.Option(gioWindowOptions()...)
 	if err := a.open(); err != nil {
 		fmt.Fprintf(os.Stderr, "germ: %v\n", err)
 	}
@@ -264,6 +276,8 @@ func (st *gioState) syncGioFonts() {
 func (st *gioState) loop() error {
 	for {
 		switch e := st.w.Event().(type) {
+		case gio.ConfigEvent:
+			st.maximized = e.Config.Mode == gio.Maximized
 		case gio.DestroyEvent:
 			st.a.Close()
 			return e.Err
