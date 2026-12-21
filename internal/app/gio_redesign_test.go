@@ -2,6 +2,7 @@ package app
 
 import (
 	"image"
+	"image/color"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"gioui.org/unit"
 
 	"github.com/mengzhuo/germ/internal/config"
+	"github.com/nsgo-dev/nsgo/base/terminal"
 )
 
 func TestGioThemeTextContrast(t *testing.T) {
@@ -102,5 +104,29 @@ func TestGioTerminalWheelDirection(t *testing.T) {
 	st.wheelAcc = 0
 	if n := st.gioWheelLines(gtx, 120); n >= 0 || n > -5 {
 		t.Fatalf("double-speed wheel down rows = %d, want faster than normal", n)
+	}
+}
+func TestGioTerminalInkUsesTerminalColors(t *testing.T) {
+	bg := gioRGB(0x1e, 0x1e, 0x1e)
+	srgbfg := terminal.ScreenColor{R: 0x55, G: 0x55, B: 0x55}
+	c := terminal.ScreenCell{FG: srgbfg}
+	want := gioScreenColor(srgbfg)
+	if got := gioTerminalCellInk(c, bg, color.NRGBA{}, false); got != want {
+		t.Fatalf("plain ink = %v, want the snapshot colour %v", got, want)
+	}
+	if ui := gioEnsureContrast(want, bg, 7); ui == want {
+		t.Fatal("test setup: the low-contrast foreground should differ from the UI text token")
+	}
+	c.Faint = true
+	if got, mix := gioTerminalCellInk(c, bg, color.NRGBA{}, false), gioMix(want, bg, 0.5); got != mix {
+		t.Fatalf("faint ink = %v, want the 50%% fade %v", got, mix)
+	}
+	c.Faint, c.Selected = false, true
+	sel := gioRGB(0x10, 0x20, 0x30)
+	if got := gioTerminalCellInk(c, bg, sel, true); got != sel {
+		t.Fatalf("selected ink = %v, want themed SelectionText %v", got, sel)
+	}
+	if got := gioTerminalCellInk(c, bg, sel, false); got != want {
+		t.Fatalf("selected ink without SelectionText = %v, want %v", got, want)
 	}
 }

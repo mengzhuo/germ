@@ -7,6 +7,7 @@ package app
 
 import (
 	"image"
+	"image/color"
 	"strings"
 
 	gfont "gioui.org/font"
@@ -46,6 +47,21 @@ func (st *gioState) measureCell(shaper *text.Shaper, face gfont.Font, px int) (f
 		line = 1
 	}
 	return advance, line
+}
+
+// gioTerminalCellInk is the ink for one cell. It is the snapshot's own
+// foreground, not a UI-palette colour: no contrast adjustment is applied.
+// Faint is blended 50% into the background like the old terminal view, and a
+// selected cell with a themed SelectionText takes that colour.
+func gioTerminalCellInk(c terminal.ScreenCell, background, selText color.NRGBA, hasSelText bool) color.NRGBA {
+	fg := gioScreenColor(c.FG)
+	if c.Faint {
+		fg = gioMix(fg, background, 0.5)
+	}
+	if c.Selected && hasSelText {
+		fg = selText
+	}
+	return fg
 }
 
 func gioSameScreenStyle(a, b terminal.ScreenCell) bool {
@@ -140,6 +156,23 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 	paint.Fill(gtx.Ops, gioScreenColor(st.snap.Background))
 
 	background := gioScreenColor(st.snap.Background)
+	// Terminal colors come from the terminal theme, never the UI tokens.
+	// Selection defaults to the foreground at 30% opacity (the old terminal
+	// view's Selection fallback); cursor text defaults to the background.
+	selection := gioWithAlpha(gioScreenColor(st.snap.Foreground), 0x4d)
+	selText, hasSelText := color.NRGBA{}, false
+	cursorText := background
+	if th != nil {
+		if th.Selection != 0 {
+			selection = gioCoreColor(th.Selection)
+		}
+		if th.SelectionText != 0 {
+			selText, hasSelText = gioCoreColor(th.SelectionText), true
+		}
+		if th.CursorText != 0 {
+			cursorText = gioCoreColor(th.CursorText)
+		}
+	}
 	lineW := int(st.cellH / 18)
 	if lineW < 1 {
 		lineW = 1
@@ -179,12 +212,9 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 				paint.FillShape(gtx.Ops, gioScreenColor(c.BG), clip.Rect(bgRect).Op())
 			}
 			if c.Selected {
-				paint.FillShape(gtx.Ops, t.selection, clip.Rect(bgRect).Op())
+				paint.FillShape(gtx.Ops, selection, clip.Rect(bgRect).Op())
 			}
-			fg := gioScreenColor(c.FG)
-			if c.Faint {
-				fg = gioMix(fg, background, 0.42)
-			}
+			fg := gioTerminalCellInk(c, background, selText, hasSelText)
 			if !c.Invisible && strings.TrimSpace(text) != "" {
 				off := op.Offset(image.Pt(l, ty)).Push(gtx.Ops)
 				lbl := material.Label(st.th, unit.Sp(float32(fontSize)), text)
@@ -211,12 +241,12 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 		}
 	}
 
-	st.drawGioCursor(gtx, cfg, grid, face, fontSize)
+	st.drawGioCursor(gtx, cfg, grid, face, fontSize, cursorText)
 	st.drawGioScrollbar(gtx, t, cfg, term, grid, max)
 	areaClip.Pop()
 }
 
-func (st *gioState) drawGioCursor(gtx layout.Context, cfg config.Config, grid image.Rectangle, face gfont.Font, fontSize float64) {
+func (st *gioState) drawGioCursor(gtx layout.Context, cfg config.Config, grid image.Rectangle, face gfont.Font, fontSize float64, cursorText color.NRGBA) {
 	if !st.snap.CursorVisible {
 		return
 	}
@@ -256,7 +286,7 @@ func (st *gioState) drawGioCursor(gtx layout.Context, cfg config.Config, grid im
 			off := op.Offset(image.Pt(x0, y0)).Push(gtx.Ops)
 			lbl := material.Label(st.th, unit.Sp(float32(fontSize)), cell.Text)
 			lbl.Font = st.gioTerminalFace(face, cell)
-			lbl.Color = gioScreenColor(st.snap.Background)
+			lbl.Color = cursorText
 			lbl.MaxLines = 1
 			lbl.Layout(gtx)
 			off.Pop()

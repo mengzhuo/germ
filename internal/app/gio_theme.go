@@ -46,8 +46,7 @@ type gioColors struct {
 	hover   color.NRGBA // translucent, painted over whatever is beneath
 	pressed color.NRGBA
 
-	selection color.NRGBA
-	shadow    color.NRGBA
+	shadow color.NRGBA
 }
 
 func gioRGB(r, g, b uint8) color.NRGBA { return color.NRGBA{R: r, G: g, B: b, A: 255} }
@@ -143,7 +142,6 @@ func gioThemeFromColors(bg, fg, accentSrc color.NRGBA) gioColors {
 		border:       gioMix(bg, to, 0.16),
 		borderStrong: gioMix(bg, to, 0.30),
 		text:         gioEnsureContrast(fg, bg, 7),
-		selection:    gioWithAlpha(accentSrc, 0x66),
 		shadow:       color.NRGBA{A: 140},
 	}
 	t.muted = gioEnsureContrast(gioMix(t.text, bg, 0.36), bg, 4.5)
@@ -163,7 +161,6 @@ func gioThemeFromColors(bg, fg, accentSrc color.NRGBA) gioColors {
 			break
 		}
 	}
-	t.selection = gioWithAlpha(t.accent, 0x55)
 	white := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
 	black := color.NRGBA{A: 255}
 	if gioContrast(white, t.accent) >= gioContrast(black, t.accent) {

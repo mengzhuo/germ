@@ -19,7 +19,7 @@
 | 下拉靠点击循环，617 个主题就点 617 次 | 可搜索的选择器（同一条元数据），选中打勾，`Esc` 先关选择器 |
 | 开关/数字是 `On ⇄`、`− 13 +` 文本 | 绘制出来的开关、带 ± 的分段步进器、可拖动的滑块、带焦点边的输入框 |
 | 右键菜单是平铺的 250 px 文本块 | 分组菜单：分隔线、快捷键键帽、禁用态、悬停态、方向键 + Enter 操作 |
-| 终端忽略 Padding、字号间距、粗体/斜体/下划线等属性 | 边距真正生效；单元格属性按样式分组绘制；选区用主题强调色；方块/竖线/下划线光标；滚动条 |
+| 终端忽略 Padding、字号间距、粗体/斜体/下划线等属性 | 边距真正生效；单元格属性按样式分组绘制；选区/光标文字遵循终端主题；方块/竖线/下划线光标；滚动条 |
 | 退格到没有标签后是一片空 | 有「无会话」空状态和新建按钮 |
 | 设置里的 ANSI 色板、菜单内容、光标图片、许可证正文是空白 | palette 色块 + 十六进制编辑器、菜单项显隐/排序、光标路径输入、可展开许可证正文 |
 
@@ -39,7 +39,6 @@
 | `accentSoft` | 选中行、侧栏激活项 | 最浅但仍让 `accent` 文字达到 4.5:1 的那一档 |
 | `border` / `borderStrong` | 发丝线 / 可交互边界 | 混合 16% / 30% |
 | `hover` / `pressed` | 悬停 / 按下 | 透明叠色，所以叠在任何表面上都对 |
-| `selection` | 终端选区 | `accent` 33% 透明 |
 
 浅色 / 深色：配置了主题就读配置；否则回退到 `terminal.LightTheme()` /
 `terminal.DarkTheme()`，与旧 terminal 视图一致。`appearance=auto` 读 Windows 的
@@ -115,8 +114,10 @@
 - `Padding.X/Y` 现在是网格的真正内边距；背景仍铺满整个区域。
 - 单元格 run 按 FG/BG/Selected/bold/italic/underline/strikethrough/faint/invisible/overline
   分组，不再是「同色就拼一样」；粗体/斜体取 Go Mono 的对应字面。
-- 选区是主题 `accent` 的 33% 叠色；光标支持 block / bar / underline、闪烁（与终端状态同步）
-  和宽字符；块光标会用背景色重画格内字形。
+- **终端文字颜色不经过这套 UI token**：普通格直接使用 snapshot 的 `ScreenCell.FG` / `BG`，
+  不做对比度修正；`Faint` 按旧 terminal 视图的 50% 淡出。选区背景取终端主题的
+  `Selection`（未设为前景 30% 透明），选区文字取 `SelectionText`；块光标字色取
+  `CursorText`（未设为背景色）。光标支持 block / bar / underline、闪烁和宽字符。
 - 有滚动历史时右侧画 4 dp 的滚动条；离开底部变 `accent`，回到底部变 muted。
 - 滚动条/选区坐标都已计入 padding / termLeft。
 - 滚轮按 Windows 约定：向下滚看较新的输出，向上滚看历史；`wheelDirection=inverted` 反转方向，`wheelSpeed` 缩放步长，触控板的小数增量会累积。
