@@ -76,6 +76,35 @@ func previewTerminalText() string {
 		"\x1b[38;2;140;160;180m$\x1b[0m █"
 }
 
+// preview256ColorText renders every 256-colour SGR index twice: first as a
+// background block (48;5;N), then as foreground block glyphs (38;5;N).
+// With the default 120x36 preview terminal this is 35 rows: header, 16
+// background rows, header, 16 foreground rows and a one-line legend.
+func preview256ColorText() string {
+	b := fmt.Appendf(nil, "\x1b[2J\x1b[H\x1b[1mANSI 256-colour test - background SGR 48;5;N\x1b[0m\r\n")
+	for i := range 256 {
+		if i%16 == 0 {
+			b = fmt.Appendf(b, "\x1b[38;2;140;160;180m%3d\x1b[0m ", i)
+		}
+		b = fmt.Appendf(b, "\x1b[48;5;%dm    \x1b[0m ", i)
+		if i%16 == 15 {
+			b = append(b, '\r', '\n')
+		}
+	}
+	b = fmt.Appendf(b, "\x1b[1mANSI 256-colour test - foreground SGR 38;5;N\x1b[0m\r\n")
+	for i := range 256 {
+		if i%16 == 0 {
+			b = fmt.Appendf(b, "\x1b[38;2;140;160;180m%3d\x1b[0m ", i)
+		}
+		b = fmt.Appendf(b, "\x1b[38;5;%dm████\x1b[0m ", i)
+		if i%16 == 15 {
+			b = append(b, '\r', '\n')
+		}
+	}
+	b = fmt.Appendf(b, "\x1b[38;2;140;160;180m0-15 theme | 16-231 cube | 232-255 grayscale\x1b[0m")
+	return string(b)
+}
+
 func previewState(t *testing.T, w, h int, light bool) (*gioState, *input.Router, *headless.Window) {
 	t.Helper()
 	a := previewApp(t, light)
@@ -229,4 +258,12 @@ func TestUIPreview(t *testing.T) {
 	lst.openGioSettings()
 	previewFrames(t, lst, lr, lhw, w, h, 3, time.Unix(1000, 12))
 	previewPNG(t, lhw, "settings-light.png")
+
+	// Dedicated 256-colour terminal output test: all 256 palette indexes,
+	// first as background blocks, then as foreground blocks. This is separate
+	// from the ordinary terminal fixture above so that its screenshots stay intact.
+	cst, cr, chw := previewState(t, w, h, false)
+	cst.activeTerminal().Feed([]byte(preview256ColorText()))
+	previewFrames(t, cst, cr, chw, w, h, 4, time.Unix(1000, 14))
+	previewPNG(t, chw, "terminal-256-colors.png")
 }

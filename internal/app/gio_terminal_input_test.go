@@ -218,3 +218,31 @@ func TestGioSnapshotKeepsProgramColors(t *testing.T) {
 		t.Fatalf("24-bit background = %+v, want %+v", gotX.BG, want)
 	}
 }
+
+// TestGioSnapshot256ColorPalette drives every SGR 256-colour foreground and
+// background index through the terminal core and checks that each one maps
+// back to the theme's palette array: 0-15, the 6x6x6 cube at 16-231, and the
+// 24-step grayscale at 232-255.
+func TestGioSnapshot256ColorPalette(t *testing.T) {
+	term := gioTestTerminal(t)
+	term.Resize(16, 16)
+	var b []byte
+	for i := range 256 {
+		b = fmt.Appendf(b, "\x1b[%d;%dH\x1b[38;5;%d;48;5;%dmX", i/16+1, i%16+1, i, i)
+	}
+	term.Feed(b)
+	var snap terminal.ScreenSnapshot
+	if err := term.Snapshot(&snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Cols != 16 || snap.Rows != 16 || len(snap.Cells) != 256 {
+		t.Fatalf("test setup: snapshot is %dx%d with %d cells, want 16x16", snap.Cols, snap.Rows, len(snap.Cells))
+	}
+	for i := range 256 {
+		c := snap.Cells[i]
+		want := snap.Palette[i]
+		if c.Text != "X" || c.FG != want || c.BG != want {
+			t.Fatalf("palette %d: text=%q FG=%+v BG=%+v, want %+v for both", i, c.Text, c.FG, c.BG, want)
+		}
+	}
+}

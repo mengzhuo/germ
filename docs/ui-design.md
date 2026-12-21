@@ -194,11 +194,13 @@ $env:GERM_UI_PREVIEW_DIR = "$PWD\docs\ui"   # 不设则写到 .tmp/ui-preview
 go test -tags uipreview ./internal/app -run TestUIPreview -v -count=1
 ```
 
-它会渲染终端（深/浅）、各设置分类、选择器、搜索、色板编辑、滚动后的菜单编辑器、
-展开的许可证、右键菜单和空状态。截图在 `docs/ui/`，主图更新 `docs/screenshot.png`。
+它会渲染终端（深/浅）、专门的 256 色测试卡（全部 256 个 SGR 索引，分别画成背景块和前景块）、
+各设置分类、选择器、搜索、色板编辑、滚动后的菜单编辑器、展开的许可证、右键菜单和空状态。
+截图在 `docs/ui/`，主图更新 `docs/screenshot.png`。
 
 已加入的常规测试：
 
+- `TestGioSnapshot256ColorPalette`：逐个喂入 256 个 SGR 38;5;N / 48;5;N，并逐个验证 FG/BG 映射到 theme palette。
 - `TestGioThemeTextContrast`：文本/弱化/accent/accentSoft 对比度下限。
 - `TestGioThemeFollowsTerminalColors`：深色向白、浅色向黑，亮暗标志正确。
 - `TestGioSettingsWheelScrollsBehindScrim`：模态遮罩上的滚轮仍能滚动设置；向下滚增加偏移。
