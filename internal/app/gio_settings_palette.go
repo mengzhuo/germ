@@ -31,9 +31,11 @@ type gioColorEdit struct {
 	apply   widget.Clickable
 }
 
-func gioCoreColor[T ~uint32](c T) color.NRGBA {
+// gioThemeColor converts a terminal/settingsui colour (0xRRGGBBAA) to
+// image/color.NRGBA: red is the high byte, alpha the low byte.
+func gioThemeColor[T ~uint32](c T) color.NRGBA {
 	u := uint32(c)
-	return color.NRGBA{R: uint8(u >> 16), G: uint8(u >> 8), B: uint8(u), A: uint8(u >> 24)}
+	return color.NRGBA{R: uint8(u >> 24), G: uint8(u >> 16), B: uint8(u >> 8), A: uint8(u)}
 }
 
 func (st *gioState) openGioColorEdit(s *gioSettings, index int) {
@@ -63,7 +65,7 @@ func (st *gioState) drawGioPaletteControl(gtx layout.Context, s *gioSettings, t 
 		clicked := c.Clicked(cctx)
 		hover := c.Hovered()
 		off := op.Offset(r.Min).Push(gtx.Ops)
-		gioFillRound(gtx.Ops, image.Rect(0, 0, sw, sh), dp(6), gioCoreColor(pc[i]))
+		gioFillRound(gtx.Ops, image.Rect(0, 0, sw, sh), dp(6), gioThemeColor(pc[i]))
 		bc := t.border
 		if hover {
 			bc = t.text
@@ -149,10 +151,10 @@ func (st *gioState) drawGioColorEdit(gtx layout.Context, s *gioSettings) {
 	dark := !st.gioLight()
 	pc := st.a.effectivePalette(dark)
 	text := strings.TrimSpace(e.ed.Text())
-	preview := gioCoreColor(pc[e.index])
+	preview := gioThemeColor(pc[e.index])
 	e.invalid = false
 	if parsed, err := core.ParseColor(text); err == nil {
-		preview = gioCoreColor(parsed)
+		preview = gioThemeColor(parsed)
 	} else {
 		e.invalid = true
 	}

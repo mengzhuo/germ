@@ -164,13 +164,13 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 	cursorText := background
 	if th != nil {
 		if th.Selection != 0 {
-			selection = gioCoreColor(th.Selection)
+			selection = gioThemeColor(th.Selection)
 		}
 		if th.SelectionText != 0 {
-			selText, hasSelText = gioCoreColor(th.SelectionText), true
+			selText, hasSelText = gioThemeColor(th.SelectionText), true
 		}
 		if th.CursorText != 0 {
-			cursorText = gioCoreColor(th.CursorText)
+			cursorText = gioThemeColor(th.CursorText)
 		}
 	}
 	lineW := int(st.cellH / 18)

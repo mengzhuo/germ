@@ -81,7 +81,7 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
 ![设置：General](ui/settings-general.png)
 
 - 对话框 1040×720（随窗口收缩），圆角 14，外圈两层半透明 halo + 1 px 边线。
-- 左栏 232 dp：Germ 标记、Settings 标题、七个分类（激活 = `accentSoft` 药丸 + 左边 3 dp 强调条），
+- 左栏 232 dp：Germ 标记、Settings 标题、六个分类（激活 = `accentSoft` 药丸 + 左边 3 dp 强调条），
   底部是 `Esc  Close` 键帽提示。
 - 右栏：21 sp 页标题、搜索框、分类说明；下方是可滚动卡片区，右侧有主题色滚动条。
 - 行高由内容量出来：标题最多两行、说明最多两行，是否带说明决定 52→70 dp；stacked 控件单独加高。
@@ -91,7 +91,10 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
 - 滚动：滚轮、PageUp/PageDown、滚动条指示。模态里的滚轮经过一个 `PassOp` 的
   `scrollTag` 捕获器，避免「点哪里能滚」这种依赖鼠标位置的行为。
 
-![设置：Appearance](ui/settings-appearance.png)
+![设置：Terminal 的颜色](ui/settings-terminal-colors.png)
+
+颜色配置在 **Terminal → Colors** 里：浅色/深色 Ghostty 主题、文字辉光、ANSI 16 色。
+原来的 Appearance 分类已移除；General 里的「外观」只决定 UI 和终端的亮暗（auto/light/dark）。
 
 控件：
 

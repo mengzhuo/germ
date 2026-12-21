@@ -199,37 +199,6 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 			}},
 		},
 		{
-			ID: "appearance", Title: m.CatAppearance, Description: m.AppearanceNote,
-			Groups: []ui.SettingsGroup{{
-				ID: "themes",
-				Items: []ui.SettingsItem{
-					{
-						ID: "light", Title: m.ThemeLight,
-						Keywords: []string{"theme", "light", "主题"},
-						Control: theme("theme-light", m.ThemeLight,
-							func() string { return a.configLive().Theme.Light },
-							func(c *config.Config, v string) { c.Theme.Light = v }),
-					},
-					{
-						ID: "dark", Title: m.ThemeDark,
-						Keywords: []string{"theme", "dark", "主题"},
-						Control: theme("theme-dark", m.ThemeDark,
-							func() string { return a.configLive().Theme.Dark },
-							func(c *config.Config, v string) { c.Theme.Dark = v }),
-					},
-					{
-						ID: "glow", Title: m.Glow, Description: m.GlowNote,
-						Keywords: []string{"glow", "blur", "辉光", "发光"},
-						Stacked:  true,
-						Control: slider("glow", m.Glow,
-							func() float64 { return float64(a.configLive().Glow) },
-							func(c *config.Config, v float64) { c.Glow = int(v) }),
-					},
-					a.paletteSettingsItem(m),
-				},
-			}},
-		},
-		{
 			ID: "font", Title: m.CatFont,
 			Groups: []ui.SettingsGroup{{
 				ID: "font",
@@ -273,8 +242,36 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 			}},
 		},
 		{
-			ID: "terminal", Title: m.CatTerminal,
+			ID: "terminal", Title: m.CatTerminal, Description: m.AppearanceNote,
 			Groups: []ui.SettingsGroup{
+				{
+					ID: "colors", Title: m.TerminalColors,
+					Items: []ui.SettingsItem{
+						{
+							ID: "light", Title: m.ThemeLight,
+							Keywords: []string{"theme", "light", "主题"},
+							Control: theme("theme-light", m.ThemeLight,
+								func() string { return a.configLive().Theme.Light },
+								func(c *config.Config, v string) { c.Theme.Light = v }),
+						},
+						{
+							ID: "dark", Title: m.ThemeDark,
+							Keywords: []string{"theme", "dark", "主题"},
+							Control: theme("theme-dark", m.ThemeDark,
+								func() string { return a.configLive().Theme.Dark },
+								func(c *config.Config, v string) { c.Theme.Dark = v }),
+						},
+						{
+							ID: "glow", Title: m.Glow, Description: m.GlowNote,
+							Keywords: []string{"glow", "blur", "辉光", "发光"},
+							Stacked:  true,
+							Control: slider("glow", m.Glow,
+								func() float64 { return float64(a.configLive().Glow) },
+								func(c *config.Config, v float64) { c.Glow = int(v) }),
+						},
+						a.paletteSettingsItem(m),
+					},
+				},
 				{
 					ID: "cursor", Title: m.CursorStyle,
 					Items: []ui.SettingsItem{
@@ -509,9 +506,19 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 			},
 		},
 	}
-	viewItems := categories[3].Groups[1].Items
-	items := append([]ui.SettingsItem(nil), viewItems[:1]...)
-	items = append(items, a.menuSettingsItems(m)...)
-	categories[3].Groups[1].Items = append(items, viewItems[1:]...)
+	for ci := range categories {
+		if categories[ci].ID != "terminal" {
+			continue
+		}
+		for gi := range categories[ci].Groups {
+			if categories[ci].Groups[gi].ID != "view" {
+				continue
+			}
+			viewItems := categories[ci].Groups[gi].Items
+			items := append([]ui.SettingsItem(nil), viewItems[:1]...)
+			items = append(items, a.menuSettingsItems(m)...)
+			categories[ci].Groups[gi].Items = append(items, viewItems[1:]...)
+		}
+	}
 	return categories
 }

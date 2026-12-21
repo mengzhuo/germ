@@ -31,12 +31,15 @@ import (
 	"github.com/mengzhuo/germ/internal/terminal"
 )
 
-// gioFontFaces is the bundled Go fonts plus Windows CJK and symbol faces.
-// Go Mono has no Chinese glyphs; without a fallback Gio renders a whole CJK
-// run as tofu. Gio's shaper requires the fallback face to match the
-// requested weight and style, so the regular-only CJK/symbol faces are
-// mirrored for the weights and oblique style the terminal uses: Windows
-// has no italic CJK face to fall back to.
+// gioFontFaces returns the bundled Go fonts plus one Windows CJK face and one
+// symbol face. Go Mono has no Chinese glyphs; without a fallback Gio renders
+// a whole CJK run as tofu. Gio's shaper requires the fallback face to match
+// the requested weight and style, so gioFontFaceVariants mirrors these two
+// faces for the missing combinations: Windows has no italic CJK face.
+//
+// Only the first face of the TTC is kept: YaHei's second face (UI) and the
+// separate 17 MB bold file would each parse into tens of megabytes of tables,
+// and the UI has the same Chinese glyphs as the regular YaHei face.
 func gioFontFaces() []gfont.FontFace {
 	out := append([]gfont.FontFace{}, gofont.Collection()...)
 	root := os.Getenv("WINDIR")
@@ -47,26 +50,26 @@ func gioFontFaces() []gfont.FontFace {
 		return out
 	}
 	root = strings.TrimRight(root, `\/`) + "/Fonts/"
-	var extra []gfont.FontFace
-	load := func(names ...string) {
+	first := func(names ...string) (gfont.FontFace, bool) {
 		for _, name := range names {
 			data, err := os.ReadFile(root + name)
 			if err != nil {
 				continue
 			}
 			faces, err := giofontopentype.ParseCollection(data)
-			if err == nil {
-				extra = append(extra, faces...)
+			if err == nil && len(faces) > 0 {
+				return faces[0], true
 			}
 		}
+		return gfont.FontFace{}, false
 	}
-	// Gio matches weight and style strictly when falling back to another face.
-	load("msyh.ttc", "msyhbd.ttc")
-	if len(extra) == 0 {
-		load("simhei.ttf", "simsun.ttc", "Deng.ttf")
+	var extra []gfont.FontFace
+	if f, ok := first("msyh.ttc", "msyh.ttf", "simhei.ttf", "Deng.ttf", "simsun.ttc"); ok {
+		extra = append(extra, f)
 	}
-	// Arrows, checks and box-drawing are absent from both Go Mono and YaHei.
-	load("seguisym.ttf")
+	if f, ok := first("seguisym.ttf"); ok {
+		extra = append(extra, f)
+	}
 	if len(extra) == 0 {
 		return out
 	}
@@ -93,7 +96,8 @@ func gioFontFaceVariants(faces []gfont.FontFace) []gfont.FontFace {
 		}
 	}
 	out := append([]gfont.FontFace{}, faces...)
-	weights := []gfont.Weight{gfont.Thin, gfont.ExtraLight, gfont.Light, gfont.Normal, gfont.Medium, gfont.SemiBold, gfont.Bold, gfont.ExtraBold, gfont.Black}
+	// These are the weights the terminal and the chrome actually request.
+	weights := []gfont.Weight{gfont.Normal, gfont.Medium, gfont.SemiBold, gfont.Bold}
 	seen := make(map[gfont.Typeface]bool, len(faces))
 	for _, f := range faces {
 		tf := f.Font.Typeface

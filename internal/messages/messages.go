@@ -54,6 +54,7 @@ type SettingsText struct {
 	ThemeDark             string
 	ThemeDefault          string
 	AppearanceNote        string
+	TerminalColors        string
 	PaletteTitle          string
 	PaletteNote           string
 	PaletteStandard       string
@@ -185,6 +186,7 @@ var english = Messages{
 		ThemeDark:             "Dark theme",
 		ThemeDefault:          "Terminal default",
 		AppearanceNote:        "Ghostty themes; changes apply at once.",
+		TerminalColors:        "Colors",
 		PaletteTitle:          "ANSI colors",
 		PaletteNote:           "Override the terminal theme's 16 standard colors. Choosing a theme clears the override.",
 		PaletteStandard:       "Restore standard 16 colors",
@@ -314,6 +316,7 @@ var chinese = Messages{
 		ThemeDark:             "深色主题",
 		ThemeDefault:          "终端默认",
 		AppearanceNote:        "Ghostty 主题，改动立即生效。",
+		TerminalColors:        "颜色",
 		PaletteTitle:          "ANSI 16 色",
 		PaletteNote:           "覆盖终端主题的标准 16 色。选主题会恢复跟随主题。",
 		PaletteStandard:       "恢复标准 16 色",

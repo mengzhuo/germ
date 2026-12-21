@@ -174,23 +174,24 @@ func TestUIPreview(t *testing.T) {
 			st.settings.scroll = 0
 		}
 	}
-	appearance := -1
+	colorsCat := -1
 	for i := range st.settings.cats {
-		if st.settings.cats[i].ID == "appearance" {
-			appearance = i
+		if st.settings.cats[i].ID == "terminal" {
+			colorsCat = i
 		}
 	}
-	st.settings.category = appearance
+	st.settings.category = colorsCat
+	st.settings.scroll = 0
 	previewFrames(t, st, r, hw, w, h, 3, time.Unix(1000, 4))
-	previewPNG(t, hw, "settings-appearance.png")
+	previewPNG(t, hw, "settings-terminal-colors.png")
 	st.openGioColorEdit(st.settings, 4)
 	previewFrames(t, st, r, hw, w, h, 2, time.Unix(1000, 5))
 	previewPNG(t, hw, "palette-editor.png")
 	st.settings.colorEdit = nil
-	for gi := range st.settings.cats[appearance].Groups {
-		for _, it := range st.settings.cats[appearance].Groups[gi].Items {
+	for gi := range st.settings.cats[colorsCat].Groups {
+		for _, it := range st.settings.cats[colorsCat].Groups[gi].Items {
 			if _, ok := it.Control.(ui.Select[string]); ok && it.ID == "light" {
-				key := st.settings.cats[appearance].ID + "\x00" + it.ID
+				key := st.settings.cats[colorsCat].ID + "\x00" + it.ID
 				st.settingClick(key).Click() // opens the anchored dropdown on the next frame
 			}
 		}

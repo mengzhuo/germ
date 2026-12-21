@@ -124,3 +124,13 @@ func TestGioFontFacesCoverSymbols(t *testing.T) {
 		}
 	}
 }
+
+// TestGioFontFacesStaysSmall guards the memory-sensitive fallback setup: one
+// CJK typeface is parsed once and only the weights the UI uses are mirrored.
+// Loading the second YaHei face, the 17 MB bold file or nine weights parsed
+// into ~188 MB of retained font tables after shaping.
+func TestGioFontFacesStaysSmall(t *testing.T) {
+	if faces := gioFontFaces(); len(faces) > 32 {
+		t.Fatalf("font fallback has %d faces, want at most 32", len(faces))
+	}
+}

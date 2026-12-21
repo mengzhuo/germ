@@ -213,3 +213,16 @@ func TestGioThemePickerClearsStalePaletteOverride(t *testing.T) {
 		t.Fatal("an unrelated edit cleared the user's palette")
 	}
 }
+
+// TestGioThemeColorChannelOrder guards the 0xRRGGBBAA to NRGBA conversion
+// used by the ANSI swatches, selection text and cursor text. An ARGB
+// decoding turned #CD3131 into an alpha=0xCD, blue=0xFF colour and made the
+// default Terminal palette swatches look like unrelated purple/blue tints.
+func TestGioThemeColorChannelOrder(t *testing.T) {
+	if got, want := gioThemeColor(terminal.RGB(0xcd3131)), (color.NRGBA{R: 0xcd, G: 0x31, B: 0x31, A: 0xff}); got != want {
+		t.Fatalf("theme colour = %v, want RGBA %v", got, want)
+	}
+	if got, want := gioThemeColor(terminal.Color(0xa5a2a2ff)), (color.NRGBA{R: 0xa5, G: 0xa2, B: 0xa2, A: 0xff}); got != want {
+		t.Fatalf("3024 Night foreground = %v, want %v", got, want)
+	}
+}
