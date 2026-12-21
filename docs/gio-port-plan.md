@@ -5,6 +5,18 @@
 
 最近提交：994a834 Gio 窗口+终端渲染，8e50501 tab 快捷键+状态文档，2df8129 字体/裁剪修复，5261465 ScreenSnapshot 空行修复+回归测试。最后构建 germ.exe 是 11:45。
 
+## 2026-12-21 12:xx 进展（Phase 0 第一批）
+
+已完成并带 headless 测试：
+
+- **快捷键的真正原因**：Gio 0.10 的 key.Filter 中 Optional 是“允许的修饰键全集”，之前 Optional=0，所以所有带 Ctrl/Shift 的事件都不匹配（只有无修饰键打字能进）。现在统一允许 Ctrl/Command/Shift/Alt/Super，快捷键与未修饰键都能收到；FocusCmd 改为每帧重申，tab 点击后焦点不会丢。新增 gio_input_test.go 的 TestGioKeyboardFocusShortcuts，用 input.Router 真实队列测过 Ctrl+Shift+T/W、Ctrl+Tab、Ctrl+1。
+- **tab bar**：替换掉 material.Button 的最小实现。新 Gio tab：40px 高、左右 8px、tab 间 4px、68–220px 宽、active 圆角底色与文字色、关闭 × 按钮（24px 可点）、+ 按钮；用 snapshot()/label() 保留旧标签格式和尾省略。
+- **点击不工作的原因**：Clickable.Layout 内的 update 会消费点击，之前在其后调用 Clicked(gtx) 永远拿不到。现在所有 tab/关闭/+/menu 项都在 Layout 之前调 Clicked，并加了 TestGioTabStripClicks（tab 切换、关闭、+ 新增）。
+- **右键列表菜单第一版**：终端区域 pointer.Press 右键 → menuActions(tb) + configuredMenuActions(config.MenuItems) → Gio 列表 overlay（250px 宽、文字+快捷键、disabled 颜色、靠边夹紧）；点击动作后关闭；Escape 关闭；menu 外点击关闭。新增 TestGioContextMenuList（打开菜单、渲染、new-tab 动作）。
+
+仍未做（已记在下方 Phase 0-4）：radial menu/menu settings、settings 面板、新的菜单快捷键 Ctrl+Shift+C/V、Ctrl+=/-/0、Ctrl+,、选择/滚动、IME、字体/主题、旧 nsgo UI 清理等。
+
+
 ## 用户现存反馈（先按用户看到的现象记）
 
 1. 快捷键没有了（Gio 窗口里怎么按都没反应/只有少数）

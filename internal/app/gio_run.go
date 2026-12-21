@@ -18,6 +18,7 @@ import (
 	"gioui.org/font/gofont"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -32,16 +33,23 @@ import (
 )
 
 type gioState struct {
-	a       *App
-	w       *gio.Window
-	th      *material.Theme
-	ops     op.Ops
-	keyTag  struct{}
-	filters []event.Filter
-	focused bool
+	a          *App
+	w          *gio.Window
+	th         *material.Theme
+	ops        op.Ops
+	keyTag     struct{}
+	pointerTag struct{}
+	filters    []event.Filter
 
-	tabClicks []widget.Clickable
-	addClick  widget.Clickable
+	menuOpen     bool
+	menuX, menuY int
+	menuRect     image.Rectangle
+	menuActions  []menuAction
+	menuClicks   []widget.Clickable
+
+	tabClicks   []widget.Clickable
+	closeClicks []widget.Clickable
+	addClick    widget.Clickable
 
 	snap       terminal.ScreenSnapshot
 	lastTerm   *terminal.Terminal
@@ -56,13 +64,7 @@ func (a *App) RunGio() error {
 	th := material.NewTheme()
 	th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
 	st := &gioState{a: a, th: th}
-	st.filters = []event.Filter{
-		key.Filter{Focus: &st.keyTag, Name: key.NameTab},
-		key.Filter{Focus: &st.keyTag, Name: key.NameReturn},
-		key.Filter{Focus: &st.keyTag, Name: key.NameEnter},
-		key.Filter{Focus: &st.keyTag, Name: key.NameSpace},
-		key.Filter{Focus: &st.keyTag},
-	}
+	st.filters = gioKeyFilters(&st.keyTag)
 	st.w = new(gio.Window)
 	st.w.Option(gio.Title("Germ"), gio.Size(unit.Dp(1180), unit.Dp(760)))
 	if err := a.open(); err != nil {
@@ -92,16 +94,17 @@ func (st *gioState) loop() error {
 func (st *gioState) frame(e gio.FrameEvent) {
 	gtx := gio.NewContext(&st.ops, e)
 	event.Op(gtx.Ops, &st.keyTag)
-	if !st.focused {
-		gtx.Execute(key.FocusCmd{Tag: &st.keyTag})
-		st.focused = true
-	}
 	st.handleKeys(gtx)
+	st.handlePointers(gtx)
 
 	// Paint the whole window background first.
 	paint.Fill(gtx.Ops, color.NRGBA{R: 18, G: 22, B: 28, A: 255})
 	top := st.tabStrip(gtx)
+	// A tab click can move input focus to its Clickable; always hand the
+	// keyboard focus back to the terminal before the next event frame.
+	gtx.Execute(key.FocusCmd{Tag: &st.keyTag})
 	st.drawTerminal(gtx, top)
+	st.drawMenu(gtx)
 
 	cr := st.a.config()
 	rate := cr.RedrawRate
@@ -117,6 +120,127 @@ func (st *gioState) frame(e gio.FrameEvent) {
 	e.Frame(gtx.Ops)
 }
 
+// handlePointers turns a secondary-button press in the terminal area into the
+// first Gio context-menu slice. The old radial presentation is still nsgo-only.
+func (st *gioState) handlePointers(gtx layout.Context) {
+	for {
+		ev, ok := gtx.Event(pointer.Filter{Target: &st.pointerTag, Kinds: pointer.Press})
+		if !ok {
+			break
+		}
+		pe, ok := ev.(pointer.Event)
+		if !ok {
+			continue
+		}
+		pt := image.Pt(int(pe.Position.X), int(pe.Position.Y))
+		if pe.Buttons.Contain(pointer.ButtonSecondary) {
+			st.openGioMenu()
+			st.menuX, st.menuY = pt.X, pt.Y
+			continue
+		}
+		if st.menuOpen && !pt.In(st.menuRect) {
+			st.menuOpen = false
+		}
+	}
+}
+
+func (st *gioState) openGioMenu() {
+	a := st.a
+	a.mu.Lock()
+	var tb *tab
+	if a.active >= 0 && a.active < len(a.tabs) {
+		tb = a.tabs[a.active]
+	}
+	a.mu.Unlock()
+	all := a.menuActions(tb)
+	actions := configuredMenuActions(all, a.config().MenuItems)
+	if len(actions) == 0 {
+		actions = all
+	}
+	if len(actions) == 0 {
+		st.menuOpen = false
+		return
+	}
+	st.menuActions = actions
+	st.menuClicks = make([]widget.Clickable, len(actions))
+	st.menuOpen = true
+}
+
+// drawMenu paints the list context menu in Gio. It is deliberately a list
+// first: the radial menu has its own geometry state machine in menu_radial.go.
+func (st *gioState) drawMenu(gtx layout.Context) {
+	if !st.menuOpen || len(st.menuActions) == 0 {
+		return
+	}
+	pad := gtx.Dp(unit.Dp(5))
+	itemH := gtx.Dp(unit.Dp(30))
+	w := gtx.Dp(unit.Dp(250))
+	h := pad*2 + itemH*len(st.menuActions)
+	x, y := st.menuX, st.menuY
+	if x+w > gtx.Constraints.Max.X {
+		x = gtx.Constraints.Max.X - w
+	}
+	if y+h > gtx.Constraints.Max.Y {
+		y = gtx.Constraints.Max.Y - h
+	}
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+	st.menuRect = image.Rect(x, y, x+w, y+h)
+	rr := clip.UniformRRect(image.Rect(x, y, x+w, y+h), gtx.Dp(unit.Dp(8))).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, color.NRGBA{R: 29, G: 35, B: 45, A: 255})
+	rr.Pop()
+	paint.FillShape(gtx.Ops, color.NRGBA{R: 62, G: 73, B: 90, A: 255}, clip.Rect{Min: image.Pt(x, y), Max: image.Pt(x+w, y+1)}.Op())
+
+	chosen := -1
+	for i := range st.menuActions {
+		i := i
+		act := st.menuActions[i]
+		disabled := act.disabled != nil && act.disabled()
+		ig := gtx
+		ig.Constraints = layout.Constraints{Min: image.Pt(w-2*pad, itemH), Max: image.Pt(w-2*pad, itemH)}
+		off := op.Offset(image.Pt(x+pad, y+pad+i*itemH)).Push(gtx.Ops)
+		clicked := st.menuClicks[i].Clicked(ig)
+		if clicked && !disabled {
+			chosen = i
+		}
+		colorText := color.NRGBA{R: 234, G: 239, B: 249, A: 255}
+		if disabled {
+			colorText = color.NRGBA{R: 103, G: 113, B: 130, A: 255}
+		}
+		st.menuClicks[i].Layout(ig, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					lbl := material.Label(st.th, unit.Sp(13), act.text)
+					lbl.Color = colorText
+					lbl.MaxLines = 1
+					return lbl.Layout(gtx)
+				}),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					if act.shortcut == "" {
+						return layout.Dimensions{}
+					}
+					lbl := material.Label(st.th, unit.Sp(11), act.shortcut)
+					lbl.Color = color.NRGBA{R: 125, G: 137, B: 157, A: 255}
+					lbl.MaxLines = 1
+					return lbl.Layout(gtx)
+				}),
+			)
+		})
+		off.Pop()
+	}
+	if chosen >= 0 {
+		act := st.menuActions[chosen]
+		st.menuOpen = false
+		st.menuActions = nil
+		st.menuClicks = nil
+		act.run()
+	}
+}
+
 func (st *gioState) windowTitle() string {
 	views, active := st.a.snapshot()
 	if active >= 0 && active < len(views) {
@@ -125,46 +249,124 @@ func (st *gioState) windowTitle() string {
 	return "Germ"
 }
 
+const gioTabBarHeight = 40
+
+func gioTabWidth(label string) int {
+	n := len([]rune(label))
+	w := 24 + n*8 + 24
+	if w < 68 {
+		w = 68
+	}
+	if w > 220 {
+		w = 220
+	}
+	return w
+}
+
 func (st *gioState) tabStrip(gtx layout.Context) int {
 	views, active := st.a.snapshot()
 	for len(st.tabClicks) < len(views) {
 		st.tabClicks = append(st.tabClicks, widget.Clickable{})
 	}
-	gtx.Constraints.Min = image.Point{}
-	gtx.Constraints.Max = image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(34)))
+	for len(st.closeClicks) < len(views) {
+		st.closeClicks = append(st.closeClicks, widget.Clickable{})
+	}
+	barH := gtx.Dp(unit.Dp(gioTabBarHeight))
+	width := gtx.Constraints.Max.X
+	// Chrome-like bar background plus a one-pixel bottom rule.
+	paint.FillShape(gtx.Ops, color.NRGBA{R: 18, G: 22, B: 28, A: 255}, clip.Rect{Max: image.Pt(width, barH)}.Op())
+	paint.FillShape(gtx.Ops, color.NRGBA{R: 38, G: 45, B: 58, A: 255}, clip.Rect{Min: image.Pt(0, barH-1), Max: image.Pt(width, barH)}.Op())
+
+	gtx.Constraints = layout.Constraints{Max: image.Pt(width, barH)}
 	var children []layout.FlexChild
+	clickedTab, clickedClose := -1, -1
+	children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		return layout.Dimensions{Size: image.Pt(8, 0)}
+	}))
 	for i := range views {
 		i := i
 		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			click := &st.tabClicks[i]
-			label := material.Label(st.th, unit.Sp(14), views[i].label(i))
-			if i == active {
-				label.Color = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-			} else {
-				label.Color = color.NRGBA{R: 150, G: 160, B: 175, A: 255}
-			}
-			label.MaxLines = 1
-			gtx.Constraints.Max.X = gtx.Dp(unit.Dp(180))
-			gtx.Constraints.Max.Y = gtx.Dp(unit.Dp(34))
-			return click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return label.Layout(gtx)
-			})
+			return st.tabButton(gtx, views[i], i, i == active, &clickedTab, &clickedClose)
+		}))
+		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Dimensions{Size: image.Pt(4, 0)}
 		}))
 	}
 	children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-		gtx.Constraints.Max = image.Pt(gtx.Dp(unit.Dp(34)), gtx.Dp(unit.Dp(34)))
-		return material.Button(st.th, &st.addClick, "+").Layout(gtx)
+		return st.tabPlus(gtx)
 	}))
-	dims := layout.Flex{Axis: layout.Horizontal}.Layout(gtx, children...)
-	for i := range views {
-		if st.tabClicks[i].Clicked(gtx) {
-			st.a.Activate(i)
-		}
+	children = append(children, layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+		return layout.Dimensions{Size: image.Pt(0, 0)}
+	}))
+	layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
+	if clickedClose >= 0 {
+		_ = st.a.closeAt(clickedClose)
+	} else if clickedTab >= 0 {
+		st.a.Activate(clickedTab)
 	}
-	if st.addClick.Clicked(gtx) {
+	return barH
+}
+
+func (st *gioState) tabButton(gtx layout.Context, tv tabView, index int, active bool, clickedTab, clickedClose *int) layout.Dimensions {
+	w := gioTabWidth(tv.label(index))
+	h := gtx.Dp(unit.Dp(32))
+	gtx.Constraints = layout.Constraints{Min: image.Pt(w, h), Max: image.Pt(w, h)}
+	if active {
+		rr := clip.UniformRRect(image.Rect(0, 0, w, h), gtx.Dp(unit.Dp(7))).Push(gtx.Ops)
+		paint.Fill(gtx.Ops, color.NRGBA{R: 32, G: 38, B: 50, A: 255})
+		rr.Pop()
+	}
+	textColor := color.NRGBA{R: 148, G: 158, B: 176, A: 255}
+	if active {
+		textColor = color.NRGBA{R: 242, G: 246, B: 253, A: 255}
+	}
+	click := &st.tabClicks[index]
+	closeClick := &st.closeClicks[index]
+	dims := layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Min.Y = h
+			if click.Clicked(gtx) {
+				*clickedTab = index
+			}
+			d := click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				lbl := material.Label(st.th, unit.Sp(12), tv.label(index))
+				lbl.Color = textColor
+				lbl.MaxLines = 1
+				lbl.Truncator = "…"
+				return lbl.Layout(gtx)
+			})
+			return d
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			s := gtx.Dp(unit.Dp(24))
+			gtx.Constraints = layout.Constraints{Min: image.Pt(s, s), Max: image.Pt(s+2, s)}
+			if closeClick.Clicked(gtx) {
+				*clickedClose = index
+			}
+			d := closeClick.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				lbl := material.Label(st.th, unit.Sp(15), "×")
+				lbl.Color = textColor
+				return lbl.Layout(gtx)
+			})
+			return d
+		}),
+	)
+	return dims
+}
+
+func (st *gioState) tabPlus(gtx layout.Context) layout.Dimensions {
+	s := gtx.Dp(unit.Dp(28))
+	gtx.Constraints = layout.Constraints{Min: image.Pt(s, s), Max: image.Pt(s, s)}
+	clicked := st.addClick.Clicked(gtx)
+	d := st.addClick.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		lbl := material.Label(st.th, unit.Sp(19), "+")
+		lbl.Color = color.NRGBA{R: 170, G: 180, B: 200, A: 255}
+		return lbl.Layout(gtx)
+	})
+	if clicked {
 		st.a.Open()
 	}
-	return dims.Size.Y
+	return d
 }
 
 func (st *gioState) activeTerminal() *terminal.Terminal {
@@ -230,6 +432,7 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 	}
 	area := image.Rectangle{Min: image.Pt(0, top), Max: gtx.Constraints.Max}
 	areaClip := clip.Rect(area).Push(gtx.Ops)
+	event.Op(gtx.Ops, &st.pointerTag)
 	paint.Fill(gtx.Ops, color.NRGBA{R: 10, G: 14, B: 20, A: 255})
 	cols := int(float32(area.Dx()) / st.cellW)
 	rows := int(float32(area.Dy()) / st.cellH)
@@ -302,6 +505,10 @@ func (st *gioState) handleKeys(gtx layout.Context) {
 		if !ok || ke.State != key.Press {
 			continue
 		}
+		if st.menuOpen && ke.Name == key.NameEscape {
+			st.menuOpen = false
+			continue
+		}
 		if st.handleShortcut(ke) {
 			continue
 		}
@@ -328,15 +535,15 @@ func (st *gioState) handleShortcut(e key.Event) bool {
 		return false
 	}
 	shift := e.Modifiers&key.ModShift != 0
-	name := string(e.Name)
+	name := strings.ToLower(string(e.Name))
 	switch {
-	case shift && name == "T":
+	case shift && name == "t":
 		st.a.Open()
 		return true
-	case shift && name == "W":
+	case shift && name == "w":
 		st.a.CloseActive()
 		return true
-	case name == string(key.NameTab):
+	case name == strings.ToLower(string(key.NameTab)):
 		if shift {
 			st.a.Cycle(-1)
 		} else {
@@ -410,3 +617,17 @@ func gioKeyName(e key.Event) string {
 
 // keep unicode imported for future text input; a dynamic shift mapping uses it.
 var _ = unicode.IsLetter
+
+func gioKeyFilters(tag event.Tag) []event.Filter {
+	// key.Filter treats Optional as the complete set of allowed modifiers; a
+	// zero Optional rejects every Ctrl/Shift shortcut. Allow all modifiers
+	// here and let handleShortcut decide what to do.
+	anyMod := key.ModCtrl | key.ModCommand | key.ModShift | key.ModAlt | key.ModSuper
+	return []event.Filter{
+		key.Filter{Focus: tag, Name: key.NameTab, Optional: anyMod},
+		key.Filter{Focus: tag, Name: key.NameReturn, Optional: anyMod},
+		key.Filter{Focus: tag, Name: key.NameEnter, Optional: anyMod},
+		key.Filter{Focus: tag, Name: key.NameSpace, Optional: anyMod},
+		key.Filter{Focus: tag, Optional: anyMod},
+	}
+}
