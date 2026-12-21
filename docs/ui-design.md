@@ -127,6 +127,7 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
 - 快捷键渲染成小键帽（`Ctrl+Shift+C`），不是原来的小字。
 - 禁用条件与旧实现共用（`copy` 看选区，`paste` / `select-all` / `clear` 始终可用）。
 - 键盘：↑ / ↓ 跳过禁用项循环，Enter 执行，Esc 关闭；鼠标悬停也高亮。
+- `MenuStyle=radial`（默认，恢复自旧 NSGo 实现）：以右键点为圆心画等角环形扇区，中心是关闭按钮；窗口边缘只保留可见角度（边为半圆、角为四分之一圆），不移动圆心也不缩放，过小窗口保留完整圆盘；标签放不下时只留图标；悬停、按下和键盘焦点共用同一套几何/选择状态；← → ↑ ↓ 循环，Tab 把关闭按钮纳入循环，Enter / Space 执行，Esc / 点击外部关闭。
 
 ### 终端与空状态
 
@@ -212,11 +213,11 @@ go test -tags uipreview ./internal/app -run TestUIPreview -v -count=1
 - `TestGioPickerBoundsAnchorsBelowAndFlipsAbove`：下拉贴着字段，窗口底部向上翻，右边被夹回窗口内。
 - 既有 Gio 测试保留：快捷键焦点、标签点击/关闭/新建、菜单动作、每个设置分类可绘、
   终端 snapshot/宽字符/字体。
+- `TestGioRadialGeometryEqualSectorsAndClipping` / `TestGioRadialHitAndFit` / `TestGioRadialMenuOpenHoverClickAndKeys`：等角扇区、边/角可见弧度、中心命中、标签放不下隐藏、键盘循环。
 - `TestGioAtIsTypedOnce` / `TestGioShiftedLetterIsTypedOnce`：Shift+2 的 `@` 只进终端一次；
   `TestGioIME*` 覆盖 preedit 不进终端、候选只提交一次、取消不提交、提交后同一帧开始下一轮组合。
 
 ## 这次没做的
 
-- 径向菜单的 Gio 绘制（`MenuStyle=radial` 仍是选择器里的一个值，画面还是列表菜单）。
 - `Glow`、光标图片实际绘制等终端高级外观项。
 - 片状/滚动条拖动、搜索高亮；无障碍语义树。

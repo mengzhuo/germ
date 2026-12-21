@@ -58,6 +58,7 @@ func (st *gioState) activateGioMenu(i int, gtx layout.Context) {
 	}
 	act := st.menuActions[i]
 	st.menuOpen = false
+	st.menuRadial = false
 	st.menuSel = -1
 	st.menuActions = nil
 	st.menuClicks = nil
@@ -82,9 +83,13 @@ func (st *gioState) activateGioMenu(i int, gtx layout.Context) {
 	}
 }
 
-// drawMenu paints the Gio list context menu.
+// drawMenu paints the configured Gio context menu (radial or list).
 func (st *gioState) drawMenu(gtx layout.Context) {
 	if !st.menuOpen || len(st.menuActions) == 0 {
+		return
+	}
+	if st.menuRadial {
+		st.drawGioRadialMenu(gtx)
 		return
 	}
 	t := st.gioColorsFor()

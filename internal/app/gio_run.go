@@ -209,6 +209,7 @@ type gioState struct {
 	ime gioIMEState
 
 	menuOpen     bool
+	menuRadial   bool
 	menuSel      int
 	menuX, menuY int
 	menuRect     image.Rectangle
@@ -435,7 +436,9 @@ func (st *gioState) handlePointers(gtx layout.Context) {
 				continue
 			}
 			if st.menuOpen {
-				if !pt.In(st.menuRect) {
+				if st.menuRadial {
+					st.pressGioRadialMenu(gtx, pt)
+				} else if !pt.In(st.menuRect) {
 					st.menuOpen = false
 				}
 				continue
@@ -446,6 +449,10 @@ func (st *gioState) handlePointers(gtx layout.Context) {
 				}
 			}
 		case pointer.Move, pointer.Drag:
+			if st.menuOpen && st.menuRadial {
+				st.hoverGioRadialMenu(gtx, pt)
+				continue
+			}
 			if st.selecting {
 				st.dragSelection(pe.Position.X-float32(st.termLeft), pe.Position.Y-float32(st.termTop))
 			}
@@ -593,8 +600,8 @@ func (st *gioState) gioRightClick(gtx layout.Context, pe pointer.Event) {
 		}
 	case "ignore":
 	default:
-		st.openGioMenu()
 		st.menuX, st.menuY = int(pe.Position.X), int(pe.Position.Y)
+		st.openGioMenu()
 	}
 }
 
@@ -701,7 +708,12 @@ func (st *gioState) openGioMenu() {
 	}
 	st.menuActions = actions
 	st.menuClicks = make([]widget.Clickable, len(actions))
-	st.menuSel = -1
+	st.menuRadial = a.config().MenuStyle == "radial"
+	if st.menuRadial {
+		st.menuSel = radialFocusClose
+	} else {
+		st.menuSel = -1
+	}
 	st.menuOpen = true
 }
 
@@ -799,6 +811,10 @@ func (st *gioState) handleKeys(gtx layout.Context) {
 			continue
 		}
 		if st.menuOpen {
+			if st.menuRadial {
+				st.gioRadialKey(string(ke.Name), ke.Modifiers&key.ModShift != 0, gtx)
+				continue
+			}
 			switch ke.Name {
 			case key.NameEscape:
 				st.menuOpen = false
