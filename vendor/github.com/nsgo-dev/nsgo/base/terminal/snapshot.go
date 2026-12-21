@@ -78,6 +78,7 @@ func (t *Terminal) Snapshot(out *ScreenSnapshot) error {
 		if !t.rs.NextRow() {
 			break
 		}
+		t.rs.RowCells()
 		for x := 0; x < cols; x++ {
 			runeBuf = t.rs.CellGraphemes(x, runeBuf[:0])
 			text := " "
