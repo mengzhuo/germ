@@ -188,11 +188,10 @@ func TestUIPreview(t *testing.T) {
 	previewPNG(t, hw, "palette-editor.png")
 	st.settings.colorEdit = nil
 	for gi := range st.settings.cats[appearance].Groups {
-		for ii, it := range st.settings.cats[appearance].Groups[gi].Items {
-			if sel, ok := it.Control.(ui.Select[string]); ok && it.ID == "light" {
+		for _, it := range st.settings.cats[appearance].Groups[gi].Items {
+			if _, ok := it.Control.(ui.Select[string]); ok && it.ID == "light" {
 				key := st.settings.cats[appearance].ID + "\x00" + it.ID
-				st.openGioSelect(key, it.Title, sel)
-				_ = ii
+				st.settingClick(key).Click() // opens the anchored dropdown on the next frame
 			}
 		}
 	}

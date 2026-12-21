@@ -95,8 +95,9 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
 
 控件：
 
-- `Select` → 带边框的字段，点击打开可搜索选择器：搜索框、34 dp 行、当前项 `accentSoft` + 对勾。
-  `OnClear` 在列表顶部给出默认项；长列表（617 个主题、系统字体）终于能找得到。
+- `Select` → 带边框的字段，点击在字段**下方**打开下拉列表（空间不够就向上翻），宽度跟着字段，
+  不做居中对话框、不加遮罩。列表是 34 dp 行，当前项 `accentSoft` + 对勾；`OnClear` 在顶部给出默认项。
+  长列表（617 个主题、系统字体）的搜索框在下拉列表内部顶部，边打字边过滤。点击外部/Esc 关闭。
 - `Switch` → 40×22 的轨道 + 18 dp 圆钮；开 = accent，关 = border，悬停变亮。
 - `NumberInput` → 右侧对齐的分段步进器：− / 格式化的数值 / +，支持 Min/Max/Step。
 - `Slider` → `widget.Float` 的真实拖动，轨道填色 + 圆钮，右侧显示数值。
@@ -191,7 +192,8 @@ go test -tags uipreview ./internal/app -run TestUIPreview -v -count=1
 - `TestGioThemeFollowsTerminalColors`：深色向白、浅色向黑，亮暗标志正确。
 - `TestGioSettingsWheelScrollsBehindScrim`：模态遮罩上的滚轮仍能滚动设置；向下滚增加偏移。
 - `TestGioTerminalWheelDirection`：终端滚轮向下走向新输出、向上走向历史；inverted 与 speed 生效。
-- `TestGioSettingsSelectOpensPickerAndChooses`：点 select 打开选择器，点选项后写回配置。
+- `TestGioSettingsSelectOpensPickerAndChooses`：点 select 打开下拉列表，点在外部关闭，再打开并点选项后写回配置。
+- `TestGioPickerBoundsAnchorsBelowAndFlipsAbove`：下拉贴着字段，窗口底部向上翻，右边被夹回窗口内。
 - 既有 Gio 测试保留：快捷键焦点、标签点击/关闭/新建、菜单动作、每个设置分类可绘、
   终端 snapshot/宽字符/字体。
 - `TestGioAtIsTypedOnce` / `TestGioShiftedLetterIsTypedOnce`：Shift+2 的 `@` 只进终端一次；

@@ -43,11 +43,13 @@ type gioSettings struct {
 	blocker widget.Clickable
 }
 
-// gioPicker is the modal chooser opened by a select field. It replaces
-// click-to-cycle: a long list (617 themes, every installed font) is searchable.
+// gioPicker is the dropdown anchored to the select field that opened it.
+// A long list (themes, installed fonts) gets a search field in the popup.
 type gioPicker struct {
 	key               string
 	title             string
+	anchor            image.Rectangle // the select field's rect is the dropdown anchor
+	rect              image.Rectangle // last drawn dropdown panel
 	placeholder       string
 	searchPlaceholder string
 	empty             string
@@ -127,7 +129,7 @@ func gioGroupTitle(g ui.SettingsGroup) string {
 	return g.Title
 }
 
-func (st *gioState) openGioSelect(key, title string, c ui.Select[string]) {
+func (st *gioState) openGioSelect(key, title string, c ui.Select[string], anchor image.Rectangle) {
 	if st.settings == nil {
 		return
 	}
@@ -139,6 +141,7 @@ func (st *gioState) openGioSelect(key, title string, c ui.Select[string]) {
 	p := &gioPicker{
 		key:               key,
 		title:             title,
+		anchor:            anchor,
 		placeholder:       c.Placeholder,
 		searchPlaceholder: c.SearchPlaceholder,
 		empty:             c.Empty,

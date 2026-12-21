@@ -350,7 +350,7 @@ func (st *gioState) drawGioSettingControl(gtx layout.Context, s *gioSettings, t 
 		})
 		off.Pop()
 		if clicked {
-			st.openGioSelect(key, it.Title, c)
+			st.openGioSelect(key, it.Title, c, image.Rect(x, fy, x+w, fy+fh))
 		}
 
 	case ui.Switch:

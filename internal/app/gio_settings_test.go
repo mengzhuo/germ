@@ -57,11 +57,37 @@ func TestGioSettingsSelectOpensPickerAndChooses(t *testing.T) {
 		}
 	}
 	gioSettingsFrame(st, r)
-	st.settingClick(catID + "\x00" + itemID).Click()
+	key := catID + "\x00" + itemID
+	st.settingClick(key).Click()
 	gioSettingsFrame(st, r)
 	p := st.settings.picker
 	if p == nil {
 		t.Fatal("select click did not open the picker")
+	}
+	if p.anchor.Empty() || p.rect.Empty() {
+		t.Fatalf("dropdown has no anchor/rect: anchor=%v rect=%v", p.anchor, p.rect)
+	}
+	if p.rect.Min.Y < p.anchor.Max.Y {
+		t.Fatalf("dropdown was not anchored below its field: anchor=%v rect=%v", p.anchor, p.rect)
+	}
+	if p.rect.Min.X < p.anchor.Min.X || p.rect.Max.X > p.anchor.Max.X+200 {
+		t.Fatalf("dropdown is not aligned to its field: anchor=%v rect=%v", p.anchor, p.rect)
+	}
+	// A click outside the dropdown only closes it; the settings stay open.
+	p.scrim.Click()
+	gioSettingsFrame(st, r)
+	if st.settings == nil {
+		t.Fatal("outside click closed the whole settings dialog")
+	}
+	if st.settings.picker != nil {
+		t.Fatal("outside click did not close the dropdown")
+	}
+	// Open it again from the field and choose an option.
+	st.settingClick(key).Click()
+	gioSettingsFrame(st, r)
+	p = st.settings.picker
+	if p == nil {
+		t.Fatal("select click did not reopen the picker")
 	}
 	target := -1
 	for i, o := range p.options {
@@ -82,5 +108,32 @@ func TestGioSettingsSelectOpensPickerAndChooses(t *testing.T) {
 	}
 	if st.settings.picker != nil {
 		t.Fatal("picker stayed open after choosing an option")
+	}
+}
+
+func TestGioPickerBoundsAnchorsBelowAndFlipsAbove(t *testing.T) {
+	const gap, margin = 4, 8
+	max := image.Pt(1200, 760)
+	anchor := image.Rect(700, 200, 960, 232)
+	below := gioPickerBounds(anchor, 260, 200, max, gap, margin)
+	if below.Min.Y != anchor.Max.Y+gap || below.Min.X != anchor.Min.X {
+		t.Fatalf("dropdown below = %v, want anchored to %v", below, anchor)
+	}
+	if below.Max.X > max.X-margin || below.Max.Y > max.Y-margin {
+		t.Fatalf("dropdown leaves the window: %v", below)
+	}
+	// Near the bottom there is more room above: the list opens upward.
+	bottomAnchor := image.Rect(700, 690, 960, 722)
+	above := gioPickerBounds(bottomAnchor, 260, 200, max, gap, margin)
+	if above.Max.Y != bottomAnchor.Min.Y-gap {
+		t.Fatalf("dropdown at the bottom = %v, want exactly above %v", above, bottomAnchor)
+	}
+	if above.Min.X < margin || above.Max.X > max.X-margin {
+		t.Fatalf("above dropdown leaves the window horizontally: %v", above)
+	}
+	// A wide anchor is clamped inside the window rather than overflowing.
+	right := gioPickerBounds(image.Rect(1100, 100, 1360, 132), 260, 100, max, gap, margin)
+	if right.Max.X > max.X-margin || right.Min.X < margin {
+		t.Fatalf("right-edge dropdown leaves the window: %v", right)
 	}
 }

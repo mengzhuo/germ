@@ -41,9 +41,7 @@ func (st *gioState) applyGioWheel(gtx layout.Context, dy float32) {
 		return
 	}
 	if p := s.picker; p != nil {
-		if p.searchable {
-			p.scroll += n
-		}
+		p.scroll += n
 		return
 	}
 	s.scroll += n
