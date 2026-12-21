@@ -14,6 +14,7 @@ import (
 	"gioui.org/unit"
 
 	"github.com/mengzhuo/germ/internal/config"
+	ui "github.com/mengzhuo/germ/internal/settingsui"
 	"github.com/mengzhuo/germ/internal/terminal"
 )
 
@@ -157,45 +158,58 @@ func TestGioUIThemeIndependentOfTerminalSnapshot(t *testing.T) {
 	}
 }
 
-// TestGioThemeChangeDropsStalePaletteOverride is the fix for a theme switch
-// that left the terminal's ANSI colors on the old palette: a saved 16-color
-// override (e.g. from the "standard 16 colors" button) won over the newly
-// chosen Ghostty theme's palette. Choosing a theme now clears the old override
-// unless the same edit also changed the palette itself.
-func TestGioThemeChangeDropsStalePaletteOverride(t *testing.T) {
+// TestGioThemePickerClearsStalePaletteOverride is the fix for the Appearance
+// page still showing old ANSI colors after a theme was picked: a saved
+// 16-colour override (e.g. from the "standard 16 colors" button) won over the
+// chosen Ghostty theme's palette. Picking a theme must clear that override,
+// including when the user picks the theme that is already selected.
+func TestGioThemePickerClearsStalePaletteOverride(t *testing.T) {
 	names := terminal.GhosttyThemes()
-	if len(names) < 2 {
-		t.Skip("this build knows fewer than two themes")
+	if len(names) == 0 {
+		t.Skip("this build knows no themes")
 	}
-	first, second := names[0], names[1]
+	name := names[0]
 	cfg := config.Default()
-	cfg.Theme.Dark = first
+	cfg.Theme.Dark = name
 	cfg.Theme.Palette = append([]string(nil), standardANSIPalette[:]...)
 	a := New(Options{Config: cfg})
-	if a.darkTheme == nil {
-		t.Fatal("first theme did not load")
+	var pick ui.Select[string]
+	found := false
+	for _, cat := range a.settingsCategories(a.messages().Settings) {
+		for _, g := range cat.Groups {
+			for _, it := range g.Items {
+				if it.ID == "dark" {
+					pick, found = it.Control.(ui.Select[string])
+				}
+			}
+		}
 	}
-	a.updateConfig(func(c *config.Config) { c.Theme.Dark = second })
+	if !found {
+		t.Fatal("Appearance has no dark theme picker")
+	}
+	// Picking the already selected theme is an explicit theme choice too.
+	pick.OnChange(name)
 	if len(a.cfg.Theme.Palette) != 0 {
-		t.Fatalf("theme change kept stale palette override: %v", a.cfg.Theme.Palette)
+		t.Fatalf("same-theme pick kept stale palette override: %v", a.cfg.Theme.Palette)
 	}
-	want, err := terminal.GhosttyTheme(second)
+	want, err := terminal.GhosttyTheme(name)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if a.darkTheme == nil || a.darkTheme.Palette != want.Palette {
-		t.Fatalf("dark theme palette did not follow %q: %v", second, a.darkTheme.Palette)
+		t.Fatalf("dark theme palette did not follow %q", name)
 	}
 
-	// Re-selecting the same theme must keep an override the user just set.
+	// A palette set after the theme pick still survives unrelated edits and
+	// re-selecting the same theme without a palette change must leave it alone?
 	a.updateConfig(func(c *config.Config) {
 		c.Theme.Palette = append([]string(nil), standardANSIPalette[:]...)
 	})
 	if len(a.cfg.Theme.Palette) != 16 {
 		t.Fatal("setting a palette override failed")
 	}
-	a.updateConfig(func(c *config.Config) { c.Theme.Dark = second })
+	a.updateConfig(func(c *config.Config) { c.Font.Size = 16 })
 	if len(a.cfg.Theme.Palette) != 16 {
-		t.Fatal("same theme change cleared the user's palette")
+		t.Fatal("an unrelated edit cleared the user's palette")
 	}
 }

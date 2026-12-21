@@ -162,7 +162,12 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 		for _, name := range names {
 			options = append(options, option(name, name))
 		}
-		pick := choose(id, label, get, set, options...)
+		// Choosing a theme is also choosing its palette: clear a leftover
+		// 16-colour override even when the same theme is picked again.
+		pick := choose(id, label, get, func(c *config.Config, v string) {
+			set(c, v)
+			c.Theme.Palette = nil
+		}, options...)
 		pick.Searchable = true
 		pick.SearchPlaceholder = m.SearchPlaceholder
 		return pick

@@ -125,8 +125,8 @@ germ -config path.json    use another settings file
 **Themes** are Ghostty's own: `germ -themes` prints all 617. Light and dark can differ, and `appearance: auto`
 follows the system; a name that does not load reports one line and falls back to the terminal's colours.
 `theme.palette` is exactly 16 `#RRGGBB` ANSI colours — empty follows the theme, and an incomplete or invalid set is
-cleared as a whole (it never overrides the foreground, background, cursor or selection). Choosing a different theme
-clears a stale 16-colour override, so the new theme's own ANSI palette takes effect.
+cleared as a whole (it never overrides the foreground, background, cursor or selection). Choosing a theme
+(including re-picking the current one) clears a stale 16-colour override, so the theme's own ANSI palette takes effect.
 
 **Fonts** come from a searchable list with a preview per face; an empty family means the system monospace font, and
 `font.letterSpacing` / `font.lineSpacing` widen the grid's cells between glyphs and lines.
