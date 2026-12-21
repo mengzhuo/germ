@@ -15,6 +15,7 @@ import (
 
 	gio "gioui.org/app"
 	gfont "gioui.org/font"
+	"gioui.org/font/gofont"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/layout"
@@ -52,7 +53,9 @@ type gioState struct {
 
 // RunGio opens the Gio-driven window and blocks until it closes.
 func (a *App) RunGio() error {
-	st := &gioState{a: a, th: material.NewTheme()}
+	th := material.NewTheme()
+	th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
+	st := &gioState{a: a, th: th}
 	st.filters = []event.Filter{
 		key.Filter{Focus: &st.keyTag, Name: key.NameTab},
 		key.Filter{Focus: &st.keyTag, Name: key.NameReturn},
@@ -215,10 +218,9 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 		fontSize = 13
 	}
 	px := gtx.Sp(unit.Sp(float32(fontSize)))
-	face := gfont.Font{Typeface: gfont.Typeface(cfg.Font.Family)}
-	if cfg.Font.Family == "" {
-		face.Typeface = "Cascadia Mono, Consolas, Courier New, monospace"
-	}
+	// Gio's system font scan did not resolve a usable terminal face here; Go Mono
+	// comes from the bundled Go font collection and is a real fixed-pitch face.
+	face := gfont.Font{Typeface: "Go Mono"}
 	if st.measuredPx != px || st.lastTerm != nil && st.cellW == 0 {
 		st.cellW, st.cellH = st.measureCell(st.th.Shaper, face, px)
 		st.measuredPx = px
@@ -227,6 +229,7 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 		return
 	}
 	area := image.Rectangle{Min: image.Pt(0, top), Max: gtx.Constraints.Max}
+	areaClip := clip.Rect(area).Push(gtx.Ops)
 	paint.Fill(gtx.Ops, color.NRGBA{R: 10, G: 14, B: 20, A: 255})
 	cols := int(float32(area.Dx()) / st.cellW)
 	rows := int(float32(area.Dy()) / st.cellH)
@@ -242,6 +245,7 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 	}
 	if st.snap.Cols != cols || st.snap.Rows != rows {
 		// One more snapshot after a resize reflects the new dimensions on the next frame.
+		areaClip.Pop()
 		return
 	}
 	paint.Fill(gtx.Ops, screenColor(st.snap.Background))
@@ -264,12 +268,12 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 			left := float32(start) * st.cellW
 			ypos := float32(top) + float32(y)*st.cellH
 			if bg != st.snap.Background {
-				paint.FillShape(gtx.Ops, screenColor(bg), clip.Rect{Min: image.Pt(int(left), int(ypos)), Max: image.Pt(int(left+float32(x-start)*st.cellW)+1, int(ypos+st.cellH)+1)}.Op())
+				paint.FillShape(gtx.Ops, screenColor(bg), clip.Rect{Min: image.Pt(int(left+0.5), int(ypos+0.5)), Max: image.Pt(int(left+float32(x-start)*st.cellW+0.5)+1, int(ypos+st.cellH+0.5)+1)}.Op())
 			}
 			if strings.TrimSpace(text) == "" {
 				continue
 			}
-			off := op.Offset(image.Pt(int(left), int(ypos))).Push(gtx.Ops)
+			off := op.Offset(image.Pt(int(left+0.5), int(ypos+0.5))).Push(gtx.Ops)
 			lbl := material.Label(st.th, unit.Sp(float32(fontSize)), text)
 			lbl.Font = face
 			lbl.Color = screenColor(fg)
@@ -284,6 +288,7 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 			paint.FillShape(gtx.Ops, screenColor(st.snap.CursorColor), clip.Rect{Min: image.Pt(int(float32(cx)*st.cellW), int(float32(top)+float32(cy)*st.cellH)), Max: image.Pt(int(float32(cx+1)*st.cellW), int(float32(top)+float32(cy+1)*st.cellH))}.Op())
 		}
 	}
+	areaClip.Pop()
 }
 
 func (st *gioState) handleKeys(gtx layout.Context) {
