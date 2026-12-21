@@ -47,6 +47,9 @@ type gioState struct {
 	menuActions  []menuAction
 	menuClicks   []widget.Clickable
 
+	settings       *gioSettings
+	settingsButton widget.Clickable
+
 	tabClicks   []widget.Clickable
 	closeClicks []widget.Clickable
 	addClick    widget.Clickable
@@ -101,10 +104,16 @@ func (st *gioState) frame(e gio.FrameEvent) {
 	paint.Fill(gtx.Ops, color.NRGBA{R: 18, G: 22, B: 28, A: 255})
 	top := st.tabStrip(gtx)
 	// A tab click can move input focus to its Clickable; always hand the
-	// keyboard focus back to the terminal before the next event frame.
-	gtx.Execute(key.FocusCmd{Tag: &st.keyTag})
+	// keyboard focus back to the terminal unless the settings editors own it.
+	if st.settings == nil {
+		gtx.Execute(key.FocusCmd{Tag: &st.keyTag})
+	}
 	st.drawTerminal(gtx, top)
-	st.drawMenu(gtx)
+	if st.settings != nil {
+		st.drawGioSettings(gtx)
+	} else {
+		st.drawMenu(gtx)
+	}
 
 	cr := st.a.config()
 	rate := cr.RedrawRate
@@ -237,7 +246,11 @@ func (st *gioState) drawMenu(gtx layout.Context) {
 		st.menuOpen = false
 		st.menuActions = nil
 		st.menuClicks = nil
-		act.run()
+		if act.id == "settings" {
+			st.openGioSettings()
+		} else {
+			act.run()
+		}
 	}
 }
 
@@ -298,6 +311,17 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 	children = append(children, layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 		return layout.Dimensions{Size: image.Pt(0, 0)}
 	}))
+	children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		clicked := st.settingsButton.Clicked(gtx)
+		lbl := material.Label(st.th, unit.Sp(13), "Settings")
+		lbl.Color = color.NRGBA{R: 170, G: 180, B: 200, A: 255}
+		d := st.settingsButton.Layout(gtx, func(gtx layout.Context) layout.Dimensions { return lbl.Layout(gtx) })
+		if clicked {
+			st.openGioSettings()
+		}
+		return d
+	}))
+	children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{Size: image.Pt(8, 0)} }))
 	layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
 	if clickedClose >= 0 {
 		_ = st.a.closeAt(clickedClose)
@@ -505,6 +529,12 @@ func (st *gioState) handleKeys(gtx layout.Context) {
 		if !ok || ke.State != key.Press {
 			continue
 		}
+		if st.settings != nil {
+			if ke.Name == key.NameEscape || (ke.Modifiers&key.ModCtrl != 0 && string(ke.Name) == ",") {
+				st.settings = nil
+			}
+			continue
+		}
 		if st.menuOpen && ke.Name == key.NameEscape {
 			st.menuOpen = false
 			continue
@@ -552,6 +582,9 @@ func (st *gioState) handleShortcut(e key.Event) bool {
 		return true
 	case !shift && len(name) == 1 && name[0] >= '1' && name[0] <= '9':
 		st.a.Activate(int(name[0] - '1'))
+		return true
+	case !shift && name == ",":
+		st.openGioSettings()
 		return true
 	}
 	return false
@@ -624,6 +657,8 @@ func gioKeyFilters(tag event.Tag) []event.Filter {
 	// here and let handleShortcut decide what to do.
 	anyMod := key.ModCtrl | key.ModCommand | key.ModShift | key.ModAlt | key.ModSuper
 	return []event.Filter{
+		key.Filter{Name: key.NameEscape, Optional: anyMod},
+		key.Filter{Name: ",", Required: key.ModCtrl, Optional: anyMod},
 		key.Filter{Focus: tag, Name: key.NameTab, Optional: anyMod},
 		key.Filter{Focus: tag, Name: key.NameReturn, Optional: anyMod},
 		key.Filter{Focus: tag, Name: key.NameEnter, Optional: anyMod},

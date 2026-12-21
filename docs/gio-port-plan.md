@@ -17,6 +17,12 @@
 仍未做（已记在下方 Phase 0-4）：radial menu/menu settings、settings 面板、新的菜单快捷键 Ctrl+Shift+C/V、Ctrl+=/-/0、Ctrl+,、选择/滚动、IME、字体/主题、旧 nsgo UI 清理等。
 
 
+## 2026-12-21 13:xx 进展（Phase 2 第一批）
+
+- **Gio settings 面板**：Ctrl+, 或 tab bar 右下 Settings / 菜单里 Settings 打开；用 a.settingsCategories(a.messages().Settings) 的同一份元数据，分类导航 + 每页滚动（Page Up/Down，无滚轮）。适配 ui.Select(点击循环)、ui.Switch、ui.NumberInput/Slider(±)、ui.Input(Gio Editor，焦点交给编辑器)、ui.Button、core.Text、ui.Link(文本)；ui.Link 未真正打开链接，core.Func/core.View/core.Dynamic/ui.Collapsible 仍没画（palette、cursor-image、menu-content、license 正文、About 以外这些行是空白）。
+- 打开设置时不再把焦点抢回终端；Esc / Ctrl+, 关闭。
+- 新增 TestGioSettingsDrawsEveryCategory / TestGioSettingsSelectCycles；快捷键测试补了 Ctrl+, 开与 Esc 关。
+
 ## 用户现存反馈（先按用户看到的现象记）
 
 1. 快捷键没有了（Gio 窗口里怎么按都没反应/只有少数）

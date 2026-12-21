@@ -71,4 +71,14 @@ func TestGioKeyboardFocusShortcuts(t *testing.T) {
 	if len(st.a.tabs) != 1 {
 		t.Fatalf("Ctrl+Shift+W did not close a tab: %d tabs", len(st.a.tabs))
 	}
+	r.Queue(key.Event{Name: ",", Modifiers: key.ModCtrl, State: key.Press})
+	gioInputFrame(t, st, r)
+	if st.settings == nil {
+		t.Fatal("Ctrl+, did not open settings")
+	}
+	r.Queue(key.Event{Name: key.NameEscape, State: key.Press})
+	gioInputFrame(t, st, r)
+	if st.settings != nil {
+		t.Fatal("Escape did not close settings")
+	}
 }
