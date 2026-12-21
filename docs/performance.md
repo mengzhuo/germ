@@ -90,6 +90,41 @@ stats 里同时记录堆计数、`num_gc`、`total_alloc`、canvas pool 的 hits
 18:44 复测（32 MiB）：`num_gc` 32 → **4745**、`gc_cpu_fraction` 0.00046 → **0.0325**，`heap_released` 94.6 MB、`heap_sys` 99.9 MB、`working_set` 83.3 MB，**`peak_working_set` 183.7 MB**。
 限制设得太低会让 GC 抖到每秒几十次，峰值反而更高。64 MiB 回退后按用户要求**去掉了全部 Memlimit 调用**（`memory_limit` 字段也从 stats 移除）；stats 的 `working_set` 仍保留，后续按它分解，不再调 limit。
 
+## 2026-12-21：Gio 字体 mmap 与堆高水位
+
+**症状**：Gio 的终端文字背景修好后，用户看到 `germ.exe` 约 270 MB；当时 `Get-Process` 采到
+`WorkingSet64` 332.6 MB。先按旧路查了堆：字体解析占大头，不是逐帧泄漏。
+
+**测量口径**：`go test -tags uipreview -run TestZZMemRuntime`（临时探针，已删）模拟 RunGio 的单 shaper：
+1180×760、AdwaitaMono Nerd Font Mono 15、`minimumContrast=4.5`、256 色测试卡，warmup 10 帧后 `runtime.GC()`；
+working_set 用与任务管理器相同的 `K32GetProcessMemoryInfo`。
+
+| 阶段 | heap_alloc | heap_sys | total_alloc | working_set |
+| --- | ---: | ---: | ---: | ---: |
+| 改前：`os.ReadFile`、每个 style/weight 变体各一个 face | 95.3 MB | 192.4 MB | 182.6 MB | 未记 |
+| 共享 face 后、mmap 前 | 84.1 MB | 179.9 MB | 171.4 MB | 未记 |
+| mmap 字体、尚未 FreeOSMemory，warmup 后 | 84.1 MB | 137.9 MB | 141.2 MB | 261.7 MB |
+| 再在 `syncGioFonts` 后执行一次 `debug.FreeOSMemory`，warmup 后 | 84.2 MB | 133.7 MB | 141.2 MB | 227.2 MB |
+
+**证据**：改前 inuse heap profile：`SimpleGlyph.parsePoints` 35.5 MB、`Loader.findTableBuffer` 30.0 MB、
+`font.NewFace` 2.65 MB（后来合并 face 前是 13.9 MB）；`gioCellRun` 等渲染循环不是常驻大头。
+直接对 mmap 字节做 `ParseCollection` 后 heap 仍是 78.0 MB，与 `os.ReadFile` 相同——说明 mmap 省掉的不是
+解析结果，而是读文件那 20–30 MB 瞬时副本；单加载 YaHei 的 `heap_sys` 从 192.5 降到 87.6 MB。
+
+**改动**（`gio_run.go`、`gio_fontmmap_windows.go`、`gio_fontmmap_other.go`）：
+- `gioReadFontFile` 在 Windows 用 `CreateFile` → `CreateFileMapping(PAGE_READONLY)` → `MapViewOfFile`；
+  同一路径缓存一份 view，进程生命期内不 unmapped（解析结果会保留指向 view 的切片）；非 Windows 回退 `os.ReadFile`。
+- `gioFontFaceVariants` 为同一源字体的 8 个 style/weight 变体共享一个 `*fontapi.Face`（`gioSharedFace` + `sync.OnceValue`），
+  避免 `NewFace` 给每个变体各开一份按 glyph 数分配的 extents 表。live heap 95.3 → 84.1 MB，`NewFace` 13.9 → 2.65 MB。
+- `syncGioFonts` 新建 shaper 后调用一次 `debug.FreeOSMemory()`，归还解析短命表的高水位；没有设置 GOMEMLIMIT。
+
+**复测**：warmup 后 heap_alloc 84.2 MB、heap_sys 133.7 MB、working_set 227.2 MB；再跑 200 帧 heap_alloc 仍 83.9 MB
+（`total_alloc` 只增 44.1 MB，没有逐帧泄漏）。这是单 shaper 的 RunGio-like 测量，不是打开窗口的回放。
+**真实窗口复核（未解决）**：重建后重启的 germ.exe（PID 55972，19:17:41 启动）用 `Get-Process` 看到
+WorkingSet 333 MB → 349 MB（10 s）→ 366 MB（约 1 min），PrivateMemory 450 MB，仍在上涨；
+所以 headless 122 MB 的下降没有转化成真实窗口的同样降幅，WorkingSet 的大头还在动态帧/GPU/Windows 计数里，
+不能把这次提交当成 270 MB 问题的完结。
+
 已测：`go test -count=1 -p 1 ./...`、vendored 终端 / vt / windows / driver 测试、`go vet ./...`。## 2026-12-07：发布产物的体积
 
 `dist/Germ.exe` 已经是符号剥离后的产物：nsgo 的 build 命令固定带 `-trimpath -buildvcs=false` 与

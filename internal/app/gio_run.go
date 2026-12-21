@@ -8,7 +8,9 @@ import (
 	"image"
 	"io"
 	"os"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	gio "gioui.org/app"
@@ -27,6 +29,8 @@ import (
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
+
+	fontapi "github.com/go-text/typesetting/font"
 
 	"github.com/mengzhuo/germ/internal/terminal"
 )
@@ -53,7 +57,7 @@ func gioFontFaces() []gfont.FontFace {
 	root = strings.TrimRight(root, `\/`) + "/Fonts/"
 	first := func(names ...string) (gfont.FontFace, bool) {
 		for _, name := range names {
-			data, err := os.ReadFile(root + name)
+			data, err := gioReadFontFile(root + name)
 			if err != nil {
 				continue
 			}
@@ -104,7 +108,7 @@ func gioFontFacesFor(family string) ([]gfont.FontFace, bool) {
 	if path == "" {
 		return faces, false
 	}
-	data, err := os.ReadFile(path)
+	data, err := gioReadFontFile(path)
 	if err != nil {
 		return faces, false
 	}
@@ -123,30 +127,48 @@ func gioFontFacesFor(family string) ([]gfont.FontFace, bool) {
 	return append(faces, gioFontFaceVariants([]gfont.FontFace{chosen})...), true
 }
 
+// gioSharedFace makes all style/weight entries cloned from one installed font
+// file return the same go-text Face. text.Shaper.Load calls Face() once per
+// FontFace and go-text's NewFace allocates an extents table sized by the
+// file's glyph count. Eight clones of a CJK, Hangul or Nerd face otherwise
+// allocate eight such tables (about 14 MB with the current fallbacks), though
+// outlines and cmap are shared. A Shaper is single-goroutine and owns the
+// returned face; gioFontFacesFor builds a fresh collection per shaper.
+type gioSharedFace struct {
+	face func() *fontapi.Face
+}
+
+func (f *gioSharedFace) Face() *fontapi.Face { return f.face() }
+
 // gioFontFaceVariants fills in the style/weight combinations a fallback
-// typeface does not ship, sharing the same parsed face so the extra entries
-// cost no glyph memory. Windows provides no italic CJK font: an italic CJK
-// glyph is upright, but is selected instead of falling through to tofu.
+// typeface does not ship, sharing one go-text face across those entries.
+// Windows provides no italic CJK font: an italic CJK glyph is upright, but is
+// selected instead of falling through to tofu.
 func gioFontFaceVariants(faces []gfont.FontFace) []gfont.FontFace {
 	type key struct {
 		typeface gfont.Typeface
 		style    gfont.Style
 		weight   gfont.Weight
 	}
+	wrapped := make([]gfont.FontFace, len(faces))
 	have := make(map[key]bool, len(faces))
-	byWeight := make(map[key]gfont.FontFace, len(faces))
-	for _, f := range faces {
+	for i, f := range faces {
 		have[key{f.Font.Typeface, f.Font.Style, f.Font.Weight}] = true
+		f.Face = &gioSharedFace{face: sync.OnceValue(f.Face.Face)}
+		wrapped[i] = f
+	}
+	byWeight := make(map[key]gfont.FontFace, len(wrapped))
+	for _, f := range wrapped {
 		k := key{f.Font.Typeface, gfont.Regular, f.Font.Weight}
 		if _, ok := byWeight[k]; !ok || f.Font.Style == gfont.Regular {
 			byWeight[k] = f
 		}
 	}
-	out := append([]gfont.FontFace{}, faces...)
+	out := append([]gfont.FontFace{}, wrapped...)
 	// These are the weights the terminal and the chrome actually request.
 	weights := []gfont.Weight{gfont.Normal, gfont.Medium, gfont.SemiBold, gfont.Bold}
 	seen := make(map[gfont.Typeface]bool, len(faces))
-	for _, f := range faces {
+	for _, f := range wrapped {
 		tf := f.Font.Typeface
 		if seen[tf] {
 			continue
@@ -277,6 +299,10 @@ func (st *gioState) syncGioFonts() {
 	}
 	st.fontFamily = effective
 	st.th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(faces))
+	// Parsing the fallback fonts leaves tens of megabytes of short-lived
+	// tables. With the font files mmap-backed, return that high-water now
+	// instead of keeping it in Task Manager for the rest of the session.
+	debug.FreeOSMemory()
 	st.measuredPx = 0
 	st.cellW, st.cellH = 0, 0
 }
