@@ -196,3 +196,25 @@ func (t *Terminal) ApplyTheme(th *Theme) {
 	t.mu.Unlock()
 	t.redraw()
 }
+
+// ScrollInfo is the scrollback viewport as seen by the Gio renderer.
+// Offset is the first visible history row, Len the viewport height and
+// Total the history length in rows.
+type ScrollInfo struct {
+	Total, Offset, Len int
+}
+
+// ScrollInfo returns the current viewport's scroll position. A zero
+// value means there is no screen yet.
+func (t *Terminal) ScrollInfo() ScrollInfo {
+	if t == nil {
+		return ScrollInfo{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.term == nil {
+		return ScrollInfo{}
+	}
+	s := t.term.Scrollbar()
+	return ScrollInfo{Total: int(s.Total), Offset: int(s.Offset), Len: int(s.Len)}
+}

@@ -14,6 +14,7 @@ gioui.org/font/gofont
 gioui.org/font/opentype
 gioui.org/gesture
 gioui.org/gpu
+gioui.org/gpu/headless
 gioui.org/gpu/internal/d3d11
 gioui.org/gpu/internal/driver
 gioui.org/gpu/internal/metal

@@ -58,6 +58,9 @@ type SettingsText struct {
 	PaletteNote           string
 	PaletteStandard       string
 	PaletteFollow         string
+	Apply                 string
+	Cancel                string
+	InvalidColor          string
 	FontFamily            string
 	FontFamilyNote        string
 	FontSystemDefault     string
@@ -186,6 +189,9 @@ var english = Messages{
 		PaletteNote:           "Override the terminal theme's 16 standard colors.",
 		PaletteStandard:       "Restore standard 16 colors",
 		PaletteFollow:         "Follow theme",
+		Apply:                 "Apply",
+		Cancel:                "Cancel",
+		InvalidColor:          "Enter a color such as #2472C8.",
 		FontFamily:            "Font family",
 		FontFamilyNote:        "A font name, such as Cascadia Mono; empty uses the platform's monospace font.",
 		FontSystemDefault:     "System monospace",
@@ -312,6 +318,9 @@ var chinese = Messages{
 		PaletteNote:           "覆盖终端主题的标准 16 色。",
 		PaletteStandard:       "恢复标准 16 色",
 		PaletteFollow:         "跟随主题",
+		Apply:                 "应用",
+		Cancel:                "取消",
+		InvalidColor:          "请输入类似 #2472C8 的颜色。",
 		FontFamily:            "字体",
 		FontFamilyNote:        "字体名称，如 Cascadia Mono；留空使用系统的等宽字体。",
 		FontSystemDefault:     "系统等宽字体",

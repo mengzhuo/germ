@@ -1,0 +1,83 @@
+package app
+
+import (
+	"image"
+	"testing"
+	"time"
+
+	"gioui.org/f32"
+	"gioui.org/io/event"
+	"gioui.org/io/pointer"
+	"gioui.org/layout"
+	"gioui.org/op/clip"
+	"gioui.org/unit"
+)
+
+func TestGioThemeTextContrast(t *testing.T) {
+	for _, light := range []bool{false, true} {
+		th := gioDefaultTheme(light)
+		if got := gioContrast(th.text, th.base); got < 7 {
+			t.Errorf("light=%v text contrast %.2f, want >= 7", light, got)
+		}
+		if got := gioContrast(th.muted, th.base); got < 4.5 {
+			t.Errorf("light=%v muted contrast %.2f, want >= 4.5", light, got)
+		}
+		if got := gioContrast(th.accent, th.base); got < 4.5 {
+			t.Errorf("light=%v accent contrast %.2f, want >= 4.5", light, got)
+		}
+		if got := gioContrast(th.accent, th.accentSoft); got < 4.5 {
+			t.Errorf("light=%v accent on accentSoft %.2f, want >= 4.5", light, got)
+		}
+	}
+}
+
+func TestGioThemeFollowsTerminalColors(t *testing.T) {
+	dark := gioThemeFromColors(gioRGB(0x10, 0x12, 0x18), gioRGB(0xd0, 0xd4, 0xdc), gioRGB(0x40, 0x90, 0xff))
+	light := gioThemeFromColors(gioRGB(0xf6, 0xf3, 0xec), gioRGB(0x30, 0x30, 0x30), gioRGB(0x10, 0x50, 0x90))
+	if !dark.dark || light.dark {
+		t.Fatalf("dark flags = %v/%v", dark.dark, light.dark)
+	}
+	if gioluminance(dark.raised) <= gioluminance(dark.base) {
+		t.Fatal("dark surfaces should rise toward light")
+	}
+	if gioluminance(light.raised) >= gioluminance(light.base) {
+		t.Fatal("light surfaces should step darker")
+	}
+	if gioContrast(light.text, light.base) < 7 {
+		t.Fatal("light text lost contrast")
+	}
+}
+
+// A modal scrim is a full-window clickable. Wheel events must still reach
+// the terminal-area pointer handler that scrolls the settings page behind it.
+func TestGioSettingsWheelScrollsBehindScrim(t *testing.T) {
+	st, r := newGioInputHarness(t)
+	st.openGioSettings()
+	for i := range st.settings.cats {
+		if st.settings.cats[i].ID == "terminal" {
+			st.settings.category = i
+		}
+	}
+	const w, h = 1180, 760
+	draw := func(now time.Time) layout.Context {
+		gtx := layout.Context{Ops: &st.ops, Source: r.Source(), Constraints: layout.Exact(image.Pt(w, h)), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Now: now}
+		area := clip.Rect(image.Rect(0, 44, w, h)).Push(gtx.Ops)
+		event.Op(gtx.Ops, &st.pointerTag)
+		area.Pop()
+		st.drawGioSettings(gtx)
+		st.handlePointers(gtx)
+		r.Frame(gtx.Ops)
+		gtx.Ops.Reset()
+		return gtx
+	}
+	now := time.Unix(10, 0)
+	draw(now)
+	draw(now)
+	before := st.settings.scroll
+	r.Queue(pointer.Event{Kind: pointer.Scroll, Position: f32.Pt(600, 400), Scroll: f32.Pt(0, 1)})
+	gtx := layout.Context{Ops: &st.ops, Source: r.Source(), Constraints: layout.Exact(image.Pt(w, h)), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Now: now}
+	st.handlePointers(gtx)
+	if st.settings.scroll == before {
+		t.Fatalf("wheel did not scroll settings behind the scrim: %d -> %d", before, st.settings.scroll)
+	}
+}

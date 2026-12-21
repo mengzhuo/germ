@@ -1,0 +1,181 @@
+# Germ 界面重设计（Gio）
+
+2026-12-21 · `gio-port` · 适用于 `app.RunGio` 的窗口
+
+上一版 Gio 窗口是迁移占位：颜色写死、控件是文字按钮、设置面板横排分类并用
+「点击循环」换主题。本次把窗口 chrome、设置、选择器、右键菜单和终端绘制放在
+一套设计 token 上重新设计，同时保留原有的 `settingsCategories` 元数据、配置
+文件和 `App` 会话状态。
+
+![深色终端](screenshot.png)
+
+## 改了什么
+
+| 以前 | 现在 |
+| --- | --- |
+| 深蓝灰硬编码，和终端主题无关；浅色外观仍是深色 | 颜色从终端快照的 background / foreground / ANSI blue 推导；浅色、深色都有一整套角色 |
+| 标签栏 40 dp，`Settings` 是文字链接，`+` 和 `×` 是字体 glyph | 44 dp 标签栏，量过宽度的标签、激活标签与终端同底、强调下划线、悬停才出现的关闭键、矢量图标、快捷键提示 |
+| 设置是单块面板：横排分类、固定行高、Page Up/Down | 1040×720 对话框：左栏导航、页标题与说明、全局搜索、内容自适应行高、卡片分组、真实滚动条 |
+| 下拉靠点击循环，617 个主题就点 617 次 | 可搜索的选择器（同一条元数据），选中打勾，`Esc` 先关选择器 |
+| 开关/数字是 `On ⇄`、`− 13 +` 文本 | 绘制出来的开关、带 ± 的分段步进器、可拖动的滑块、带焦点边的输入框 |
+| 右键菜单是平铺的 250 px 文本块 | 分组菜单：分隔线、快捷键键帽、禁用态、悬停态、方向键 + Enter 操作 |
+| 终端忽略 Padding、字号间距、粗体/斜体/下划线等属性 | 边距真正生效；单元格属性按样式分组绘制；选区用主题强调色；方块/竖线/下划线光标；滚动条 |
+| 退格到没有标签后是一片空 | 有「无会话」空状态和新建按钮 |
+| 设置里的 ANSI 色板、菜单内容、光标图片、许可证正文是空白 | palette 色块 + 十六进制编辑器、菜单项显隐/排序、光标路径输入、可展开许可证正文 |
+
+## 设计语言
+
+### 一个颜色系统
+
+`gio_theme.go` 只接受三样输入：终端背景、终端前景、ANSI 蓝。其余颜色全部由
+`gioMix` 向白（深色主题）或黑（浅色主题）走几步得到：
+
+| token | 用途 | 规则 |
+| --- | --- | --- |
+| `base` | 终端背景、激活标签 | 即快照的背景色 |
+| `bar` / `surface` / `raised` / `overlay` | 标签栏 / 侧栏与卡片 / 对话框 / 菜单与选择器 | `base` 逐步向对比色混合 3.5%–10% |
+| `text` / `muted` / `faint` | 主文字 / 说明 / 占位 | 对 `base` 至少 7:1 / 4.5:1 / 3:1 |
+| `accent` | 强调文字、焦点、开关、滑块 | `Palette[4]`（退到 [12]，再退到光标色），保证对 `base` ≥ 4.5:1 |
+| `accentSoft` | 选中行、侧栏激活项 | 最浅但仍让 `accent` 文字达到 4.5:1 的那一档 |
+| `border` / `borderStrong` | 发丝线 / 可交互边界 | 混合 16% / 30% |
+| `hover` / `pressed` | 悬停 / 按下 | 透明叠色，所以叠在任何表面上都对 |
+| `selection` | 终端选区 | `accent` 33% 透明 |
+
+浅色 / 深色：配置了主题就读配置；否则回退到 `terminal.LightTheme()` /
+`terminal.DarkTheme()`，与旧 terminal 视图一致。`appearance=auto` 读 Windows 的
+`AppsUseLightTheme`（缓存 2 秒，只读）。每个终端实例分别应用主题；切 tab 不会
+掉回默认配色。
+
+### 节奏与层级
+
+- 间距按 4 dp 网格：4 / 8 / 12 / 16 / 22 / 28。对话框外边距 40，内边距 28。
+- 字号：21 页标题 / 17 选择器标题 / 13.5 行标题 / 12.5 正文 / 12 说明 / 11.5 小标题 / 10.5 键帽。
+- 圆角：8（控件）/ 10（卡片）/ 14（对话框）/ 999（开关）。
+- 图标是 `gioLine` / `gioEllipse` 的矢量笔画：加号、叉号、下拉箭头、对勾、滑杆设置图标；不依赖字体里有没有对应 glyph。
+
+### 标签栏
+
+- 高 44 dp；标签顶对齐、高 39 dp，上圆角 8 dp；激活标签填充 `base` 并盖住 1 px 发丝线，
+  视觉上和终端是同一张纸；底部有一条 2 dp 的 `accent` 指示线。
+- 标签宽度由 `gioMeasureText` 实测（不是 `rune 数 × 8`）：最小 96、最大 232、间隔 2。
+  放不下时整体压到 72 dp，再放不下就按激活标签对齐做水平窗口化，不把激活标签留在屏幕外。
+- 关闭键只在激活 / 悬停时出现，22 dp 圆角热区；`+`、设置图标各 30 dp，悬停有背景与快捷键 tooltip。
+- 激活标签文字 medium 字重，非激活 muted；悬停提亮。
+
+![浅色终端](ui/terminal-light.png)
+
+### 设置
+
+![设置：General](ui/settings-general.png)
+
+- 对话框 1040×720（随窗口收缩），圆角 14，外圈两层半透明 halo + 1 px 边线。
+- 左栏 232 dp：Germ 标记、Settings 标题、七个分类（激活 = `accentSoft` 药丸 + 左边 3 dp 强调条），
+  底部是 `Esc  Close` 键帽提示。
+- 右栏：21 sp 页标题、搜索框、分类说明；下方是可滚动卡片区，右侧有主题色滚动条。
+- 行高由内容量出来：标题最多两行、说明最多两行，是否带说明决定 52→70 dp；stacked 控件单独加高。
+- 同一组的行放在一个 10 dp 圆角卡片里，行间是内缩到 16 dp 的发丝线。
+- 搜索调用 `ui.SearchSettings`（标题、说明、关键词、分类说明都参与），结果按分类分组，
+  直接带可操作控件；无结果时显示 metadata 的 Empty 文案。
+- 滚动：滚轮、PageUp/PageDown、滚动条指示。模态里的滚轮经过一个 `PassOp` 的
+  `scrollTag` 捕获器，避免「点哪里能滚」这种依赖鼠标位置的行为。
+
+![设置：Appearance](ui/settings-appearance.png)
+
+控件：
+
+- `Select` → 带边框的字段，点击打开可搜索选择器：搜索框、34 dp 行、当前项 `accentSoft` + 对勾。
+  `OnClear` 在列表顶部给出默认项；长列表（617 个主题、系统字体）终于能找得到。
+- `Switch` → 40×22 的轨道 + 18 dp 圆钮；开 = accent，关 = border，悬停变亮。
+- `NumberInput` → 右侧对齐的分段步进器：− / 格式化的数值 / +，支持 Min/Max/Step。
+- `Slider` → `widget.Float` 的真实拖动，轨道填色 + 圆钮，右侧显示数值。
+- `Input` → 有圆角边框和 focus accent 边的 `widget.Editor`，失焦/聚焦都清楚。
+- `Button` → 药丸形 tonal 按钮，hover/pressed/disabled 都有状态；`Link` → 带下划线的强调文字，可打开。
+- `core.Text` → 右对齐的只读值；`ui.Collapsible` → 可展开的许可证正文。
+- ANSI 色板 → 16 个圆角色块 + 恢复标准色 / 跟随主题两个按钮；点色块打开十六进制编辑器，
+  有预览、错误提示、取消 / 应用。
+- 菜单内容 → 每个内置动作的勾选框 + 上移/下移箭头（来自 `menuEditorOrder` / 移动辅助）。
+- 光标图片 → 路径输入框 + 清除。
+
+![可搜索选择器](ui/settings-picker.png)
+
+![ANSI 色板编辑器](ui/palette-editor.png)
+
+### 右键菜单
+
+![右键菜单](ui/context-menu.png)
+
+- 宽 224–360 dp 自适应，6 dp 内边距，圆角 10，带 3 层 halo。行高 32 dp，圆角 6 的悬停背景。
+- 相邻 action 的 `group` 变了就画一条内缩的发丝线，不是每项之间都画。
+- 快捷键渲染成小键帽（`Ctrl+Shift+C`），不是原来的小字。
+- 禁用条件与旧实现共用（`copy` 看选区，`paste` / `select-all` / `clear` 始终可用）。
+- 键盘：↑ / ↓ 跳过禁用项循环，Enter 执行，Esc 关闭；鼠标悬停也高亮。
+
+### 终端与空状态
+
+- `Padding.X/Y` 现在是网格的真正内边距；背景仍铺满整个区域。
+- 单元格 run 按 FG/BG/Selected/bold/italic/underline/strikethrough/faint/invisible/overline
+  分组，不再是「同色就拼一样」；粗体/斜体取 Go Mono 的对应字面。
+- 选区是主题 `accent` 的 33% 叠色；光标支持 block / bar / underline、闪烁（与终端状态同步）
+  和宽字符；块光标会用背景色重画格内字形。
+- 有滚动历史时右侧画 4 dp 的滚动条；离开底部变 `accent`，回到底部变 muted。
+- 滚动条/选区坐标都已计入 padding / termLeft。
+- 所有标签关掉后显示居中的 Germ 标记、`No sessions` 和 `New session` 按钮。
+
+![空状态](ui/empty-state.png)
+
+## 代码位置
+
+| 文件 | 内容 |
+| --- | --- |
+| `internal/app/gio_theme.go` | token、取色/对比度算法、矢量 primitives、文字测量、tooltip、键帽 |
+| `internal/app/gio_theme_windows.go` / `_other.go` | Windows 浅色外观读取（只读注册表，2 秒缓存） |
+| `internal/app/gio_tabs.go` | 标签栏、悬停 tooltip、宽度与溢出 |
+| `internal/app/gio_terminal.go` | 终端 snapshot 绘制、属性、光标的 padding、滚动条 |
+| `internal/app/gio_menu.go` | 右键菜单、禁用条件、键盘导航 |
+| `internal/app/gio_settings.go` | 设置对话框、侧栏、搜索、滚动、行计划 |
+| `internal/app/gio_settings_controls.go` | 行测量/绘制、switch/stepper/select/slider/input/button/link |
+| `internal/app/gio_settings_picker.go` | 可搜索选择器 |
+| `internal/app/gio_settings_palette.go` | ANSI 16 色 + 十六进制编辑器 |
+| `internal/app/gio_menu_editor.go` | 菜单项显隐/排序 |
+| `internal/app/gio_settings_cursor.go` | 光标图片路径字段 |
+| `internal/app/gio_scroll.go` | 模态滚轮捕获（`PassOp`） |
+| `internal/app/gio_empty.go` | 无会话空状态 |
+| `internal/app/gio_run.go` | 窗口循环、事件路由、焦点、绑定 |
+| `vendor/.../terminal/gio_input.go` | 新增 `Terminal.ScrollInfo()`（滚动条只用得到这一个只读量） |
+| `vendor/gioui.org/gpu/headless` | 离线、无窗口的预览用 Gio 头less 后端 |
+
+## 验证
+
+```powershell
+go test ./...
+go vet ./...
+```
+
+外观只能靠人眼判断，但渲染过程仍可 headless：`gio_uipreview_test.go` 用
+`gioui.org/gpu/headless` 的 D3D11 后端把真实 op 列表画成 PNG，不创建窗口。
+
+```powershell
+$env:GERM_UI_PREVIEW = '1'
+$env:GERM_UI_PREVIEW_DIR = "$PWD\docs\ui"   # 不设则写到 .tmp/ui-preview
+go test -tags uipreview ./internal/app -run TestUIPreview -v -count=1
+```
+
+它会渲染终端（深/浅）、各设置分类、选择器、搜索、色板编辑、滚动后的菜单编辑器、
+展开的许可证、右键菜单和空状态。截图在 `docs/ui/`，主图更新 `docs/screenshot.png`。
+
+已加入的常规测试：
+
+- `TestGioThemeTextContrast`：文本/弱化/accent/accentSoft 对比度下限。
+- `TestGioThemeFollowsTerminalColors`：深色向白、浅色向黑，亮暗标志正确。
+- `TestGioSettingsWheelScrollsBehindScrim`：模态遮罩上的滚轮仍能滚动设置。
+- `TestGioSettingsSelectOpensPickerAndChooses`：点 select 打开选择器，点选项后写回配置。
+- 既有 Gio 测试保留：快捷键焦点、标签点击/关闭/新建、菜单动作、每个设置分类可绘、
+  终端 snapshot/宽字符/字体。
+
+## 这次没做的
+
+- 径向菜单的 Gio 绘制（`MenuStyle=radial` 仍是选择器里的一个值，画面还是列表菜单）。
+- IME 组合输入、系统字体枚举与 `Font.Family` 实际生效（仍是 Go Mono +
+  Microsoft YaHei 回退）。
+- `Glow`、`MinimumContrast`、光标图片实际绘制等终端高级外观项。
+- 片状/滚动条拖动、搜索高亮；无障碍语义树。

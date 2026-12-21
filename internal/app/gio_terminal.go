@@ -1,0 +1,302 @@
+package app
+
+// The Gio terminal renderer. It draws ScreenSnapshot cells with their
+// attributes (bold, italic, underline, strike, overline, faint), honours
+// padding, draws a real cursor shape and a scrollback indicator, and takes
+// its selection colour from the active theme.
+
+import (
+	"image"
+	"strings"
+
+	gfont "gioui.org/font"
+	"gioui.org/io/event"
+	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
+	"gioui.org/text"
+	"gioui.org/unit"
+	"gioui.org/widget/material"
+	"golang.org/x/image/math/fixed"
+
+	"github.com/nsgo-dev/nsgo/base/terminal"
+
+	"github.com/mengzhuo/germ/internal/config"
+)
+
+func (st *gioState) measureCell(shaper *text.Shaper, face gfont.Font, px int) (float32, float32) {
+	if px < 1 {
+		px = 13
+	}
+	shaper.LayoutString(text.Parameters{Font: face, PxPerEm: fixed.I(px), MaxLines: 1}, "M")
+	var advance float32
+	for {
+		g, ok := shaper.NextGlyph()
+		if !ok {
+			break
+		}
+		advance += float32(g.Advance) / 64
+	}
+	if advance <= 0 {
+		advance = float32(px) * 0.6
+	}
+	line := float32(px) * 1.4
+	if line < 1 {
+		line = 1
+	}
+	return advance, line
+}
+
+func gioSameScreenStyle(a, b terminal.ScreenCell) bool {
+	return a.FG == b.FG && a.BG == b.BG && a.Selected == b.Selected &&
+		a.Bold == b.Bold && a.Italic == b.Italic && a.Underline == b.Underline &&
+		a.Strikethrough == b.Strikethrough && a.Blink == b.Blink && a.Faint == b.Faint &&
+		a.Invisible == b.Invisible && a.Overline == b.Overline
+}
+
+func (st *gioState) gioTerminalFace(base gfont.Font, c terminal.ScreenCell) gfont.Font {
+	if c.Bold {
+		base.Weight = gfont.Bold
+	}
+	if c.Italic {
+		base.Style = gfont.Italic
+	}
+	return base
+}
+
+// drawTerminal paints the active terminal in the area below top.
+func (st *gioState) drawTerminal(gtx layout.Context, top int) {
+	term := st.activeTerminal()
+	if term == nil {
+		return
+	}
+	cfg := st.a.config()
+	// Use the configured theme or the default palette for this appearance.
+	th := st.a.gioTerminalTheme(st.gioLight())
+	if th != nil && (th != st.lastTheme || st.lastTerm != term) {
+		// A terminal is themed per instance: switching tabs must re-apply it.
+		term.ApplyTheme(th)
+		st.lastTheme = th
+		st.lastTerm = term
+	}
+	if err := term.Snapshot(&st.snap); err != nil {
+		return
+	}
+	t := st.gioColorsFor()
+	max := gtx.Constraints.Max
+	area := image.Rectangle{Min: image.Pt(0, top), Max: max}
+	areaClip := clip.Rect(area).Push(gtx.Ops)
+	event.Op(gtx.Ops, &st.pointerTag)
+	paint.Fill(gtx.Ops, t.base)
+
+	fontSize := cfg.Font.Size
+	if fontSize <= 0 {
+		fontSize = 13
+	}
+	px := gtx.Sp(unit.Sp(float32(fontSize)))
+	face := gfont.Font{Typeface: "Go Mono"}
+	if cfg.Font.Italic {
+		face.Style = gfont.Italic
+	}
+	spacingX := int(gtx.Dp(unit.Dp(float32(cfg.Font.LetterSpacing))))
+	spacingY := int(gtx.Dp(unit.Dp(float32(cfg.Font.LineSpacing))))
+	key := px*1000000 + spacingX*1000 + spacingY
+	if st.measuredPx != key || st.cellW == 0 {
+		w, h := st.measureCell(st.th.Shaper, face, px)
+		st.cellW, st.cellH = w+float32(spacingX), h+float32(spacingY)
+		st.measuredPx = key
+	}
+	if st.cellW <= 0 || st.cellH <= 0 {
+		areaClip.Pop()
+		return
+	}
+
+	padX := gtx.Dp(unit.Dp(float32(cfg.Padding.X)))
+	padY := gtx.Dp(unit.Dp(float32(cfg.Padding.Y)))
+	grid := image.Rect(padX, top+padY, max.X-padX, max.Y-padY)
+	if grid.Dx() < 1 || grid.Dy() < 1 {
+		grid = area
+	}
+	st.termLeft, st.termTop = grid.Min.X, grid.Min.Y
+
+	cols := int(float32(grid.Dx()) / st.cellW)
+	rows := int(float32(grid.Dy()) / st.cellH)
+	if cols < 1 {
+		cols = 1
+	}
+	if rows < 1 {
+		rows = 1
+	}
+	if tc, tr := term.Size(); tc != cols || tr != rows {
+		term.ResizePixels(cols, rows, int(st.cellW), int(st.cellH))
+		st.lastTerm = term
+	}
+	if st.snap.Cols != cols || st.snap.Rows != rows {
+		// The next snapshot reflects the new grid dimensions.
+		areaClip.Pop()
+		return
+	}
+	paint.Fill(gtx.Ops, gioScreenColor(st.snap.Background))
+
+	background := gioScreenColor(st.snap.Background)
+	lineW := int(st.cellH / 18)
+	if lineW < 1 {
+		lineW = 1
+	}
+	for y := 0; y < st.snap.Rows; y++ {
+		row := st.snap.Cells[y*st.snap.Cols : (y+1)*st.snap.Cols]
+		ypos := float32(grid.Min.Y) + float32(y)*st.cellH
+		for x := 0; x < len(row); {
+			c := row[x]
+			if c.Cont {
+				x++
+				continue
+			}
+			start := x
+			span := 1
+			if c.Wide {
+				span = 2
+			}
+			x += span
+			text := c.Text
+			if !c.Wide {
+				for x < len(row) {
+					n := row[x]
+					if n.Wide || n.Cont || !gioSameScreenStyle(n, c) {
+						break
+					}
+					text += n.Text
+					x++
+				}
+			}
+			left := float32(grid.Min.X) + float32(start)*st.cellW
+			right := left + float32(span)*st.cellW
+			l, r := int(left+0.5), int(right+0.5)
+			ty, by := int(ypos+0.5), int(ypos+st.cellH+0.5)
+			bgRect := image.Rect(l, ty, r+1, by+1)
+			if c.BG != st.snap.Background {
+				paint.FillShape(gtx.Ops, gioScreenColor(c.BG), clip.Rect(bgRect).Op())
+			}
+			if c.Selected {
+				paint.FillShape(gtx.Ops, t.selection, clip.Rect(bgRect).Op())
+			}
+			fg := gioScreenColor(c.FG)
+			if c.Faint {
+				fg = gioMix(fg, background, 0.42)
+			}
+			if !c.Invisible && strings.TrimSpace(text) != "" {
+				off := op.Offset(image.Pt(l, ty)).Push(gtx.Ops)
+				lbl := material.Label(st.th, unit.Sp(float32(fontSize)), text)
+				lbl.Font = st.gioTerminalFace(face, c)
+				lbl.Color = fg
+				lbl.MaxLines = 1
+				lbl.Layout(gtx)
+				off.Pop()
+			}
+			if !c.Invisible && (c.Underline || c.Strikethrough || c.Overline) {
+				if c.Overline {
+					yy := ty + lineW + 1
+					gioFillRect(gtx.Ops, image.Rect(l, yy, r, yy+lineW), fg)
+				}
+				if c.Strikethrough {
+					yy := ty + int(st.cellH*0.55)
+					gioFillRect(gtx.Ops, image.Rect(l, yy, r, yy+lineW), fg)
+				}
+				if c.Underline {
+					yy := by - lineW*2
+					gioFillRect(gtx.Ops, image.Rect(l, yy, r, yy+lineW), fg)
+				}
+			}
+		}
+	}
+
+	st.drawGioCursor(gtx, cfg, grid, face, fontSize)
+	st.drawGioScrollbar(gtx, t, cfg, term, grid, max)
+	areaClip.Pop()
+}
+
+func (st *gioState) drawGioCursor(gtx layout.Context, cfg config.Config, grid image.Rectangle, face gfont.Font, fontSize float64) {
+	if !st.snap.CursorVisible {
+		return
+	}
+	cx, cy := st.snap.CursorX, st.snap.CursorY
+	if cx < 0 || cx >= st.snap.Cols || cy < 0 || cy >= st.snap.Rows {
+		return
+	}
+	if (cfg.CursorBlink || st.snap.CursorBlinking) && (gtx.Now.UnixMilli()/530)%2 == 1 {
+		return
+	}
+	cell := st.snap.Cells[cy*st.snap.Cols+cx]
+	cw := int(st.cellW)
+	if cell.Wide {
+		cw *= 2
+	}
+	x0 := grid.Min.X + int(float32(cx)*st.cellW)
+	y0 := grid.Min.Y + int(float32(cy)*st.cellH)
+	ch := int(st.cellH)
+	cur := gioScreenColor(st.snap.CursorColor)
+	switch cfg.Cursor {
+	case "bar":
+		bw := int(st.cellW * 0.12)
+		if bw < 2 {
+			bw = 2
+		}
+		gioFillRect(gtx.Ops, image.Rect(x0, y0, x0+bw, y0+ch), cur)
+	case "underline":
+		bh := int(st.cellH * 0.1)
+		if bh < 2 {
+			bh = 2
+		}
+		gioFillRect(gtx.Ops, image.Rect(x0, y0+ch-bh, x0+cw, y0+ch), cur)
+	default:
+		block := image.Rect(x0, y0, x0+cw, y0+ch)
+		paint.FillShape(gtx.Ops, cur, clip.Rect(block).Op())
+		if strings.TrimSpace(cell.Text) != "" && !cell.Invisible {
+			off := op.Offset(image.Pt(x0, y0)).Push(gtx.Ops)
+			lbl := material.Label(st.th, unit.Sp(float32(fontSize)), cell.Text)
+			lbl.Font = st.gioTerminalFace(face, cell)
+			lbl.Color = gioScreenColor(st.snap.Background)
+			lbl.MaxLines = 1
+			lbl.Layout(gtx)
+			off.Pop()
+		}
+	}
+}
+
+// drawGioScrollbar paints a slim thumb at the right edge while the viewport
+// has scrollback. It is only an indicator; the wheel scrolls the terminal.
+func (st *gioState) drawGioScrollbar(gtx layout.Context, t gioColors, cfg config.Config, term *terminal.Terminal, grid image.Rectangle, max image.Point) {
+	if cfg.HideScrollbar {
+		return
+	}
+	info := term.ScrollInfo()
+	if info.Total <= info.Len || info.Len <= 0 {
+		return
+	}
+	dp := func(v int) int { return gtx.Dp(unit.Dp(v)) }
+	trackTop := grid.Min.Y + dp(4)
+	trackH := grid.Dy() - dp(8)
+	if trackH <= 0 {
+		return
+	}
+	thumbH := trackH * info.Len / info.Total
+	if thumbH < dp(24) {
+		thumbH = dp(24)
+	}
+	if thumbH > trackH {
+		thumbH = trackH
+	}
+	maxOff := info.Total - info.Len
+	pos := 0
+	if maxOff > 0 {
+		pos = (trackH - thumbH) * info.Offset / maxOff
+	}
+	x1 := max.X - dp(4)
+	x0 := x1 - dp(4)
+	col := gioWithAlpha(t.muted, 110)
+	if info.Offset < maxOff {
+		col = gioWithAlpha(t.accent, 130)
+	}
+	gioFillRound(gtx.Ops, image.Rect(x0, trackTop+pos, x1, trackTop+pos+thumbH), dp(2), col)
+}

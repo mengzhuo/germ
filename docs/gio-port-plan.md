@@ -1,5 +1,7 @@
 # Gio 移植：现存问题与移植计划（2026-12-21）
 
+> 界面重设计见 [ui-design.md](ui-design.md)。本文记录迁移过程与剩余项；下文的「现状」是 14:00 左右的快照。
+
 分支：gio-port（从 main 的 71ba9ba 切出）。
 当前 Gio 代码在 internal/app/gio_run.go，旧 nsgo UI 还在 internal/app/*.go 里（没有删除，也没有接到 RunGio）。**这不是完成态，不能合回 main。**
 

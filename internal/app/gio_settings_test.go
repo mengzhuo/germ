@@ -35,7 +35,7 @@ func TestGioSettingsDrawsEveryCategory(t *testing.T) {
 	}
 }
 
-func TestGioSettingsSelectCycles(t *testing.T) {
+func TestGioSettingsSelectOpensPickerAndChooses(t *testing.T) {
 	st, r := newGioInputHarness(t)
 	st.openGioSettings()
 	var itemID, catID string
@@ -56,12 +56,31 @@ func TestGioSettingsSelectCycles(t *testing.T) {
 			st.settings.category = i
 		}
 	}
-	before := st.a.config().Appearance
 	gioSettingsFrame(st, r)
 	st.settingClick(catID + "\x00" + itemID).Click()
 	gioSettingsFrame(st, r)
-	after := st.a.config().Appearance
-	if before == after {
-		t.Fatalf("appearance did not change from %q", before)
+	p := st.settings.picker
+	if p == nil {
+		t.Fatal("select click did not open the picker")
+	}
+	target := -1
+	for i, o := range p.options {
+		if o.Value == "light" {
+			target = i
+		}
+	}
+	if target < 0 {
+		t.Fatal("no light option")
+	}
+	if target >= len(p.rowClicks) {
+		t.Fatalf("picker rendered %d rows, need %d", len(p.rowClicks), target+1)
+	}
+	p.rowClicks[target].Click()
+	gioSettingsFrame(st, r)
+	if got := st.a.config().Appearance; got != "light" {
+		t.Fatalf("appearance = %q, want light", got)
+	}
+	if st.settings.picker != nil {
+		t.Fatal("picker stayed open after choosing an option")
 	}
 }
