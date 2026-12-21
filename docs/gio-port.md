@@ -1,5 +1,7 @@
 # Gio port (branch `gio-port`, 2026-12-21)
 
+Issues and phased migration plan: [docs/gio-port-plan.md](gio-port-plan.md).
+
 Started from `main` at `71ba9ba`. Goal: replace the nsgo window/UI layer with Gio while keeping
 the govt terminal backend, shell/PTY, config, MCP and the non-UI state in internal/app.
 
