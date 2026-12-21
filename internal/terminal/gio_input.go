@@ -154,7 +154,9 @@ func (t *Terminal) ScrollByLines(rows int) {
 	}
 	t.mu.Lock()
 	if t.term != nil {
-		t.term.ScrollBy(rows)
+		// Terminal.ScrollByLines uses positive for older output; vt.ScrollBy
+		// uses the opposite sign (negative for older).
+		t.term.ScrollBy(-rows)
 	}
 	t.mu.Unlock()
 	t.redraw()

@@ -132,6 +132,7 @@ type Terminal struct {
 	mu      sync.Mutex
 	term    *vt.Terminal
 	keys    *vt.KeyEncoder
+	mouse   *vt.MouseEncoder
 	size    gridSize
 	events  events
 	lastDir string

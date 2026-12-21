@@ -192,10 +192,12 @@ type gioState struct {
 	wheelAcc      float64
 	modalWheelAcc float64
 
-	selection *terminal.SelectionGesture
-	selecting bool
-	termTop   int
-	termLeft  int
+	selection     *terminal.SelectionGesture
+	selecting     bool
+	mouseDown     pointer.Buttons
+	mouseReported pointer.Buttons
+	termTop       int
+	termLeft      int
 
 	settings                                         *gioSettings
 	settingsButton                                   widget.Clickable
@@ -341,18 +343,23 @@ func (st *gioState) frame(e gio.FrameEvent) {
 func (st *gioState) handlePointers(gtx layout.Context) {
 	// The pass-through scroll catcher exists only while a modal surface is
 	// open. It wins the wheel before the modal's clickables can block it.
-	for {
-		ev, ok := gtx.Event(pointer.Filter{
-			Target:  &st.scrollTag,
-			Kinds:   pointer.Scroll,
-			ScrollX: pointer.ScrollRange{Min: -1 << 20, Max: 1 << 20},
-			ScrollY: pointer.ScrollRange{Min: -1 << 20, Max: 1 << 20},
-		})
-		if !ok {
-			break
-		}
-		if pe, ok := ev.(pointer.Event); ok {
-			st.applyGioWheel(gtx, pe.Scroll.Y)
+	// Important: do not ask for scroll events when no modal exists. Gio then
+	// routes every wheel event here and applyGioWheel drops it because there
+	// is no settings page, instead of the terminal pointer handler seeing it.
+	if st.settings != nil {
+		for {
+			ev, ok := gtx.Event(pointer.Filter{
+				Target:  &st.scrollTag,
+				Kinds:   pointer.Scroll,
+				ScrollX: pointer.ScrollRange{Min: -1 << 20, Max: 1 << 20},
+				ScrollY: pointer.ScrollRange{Min: -1 << 20, Max: 1 << 20},
+			})
+			if !ok {
+				break
+			}
+			if pe, ok := ev.(pointer.Event); ok {
+				st.applyGioWheel(gtx, pe.Scroll.Y)
+			}
 		}
 	}
 	for {
@@ -381,19 +388,17 @@ func (st *gioState) handlePointers(gtx layout.Context) {
 				continue
 			}
 			if term := st.activeTerminal(); term != nil {
+				if term.MouseCaptured() {
+					st.gioWheelMouse(gtx, pe)
+					continue
+				}
 				if n := st.gioWheelLines(gtx, float64(pe.Scroll.Y)); n != 0 {
 					term.ScrollByLines(n)
 				}
 			}
 		case pointer.Press:
-			if pe.Buttons.Contain(pointer.ButtonSecondary) {
-				if st.settings != nil {
-					continue
-				}
-				st.openGioMenu()
-				st.menuX, st.menuY = pt.X, pt.Y
-				continue
-			}
+			newly := pe.Buttons &^ st.mouseDown
+			st.mouseDown = pe.Buttons
 			if st.settings != nil {
 				continue
 			}
@@ -403,21 +408,179 @@ func (st *gioState) handlePointers(gtx layout.Context) {
 				}
 				continue
 			}
-			if pe.Buttons.Contain(pointer.ButtonPrimary) {
-				st.beginSelection(pe.Position.X-float32(st.termLeft), pe.Position.Y-float32(st.termTop), pe.Modifiers&key.ModShift != 0)
+			for _, m := range gioMouseButtons {
+				if newly.Contain(m.bit) {
+					st.gioMousePress(gtx, pe, m.bit, m.button)
+				}
 			}
 		case pointer.Move, pointer.Drag:
 			if st.selecting {
 				st.dragSelection(pe.Position.X-float32(st.termLeft), pe.Position.Y-float32(st.termTop))
 			}
-		case pointer.Release, pointer.Cancel:
+			if term := st.activeTerminal(); term != nil && term.MouseCaptured() && pe.Modifiers&key.ModShift == 0 {
+				st.gioSendMouse(terminal.MouseMotion, st.gioMotionButton(), pe, st.mouseReported != 0)
+			}
+		case pointer.Release:
+			prev := st.mouseDown
+			st.mouseDown = pe.Buttons
 			if st.selecting {
-				st.endSelection(pe.Position.X-float32(st.termLeft), pe.Position.Y-float32(st.termTop), pe.Kind == pointer.Release)
-				if pe.Kind == pointer.Release && st.a.config().CopyOnSelect {
+				st.endSelection(pe.Position.X-float32(st.termLeft), pe.Position.Y-float32(st.termTop), true)
+				if st.a.config().CopyOnSelect {
 					st.copyGioSelection(gtx)
 				}
 			}
+			st.gioReleaseMouse(pe, prev&^pe.Buttons)
+		case pointer.Cancel:
+			st.mouseDown = 0
+			if st.selecting {
+				st.endSelection(pe.Position.X-float32(st.termLeft), pe.Position.Y-float32(st.termTop), false)
+			}
+			reported := st.mouseReported
+			st.mouseReported = 0
+			for _, m := range gioMouseButtons {
+				if reported.Contain(m.bit) {
+					st.gioSendMouse(terminal.MouseRelease, m.button, pe, false)
+				}
+			}
 		}
+	}
+}
+
+// gioMouseButtons maps Gio's point buttons to terminal mouse buttons.
+var gioMouseButtons = [...]struct {
+	bit    pointer.Buttons
+	button terminal.MouseButton
+}{
+	{pointer.ButtonPrimary, terminal.MouseButtonLeft},
+	{pointer.ButtonSecondary, terminal.MouseButtonRight},
+	{pointer.ButtonTertiary, terminal.MouseButtonMiddle},
+	{pointer.ButtonQuaternary, terminal.MouseButtonBack},
+	{pointer.ButtonQuinary, terminal.MouseButtonForward},
+}
+
+func gioMouseMods(m key.Modifiers) terminal.MouseMods {
+	return terminal.MouseMods{
+		Shift: m&key.ModShift != 0,
+		Ctrl:  m&key.ModCtrl != 0,
+		Alt:   m&key.ModAlt != 0,
+		Super: m&key.ModSuper != 0,
+	}
+}
+
+// gioSendMouse reports one event at the terminal cell grid position. The
+// terminal's SendMouse applies its live mouse modes and protocol.
+func (st *gioState) gioSendMouse(action terminal.MouseAction, button terminal.MouseButton, pe pointer.Event, pressed bool) {
+	term := st.activeTerminal()
+	if term == nil || st.cellW <= 0 || st.cellH <= 0 || st.snap.Cols < 1 || st.snap.Rows < 1 {
+		return
+	}
+	x := pe.Position.X - float32(st.termLeft)
+	y := pe.Position.Y - float32(st.termTop)
+	col, row, ok := st.selectionCell(x, y)
+	if !ok {
+		return
+	}
+	term.SendMouse(action, button, gioMouseMods(pe.Modifiers), col, row, x, y, st.snap.Cols, st.snap.Rows, int(st.cellW), int(st.cellH), pressed)
+}
+
+func (st *gioState) gioMotionButton() terminal.MouseButton {
+	for _, m := range gioMouseButtons {
+		if st.mouseReported.Contain(m.bit) {
+			return m.button
+		}
+	}
+	return terminal.MouseButtonNone
+}
+
+func (st *gioState) gioReleaseMouse(pe pointer.Event, released pointer.Buttons) {
+	for _, m := range gioMouseButtons {
+		if !released.Contain(m.bit) || !st.mouseReported.Contain(m.bit) {
+			continue
+		}
+		st.mouseReported &^= m.bit
+		st.gioSendMouse(terminal.MouseRelease, m.button, pe, st.mouseReported != 0)
+	}
+}
+
+// gioMousePress routes a press: a program that captures the mouse gets all
+// buttons (Shift still selects text); otherwise left selects, the configured
+// right-click action runs, middle-click paste is honoured, and the remaining
+// buttons are ignored.
+func (st *gioState) gioMousePress(gtx layout.Context, pe pointer.Event, bit pointer.Buttons, button terminal.MouseButton) {
+	term := st.activeTerminal()
+	captured := term != nil && term.MouseCaptured()
+	shift := pe.Modifiers&key.ModShift != 0
+	report := captured && !shift
+	switch bit {
+	case pointer.ButtonPrimary:
+		if report {
+			st.mouseReported |= bit
+			st.gioSendMouse(terminal.MousePress, button, pe, true)
+			term.ClearSelection()
+			return
+		}
+		st.beginSelection(pe.Position.X-float32(st.termLeft), pe.Position.Y-float32(st.termTop), shift)
+	case pointer.ButtonSecondary:
+		if report {
+			st.mouseReported |= bit
+			st.gioSendMouse(terminal.MousePress, button, pe, true)
+			return
+		}
+		st.gioRightClick(gtx, pe)
+	case pointer.ButtonTertiary:
+		if st.a.config().MiddleClick != "ignore" {
+			gtx.Execute(clipboard.ReadCmd{Tag: &st.clipboardTag})
+			return
+		}
+		if report {
+			st.mouseReported |= bit
+			st.gioSendMouse(terminal.MousePress, button, pe, true)
+		}
+	default:
+		if report {
+			st.mouseReported |= bit
+			st.gioSendMouse(terminal.MousePress, button, pe, true)
+		}
+	}
+}
+
+// gioRightClick applies the configured uncaptured right-click action. A
+// capturing program receives the button before this is reached; Shift also
+// asks for this action instead of the program (see gioMousePress).
+func (st *gioState) gioRightClick(gtx layout.Context, pe pointer.Event) {
+	switch st.a.config().RightClick {
+	case "paste":
+		gtx.Execute(clipboard.ReadCmd{Tag: &st.clipboardTag})
+	case "copy":
+		st.copyGioSelection(gtx)
+	case "copy-or-paste":
+		if term := st.activeTerminal(); term != nil && term.SelectedText() != "" {
+			st.copyGioSelection(gtx)
+		} else {
+			gtx.Execute(clipboard.ReadCmd{Tag: &st.clipboardTag})
+		}
+	case "ignore":
+	default:
+		st.openGioMenu()
+		st.menuX, st.menuY = int(pe.Position.X), int(pe.Position.Y)
+	}
+}
+
+// gioWheelMouse sends wheel button reports to a mouse-capturing program.
+// Gio's positive Scroll.Y is wheel-down; gioWheelLines therefore returns a
+// negative row count for wheel-down.
+func (st *gioState) gioWheelMouse(gtx layout.Context, pe pointer.Event) {
+	n := st.gioWheelLines(gtx, float64(pe.Scroll.Y))
+	if n == 0 {
+		return
+	}
+	button := terminal.MouseWheelUp
+	if n < 0 {
+		button = terminal.MouseWheelDown
+		n = -n
+	}
+	for range n {
+		st.gioSendMouse(terminal.MousePress, button, pe, st.mouseReported != 0)
 	}
 }
 

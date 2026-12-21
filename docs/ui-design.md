@@ -132,6 +132,8 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
 
 - `Font.Family` 已接通：从 Windows Fonts 注册表找到所选 family 的 regular 字体文件，载入 Gio shaper；切换字体重建 shaper、清空 cell 度量后重排，CJK 仍走 YaHei/Segoe UI Symbol 回退。找不到文件时留在 Go Mono，不请求未知 family（避免 Gio 退成比例 Go Regular 破坏网格）。
 
+- **TUI 鼠标上报**：程序开启 mouse tracking 时，Gio 的 Press/Release/Move 经 `Terminal.SendMouse` → `vt.MouseEncoder` 发回程序（button/motion/wheel、mods、SGR/-color/-pixel 等协议）。Shift+左键保留本地选区；捕获时右键归程序、Shift 才按 `rightClick`；中键 `paste` 仍优先，只有 `ignore` 才上报；`1000/1002/1003` 的 wheel 优先于本地回滚。没有 mouse tracking 时左键仍选区、右键仍走 `rightClick`、滚轮仍回滚。
+
 - `Padding.X/Y` 现在是网格的真正内边距；背景仍铺满整个区域。
 - 单元格 run 按 FG/BG/Selected/bold/italic/underline/strikethrough/faint/invisible/overline
   分组，不再是「同色就拼一样」；粗体/斜体取所选字体家族的对应变体（默认 Go Mono）。
