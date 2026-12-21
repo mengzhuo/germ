@@ -1,0 +1,107 @@
+package terminal
+
+import (
+	"fmt"
+
+	"github.com/nsgo-dev/nsgo/base/terminal/internal/vt"
+)
+
+// ScreenColor is a resolved 8-bit RGB terminal color.
+type ScreenColor struct{ R, G, B uint8 }
+
+// ScreenCell is one cell of a terminal screen snapshot for a Gio renderer.
+type ScreenCell struct {
+	Text                                                                      string
+	FG, BG                                                                    ScreenColor
+	Bold, Italic, Underline, Strikethrough, Blink, Faint, Invisible, Overline bool
+}
+
+// ScreenSnapshot is a copy of the terminal viewport, reusable between frames.
+type ScreenSnapshot struct {
+	Cols, Rows                                    int
+	Cells                                         []ScreenCell // row-major, len = Cols*Rows
+	Foreground, Background, CursorColor           ScreenColor
+	Palette                                       [256]ScreenColor
+	CursorX, CursorY                              int
+	CursorVisible, CursorBlinking, CursorPassword bool
+}
+
+func screenRGB(c vt.RGB) ScreenColor { return ScreenColor{c.R, c.G, c.B} }
+
+func screenColor(c vt.Color, fallback ScreenColor, palette [256]vt.RGB) ScreenColor {
+	switch c.Kind {
+	case 1:
+		if int(c.Index) < len(palette) {
+			return screenRGB(palette[c.Index])
+		}
+	case 2:
+		return screenRGB(c.RGB)
+	}
+	return fallback
+}
+
+// Snapshot copies the current viewport into out without using the nsgo View.
+// It reads the same RenderState the View would, so colors and cell text match.
+func (t *Terminal) Snapshot(out *ScreenSnapshot) error {
+	if out == nil {
+		return fmt.Errorf("terminal: nil screen snapshot")
+	}
+	t.rsMu.Lock()
+	t.mu.Lock()
+	if t.term == nil || t.rs == nil {
+		t.mu.Unlock()
+		t.rsMu.Unlock()
+		return fmt.Errorf("terminal: no screen")
+	}
+	if err := t.rs.BeginUpdate(t.term); err != nil {
+		t.mu.Unlock()
+		t.rsMu.Unlock()
+		return err
+	}
+	t.mu.Unlock()
+	cols, rows := t.rs.Size()
+	colors := t.rs.Colors()
+	out.Cols, out.Rows = cols, rows
+	out.Foreground = screenRGB(colors.Foreground)
+	out.Background = screenRGB(colors.Background)
+	out.CursorColor = screenRGB(colors.Cursor)
+	for i, c := range colors.Palette {
+		out.Palette[i] = screenRGB(c)
+	}
+	if cap(out.Cells) < cols*rows {
+		out.Cells = make([]ScreenCell, 0, cols*rows)
+	}
+	out.Cells = out.Cells[:0]
+	runeBuf := make([]rune, 0, 8)
+	t.rs.Rows()
+	for y := 0; y < rows; y++ {
+		if !t.rs.NextRow() {
+			break
+		}
+		for x := 0; x < cols; x++ {
+			runeBuf = t.rs.CellGraphemes(x, runeBuf[:0])
+			text := " "
+			if len(runeBuf) > 0 {
+				text = string(runeBuf)
+			}
+			st := t.rs.CellStyle(x)
+			fg := screenColor(st.FG, out.Foreground, colors.Palette)
+			bg := screenColor(st.BG, out.Background, colors.Palette)
+			if st.Inverse {
+				fg, bg = bg, fg
+			}
+			out.Cells = append(out.Cells, ScreenCell{Text: text, FG: fg, BG: bg,
+				Bold: st.Bold, Italic: st.Italic, Underline: st.Underline != 0,
+				Strikethrough: st.Strikethrough, Blink: st.Blink, Faint: st.Faint,
+				Invisible: st.Invisible, Overline: st.Overline})
+		}
+	}
+	c := t.rs.Cursor()
+	out.CursorX, out.CursorY = c.X, c.Y
+	out.CursorVisible = c.Visible && c.InView
+	out.CursorBlinking = c.Blinking
+	out.CursorPassword = c.Password
+	t.rs.Clean()
+	t.rsMu.Unlock()
+	return nil
+}

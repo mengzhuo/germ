@@ -26,7 +26,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nsgo-dev/nsgo"
 	"github.com/nsgo-dev/nsgo/base/terminal"
 	"github.com/nsgo-dev/nsgo/core"
 
@@ -283,9 +282,9 @@ func main() {
 			}
 		}()
 	}
-	nsgo.Run(a.Root,
-		nsgo.WindowSize(core.Points(cfg.Window.Width), core.Points(cfg.Window.Height)),
-		nsgo.FrameRate(cfg.FrameRate))
+	if err := a.RunGio(); err != nil {
+		fmt.Fprintf(os.Stderr, "germ: %v\n", err)
+	}
 }
 
 // writeHeapProfile writes a post-GC heap profile, including all allocations.
