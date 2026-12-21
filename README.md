@@ -128,8 +128,7 @@ follows the system; a name that does not load reports one line and falls back to
 cleared as a whole (it never overrides the foreground, background, cursor or selection). Choosing a theme
 (including re-picking the current one) clears a stale 16-colour override, so the theme's own ANSI palette takes effect.
 
-**Fonts** come from a searchable list with a preview per face; an empty family means the system monospace font, and
-`font.letterSpacing` / `font.lineSpacing` widen the grid's cells between glyphs and lines.
+**Fonts** come from a searchable list; an empty family means the bundled Go Mono. A picked installed family is read from the Windows Fonts registry and loaded into the Gio shaper, so it actually shapes the terminal; if its file is missing, terminal text stays on Go Mono instead of falling into a proportional face. `font.letterSpacing` / `font.lineSpacing` widen the grid's cells between glyphs and lines.
 The cursor is a block, bar or underline, blinking or not, and `cursorImage` can draw a PNG or JPEG in its place while
 focused, scaled to the cell and chosen in Settings with the system's file picker. `padding.x` / `padding.y`, `minimumContrast` (WCAG, 0 keeps the program's colours), `glow` (0–100, a blurred copy of the text
 behind it in its own colour) and `hideScrollbar` round out
@@ -162,8 +161,8 @@ or a tab switch close it and return focus to the terminal.
 
 ## Settings panel
 
-The gear at the tab strip's right edge, the menu's Settings or `Ctrl+,` opens it: General / Appearance / Font /
-Terminal / Shell / About, with a name search on top; the Terminal page includes wheel speed and direction. Every setting in the file has a control, changes save at
+The gear at the tab strip's right edge, the menu's Settings or `Ctrl+,` opens it: General / Font /
+Terminal / Shell / MCP / About, with a name search on top. The Terminal page holds **Colors** (light/dark Ghostty theme, text glow, ANSI 16 colours) as well as cursor, scrolling and wheel controls. Every setting in the file has a control, changes save at
 once, and editing here is the same as editing the JSON — including the self-healing rules. **About** lists the
 Germ version, the Go runtime version and the open-source components as a table — name, version, licence and site — and
 folds each licence's own text open; the same texts ship as `THIRD_PARTY_NOTICES.txt` beside `germ.exe`.

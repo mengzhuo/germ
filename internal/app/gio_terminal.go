@@ -111,7 +111,11 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 		fontSize = 13
 	}
 	px := gtx.Sp(unit.Sp(float32(fontSize)))
-	face := gfont.Font{Typeface: "Go Mono"}
+	family := st.fontFamily
+	if family == "" {
+		family = "Go Mono"
+	}
+	face := gfont.Font{Typeface: gfont.Typeface(family)}
 	if cfg.Font.Italic {
 		face.Style = gfont.Italic
 	}

@@ -3,6 +3,8 @@
 package app
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -23,5 +25,18 @@ func TestPlatformFontsReturnsCleanUniqueFamilies(t *testing.T) {
 			t.Errorf("duplicate family %q", f.name)
 		}
 		seen[key] = true
+	}
+}
+
+func TestFontFileForFamilyFindsConsolas(t *testing.T) {
+	path := fontFileForFamily("Consolas")
+	if path == "" {
+		t.Skip("Consolas is not installed")
+	}
+	if base := strings.ToLower(filepath.Base(path)); base != "consola.ttf" {
+		t.Fatalf("Consolas resolved to %q, want consola.ttf", base)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("resolved font file %q: %v", path, err)
 	}
 }

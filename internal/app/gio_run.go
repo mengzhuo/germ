@@ -76,6 +76,47 @@ func gioFontFaces() []gfont.FontFace {
 	return append(out, gioFontFaceVariants(extra)...)
 }
 
+// gioFontFacesFor returns the base fallback collection plus the user's chosen
+// terminal family. Gio intentionally resolves a typeface only among faces
+// loaded into its shaper, so a family found by the settings picker must be
+// read from its font file before it affects rendering. ok is false when the
+// family is not installed or its file cannot be parsed; callers then stay on
+// Go Mono instead of requesting an unknown family (which would fall back to
+// the proportional Go Regular face and break the terminal cell grid).
+func gioFontFacesFor(family string) ([]gfont.FontFace, bool) {
+	faces := gioFontFaces()
+	family = strings.TrimSpace(family)
+	if family == "" || strings.EqualFold(family, "Go Mono") {
+		return faces, true
+	}
+	for _, f := range faces {
+		if strings.EqualFold(string(f.Font.Typeface), family) {
+			return faces, true
+		}
+	}
+	path := fontFileForFamily(family)
+	if path == "" {
+		return faces, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return faces, false
+	}
+	parsed, err := giofontopentype.ParseCollection(data)
+	if err != nil || len(parsed) == 0 {
+		return faces, false
+	}
+	chosen := parsed[0]
+	for _, f := range parsed {
+		if strings.EqualFold(string(f.Font.Typeface), family) {
+			chosen = f
+			break
+		}
+	}
+	chosen.Font.Typeface = gfont.Typeface(family)
+	return append(faces, gioFontFaceVariants([]gfont.FontFace{chosen})...), true
+}
+
 // gioFontFaceVariants fills in the style/weight combinations a fallback
 // typeface does not ship, sharing the same parsed face so the extra entries
 // cost no glyph memory. Windows provides no italic CJK font: an italic CJK
@@ -164,20 +205,23 @@ type gioState struct {
 	closeClicks []widget.Clickable
 	addClick    widget.Clickable
 
-	snap       terminal.ScreenSnapshot
-	lastTerm   *terminal.Terminal
-	cellW      float32
-	cellH      float32
-	measuredPx int
-	title      string
-	lastTheme  *terminal.Theme
+	snap          terminal.ScreenSnapshot
+	lastTerm      *terminal.Terminal
+	cellW         float32
+	cellH         float32
+	measuredPx    int
+	fontFamily    string
+	fontRequested string
+	fontSynced    bool
+	title         string
+	lastTheme     *terminal.Theme
 }
 
 // RunGio opens the Gio-driven window and blocks until it closes.
 func (a *App) RunGio() error {
 	th := material.NewTheme()
-	th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(gioFontFaces()))
 	st := &gioState{a: a, th: th}
+	st.syncGioFonts()
 	st.filters = gioKeyFilters(&st.keyTag)
 	st.w = new(gio.Window)
 	st.w.Option(gio.Title("Germ"), gio.Size(unit.Dp(1180), unit.Dp(760)))
@@ -191,6 +235,30 @@ func (a *App) RunGio() error {
 	}()
 	gio.Main()
 	return nil
+}
+
+// syncGioFonts rebuilds the shaper when the configured terminal font family
+// changes. Rebuilding resets the measured cell so the next draw reflows the
+// terminal grid for the new glyph widths.
+func (st *gioState) syncGioFonts() {
+	req := strings.TrimSpace(st.a.config().Font.Family)
+	if st.fontSynced && req == st.fontRequested {
+		return
+	}
+	st.fontSynced = true
+	st.fontRequested = req
+	faces, ok := gioFontFacesFor(req)
+	effective := "Go Mono"
+	if ok && req != "" {
+		effective = req
+		if strings.EqualFold(req, "Go Mono") {
+			effective = "Go Mono"
+		}
+	}
+	st.fontFamily = effective
+	st.th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(faces))
+	st.measuredPx = 0
+	st.cellW, st.cellH = 0, 0
 }
 
 func (st *gioState) loop() error {
@@ -212,6 +280,7 @@ func (st *gioState) frame(e gio.FrameEvent) {
 	key.InputHintOp{Tag: &st.keyTag, Hint: key.HintText}.Add(gtx.Ops)
 	st.handleKeys(gtx)
 	st.handlePointers(gtx)
+	st.syncGioFonts()
 	if st.settings == nil && st.a.wantSettings.Swap(false) {
 		st.openGioSettings()
 	}

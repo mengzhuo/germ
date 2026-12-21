@@ -3,10 +3,14 @@
 package app
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 var (
@@ -59,4 +63,83 @@ func platformFonts() []fontFamily {
 	var query logFontW // zero charSet is DEFAULT_CHARSET
 	fontEnumFamilies.Call(dc, uintptr(unsafe.Pointer(&query)), callback, 0, 0)
 	return normalizeFonts(found, "")
+}
+
+// fontFileForFamily finds the regular-weight font file Windows associates
+// with an installed family. Gio resolves a requested typeface by family name
+// only from fonts loaded into its shaper, so the picker needs this file in
+// order to make the chosen family available.
+func fontFileForFamily(family string) string {
+	family = strings.ToLower(strings.TrimSpace(family))
+	if family == "" {
+		return ""
+	}
+	const keyPath = `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts`
+	bestScore, best := 1000, ""
+	for _, root := range []registry.Key{registry.LOCAL_MACHINE, registry.CURRENT_USER} {
+		k, err := registry.OpenKey(root, keyPath, registry.QUERY_VALUE)
+		if err != nil {
+			continue
+		}
+		names, _ := k.ReadValueNames(-1)
+		for _, name := range names {
+			base, _, _ := strings.CutLast(name, " (")
+			for part := range strings.SplitSeq(base, "&") {
+				p := strings.ToLower(strings.TrimSpace(part))
+				score := -1
+				if p == family {
+					score = 0
+				} else if rest, ok := strings.CutPrefix(p, family+" "); ok {
+					switch {
+					case rest == "regular" || rest == "normal" || rest == "book" || rest == "roman":
+						score = 1
+					case strings.Contains(rest, "italic") || strings.Contains(rest, "oblique"):
+						score = 3
+					default:
+						score = 2
+					}
+				}
+				if score < 0 || score >= bestScore {
+					continue
+				}
+				v, _, err := k.GetStringValue(name)
+				if err != nil {
+					continue
+				}
+				if file := fontRegistryPath(v); file != "" {
+					bestScore, best = score, file
+				}
+			}
+		}
+		k.Close()
+		if bestScore == 0 {
+			break
+		}
+	}
+	return best
+}
+
+// fontRegistryPath resolves a Fonts registry value to a real file. Per-user
+// fonts use absolute paths; machine fonts are relative to %WINDIR%\Fonts.
+func fontRegistryPath(v string) string {
+	v = strings.Trim(strings.TrimSpace(v), `"`)
+	if v == "" {
+		return ""
+	}
+	if filepath.IsAbs(v) {
+		return v
+	}
+	if root := os.Getenv("WINDIR"); root != "" {
+		p := filepath.Join(root, "Fonts", v)
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		p := filepath.Join(local, "Microsoft", "Windows", "Fonts", filepath.Base(v))
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
 }

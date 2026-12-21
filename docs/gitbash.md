@@ -39,7 +39,7 @@ top                 # 正常
 
 - 输入法直接进终端，不走 `chcp` 的手工切换。
 - 宽字符（中文、emoji）按 Ghostty 的宽度规则占两格，`vim` 里的对齐不会散。
-- 字体在 `font.family` 里指定（例如 `Cascadia Mono`、`Sarasa Term SC`），缺失时回退到系统等宽字体。
+- 字体在 `font.family` 里指定（例如 `Cascadia Mono`、`Sarasa Term SC`），缺失时回退到内置 Go Mono。
 - 需要强制某个编码时，程序里 `LANG=zh_CN.UTF-8` 之类照旧生效（写进 `env`）。
 
 ## 5. 路径

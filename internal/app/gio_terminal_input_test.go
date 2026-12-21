@@ -134,3 +134,47 @@ func TestGioFontFacesStaysSmall(t *testing.T) {
 		t.Fatalf("font fallback has %d faces, want at most 32", len(faces))
 	}
 }
+
+// TestGioFontFamilySelectionLoadsIntoTerminalShaper covers the wiring the
+// font picker needs: Gio resolves a family only among faces loaded into its
+// shaper, so a pick persists in config but changes nothing until the shaper
+// is rebuilt with that family's file.
+func TestGioFontFamilySelectionLoadsIntoTerminalShaper(t *testing.T) {
+	if fontFileForFamily("Consolas") == "" {
+		t.Skip("Consolas is not installed")
+	}
+	st, _ := newGioInputHarness(t)
+	st.measuredPx, st.cellW = 1234, 42
+	st.a.mu.Lock()
+	st.a.cfg.Font.Family = "Consolas"
+	st.a.mu.Unlock()
+	st.syncGioFonts()
+	if st.fontFamily != "Consolas" {
+		t.Fatalf("effective family = %q, want Consolas", st.fontFamily)
+	}
+	if st.measuredPx != 0 || st.cellW != 0 {
+		t.Fatal("font-family change did not invalidate the measured cell")
+	}
+	picked := gioShape(st.th.Shaper, gfont.Font{Typeface: gfont.Typeface(st.fontFamily)}, "abc")
+	mono := gioShape(st.th.Shaper, gfont.Font{Typeface: "Go Mono"}, "abc")
+	if len(picked) != 3 || len(mono) != 3 {
+		t.Fatalf("picked glyphs=%d Go Mono glyphs=%d, want 3 each", len(picked), len(mono))
+	}
+	if picked[0].ID == mono[0].ID {
+		t.Fatal("the shaper still renders Go Mono after picking Consolas")
+	}
+	// Chinese still needs the fallback faces; a selected Latin family must
+	// not lose them.
+	if cjk := gioShape(st.th.Shaper, gfont.Font{Typeface: gfont.Typeface(st.fontFamily)}, "中文"); len(cjk) != 2 {
+		t.Fatalf("CJK fallback after picking Consolas = %d glyphs, want 2", len(cjk))
+	}
+	// A family whose file cannot be loaded must fall back to Go Mono, not to
+	// Gio's proportional Go Regular face (which breaks the cell grid).
+	st.a.mu.Lock()
+	st.a.cfg.Font.Family = "Definitely Not A Font"
+	st.a.mu.Unlock()
+	st.syncGioFonts()
+	if st.fontFamily != "Go Mono" {
+		t.Fatalf("missing family resolved to %q, want Go Mono", st.fontFamily)
+	}
+}

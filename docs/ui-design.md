@@ -128,9 +128,11 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
 
 ### 终端与空状态
 
+- `Font.Family` 已接通：从 Windows Fonts 注册表找到所选 family 的 regular 字体文件，载入 Gio shaper；切换字体重建 shaper、清空 cell 度量后重排，CJK 仍走 YaHei/Segoe UI Symbol 回退。找不到文件时留在 Go Mono，不请求未知 family（避免 Gio 退成比例 Go Regular 破坏网格）。
+
 - `Padding.X/Y` 现在是网格的真正内边距；背景仍铺满整个区域。
 - 单元格 run 按 FG/BG/Selected/bold/italic/underline/strikethrough/faint/invisible/overline
-  分组，不再是「同色就拼一样」；粗体/斜体取 Go Mono 的对应字面。
+  分组，不再是「同色就拼一样」；粗体/斜体取所选字体家族的对应变体（默认 Go Mono）。
 - **终端文字颜色不经过这套 UI token**：普通格直接使用 snapshot 的 `ScreenCell.FG` / `BG`，
   不做对比度修正；`Faint` 按旧 terminal 视图的 50% 淡出。选区背景取终端主题的
   `Selection`（未设为前景 30% 透明），选区文字取 `SelectionText`；块光标字色取
@@ -205,7 +207,5 @@ go test -tags uipreview ./internal/app -run TestUIPreview -v -count=1
 ## 这次没做的
 
 - 径向菜单的 Gio 绘制（`MenuStyle=radial` 仍是选择器里的一个值，画面还是列表菜单）。
-- 系统字体枚举与 `Font.Family` 实际生效（仍是 Go Mono +
-  Microsoft YaHei 回退）。
 - `Glow`、`MinimumContrast`、光标图片实际绘制等终端高级外观项。
 - 片状/滚动条拖动、搜索高亮；无障碍语义树。
