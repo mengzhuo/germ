@@ -31,11 +31,12 @@ import (
 	"github.com/mengzhuo/germ/internal/terminal"
 )
 
-// gioFontFaces returns the bundled Go fonts plus one Windows CJK face and one
-// symbol face. Go Mono has no Chinese glyphs; without a fallback Gio renders
-// a whole CJK run as tofu. Gio's shaper requires the fallback face to match
-// the requested weight and style, so gioFontFaceVariants mirrors these two
-// faces for the missing combinations: Windows has no italic CJK face.
+// gioFontFaces returns the bundled Go fonts plus one Windows CJK face, one
+// symbol face and, when installed, one Hangul face. Go Mono has no Chinese
+// glyphs; without a fallback Gio renders a whole CJK run as tofu. Gio's shaper
+// requires the fallback face to match the requested weight and style, so
+// gioFontFaceVariants mirrors these faces for the missing combinations:
+// Windows has no italic CJK face.
 //
 // Only the first face of the TTC is kept: YaHei's second face (UI) and the
 // separate 17 MB bold file would each parse into tens of megabytes of tables,
@@ -68,6 +69,11 @@ func gioFontFaces() []gfont.FontFace {
 		extra = append(extra, f)
 	}
 	if f, ok := first("seguisym.ttf"); ok {
+		extra = append(extra, f)
+	}
+	// Hangul is not in YaHei. NanumGothic (4 MB) is the light fallback when
+	// installed; Malgun Gothic is the standard Windows Korean family.
+	if f, ok := first("NanumGothic-Regular.ttf", "malgun.ttf"); ok {
 		extra = append(extra, f)
 	}
 	if len(extra) == 0 {

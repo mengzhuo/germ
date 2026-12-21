@@ -101,6 +101,29 @@ func gioOver(fg, bg color.NRGBA) color.NRGBA {
 	return gioMix(bg, fg, float64(fg.A)/255)
 }
 
+// gioCellRun returns the end and text of the same-style cell run starting at
+// start. A wide cell is two columns; continuation cells are never drawn again.
+func gioCellRun(row []terminal.ScreenCell, start int) (end int, text string) {
+	c := row[start]
+	step := 1
+	if c.Wide {
+		step = 2
+	}
+	end = start + step
+	text = c.Text
+	if !c.Wide {
+		for end < len(row) {
+			n := row[end]
+			if n.Wide || n.Cont || !gioSameScreenStyle(n, c) {
+				break
+			}
+			text += n.Text
+			end++
+		}
+	}
+	return end, text
+}
+
 func gioSameScreenStyle(a, b terminal.ScreenCell) bool {
 	return a.FG == b.FG && a.BG == b.BG && a.Selected == b.Selected &&
 		a.Bold == b.Bold && a.Italic == b.Italic && a.Underline == b.Underline &&
@@ -228,22 +251,11 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 				continue
 			}
 			start := x
-			span := 1
-			if c.Wide {
-				span = 2
-			}
-			x += span
-			text := c.Text
-			if !c.Wide {
-				for x < len(row) {
-					n := row[x]
-					if n.Wide || n.Cont || !gioSameScreenStyle(n, c) {
-						break
-					}
-					text += n.Text
-					x++
-				}
-			}
+			end, text := gioCellRun(row, x)
+			x = end
+			// Same-style cells are drawn as one run. The background and selection
+			// must cover the whole run, not just its first cell.
+			span := end - start
 			left := float32(grid.Min.X) + float32(start)*st.cellW
 			right := left + float32(span)*st.cellW
 			l, r := int(left+0.5), int(right+0.5)

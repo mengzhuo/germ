@@ -105,6 +105,56 @@ func preview256ColorText() string {
 	return string(b)
 }
 
+// previewTextEffectsText is the character-effect test card: actual text with
+// SGR bold/italic/faint/underline/strike/overline/inverse/invisible/blink,
+// ANSI-16 words, 256-colour words, a 24-bit gradient, CJK, combining marks,
+// box drawing and block glyphs. Labels stay in the muted accent colour.
+func previewTextEffectsText() string {
+	b := fmt.Appendf(nil, "\x1b[2J\x1b[H[1mTerminal text effects - SGR attributes and output characters\x1b[0m\r\n")
+	sample := "The quick brown fox jumps over the lazy dog 0123456789"
+	add := func(label, sgr, text string) {
+		b = fmt.Appendf(b, "\x1b[38;2;140;160;180m%-14s\x1b[0m%s%s\x1b[0m\r\n", label, sgr, text)
+	}
+	add("normal", "", sample)
+	add("bold", "\x1b[1m", sample)
+	add("italic", "\x1b[3m", sample)
+	add("bold italic", "\x1b[1;3m", sample)
+	add("faint", "\x1b[2m", sample)
+	add("underline", "\x1b[4m", sample)
+	add("strikethrough", "\x1b[9m", sample)
+	add("overline", "\x1b[53m", sample)
+	add("reverse", "\x1b[7m", "reverse video: foreground and background swapped")
+	add("invisible", "\x1b[8m", "this text must not be visible")
+	add("blink", "\x1b[5m", "blink state (this still image shows it lit)")
+	add("combined", "\x1b[1;3;4;9;38;5;208m", "bold italic underline strike + 256-colour 208")
+	b = fmt.Appendf(b, "\x1b[38;2;140;160;180m%-14s\x1b[0m", "ANSI 16")
+	for i := range 16 {
+		code := 30 + i
+		if i >= 8 {
+			code = 90 + i - 8
+		}
+		b = fmt.Appendf(b, "\x1b[%dm%d\x1b[0m ", code, i)
+	}
+	b = append(b, '\r', '\n')
+	b = fmt.Appendf(b, "\x1b[38;2;140;160;180m%-14s\x1b[0m", "256 text")
+	for _, i := range []int{16, 27, 45, 68, 104, 141, 208, 220, 232, 250} {
+		b = fmt.Appendf(b, "\x1b[38;5;%dm%d\x1b[0m ", i, i)
+	}
+	b = append(b, '\r', '\n')
+	b = fmt.Appendf(b, "\x1b[38;2;140;160;180m%-14s\x1b[0m", "24-bit")
+	for i := range 48 {
+		b = fmt.Appendf(b, "\x1b[38;2;%d;%d;%dm\u2581", i*255/47, 100+40*(i%5), 255-i*255/47)
+	}
+	b = fmt.Appendf(b, "\x1b[0m\r\n")
+	add("cjk regular", "", "中文 你好，世界 日本語 한국어")
+	add("cjk bold", "\x1b[1m", "中文 你好，世界 日本語 한국어")
+	add("cjk italic", "\x1b[3m", "中文 你好，世界 日本語 한국어")
+	add("combining", "", "e\u0301 a\u0308 n\u0303 o\u0302 pre\u0301fix")
+	add("box drawing", "", "┌───────┬───────┐ ┌─┐ │ │ └─┘")
+	add("block glyphs", "", "▁▂▃▄▅▆▇█ ░▒▓ ▀▄▌▐")
+	return string(b)
+}
+
 func previewState(t *testing.T, w, h int, light bool) (*gioState, *input.Router, *headless.Window) {
 	t.Helper()
 	a := previewApp(t, light)
@@ -266,4 +316,11 @@ func TestUIPreview(t *testing.T) {
 	cst.activeTerminal().Feed([]byte(preview256ColorText()))
 	previewFrames(t, cst, cr, chw, w, h, 4, time.Unix(1000, 14))
 	previewPNG(t, chw, "terminal-256-colors.png")
+
+	// Dedicated character-effect test: every text attribute, real words in
+	// ANSI/256/24-bit colour, CJK, combining marks and grid glyphs.
+	effState, effRouter, effHW := previewState(t, w, h, false)
+	effState.activeTerminal().Feed([]byte(previewTextEffectsText()))
+	previewFrames(t, effState, effRouter, effHW, w, h, 4, time.Unix(1000, 15))
+	previewPNG(t, effHW, "terminal-text-effects.png")
 }

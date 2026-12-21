@@ -137,6 +137,7 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
 - `Padding.X/Y` 现在是网格的真正内边距；背景仍铺满整个区域。
 - 单元格 run 按 FG/BG/Selected/bold/italic/underline/strikethrough/faint/invisible/overline
   分组，不再是「同色就拼一样」；粗体/斜体取所选字体家族的对应变体（默认 Go Mono）。
+- 同一 style 的连续 run 一次画出，背景和选区矩形覆盖**整个 run**（之前只覆盖第一格：btop 等大面积背景只剩一列可见，反色文字只有第一个字符有背景）。样式变化才拆 run；宽字符的 2 格算进同一 span。`TestGioCellRunSpanCoversStyleRun` 锁住这一点。
 - **终端文字颜色不经过这套 UI token**：普通格使用 snapshot 的 `ScreenCell.FG` / `BG`，
   但像旧 terminal 视图一样应用 `minimumContrast`（>1）：在该格真实背景上把前景朝白/黑移动，
   直到达到 WCAG 比例；`Faint` 先与该格背景 50% 混合，选区先合成 `Selection` 背景，
@@ -195,12 +196,14 @@ go test -tags uipreview ./internal/app -run TestUIPreview -v -count=1
 ```
 
 它会渲染终端（深/浅）、专门的 256 色测试卡（全部 256 个 SGR 索引，分别画成背景块和前景块）、
+字符效果测试卡（bold / italic / faint / line / inverse / invisible / blink / ANSI 16 / 256 / 24-bit / CJK / combining / box / block）、
 各设置分类、选择器、搜索、色板编辑、滚动后的菜单编辑器、展开的许可证、右键菜单和空状态。
 截图在 `docs/ui/`，主图更新 `docs/screenshot.png`。
 
 已加入的常规测试：
 
 - `TestGioSnapshot256ColorPalette`：逐个喂入 256 个 SGR 38;5;N / 48;5;N，并逐个验证 FG/BG 映射到 theme palette。
+- `TestGioSnapshotTextAttributes`：SGR bold/italic/underline/strike/overline/inverse/invisible/faint/blink 都进入 snapshot。
 - `TestGioThemeTextContrast`：文本/弱化/accent/accentSoft 对比度下限。
 - `TestGioThemeFollowsTerminalColors`：深色向白、浅色向黑，亮暗标志正确。
 - `TestGioSettingsWheelScrollsBehindScrim`：模态遮罩上的滚轮仍能滚动设置；向下滚增加偏移。

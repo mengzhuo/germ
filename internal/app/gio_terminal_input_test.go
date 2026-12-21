@@ -126,12 +126,12 @@ func TestGioFontFacesCoverSymbols(t *testing.T) {
 }
 
 // TestGioFontFacesStaysSmall guards the memory-sensitive fallback setup: one
-// CJK typeface is parsed once and only the weights the UI uses are mirrored.
-// Loading the second YaHei face, the 17 MB bold file or nine weights parsed
-// into ~188 MB of retained font tables after shaping.
+// CJK, one Hangul and one symbol typeface are parsed once and only the weights
+// the UI uses are mirrored. Loading the second YaHei face, the 17 MB bold file
+// or nine weights parsed into ~188 MB of retained font tables after shaping.
 func TestGioFontFacesStaysSmall(t *testing.T) {
-	if faces := gioFontFaces(); len(faces) > 32 {
-		t.Fatalf("font fallback has %d faces, want at most 32", len(faces))
+	if faces := gioFontFaces(); len(faces) > 40 {
+		t.Fatalf("font fallback has %d faces, want at most 40", len(faces))
 	}
 }
 
@@ -244,5 +244,70 @@ func TestGioSnapshot256ColorPalette(t *testing.T) {
 		if c.Text != "X" || c.FG != want || c.BG != want {
 			t.Fatalf("palette %d: text=%q FG=%+v BG=%+v, want %+v for both", i, c.Text, c.FG, c.BG, want)
 		}
+	}
+}
+
+// TestGioSnapshotTextAttributes drives the SGR attributes that make terminal
+// characters look different (not only their colour) and verifies the snapshot
+// carries every flag to the Gio renderer.
+func TestGioSnapshotTextAttributes(t *testing.T) {
+	term := gioTestTerminal(t)
+	term.Feed([]byte("\x1b[1mA\x1b[0m\x1b[3mB\x1b[0m\x1b[4mC\x1b[0m\x1b[9mD\x1b[0m\x1b[53mE\x1b[0m\x1b[7mF\x1b[0m\x1b[8mG\x1b[0m\x1b[2mH\x1b[0m\x1b[5mI\x1b[0m"))
+	var snap terminal.ScreenSnapshot
+	if err := term.Snapshot(&snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Cells) < 9 {
+		t.Fatalf("test setup: %d cells", len(snap.Cells))
+	}
+	want := []terminal.ScreenCell{
+		{Text: "A", Bold: true},
+		{Text: "B", Italic: true},
+		{Text: "C", Underline: true},
+		{Text: "D", Strikethrough: true},
+		{Text: "E", Overline: true},
+		{Text: "F"}, // inverse swaps FG/BG in Snapshot; the flag itself is consumed
+		{Text: "G", Invisible: true},
+		{Text: "H", Faint: true},
+		{Text: "I", Blink: true},
+	}
+	for i := range want {
+		got := snap.Cells[i]
+		if got.Text != want[i].Text || got.Bold != want[i].Bold || got.Italic != want[i].Italic ||
+			got.Underline != want[i].Underline || got.Strikethrough != want[i].Strikethrough ||
+			got.Overline != want[i].Overline || got.Invisible != want[i].Invisible ||
+			got.Faint != want[i].Faint || got.Blink != want[i].Blink {
+			t.Fatalf("cell %d = %+v, want %+v", i, got, want[i])
+		}
+	}
+	// SGR 7 must reach the renderer as swapped colours.
+	if got := snap.Cells[5]; got.FG != snap.Background || got.BG != snap.Foreground {
+		t.Fatalf("inverse cell F = fg %+v bg %+v, want swapped default fg/bg %+v/%+v", got.FG, got.BG, snap.Background, snap.Foreground)
+	}
+}
+
+// TestGioCellRunSpanCoversStyleRun is the regression for the text-effect
+// screenshot bug: the whole same-style run shares one background, so its span
+// must be the number of cells drawn, not just one cell. A style change must
+// still split the run.
+func TestGioCellRunSpanCoversStyleRun(t *testing.T) {
+	bg := terminal.ScreenColor{R: 0x20, G: 0x10, B: 0x30}
+	row := make([]terminal.ScreenCell, 6)
+	for i := range row {
+		row[i] = terminal.ScreenCell{Text: "x", BG: bg}
+	}
+	end, text := gioCellRun(row, 0)
+	if end != 6 || text != "xxxxxx" {
+		t.Fatalf("same-style run ended at %d with %q, want 6 xxxxxx", end, text)
+	}
+	row[3].FG = terminal.ScreenColor{R: 1, G: 2, B: 3}
+	end, text = gioCellRun(row, 0)
+	if end != 3 || text != "xxx" {
+		t.Fatalf("style change split at %d with %q, want 3 xxx", end, text)
+	}
+	wide := []terminal.ScreenCell{{Text: "中", Wide: true, BG: bg}, {Cont: true, BG: bg}, {Text: "a", BG: bg}}
+	end, text = gioCellRun(wide, 0)
+	if end != 2 || text != "中" {
+		t.Fatalf("wide run ended at %d with %q, want 2 \"中\"", end, text)
 	}
 }
