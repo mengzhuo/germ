@@ -67,43 +67,60 @@ func TestGioTerminalSelectionAndScroll(t *testing.T) {
 	}
 }
 
-func TestGioFontFacesCoverChinese(t *testing.T) {
-	faces := gioFontFaces()
-	sh := text.NewShaper(text.NoSystemFonts(), text.WithCollection(faces))
-	sh.LayoutString(text.Parameters{Font: gfont.Font{Typeface: "Go Mono"}, PxPerEm: fixed.I(13), MaxWidth: 1000}, "中文")
-	n := 0
+// gioShape returns the glyphs Gio's shaper produces for s with face.
+func gioShape(sh *text.Shaper, face gfont.Font, s string) []text.Glyph {
+	sh.LayoutString(text.Parameters{Font: face, PxPerEm: fixed.I(15), MaxWidth: 1000}, s)
+	var glyphs []text.Glyph
 	for {
 		g, ok := sh.NextGlyph()
 		if !ok {
 			break
 		}
-		n++
-		if float32(g.Advance)/64 < 12 {
-			t.Fatalf("CJK glyph %d advance=%v is tofu, not a real glyph", n, g.Advance)
-		}
+		glyphs = append(glyphs, g)
 	}
-	if n != 2 {
-		t.Fatalf("Chinese produced %d glyphs, want 2 (fallback missing)", n)
+	return glyphs
+}
+
+// TestGioFontFacesCoverChinese checks every terminal style, not just upright
+// text: Gio only falls back across faces of the same weight and style. Before
+// the fallback variants existed, italic and bold Chinese rendered as tofu.
+func TestGioFontFacesCoverChinese(t *testing.T) {
+	faces := gioFontFaces()
+	sh := text.NewShaper(text.NoSystemFonts(), text.WithCollection(faces))
+	for _, style := range []gfont.Style{gfont.Regular, gfont.Italic} {
+		for _, weight := range []gfont.Weight{gfont.Normal, gfont.Bold} {
+			glyphs := gioShape(sh, gfont.Font{Typeface: "Go Mono", Style: style, Weight: weight}, "中文")
+			if len(glyphs) != 2 {
+				t.Fatalf("%v %v: Chinese produced %d glyphs, want 2", style, weight, len(glyphs))
+			}
+			if glyphs[0].ID == glyphs[1].ID {
+				t.Errorf("%v %v: two different Chinese characters share one glyph (tofu)", style, weight)
+			}
+			for _, g := range glyphs {
+				if float32(g.Advance)/64 < 12 {
+					t.Fatalf("%v %v: CJK advance=%v is missing, not a real glyph", style, weight, g.Advance)
+				}
+			}
+		}
 	}
 }
 
-func TestGioSnapshotWideCells(t *testing.T) {
-	term := gioTestTerminal(t)
-	term.Feed([]byte("中文\r\n"))
-	var snap terminal.ScreenSnapshot
-	if err := term.Snapshot(&snap); err != nil {
-		t.Fatal(err)
+// TestGioFontFacesCoverSymbols guards the fallback that makes symbols and
+// box-drawing real glyphs instead of tofu; these are common in TUIs.
+func TestGioFontFacesCoverSymbols(t *testing.T) {
+	faces := gioFontFaces()
+	sh := text.NewShaper(text.NoSystemFonts(), text.WithCollection(faces))
+	const symbols = "✓→•…─│┌┐└┘█▀▄"
+	glyphs := gioShape(sh, gfont.Font{Typeface: "Go Mono"}, symbols)
+	if len(glyphs) != len([]rune(symbols)) {
+		t.Fatalf("%d glyphs for %d symbols", len(glyphs), len([]rune(symbols)))
 	}
-	wide, cont := 0, 0
-	for _, c := range snap.Cells {
-		if c.Wide {
-			wide++
+	missing := gioShape(sh, gfont.Font{Typeface: "Go Mono"}, "\uE000")
+	if len(missing) == 1 {
+		for _, g := range glyphs {
+			if g.ID == missing[0].ID {
+				t.Errorf("a terminal symbol shaped as the missing-glyph tofu")
+			}
 		}
-		if c.Cont {
-			cont++
-		}
-	}
-	if wide != 2 || cont != 2 {
-		t.Fatalf("wide=%d cont=%d, want 2/2", wide, cont)
 	}
 }

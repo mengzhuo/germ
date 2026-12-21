@@ -31,11 +31,14 @@ import (
 	"github.com/mengzhuo/germ/internal/terminal"
 )
 
-// gioFontFaces is the bundled Go fonts plus a Windows CJK face. Go Mono has no
-// Chinese glyphs; without a fallback Gio renders the whole CJK run as tofu.
+// gioFontFaces is the bundled Go fonts plus Windows CJK and symbol faces.
+// Go Mono has no Chinese glyphs; without a fallback Gio renders a whole CJK
+// run as tofu. Gio's shaper requires the fallback face to match the
+// requested weight and style, so the regular-only CJK/symbol faces are
+// mirrored for the weights and oblique style the terminal uses: Windows
+// has no italic CJK face to fall back to.
 func gioFontFaces() []gfont.FontFace {
-	base := gofont.Collection()
-	out := append([]gfont.FontFace{}, base...)
+	out := append([]gfont.FontFace{}, gofont.Collection()...)
 	root := os.Getenv("WINDIR")
 	if root == "" {
 		root = os.Getenv("SystemRoot")
@@ -43,14 +46,76 @@ func gioFontFaces() []gfont.FontFace {
 	if root == "" {
 		return out
 	}
-	for _, name := range []string{"msyh.ttc", "msyh.ttf", "simhei.ttf", "Deng.ttf"} {
-		data, err := os.ReadFile(root + "/Fonts/" + name)
-		if err != nil {
+	root = strings.TrimRight(root, `\/`) + "/Fonts/"
+	var extra []gfont.FontFace
+	load := func(names ...string) {
+		for _, name := range names {
+			data, err := os.ReadFile(root + name)
+			if err != nil {
+				continue
+			}
+			faces, err := giofontopentype.ParseCollection(data)
+			if err == nil {
+				extra = append(extra, faces...)
+			}
+		}
+	}
+	// Gio matches weight and style strictly when falling back to another face.
+	load("msyh.ttc", "msyhbd.ttc")
+	if len(extra) == 0 {
+		load("simhei.ttf", "simsun.ttc", "Deng.ttf")
+	}
+	// Arrows, checks and box-drawing are absent from both Go Mono and YaHei.
+	load("seguisym.ttf")
+	if len(extra) == 0 {
+		return out
+	}
+	return append(out, gioFontFaceVariants(extra)...)
+}
+
+// gioFontFaceVariants fills in the style/weight combinations a fallback
+// typeface does not ship, sharing the same parsed face so the extra entries
+// cost no glyph memory. Windows provides no italic CJK font: an italic CJK
+// glyph is upright, but is selected instead of falling through to tofu.
+func gioFontFaceVariants(faces []gfont.FontFace) []gfont.FontFace {
+	type key struct {
+		typeface gfont.Typeface
+		style    gfont.Style
+		weight   gfont.Weight
+	}
+	have := make(map[key]bool, len(faces))
+	byWeight := make(map[key]gfont.FontFace, len(faces))
+	for _, f := range faces {
+		have[key{f.Font.Typeface, f.Font.Style, f.Font.Weight}] = true
+		k := key{f.Font.Typeface, gfont.Regular, f.Font.Weight}
+		if _, ok := byWeight[k]; !ok || f.Font.Style == gfont.Regular {
+			byWeight[k] = f
+		}
+	}
+	out := append([]gfont.FontFace{}, faces...)
+	weights := []gfont.Weight{gfont.Thin, gfont.ExtraLight, gfont.Light, gfont.Normal, gfont.Medium, gfont.SemiBold, gfont.Bold, gfont.ExtraBold, gfont.Black}
+	seen := make(map[gfont.Typeface]bool, len(faces))
+	for _, f := range faces {
+		tf := f.Font.Typeface
+		if seen[tf] {
 			continue
 		}
-		faces, err := giofontopentype.ParseCollection(data)
-		if err == nil && len(faces) > 0 {
-			return append(out, faces...)
+		seen[tf] = true
+		for _, style := range []gfont.Style{gfont.Regular, gfont.Italic} {
+			for _, weight := range weights {
+				k := key{tf, style, weight}
+				if have[k] {
+					continue
+				}
+				src, ok := byWeight[key{tf, gfont.Regular, weight}]
+				if !ok {
+					src = f // this typeface has no face at that weight
+				}
+				src.Font.Style = style
+				src.Font.Weight = weight
+				out = append(out, src)
+				have[k] = true
+			}
 		}
 	}
 	return out

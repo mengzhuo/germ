@@ -156,3 +156,46 @@ func TestGioUIThemeIndependentOfTerminalSnapshot(t *testing.T) {
 		t.Fatalf("dark flags = %v/%v", before.dark, light.dark)
 	}
 }
+
+// TestGioThemeChangeDropsStalePaletteOverride is the fix for a theme switch
+// that left the terminal's ANSI colors on the old palette: a saved 16-color
+// override (e.g. from the "standard 16 colors" button) won over the newly
+// chosen Ghostty theme's palette. Choosing a theme now clears the old override
+// unless the same edit also changed the palette itself.
+func TestGioThemeChangeDropsStalePaletteOverride(t *testing.T) {
+	names := terminal.GhosttyThemes()
+	if len(names) < 2 {
+		t.Skip("this build knows fewer than two themes")
+	}
+	first, second := names[0], names[1]
+	cfg := config.Default()
+	cfg.Theme.Dark = first
+	cfg.Theme.Palette = append([]string(nil), standardANSIPalette[:]...)
+	a := New(Options{Config: cfg})
+	if a.darkTheme == nil {
+		t.Fatal("first theme did not load")
+	}
+	a.updateConfig(func(c *config.Config) { c.Theme.Dark = second })
+	if len(a.cfg.Theme.Palette) != 0 {
+		t.Fatalf("theme change kept stale palette override: %v", a.cfg.Theme.Palette)
+	}
+	want, err := terminal.GhosttyTheme(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.darkTheme == nil || a.darkTheme.Palette != want.Palette {
+		t.Fatalf("dark theme palette did not follow %q: %v", second, a.darkTheme.Palette)
+	}
+
+	// Re-selecting the same theme must keep an override the user just set.
+	a.updateConfig(func(c *config.Config) {
+		c.Theme.Palette = append([]string(nil), standardANSIPalette[:]...)
+	})
+	if len(a.cfg.Theme.Palette) != 16 {
+		t.Fatal("setting a palette override failed")
+	}
+	a.updateConfig(func(c *config.Config) { c.Theme.Dark = second })
+	if len(a.cfg.Theme.Palette) != 16 {
+		t.Fatal("same theme change cleared the user's palette")
+	}
+}

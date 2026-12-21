@@ -46,10 +46,16 @@ func (a *App) updateConfig(change func(*config.Config)) {
 	before.Theme.Palette = slices.Clone(before.Theme.Palette)
 	change(&a.cfg)
 	a.cfg.Normalize()
+	themeChanged := a.cfg.Theme.NameFor(false) != before.Theme.NameFor(false) ||
+		a.cfg.Theme.NameFor(true) != before.Theme.NameFor(true)
+	if themeChanged && slices.Equal(a.cfg.Theme.Palette, before.Theme.Palette) {
+		// A palette from the previous theme (often the old "standard 16"
+		// button) must not hide the newly chosen theme's own ANSI colors.
+		// An explicit palette change in the same edit still wins.
+		a.cfg.Theme.Palette = nil
+	}
 	// Loading a theme parses a palette, so reload for a changed name or override.
-	if a.cfg.Theme.NameFor(false) != before.Theme.NameFor(false) ||
-		a.cfg.Theme.NameFor(true) != before.Theme.NameFor(true) ||
-		!slices.Equal(a.cfg.Theme.Palette, before.Theme.Palette) {
+	if themeChanged || !slices.Equal(a.cfg.Theme.Palette, before.Theme.Palette) {
 		a.lightTheme, a.darkTheme, a.themeErr = themes(a.cfg)
 	}
 	a.msgs = messages.For(a.cfg.Lang)

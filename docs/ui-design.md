@@ -40,6 +40,8 @@
   回归测试：`TestGioUIThemeIndependentOfTerminalSnapshot`。
 - `appearance=auto` 读 Windows 的 `AppsUseLightTheme`（缓存 2 秒，只读）。每个终端实例
   分别应用终端主题；切 tab 不会掉回默认配色。
+- 选择新的 Ghostty 主题时清掉旧的 16 色 palette 覆盖，否则之前「恢复标准 16 色」留下的 Campbell
+  覆盖会挡住新主题的 ANSI 配色（同一笔同时改主题与色板时保留色板中的显式值）。
 
 UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得到，只用于 chrome：
 
