@@ -3,9 +3,12 @@
 > 界面重设计见 [ui-design.md](ui-design.md)。本文记录迁移过程与剩余项；下文的「现状」是 14:00 左右的快照。
 
 分支：gio-port（从 main 的 71ba9ba 切出）。
-当前 Gio 代码在 internal/app/gio_run.go，旧 nsgo UI 还在 internal/app/*.go 里（没有删除，也没有接到 RunGio）。**这不是完成态，不能合回 main。**
+当前窗口代码是 `internal/app/gio_run.go` 的 `RunGio`，`main.go` 只调用它（`gioui.org/app.Window`）。
+旧 nsgo 窗口 UI（`App.Root` 等）还在 `internal/app/*.go` 里但没有被调用；Gio 设置仍读取
+`nsgo/ui` 的 settings 元数据类型，终端仍用 `nsgo/base/terminal` 对 govt 的封装。
+**这不是完成态（Phase 4 才删旧实现），不能合回 main。**
 
-最近提交：994a834 Gio 窗口+终端渲染，8e50501 tab 快捷键+状态文档，2df8129 字体/裁剪修复，5261465 ScreenSnapshot 空行修复+回归测试。最后构建 germ.exe 是 11:45。
+最近提交：UI 重设计 35b167e，滚轮方向 0159b22，终端主题色 7a15bf0，UI/终端主题分离 3514ebd。
 
 ## 2026-12-21 12:xx 进展（Phase 0 第一批）
 

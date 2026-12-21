@@ -12,8 +12,11 @@
 
 **Windows 上的 Git Bash 替代品：一个纯 Go、零 cgo 的原生终端模拟器。**
 
-Germ 用 [nsgo](https://github.com/nsgo-dev/nsgo) 画窗口、用 [govt](https://github.com/mengzhuo/govt) v0.8.0 的纯 Go 核心解释 VT 序列、用 Windows 的 ConPTY 跑你的 bash。
+Germ 用 [Gio](https://gioui.org) 画窗口和控件、用 [govt](https://github.com/mengzhuo/govt) v0.8.0 的纯 Go 核心解释 VT 序列、用 Windows 的 ConPTY 跑你的 bash。
 整条链路上没有一行 C：`go build` 时 `CGO_ENABLED=0`，产物是单个 exe，不需要 Ghostty DLL。
+
+窗口层是 Gio 移植（`app.RunGio`、`gioui.org/app.Window`）。NSGo 模块仍然 vendor 在仓库里，
+用于它包着 govt 的终端状态层和共享的设置元数据，不再用于窗口。
 
 ![Germ 主窗口](docs/screenshot.png)
 
@@ -24,10 +27,10 @@ Git Bash 的实际形态是 **MinTTY + MSYS2 bash**，它的痛点是结构性�
 | Git Bash / MinTTY 的问题 | Germ 的做法 |
 | --- | --- |
 | 交互式程序要 `winpty` 包装，否则死锁或乱屏 | 直接用 ConPTY 伪控制台，**不需要 winpty**：程序以为自己在真终端里跑 |
-| 独立的 MinTTY 窗口，不是 Windows 原生窗口 | Direct2D + DirectWrite 的原生窗口，每显示器 DPI 感知 |
+| 独立的 MinTTY 窗口，不是 Windows 原生窗口 | Gio 原生窗口，GPU 渲染，按 DPI 缩放 |
 | 复制粘贴是 Ctrl+Insert / Shift+Insert，和 Windows 习惯冲突 | Ctrl+Shift+C / Ctrl+Shift+V，右键菜单里有新建/关闭标签、复制、粘贴、全选、清屏、字号、设置 |
 | 没有标签页 | 原生标签栏，Ctrl+Shift+T / Ctrl+Shift+W / Ctrl+Tab / Ctrl+1..9 |
-| 中文字体回退和宽字符常常错位 | DirectWrite 字体回退，终端宽字符与 grapheme 处理 |
+| 中文字体回退和宽字符常常错位 | 字体回退，按格宽处理宽字符与 grapheme |
 | 主题只能靠 `.minttyrc`，字体要改配置文件 | Ghostty 的 **617 个主题**任选，图形化设置面板（Ctrl+,）即改即存，字体/字号/光标/内边距都在一个 JSON 里 |
 | 配置语义晦涩 | 一个 JSON，字段就是行为；越界值自愈 |
 
@@ -37,12 +40,12 @@ Git Bash 的实际形态是 **MinTTY + MSYS2 bash**，它的痛点是结构性�
 
 | 层 | 用什么 | 为什么不需要 cgo |
 | --- | --- | --- |
-| 窗口与控件 | nsgo v0.7.0，Windows 后端是 Direct2D / DirectWrite | 全部经 `syscall.NewLazyDLL` 调 COM 与 user32/gdi32 |
+| 窗口与控件 | Gio (gioui.org)，Windows 后端是 Direct3D 11，经纯 Go syscall 绑定 | 没有 cgo；D3D11 后端通过 Go syscall 调用 |
 | 终端仿真 | govt v0.8.0 | 纯 Go 实现，不加载 DLL，链接期不碰 C |
 | 伪终端 | `kernel32!CreatePseudoConsole` 等 6 个 API | 手写 STARTUPINFOEX 与进程属性列表，纯 `syscall` |
 | 标签页 / 主题 / 菜单 / 配置 / MCP | 本项目；MCP 使用官方 `modelcontextprotocol/go-sdk` | 全部是纯 Go，链接期不碰 C |
 
-直接运行时依赖是 nsgo、govt、`golang.org/x/sys` 与 MCP Go SDK，其余传递依赖见 `go.mod`；依赖图里**没有 `runtime/cgo`**：
+直接运行时依赖是 Gio、nsgo、govt、`golang.org/x/sys`、`golang.org/x/image` 与 MCP Go SDK，其余传递依赖见 `go.mod`；依赖图里**没有 `runtime/cgo`**：
 
 ```console
 $ go list -deps . | grep cgo          # 空
@@ -396,6 +399,7 @@ tools/winshot                截图工具（纯 syscall + GDI），按需手动�
 | **MCP 工具与 stdio 桥接全链路** | `go test ./internal/mcp -v` | 否 |
 | 仿真器 + ConPTY + 键盘 | `./germ.exe -selfcheck` | 否 |
 | Germ 全部包 | `go test -count=1 -p 1 ./...` | 否 |
+| Gio 窗口：快捷键、标签、菜单、设置、主题、滚轮 | `go test ./internal/app -run TestGio` | 否 |
 
 右键那一条用 nsgotest 在**无窗口**的引擎里跑：起一个真实会话，`RightClick("id:terminal")`，
 逐个断言 10 个 `germ-menu-*` 项都在；模拟标题刷新后菜单仍在，Escape 能关闭并能再次右键打开；
@@ -428,6 +432,7 @@ tools/winshot                截图工具（纯 syscall + GDI），按需手动�
 
 | 组件 | 版本 | 许可 | 官网 |
 | --- | --- | --- | --- |
+| [Gio](https://gioui.org) | v0.10.3 | Unlicense OR MIT | https://gioui.org |
 | [govt](https://github.com/mengzhuo/govt) | v0.8.0 | MIT | https://github.com/mengzhuo/govt |
 | [nsgo](https://github.com/nsgo-dev/nsgo) | v0.7.0 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.9.1 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |

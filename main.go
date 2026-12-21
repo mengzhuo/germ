@@ -2,8 +2,8 @@
 // Git Bash, MSYS2 or PowerShell in a pseudo-console and draws it with the
 // govt terminal emulator.
 //
-// It builds with CGO_ENABLED=0: the window is NSGo, which talks to
-// Direct2D and the console API directly, and govt emulates the terminal in
+// It builds with CGO_ENABLED=0: the window is Gio (gioui.org/app), which
+// draws through its GPU backend on Windows, and govt emulates the terminal in
 // pure Go.
 //
 //	germ                 a session in your home directory

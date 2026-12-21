@@ -12,9 +12,12 @@
 
 **A Git Bash replacement for Windows: a native terminal emulator in pure Go, with zero cgo.**
 
-Germ draws its window with [nsgo](https://github.com/nsgo-dev/nsgo), interprets VT sequences with the pure-Go
+Germ draws its window and controls with [Gio](https://gioui.org), interprets VT sequences with the pure-Go
 core of [govt](https://github.com/mengzhuo/govt) v0.8.0, and runs your bash through Windows' ConPTY. There is no C
 anywhere in the chain: built with `CGO_ENABLED=0`, it ships as a single exe and needs no Ghostty DLL.
+
+The window layer is the Gio port (`app.RunGio`, `gioui.org/app.Window`). The NSGo module is still vendored
+for its terminal-state wrapper around govt and for the shared settings metadata, not for the window.
 
 ![The Germ window](docs/screenshot.png)
 
@@ -25,10 +28,10 @@ Git Bash is, in practice, **MinTTY plus MSYS2 bash**, and its pain is structural
 | Git Bash / MinTTY | Germ |
 | --- | --- |
 | Interactive programs need a `winpty` wrapper or they deadlock and smear | A real ConPTY console: programs believe they run in a terminal, **no winpty** |
-| A separate MinTTY window, not a native one | A native Direct2D + DirectWrite window, per-monitor DPI aware |
+| A separate MinTTY window, not a native one | A native Gio window, GPU-rendered and DPI-scaled |
 | Ctrl+Insert / Shift+Insert, at odds with Windows | Ctrl+Shift+C / Ctrl+Shift+V (the Insert pair also works), with a right-click menu |
 | No tabs | A native tab strip: Ctrl+Shift+T / Ctrl+Shift+W / Ctrl+Tab / Ctrl+1..9 |
-| CJK fallback and wide characters drift | DirectWrite font fallback, proper wide-character and grapheme handling |
+| CJK fallback and wide characters drift | Font fallback and cell-aware wide-character / grapheme handling |
 | Themes only through `.minttyrc`, fonts by hand-editing | Any of Ghostty's **617 themes**, a settings panel (Ctrl+,), everything in one JSON |
 | Opaque configuration | One JSON where every field is behaviour; out-of-range values heal themselves |
 
@@ -39,12 +42,12 @@ It is still **real bash**: it launches the `bash.exe` beside `git.exe`, with `/e
 
 | Layer | What | Why it needs no cgo |
 | --- | --- | --- |
-| Window and controls | nsgo, Direct2D / DirectWrite on Windows | COM, user32 and gdi32 reached through `syscall.NewLazyDLL` |
+| Window and controls | Gio (gioui.org), Direct3D 11 via pure-Go syscall bindings | no cgo; the D3D11 backend is reached through Go syscalls |
 | Terminal emulation | govt v0.8.0 | Pure Go; nothing is loaded and nothing crosses a C ABI |
 | Pseudo-console | `kernel32!CreatePseudoConsole` and five more APIs | Hand-written STARTUPINFOEX and attribute lists, pure `syscall` |
 | Tabs, themes, menus, config, MCP | This project; MCP uses the official `modelcontextprotocol/go-sdk` | Pure Go |
 
-Direct dependencies are nsgo, govt, `golang.org/x/sys` and the MCP Go SDK. The dependency graph holds **no `runtime/cgo`**:
+Direct dependencies are Gio, nsgo, govt, `golang.org/x/sys`, `golang.org/x/image` and the MCP Go SDK. The dependency graph holds **no `runtime/cgo`**:
 
 ```console
 $ go list -deps . | grep cgo          # empty
@@ -229,6 +232,7 @@ tools/winshot                 screenshot tool for manual acceptance runs
 | Layer | Command |
 | --- | --- |
 | Everything | `go test -count=1 -p 1 ./...` |
+| Gio window: shortcuts, tabs, menu, settings, theme, wheel | `go test ./internal/app -run TestGio` |
 | Context menu opens, survives a refresh, closes and acts | `go test ./internal/app -run TestContextMenuOpensAndActs` |
 | Selection, middle click, OSC 52 and menu focus | `go test github.com/nsgo-dev/nsgo/base/terminal -run '^TestGerm'` |
 | Settings panel and every control | `go test ./internal/app -run 'TestSettings|TestEverySettingsControl'` |
@@ -263,6 +267,7 @@ code 0 means the whole chain works.
 
 | Component | Version | Licence | Site |
 | --- | --- | --- | --- |
+| [Gio](https://gioui.org) | v0.10.3 | Unlicense OR MIT | https://gioui.org |
 | [govt](https://github.com/mengzhuo/govt) | v0.8.0 | MIT | https://github.com/mengzhuo/govt |
 | [nsgo](https://github.com/nsgo-dev/nsgo) | v0.7.0 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.9.1 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
