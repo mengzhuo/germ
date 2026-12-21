@@ -17,6 +17,7 @@ import (
 	gio "gioui.org/app"
 	gfont "gioui.org/font"
 	"gioui.org/font/gofont"
+	giofontopentype "gioui.org/font/opentype"
 	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
@@ -34,6 +35,31 @@ import (
 
 	"github.com/nsgo-dev/nsgo/base/terminal"
 )
+
+// gioFontFaces is the bundled Go fonts plus a Windows CJK face. Go Mono has no
+// Chinese glyphs; without a fallback Gio renders the whole CJK run as tofu.
+func gioFontFaces() []gfont.FontFace {
+	base := gofont.Collection()
+	out := append([]gfont.FontFace{}, base...)
+	root := os.Getenv("WINDIR")
+	if root == "" {
+		root = os.Getenv("SystemRoot")
+	}
+	if root == "" {
+		return out
+	}
+	for _, name := range []string{"msyh.ttc", "msyh.ttf", "simhei.ttf", "Deng.ttf"} {
+		data, err := os.ReadFile(root + "/Fonts/" + name)
+		if err != nil {
+			continue
+		}
+		faces, err := giofontopentype.ParseCollection(data)
+		if err == nil && len(faces) > 0 {
+			return append(out, faces...)
+		}
+	}
+	return out
+}
 
 type gioState struct {
 	a            *App
@@ -74,7 +100,7 @@ type gioState struct {
 // RunGio opens the Gio-driven window and blocks until it closes.
 func (a *App) RunGio() error {
 	th := material.NewTheme()
-	th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
+	th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(gioFontFaces()))
 	st := &gioState{a: a, th: th}
 	st.filters = gioKeyFilters(&st.keyTag)
 	st.w = new(gio.Window)
@@ -645,23 +671,48 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 	}
 	paint.Fill(gtx.Ops, screenColor(st.snap.Background))
 	for y := 0; y < st.snap.Rows; y++ {
-		x := 0
-		for x < st.snap.Cols {
-			c := st.snap.Cells[y*st.snap.Cols+x]
+		row := st.snap.Cells[y*st.snap.Cols : (y+1)*st.snap.Cols]
+		ypos := float32(top) + float32(y)*st.cellH
+		for x := 0; x < len(row); {
+			c := row[x]
+			if c.Cont {
+				x++
+				continue
+			}
+			if c.Wide {
+				// A wide glyph (CJK, emoji) occupies two terminal columns.
+				left := float32(x) * st.cellW
+				yRel := ypos
+				if c.Selected {
+					paint.FillShape(gtx.Ops, color.NRGBA{R: 48, G: 94, B: 160, A: 255}, clip.Rect{Min: image.Pt(int(left+0.5), int(yRel+0.5)), Max: image.Pt(int(left+2*st.cellW+0.5)+1, int(yRel+st.cellH+0.5)+1)}.Op())
+				} else if c.BG != st.snap.Background {
+					paint.FillShape(gtx.Ops, screenColor(c.BG), clip.Rect{Min: image.Pt(int(left+0.5), int(yRel+0.5)), Max: image.Pt(int(left+2*st.cellW+0.5)+1, int(yRel+st.cellH+0.5)+1)}.Op())
+				}
+				if strings.TrimSpace(c.Text) != "" {
+					off := op.Offset(image.Pt(int(left+0.5), int(yRel+0.5))).Push(gtx.Ops)
+					lbl := material.Label(st.th, unit.Sp(float32(fontSize)), c.Text)
+					lbl.Font = face
+					lbl.Color = screenColor(c.FG)
+					lbl.MaxLines = 1
+					lbl.Layout(gtx)
+					off.Pop()
+				}
+				x += 2
+				continue
+			}
 			text := c.Text
 			fg, bg, selected := c.FG, c.BG, c.Selected
 			start := x
 			x++
-			for x < st.snap.Cols {
-				n := st.snap.Cells[y*st.snap.Cols+x]
-				if n.FG != fg || n.BG != bg || n.Selected != selected {
+			for x < len(row) {
+				n := row[x]
+				if n.Wide || n.Cont || n.FG != fg || n.BG != bg || n.Selected != selected {
 					break
 				}
 				text += n.Text
 				x++
 			}
 			left := float32(start) * st.cellW
-			ypos := float32(top) + float32(y)*st.cellH
 			if selected {
 				paint.FillShape(gtx.Ops, color.NRGBA{R: 48, G: 94, B: 160, A: 255}, clip.Rect{Min: image.Pt(int(left+0.5), int(ypos+0.5)), Max: image.Pt(int(left+float32(x-start)*st.cellW+0.5)+1, int(ypos+st.cellH+0.5)+1)}.Op())
 			} else if bg != st.snap.Background {

@@ -15,6 +15,8 @@ type ScreenCell struct {
 	FG, BG                                                                    ScreenColor
 	Bold, Italic, Underline, Strikethrough, Blink, Faint, Invisible, Overline bool
 	Selected                                                                  bool
+	Wide                                                                      bool // first cell of a two-column character
+	Cont                                                                      bool // continuation (second) cell of a wide character
 }
 
 // ScreenSnapshot is a copy of the terminal viewport, reusable between frames.
@@ -79,7 +81,7 @@ func (t *Terminal) Snapshot(out *ScreenSnapshot) error {
 		if !t.rs.NextRow() {
 			break
 		}
-		t.rs.RowCells()
+		rowCells := t.rs.RowCells()
 		selStart, selEnd, hasSel := t.rs.RowSelection()
 		for x := 0; x < cols; x++ {
 			runeBuf = t.rs.CellGraphemes(x, runeBuf[:0])
@@ -93,7 +95,12 @@ func (t *Terminal) Snapshot(out *ScreenSnapshot) error {
 			if st.Inverse {
 				fg, bg = bg, fg
 			}
-			out.Cells = append(out.Cells, ScreenCell{Text: text, FG: fg, BG: bg, Selected: hasSel && x >= selStart && x <= selEnd,
+			wide, cont := false, false
+			if x < len(rowCells) {
+				wide = rowCells[x].Wide == vt.WideChar
+				cont = rowCells[x].Wide == vt.SpacerTail
+			}
+			out.Cells = append(out.Cells, ScreenCell{Text: text, FG: fg, BG: bg, Selected: hasSel && x >= selStart && x <= selEnd, Wide: wide, Cont: cont,
 				Bold: st.Bold, Italic: st.Italic, Underline: st.Underline != 0,
 				Strikethrough: st.Strikethrough, Blink: st.Blink, Faint: st.Faint,
 				Invisible: st.Invisible, Overline: st.Overline})

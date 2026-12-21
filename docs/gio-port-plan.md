@@ -36,6 +36,11 @@
 
 - Gio 终端现在通过 Terminal.ApplyTheme（调用旧 View 同一个 useTheme 路径）应用 a.lightTheme / a.darkTheme，颜色快照因此跟随主题设置；Appearance=light 用浅色，其余用深色。
 
+## 2026-12-21 14:xx CJK 修复
+
+- 中文方块原因：Gio shaper 用 gofont 的 Go Mono（不含 CJK）且 NoSystemFonts。现在 gioFontFaces() 在 Go fonts 后加载 C:\Windows\Fonts\msyh.ttc（回退 simhei/Deng），Gio 文本 fallback 能取到 Microsoft YaHei。
+- ScreenSnapshot 增加 Wide/Cont；Gio 画宽字符时单个 glyph 占 2 列、跳过 continuation cell，不再把宽字符后的文字按 1 列偏移。新增 TestGioFontFacesCoverChinese / TestGioSnapshotWideCells。
+
 ## 用户现存反馈（先按用户看到的现象记）
 
 1. 快捷键没有了（Gio 窗口里怎么按都没反应/只有少数）
