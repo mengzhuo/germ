@@ -294,7 +294,13 @@ func (st *gioState) handleKeys(gtx layout.Context) {
 			break
 		}
 		ke, ok := ev.(key.Event)
-		if !ok || ke.State != key.Press || term == nil {
+		if !ok || ke.State != key.Press {
+			continue
+		}
+		if st.handleShortcut(ke) {
+			continue
+		}
+		if term == nil {
 			continue
 		}
 		if name := gioKeyName(ke); name != "" {
@@ -310,6 +316,33 @@ func (st *gioState) handleKeys(gtx layout.Context) {
 			term.Send([]byte(ed.Text))
 		}
 	}
+}
+
+func (st *gioState) handleShortcut(e key.Event) bool {
+	if e.Modifiers&key.ModCtrl == 0 {
+		return false
+	}
+	shift := e.Modifiers&key.ModShift != 0
+	name := string(e.Name)
+	switch {
+	case shift && name == "T":
+		st.a.Open()
+		return true
+	case shift && name == "W":
+		st.a.CloseActive()
+		return true
+	case name == string(key.NameTab):
+		if shift {
+			st.a.Cycle(-1)
+		} else {
+			st.a.Cycle(1)
+		}
+		return true
+	case !shift && len(name) == 1 && name[0] >= '1' && name[0] <= '9':
+		st.a.Activate(int(name[0] - '1'))
+		return true
+	}
+	return false
 }
 
 func gioKeyName(e key.Event) string {
