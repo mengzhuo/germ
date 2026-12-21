@@ -125,7 +125,9 @@ func gioEnsureContrast(fg, bg color.NRGBA, want float64) color.NRGBA {
 	return gioMix(fg, target, hi)
 }
 
-// gioThemeFromColors builds the chrome palette from a terminal's own colors.
+// gioThemeFromColors expands a UI seed (background, foreground, accent) into
+// the window's chrome palette. These seeds are UI colors: they do not come
+// from the terminal theme or from a terminal snapshot.
 func gioThemeFromColors(bg, fg, accentSrc color.NRGBA) gioColors {
 	dark := gioluminance(bg) < 0.2
 	to := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
@@ -178,33 +180,15 @@ func gioThemeFromColors(bg, fg, accentSrc color.NRGBA) gioColors {
 	return t
 }
 
+// gioDefaultTheme is the window's own UI theme. It is deliberately separate
+// from the terminal theme: a Ghostty theme changes the terminal cells only,
+// while the chrome (tabs, settings, menus) keeps this neutral light/dark pair.
+// Appearance selects which of the two UI themes is used.
 func gioDefaultTheme(light bool) gioColors {
 	if light {
-		return gioThemeFromColors(gioRGB(0xff, 0xff, 0xff), gioRGB(0x33, 0x33, 0x33), gioRGB(0x04, 0x51, 0xa5))
+		return gioThemeFromColors(gioRGB(0xf4, 0xf5, 0xf7), gioRGB(0x1f, 0x23, 0x28), gioRGB(0x1a, 0x5f, 0xd0))
 	}
-	return gioThemeFromColors(gioRGB(0x1e, 0x1e, 0x1e), gioRGB(0xcc, 0xcc, 0xcc), gioRGB(0x3b, 0x8e, 0xea))
-}
-
-// gioThemeFromSnapshot uses the terminal background, foreground and the ANSI
-// blue as the accent. Falling back to the default pair keeps the first frame
-// (before a snapshot exists) in the same family as the terminal.
-func gioThemeFromSnapshot(snap *terminal.ScreenSnapshot, light bool) gioColors {
-	if snap == nil || snap.Cols == 0 || snap.Rows == 0 {
-		return gioDefaultTheme(light)
-	}
-	bg := gioScreenColor(snap.Background)
-	fg := gioScreenColor(snap.Foreground)
-	accent := gioScreenColor(snap.Palette[4])
-	if gioContrast(accent, bg) < 1.3 {
-		accent = gioScreenColor(snap.Palette[12])
-	}
-	if gioContrast(accent, bg) < 1.3 {
-		accent = gioScreenColor(snap.CursorColor)
-	}
-	if gioContrast(accent, bg) < 1.3 {
-		accent = gioRGB(0x3b, 0x8e, 0xea)
-	}
-	return gioThemeFromColors(bg, fg, accent)
+	return gioThemeFromColors(gioRGB(0x14, 0x17, 0x1c), gioRGB(0xd8, 0xde, 0xe9), gioRGB(0x4d, 0x8d, 0xff))
 }
 
 // gioLight reports whether the window is in its light appearance. "auto"
@@ -235,11 +219,9 @@ func (a *App) gioTerminalTheme(light bool) *terminal.Theme {
 	return terminal.DarkTheme()
 }
 
-// gioColorsFor is the chrome palette for this frame.
+// gioColorsFor is the UI chrome palette for this frame. It depends only on
+// the light/dark appearance, never on the terminal's colors.
 func (st *gioState) gioColorsFor() gioColors {
-	if st.snap.Cols > 0 && st.snap.Rows > 0 {
-		return gioThemeFromSnapshot(&st.snap, st.gioLight())
-	}
 	return gioDefaultTheme(st.gioLight())
 }
 

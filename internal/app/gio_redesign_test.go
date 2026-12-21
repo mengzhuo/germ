@@ -35,7 +35,7 @@ func TestGioThemeTextContrast(t *testing.T) {
 	}
 }
 
-func TestGioThemeFollowsTerminalColors(t *testing.T) {
+func TestGioUIThemeSeedBuildsSurfaces(t *testing.T) {
 	dark := gioThemeFromColors(gioRGB(0x10, 0x12, 0x18), gioRGB(0xd0, 0xd4, 0xdc), gioRGB(0x40, 0x90, 0xff))
 	light := gioThemeFromColors(gioRGB(0xf6, 0xf3, 0xec), gioRGB(0x30, 0x30, 0x30), gioRGB(0x10, 0x50, 0x90))
 	if !dark.dark || light.dark {
@@ -128,5 +128,31 @@ func TestGioTerminalInkUsesTerminalColors(t *testing.T) {
 	}
 	if got := gioTerminalCellInk(c, bg, sel, false); got != want {
 		t.Fatalf("selected ink without SelectionText = %v, want %v", got, want)
+	}
+}
+func TestGioUIThemeIndependentOfTerminalSnapshot(t *testing.T) {
+	st, _ := newGioInputHarness(t)
+	st.a.mu.Lock()
+	st.a.cfg.Appearance = "dark"
+	st.a.mu.Unlock()
+	before := st.gioColorsFor()
+	st.snap = terminal.ScreenSnapshot{
+		Cols: 2, Rows: 1,
+		Background: terminal.ScreenColor{R: 0xfa, G: 0xf0, B: 0xd0},
+		Foreground: terminal.ScreenColor{R: 0x20, G: 0x18, B: 0x10},
+	}
+	st.snap.Palette[4] = terminal.ScreenColor{R: 0xcc, G: 0x22, B: 0x44}
+	if after := st.gioColorsFor(); after != before {
+		t.Fatal("the UI theme changed with the terminal snapshot")
+	}
+	st.a.mu.Lock()
+	st.a.cfg.Appearance = "light"
+	st.a.mu.Unlock()
+	light := st.gioColorsFor()
+	if light == before {
+		t.Fatal("light and dark UI themes are identical")
+	}
+	if before.dark == false || light.dark == true {
+		t.Fatalf("dark flags = %v/%v", before.dark, light.dark)
 	}
 }

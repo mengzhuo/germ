@@ -194,18 +194,19 @@ func (st *gioState) tabButton(gtx layout.Context, tv tabView, index int, active 
 	off := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
 	defer off.Pop()
 	radius := gtx.Dp(unit.Dp(8))
-	topRound := clip.RRect{Rect: image.Rect(0, 0, w, h), NW: radius, NE: radius}
+	// The active tab is a raised UI chip, not a colour sampled from the
+	// terminal: the UI theme and the terminal theme are separate.
 	if active {
-		defer topRound.Push(gtx.Ops).Pop()
-		paint.Fill(gtx.Ops, t.base)
+		defer clip.UniformRRect(image.Rect(0, 0, w, h), radius).Push(gtx.Ops).Pop()
+		paint.Fill(gtx.Ops, t.raised)
 	} else if hovered {
-		defer topRound.Push(gtx.Ops).Pop()
+		defer clip.UniformRRect(image.Rect(0, 0, w, h), radius).Push(gtx.Ops).Pop()
 		paint.Fill(gtx.Ops, t.hover)
 	}
 
 	click.Layout(cgtx, func(gtx layout.Context) layout.Dimensions {
 		if active {
-			gioFillRound(gtx.Ops, image.Rect(12, h-gtx.Dp(unit.Dp(2)), w-12, h), 1, t.accent)
+			gioFillRound(gtx.Ops, image.Rect(12, h-gtx.Dp(unit.Dp(5)), w-12, h-gtx.Dp(unit.Dp(3))), 1, t.accent)
 		}
 		textCol := t.muted
 		weight := gfont.Normal
