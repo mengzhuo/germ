@@ -1,3 +1,5 @@
+> 历史记录：本文的测量横跨 Gio 窗口重写之前与之后。重写前条目引用的 NSGo 窗口层已移除；路径/命令只代表当时的版本。
+
 # 性能与测量
 
 遵守 [go-performance-skills](https://github.com/mengzhuo/go-performance-skills) 的三条铁律：

@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mengzhuo/germ/internal/terminal"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/nsgo-dev/nsgo/base/terminal"
 
 	"github.com/mengzhuo/germ/internal/app"
 	"github.com/mengzhuo/germ/internal/config"
@@ -198,10 +198,10 @@ func TestSessionsEndToEnd(t *testing.T) {
 		Applied bool `json:"applied"`
 	}
 	call(t, cs, "session_zoom", map[string]any{"index": 0, "action": "in"}, &zoom)
-	// A fake session has no live view, so nothing applies, but the call
-	// must work and say so.
-	if zoom.Applied {
-		t.Error("a viewless session applied a zoom")
+	// Gio zooms by changing the window's font size; an existing session
+	// is enough for the call to take effect.
+	if !zoom.Applied {
+		t.Error("session_zoom did not apply")
 	}
 
 	call(t, cs, "session_close", map[string]any{"index": 1}, nil)

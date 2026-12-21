@@ -26,8 +26,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nsgo-dev/nsgo/base/terminal"
-	"github.com/nsgo-dev/nsgo/core"
+	"github.com/mengzhuo/germ/internal/terminal"
 
 	"github.com/mengzhuo/germ/internal/app"
 	"github.com/mengzhuo/germ/internal/config"
@@ -410,14 +409,13 @@ func writeHeapSnapshot(path string) error {
 	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	pool := core.CanvasPoolStats()
 	workingSet, peakWorkingSet, _ := processMemory()
 	f, err := os.Create(path + ".stats")
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	_, err = fmt.Fprintf(f, "heap_alloc=%d\nheap_sys=%d\nheap_idle=%d\nheap_released=%d\nnext_gc=%d\nnum_gc=%d\ntotal_alloc=%d\ngc_cpu_fraction=%g\ncanvas_pool_hits=%d\ncanvas_pool_misses=%d\ncanvas_pool_grow=%d\ncanvas_pool_full=%d\nsys=%d\nheap_inuse=%d\nstack_sys=%d\ngc_sys=%d\nother_sys=%d\nworking_set=%d\npeak_working_set=%d\n",
-		ms.HeapAlloc, ms.HeapSys, ms.HeapIdle, ms.HeapReleased, ms.NextGC, ms.NumGC, ms.TotalAlloc, ms.GCCPUFraction, pool.Hits, pool.Misses, pool.Grow, pool.Full, ms.Sys, ms.HeapInuse, ms.StackSys, ms.GCSys, ms.OtherSys, workingSet, peakWorkingSet)
+	_, err = fmt.Fprintf(f, "heap_alloc=%d\nheap_sys=%d\nheap_idle=%d\nheap_released=%d\nnext_gc=%d\nnum_gc=%d\ntotal_alloc=%d\ngc_cpu_fraction=%g\nsys=%d\nheap_inuse=%d\nstack_sys=%d\ngc_sys=%d\nother_sys=%d\nworking_set=%d\npeak_working_set=%d\n",
+		ms.HeapAlloc, ms.HeapSys, ms.HeapIdle, ms.HeapReleased, ms.NextGC, ms.NumGC, ms.TotalAlloc, ms.GCCPUFraction, ms.Sys, ms.HeapInuse, ms.StackSys, ms.GCSys, ms.OtherSys, workingSet, peakWorkingSet)
 	return err
 }

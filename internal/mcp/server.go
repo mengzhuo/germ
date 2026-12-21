@@ -20,8 +20,8 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/mengzhuo/germ/internal/terminal"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/nsgo-dev/nsgo/base/terminal"
 
 	"github.com/mengzhuo/germ/internal/app"
 	"github.com/mengzhuo/germ/internal/shell"

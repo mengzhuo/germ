@@ -2,8 +2,8 @@
 // of the active one.
 //
 // A session is a govt-emulated terminal running a real shell in a Windows
-// pseudo-console. NSGo provides the window and terminal component, and govt
-// emulates the terminal in pure Go, so Germ builds with CGO_ENABLED=0.
+// pseudo-console. The window and its chrome are Gio; the local terminal
+// package wraps govt and the ConPTY process, so Germ builds with CGO_ENABLED=0.
 package app
 
 import (
@@ -12,14 +12,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-
-	"github.com/nsgo-dev/nsgo/base/terminal"
-	"github.com/nsgo-dev/nsgo/core"
-	"github.com/nsgo-dev/nsgo/ui"
+	"sync/atomic"
 
 	"github.com/mengzhuo/germ/internal/config"
 	"github.com/mengzhuo/germ/internal/messages"
 	"github.com/mengzhuo/germ/internal/shell"
+	"github.com/mengzhuo/germ/internal/terminal"
 )
 
 // Options configure an App.
@@ -59,57 +57,31 @@ type Session interface {
 type App struct {
 	opts Options
 
-	mu      sync.Mutex
-	tabs    []*tab
-	active  int
-	closed  bool
-	started bool
-	// cfg is the settings in effect: opts.Config as the settings panel's
-	// changes leave it. New sessions and rebuilt views read it.
-	cfg config.Config
+	mu     sync.Mutex
+	tabs   []*tab
+	active int
+	closed bool
+	cfg    config.Config
 
-	// lightTheme and darkTheme are the colors the settings name, loaded
-	// once per change: loading one parses a palette.
+	// lightTheme and darkTheme are the terminal colours the settings name,
+	// loaded once per change: loading one parses a palette.
 	lightTheme, darkTheme *terminal.Theme
 	// themeErr is the first theme name that did not load, for the report.
 	themeErr error
 	msgs     messages.Messages
 
-	rev *core.Signal[int]
-	// bodyRev rebuilds the active session view, unlike rev which also redraws
-	// the tab strip; a title or exit notice must not rebuild the terminal.
-	bodyRev *core.Signal[int]
-	// menuOpen survives terminal redraws, whose body rebuilds the menu node.
-	menuOpen *core.Signal[bool]
-	// menuOrigin is the current radial menu's requested click center in surface points.
-	menuOrigin core.Point
-	// menuMods is the modifiers of the click that asked for the menu: a
-	// program that captures the mouse keeps the click unless Shift asks.
-	menuMods core.Modifiers
-	cx       *core.Scope
-	// cfgRev tells the panel's controls their value changed; langRev
-	// rebuilds its words. Neither rebuilds the dialog itself: a session's
-	// title change must not remount an open popup.
-	cfgRev, langRev *core.Signal[int]
-	// settingsOpen, settingsCategory and settingsQuery are the settings
-	// panel's state, built by Root with its scope.
-	settingsOpen     *core.Signal[bool]
-	settingsCategory *core.Signal[string]
-	settingsQuery    *core.Signal[string]
-	// licenseOpen is the About page's open licence box, -1 for none.
-	licenseOpen *core.Signal[int]
-	// cursorImg is the last decoded image cursor.
-	cursorImg cursorImageCache
-
 	fontSource func() []fontFamily
 	fontsOnce  sync.Once
 	fontList   []fontFamily
+
+	// wantSettings is set by remote control (MCP settings_open) and read
+	// on the Gio window's goroutine.
+	wantSettings atomic.Bool
 }
 
 // tab is one session.
 type tab struct {
 	term  Session
-	ref   *terminal.Ref
 	title string
 	// exited records that the program ended, so the tab can say so.
 	exited bool
@@ -134,235 +106,11 @@ func (a *App) version() string {
 // shows once at startup.
 func (a *App) ThemeError() error { return a.themeErr }
 
-// Root builds the window: the tab strip, then the active session, with
-// the settings panel over both.
-func (a *App) Root(cx *core.Scope) core.Node {
-	a.rev = core.NewSignal(cx, 0)
-	a.bodyRev = core.NewSignal(cx, 0)
-	a.menuOpen = core.NewSignal(cx, false)
-	a.cx = cx
-	a.cfgRev = core.NewSignal(cx, 0)
-	a.langRev = core.NewSignal(cx, 0)
-	a.settingsOpen = core.NewSignal(cx, false)
-	a.settingsCategory = core.NewSignal(cx, "")
-	a.settingsQuery = core.NewSignal(cx, "")
-	a.licenseOpen = core.NewSignal(cx, -1)
-	if ap, ok := appearance(a.config().Appearance); ok {
-		cx.SetAppearance(ap)
-	}
-	a.bindKeys(cx)
-	// The window opens with a session already running. NSGo may build the
-	// root more than once, so only the first build starts one.
-	a.mu.Lock()
-	first := !a.started
-	a.started = true
-	a.mu.Unlock()
-	if first {
-		if err := a.open(); err != nil {
-			fmt.Fprintf(os.Stderr, "germ: %v\n", err)
-		}
-	}
-	cx.Cleanup(a.Close)
-
-	colors := ui.ColorsOf(cx)
-	return core.View{
-		Style: core.Style{
-			Direction:  core.Column,
-			Width:      core.Pct(100),
-			Height:     core.Pct(100),
-			Background: cx.Palette().Background,
-			Color:      colors.Text(),
-		},
-		Children: []core.Node{
-			core.Dynamic(configureTitleBar),
-			core.Dynamic(a.tabStrip),
-			core.View{
-				Style:    core.Style{Direction: core.Column, Width: core.Pct(100), FlexGrow: 1, FlexShrink: core.Shrink(1)},
-				Children: []core.Node{core.Dynamic(a.body)},
-			},
-			core.Dynamic(a.settingsOverlay),
-		},
-	}
-}
-
-// menuIsOpen reports the context menu's state; before Root there is no menu.
-func (a *App) menuIsOpen() bool {
-	return a.menuOpen != nil && a.menuOpen.Get()
-}
-
-// setMenuOpen changes the context menu on the root's UI scope.
-func (a *App) setMenuOpen(open bool) {
-	if a.menuOpen == nil {
-		return
-	}
-	wasOpen := a.menuOpen.GetUntracked()
-	a.menuOpen.Set(open)
-	if open || !wasOpen || a.cx == nil {
-		return
-	}
-	// A radial overlay owns focus until its scope is gone. Return it after
-	// that removal, rather than trying to focus through the modal overlay.
-	a.cx.Post(func() {
-		a.mu.Lock()
-		var ref *terminal.Ref
-		if a.active >= 0 && a.active < len(a.tabs) {
-			ref = a.tabs[a.active].ref
-		}
-		a.mu.Unlock()
-		if ref != nil {
-			ref.Focus()
-		}
-	})
-}
-
-func (a *App) setMenuOrigin(point core.Point) {
-	a.mu.Lock()
-	a.menuOrigin = point
-	a.mu.Unlock()
-}
-
-// setMenuModifiers records the modifiers of the click that asked for the menu.
-func (a *App) setMenuModifiers(mods core.Modifiers) {
-	a.mu.Lock()
-	a.menuMods = mods
-	a.mu.Unlock()
-}
-
-// currentMenuModifiers is the last asking click's modifiers.
-func (a *App) currentMenuModifiers() core.Modifiers {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.menuMods
-}
-
-// mouseCaptured reports whether the session's program captures the mouse, so a
-// secondary click belongs to it.
-func (a *App) mouseCaptured(tb *tab) bool {
-	return tb != nil && tb.ref != nil && tb.ref.MouseCaptured()
-}
-
-// menuAllowed reports whether the window's menu may take a secondary click: a
-// program that captures the mouse owns it, and Shift asks for the menu instead,
-// as terminals have always done.
-func (a *App) menuAllowed(tb *tab, mods core.Modifiers) bool {
-	return menuAllowedFor(a.mouseCaptured(tb), mods)
-}
-
-// menuAllowedFor decides a secondary click's owner: a program that captures
-// the mouse keeps it, and Shift asks for the window's menu instead.
-func menuAllowedFor(captured bool, mods core.Modifiers) bool {
-	return !captured || mods.Shift
-}
-
-func (a *App) currentMenuOrigin() core.Point {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.menuOrigin
-}
-
-// bindKeys installs the window's shortcuts. A terminal's own keys, such as
-// copy and paste, belong to its view.
-func (a *App) bindKeys(cx *core.Scope) {
-	cx.OnKey("ctrl+shift+t", a.Open)
-	cx.OnKey("ctrl+shift+w", a.CloseActive)
-	cx.OnKey("ctrl+tab", func() { a.Cycle(1) })
-	cx.OnKey("ctrl+shift+tab", func() { a.Cycle(-1) })
-	for i := 1; i <= 9; i++ {
-		i := i
-		cx.OnKey(fmt.Sprintf("ctrl+%d", i), func() { a.Activate(i - 1) })
-	}
-	cx.OnKey("ctrl+,", a.OpenSettings)
-}
-
-// body shows the active session, or what to do when there is none.
-func (a *App) body(cx *core.Scope) core.Node {
-	a.bodyRev.Get()
-	a.mu.Lock()
-	var tb *tab
-	if a.active >= 0 && a.active < len(a.tabs) {
-		tb = a.tabs[a.active]
-	}
-	a.mu.Unlock()
-
-	// Only the real session has a view; a test's stands for one.
-	var term *terminal.Terminal
-	if tb != nil {
-		term, _ = tb.term.(*terminal.Terminal)
-	}
-	if term == nil {
-		return a.emptyState()
-	}
-	return a.terminalView(tb, term)
-}
-
-// emptyState is the window with no session in it.
-func (a *App) emptyState() core.Node {
-	m := a.messages()
-	return core.View{
-		Style: core.Style{FlexGrow: 1, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 12},
-		Children: []core.Node{
-			core.Text{Content: m.NoSessions, Style: core.Style{FontSize: 15}},
-			ui.Button{Text: m.NewSession, OnPress: a.Open, TestID: "new-session"},
-		},
-	}
-}
-
-// terminalView is the session's view with the typeface, colors, padding and
-// secondary click the settings ask for.
-func (a *App) terminalView(tb *tab, term *terminal.Terminal) core.Node {
-	cfg := a.config()
-	view := terminal.View{
-		Terminal: term,
-		Ref:      tb.ref,
-		// Focus only as the view mounts. Reading menuOpen here would rebuild
-		// the view and revoke its asynchronous paste on every menu toggle.
-		AutoFocus:       true,
-		Font:            font(cfg.Font),
-		LetterSpacing:   core.Points(cfg.Font.LetterSpacing),
-		LineSpacing:     core.Points(cfg.Font.LineSpacing),
-		Theme:           a.lightTheme,
-		DarkTheme:       a.darkTheme,
-		Padding:         padding(cfg.Padding),
-		MinimumContrast: cfg.MinimumContrast,
-		Glow:            float32(cfg.Glow) / 100,
-		RedrawRate:      cfg.RedrawRate,
-		HideIndicator:   cfg.HideScrollbar,
-		CopyOnSelect:    cfg.CopyOnSelect,
-		// OSC 52 lets tmux, vim and remote programs copy through Germ.
-		AllowClipboardWrite: cfg.ClipboardWrite,
-		MiddleClickAction:   middleClick(cfg.MiddleClick),
-		WheelSpeed:          wheelSpeed(cfg.WheelSpeed),
-		WheelInvert:         wheelInvert(cfg.WheelDirection),
-		CursorImage:         a.cursorImage(cfg.CursorImage),
-		// Germ is a desktop window: the touch key bar belongs to phones.
-		NoKeyBar: true,
-		Style:    core.Style{Width: core.Pct(100), FlexGrow: 1, FlexShrink: core.Shrink(1)},
-		Keybinds: []terminal.Keybind{
-			{Key: "ctrl+shift+c", Action: terminal.CopyToClipboard},
-			{Key: "ctrl+shift+v", Action: terminal.PasteFromClipboard},
-			// Git Bash and MinTTY habits, and what Windows users reach for.
-			{Key: "ctrl+insert", Action: terminal.CopyToClipboard},
-			{Key: "shift+insert", Action: terminal.PasteFromClipboard},
-		},
-		TestID: "terminal",
-	}
-	// With "menu", Germ shows its own menu, which carries the session's
-	// actions too, so the view leaves the click alone.
-	if cfg.RightClick == "menu" || cfg.RightClick == "" {
-		view.RightClickAction = terminal.RightClickIgnore
-		view.Style = core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0)}
-		return a.menu(tb, view)
-	}
-	view.RightClickAction = rightClick(cfg.RightClick)
-	return view
-}
-
-// Open starts a session, shows it and asks for a frame.
+// Open starts a session and shows it.
 func (a *App) Open() {
 	if err := a.open(); err != nil {
 		fmt.Fprintf(os.Stderr, "germ: %v\n", err)
 	}
-	a.notify()
 }
 
 // open starts a session and makes it the active one.
@@ -379,7 +127,7 @@ func (a *App) open() error {
 		create = func(o terminal.Options) (Session, error) { return terminal.New(o) }
 	}
 	cfg := a.config()
-	tb := &tab{ref: &terminal.Ref{}}
+	tb := &tab{}
 	term, err := create(terminal.Options{
 		Command:        append([]string{a.opts.Shell.Path}, a.opts.Shell.Args...),
 		Dir:            a.opts.Dir,
@@ -404,7 +152,6 @@ func (a *App) open() error {
 	a.tabs = append(a.tabs, tb)
 	a.active = len(a.tabs) - 1
 	a.mu.Unlock()
-	a.setMenuOpen(false)
 	return nil
 }
 
@@ -430,8 +177,6 @@ func (a *App) Activate(index int) {
 	}
 	a.active = index
 	a.mu.Unlock()
-	a.setMenuOpen(false)
-	a.notify()
 }
 
 // Cycle moves the active session by delta, wrapping around.
@@ -444,8 +189,6 @@ func (a *App) Cycle(delta int) {
 	}
 	a.active = ((a.active+delta)%n + n) % n
 	a.mu.Unlock()
-	a.setMenuOpen(false)
-	a.notify()
 }
 
 // Close ends every session. The window calls it as it goes away.
@@ -461,10 +204,33 @@ func (a *App) Close() {
 	a.active = -1
 	a.mu.Unlock()
 
-	a.setMenuOpen(false)
 	for _, tb := range tabs {
 		tb.term.Close()
 	}
+}
+
+// closeAt closes exactly index and preserves the active session when an
+// earlier inactive tab disappears. Closing the active tab selects its neighbour.
+func (a *App) closeAt(index int) error {
+	a.mu.Lock()
+	if index < 0 || index >= len(a.tabs) {
+		a.mu.Unlock()
+		return fmt.Errorf("no session %d", index)
+	}
+	tb := a.tabs[index]
+	copy(a.tabs[index:], a.tabs[index+1:])
+	a.tabs[len(a.tabs)-1] = nil
+	a.tabs = a.tabs[:len(a.tabs)-1]
+	switch {
+	case len(a.tabs) == 0:
+		a.active = -1
+	case index < a.active:
+		a.active--
+	case index == a.active && a.active >= len(a.tabs):
+		a.active = len(a.tabs) - 1
+	}
+	a.mu.Unlock()
+	return tb.term.Close()
 }
 
 // env is the environment every session gets: the app's additions, then the
@@ -483,7 +249,6 @@ func (a *App) setTitle(tb *tab, title string) {
 	}
 	tb.title = title
 	a.mu.Unlock()
-	a.notifyTabs()
 }
 
 // setExited records that a session's program ended.
@@ -495,30 +260,6 @@ func (a *App) setExited(tb *tab) {
 	}
 	tb.exited = true
 	a.mu.Unlock()
-	a.notifyTabs()
-}
-
-// notify asks the engine for a frame after a change made on another
-// goroutine. The tab strip and the session view both redraw.
-func (a *App) notify() { a.notifyView(true) }
-
-// notifyTabs redraws the tab strip alone: a session title or exit notice
-// must not rebuild the terminal view and lose its canvas buffers.
-func (a *App) notifyTabs() { a.notifyView(false) }
-
-func (a *App) notifyView(rebuildBody bool) {
-	a.mu.Lock()
-	cx, rev, bodyRev := a.cx, a.rev, a.bodyRev
-	a.mu.Unlock()
-	if cx == nil || rev == nil {
-		return
-	}
-	cx.Post(func() {
-		rev.Update(func(n int) int { return n + 1 })
-		if rebuildBody && bodyRev != nil {
-			bodyRev.Update(func(n int) int { return n + 1 })
-		}
-	})
 }
 
 // tabView is what the strip draws for a session.
@@ -590,3 +331,8 @@ func (a *App) snapshot() ([]tabView, int) {
 	}
 	return out, a.active
 }
+
+// OpenSettings asks the Gio window to show its settings dialog. Remote
+// control runs on another goroutine, so the request is a flag the frame
+// loop consumes.
+func (a *App) OpenSettings() { a.wantSettings.Store(true) }

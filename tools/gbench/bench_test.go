@@ -27,7 +27,7 @@ func payload(lines int) []byte {
 }
 
 // scrollbackRows is the adapter's byte-budget conversion (see
-// vendor/github.com/nsgo-dev/nsgo/base/terminal/internal/vt).
+// internal/terminal/internal/vt).
 func scrollbackRows(bytes, cols int) int {
 	return max(bytes/(cols*cellBytes), 1)
 }

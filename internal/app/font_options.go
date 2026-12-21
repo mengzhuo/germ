@@ -2,8 +2,7 @@ package app
 
 import (
 	"github.com/mengzhuo/germ/internal/messages"
-	"github.com/nsgo-dev/nsgo/core"
-	"github.com/nsgo-dev/nsgo/ui"
+	ui "github.com/mengzhuo/germ/internal/settingsui"
 )
 
 // fonts enumerates once per window; tests replace fontSource before this call.
@@ -34,14 +33,6 @@ func makeFontOptions(found []fontFamily, current string, m messages.SettingsText
 			Value: family.name,
 			Label: family.name,
 			Group: group,
-			Leading: core.Text{
-				Content:  "Ag 中文 0oO1lI",
-				MaxLines: 1,
-				Style: core.Style{
-					FontFamily: family.name,
-					FontSize:   13,
-				},
-			},
 		})
 	}
 	return options

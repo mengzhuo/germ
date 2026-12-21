@@ -34,11 +34,6 @@ jobs:
         # and package-level parallelism starves them into timeouts.
         run: go test -count=1 -p 1 ./...
 
-      - name: Vendored terminal tests
-        run: go test -count=1 github.com/nsgo-dev/nsgo/base/terminal
-
-      - name: Hidden-window resize tests
-        run: go test -count=1 -tags nsgotest github.com/nsgo-dev/nsgo/internal/platform/windows -run 'TestGerm'
 
       - name: No cgo in the dependency graph
         run: |
@@ -47,7 +42,7 @@ jobs:
           Write-Output 'no runtime/cgo'
 
       - name: Package
-        run: go tool nsgo build -target windows_x64 -installers=false
+        run: cmd /c build.cmd
 
       - name: Self-check (headless)
         run: |

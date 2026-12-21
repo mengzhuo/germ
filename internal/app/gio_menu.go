@@ -82,8 +82,7 @@ func (st *gioState) activateGioMenu(i int, gtx layout.Context) {
 	}
 }
 
-// drawMenu paints the list context menu. The radial menu still has its own
-// geometry state machine in menu_radial.go (nsgo-only for now).
+// drawMenu paints the Gio list context menu.
 func (st *gioState) drawMenu(gtx layout.Context) {
 	if !st.menuOpen || len(st.menuActions) == 0 {
 		return

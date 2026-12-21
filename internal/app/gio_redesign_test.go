@@ -14,7 +14,7 @@ import (
 	"gioui.org/unit"
 
 	"github.com/mengzhuo/germ/internal/config"
-	"github.com/nsgo-dev/nsgo/base/terminal"
+	"github.com/mengzhuo/germ/internal/terminal"
 )
 
 func TestGioThemeTextContrast(t *testing.T) {

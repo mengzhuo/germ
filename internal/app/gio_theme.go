@@ -18,7 +18,7 @@ import (
 	"gioui.org/unit"
 	"gioui.org/widget/material"
 
-	"github.com/nsgo-dev/nsgo/base/terminal"
+	"github.com/mengzhuo/germ/internal/terminal"
 )
 
 // gioColors is the chrome palette. base is the terminal background and the
@@ -205,7 +205,7 @@ func (st *gioState) gioLight() bool {
 
 // gioTerminalTheme is the theme the terminal should use for the current
 // appearance. An unset configured theme falls back to the default light or
-// dark palette, exactly as the nsgo terminal view did.
+// dark palette.
 func (a *App) gioTerminalTheme(light bool) *terminal.Theme {
 	if light {
 		if a.lightTheme != nil {

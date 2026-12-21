@@ -3,8 +3,7 @@ package app
 import (
 	"embed"
 
-	"github.com/nsgo-dev/nsgo/core"
-	"github.com/nsgo-dev/nsgo/ui"
+	"github.com/mengzhuo/germ/internal/settingsui"
 )
 
 // licenseFiles are the licence texts Germ ships: each component's own, as
@@ -27,6 +26,7 @@ func licenseText(name string) string {
 var licenseTexts = []struct {
 	ID, Title, File string
 }{
+	{"gio", "Gio", "gio.txt"},
 	{"apache", "Apache-2.0", "apache-2.0.txt"},
 	{"mit", "MIT", "mit.txt"},
 	{"mcp", "modelcontextprotocol/go-sdk", "mcp.txt"},
@@ -36,32 +36,16 @@ var licenseTexts = []struct {
 
 // licenseTextItems makes the boxes, one open at a time: the licence's own
 // text in a code block, headed by its name.
-func (a *App) licenseTextItems() []ui.SettingsItem {
-	items := make([]ui.SettingsItem, 0, len(licenseTexts))
-	for i, t := range licenseTexts {
-		index := i
+func (a *App) licenseTextItems() []settingsui.SettingsItem {
+	items := make([]settingsui.SettingsItem, 0, len(licenseTexts))
+	for _, t := range licenseTexts {
 		text := licenseText(t.File)
 		if text == "" {
 			continue
 		}
-		items = append(items, ui.SettingsItem{
+		items = append(items, settingsui.SettingsItem{
 			ID: "text-" + t.ID, Title: t.Title,
-			Content: ui.Collapsible{
-				Text: t.Title,
-				Open: func() bool { return a.licenseOpen != nil && a.licenseOpen.Get() == index },
-				OnOpenChange: func(open bool) {
-					if a.licenseOpen == nil {
-						return
-					}
-					a.licenseOpen.Set(-1)
-					if open {
-						a.licenseOpen.Set(index)
-					}
-				},
-				TestID: "license-text-" + t.ID,
-				Content: core.Input{DefaultValue: text, Readonly: true, Multiline: true, HideCaret: true,
-					Style: ui.TypeCode.Merge(core.Style{Padding: core.All(8), Height: core.Pt(260)})},
-			},
+			Content: settingsui.Collapsible{Text: t.Title, Body: text, TestID: "license-text-" + t.ID},
 		})
 	}
 	return items

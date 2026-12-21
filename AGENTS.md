@@ -5,10 +5,8 @@
 
 ## 一、这是什么，以及三条硬约束
 
-Germ 是用 [nsgo](https://github.com/nsgo-dev/nsgo) 写的 Windows 终端：govt 的纯 Go 仿真核心 + ConPTY，
-用来替代 Git Bash（MinTTY + MSYS2 bash）。
-
-改代码前请先接受这三条，违反任何一条都会被回退：
+Germ 是一个 Windows 终端：窗口用 Gio，终端引擎在 `internal/terminal`（govt 的纯 Go 仿真核心 +
+ConPTY），用来替代 Git Bash（MinTTY + MSYS2 bash）。
 
 1. **`CGO_ENABLED=0` 是项目前提**。引入任何需要 cgo 的依赖（或自己写 `import "C"`）等于取消这个项目的意义。
    验证：`go list -deps . | grep cgo` 必须是空。
@@ -24,15 +22,13 @@ Germ 是用 [nsgo](https://github.com/nsgo-dev/nsgo) 写的 Windows 终端：gov
 | `.\build.cmd` | Windows 默认 | 批处理不受执行策略限制 |
 | `bash build.sh` | Git Bash / MSYS | |
 | `powershell -ExecutionPolicy Bypass -File build.ps1` | 想用 PS 时 | 默认策略是 Restricted，不带 Bypass 一定失败 |
-| `go tool nsgo build` | 出安装包 | 写 `dist/`，含 `setup.exe` |
 
-三个构建脚本做同样两件事，改动时请同步：
+三个构建脚本做同样的事，改动时请同步：
 
-1. `CGO_ENABLED=0` + `-trimpath -s -w`；
-2. 注入应用标识 `-X github.com/nsgo-dev/nsgo/core.appName=Germ` 等四项（与 `nsgo.yaml` 保持一致）。
-   缺了它引擎会按 `default` 建数据目录，窗口标题也会变成 `NSGo`；
+1. 设 `CGO_ENABLED=0`；
+2. `go build -trimpath -ldflags "-s -w -H=windowsgui"`，产物写到 `dist/Germ-0.3.0-windows_<arch>/Germ.exe`，再复制成 `germ.exe`。
 
-**不要给用户手写 `go build -o germ.exe .` 的交付指令**——那样会绕过 nsgo.yaml 的标识、图标与打包。
+`germ_windows_amd64.syso` 是链接进 exe 的图标/版本资源/manifest（amd64）。它不含任何 NSGo 代码。
 
 ## 三、运行与自检（全部不开窗口）
 
@@ -53,12 +49,16 @@ Germ 是用 [nsgo](https://github.com/nsgo-dev/nsgo) 写的 Windows 终端：gov
 main.go                    命令行、配置、启动窗口；-lib/-themes/-selfcheck/-dump-config/-mcp
 internal/shell             发现 Git/MSYS2/PowerShell/cmd/WSL，构造 MSYSTEM 等环境
 internal/shell/probe.go    自动选择时试运行 bash（无窗口、立即退出），都不能跑则退回 cmd
-internal/app               标签页状态机、视图树、右键菜单、键位；Session 接口可注入假会话
-internal/app/menu*.go      共享动作注册表、列表/圆形菜单、几何物理、设置编辑器
-internal/app/options.go    设置 → nsgo 的字体/主题/光标/内边距/右键动作；styled 菜单与受控打开状态
-internal/app/fonts*.go     系统字体枚举、等宽分组与选择器选项；失败退回文本输入
-internal/app/settings.go   设置面板；控件经 cfgRev 响应式读值，面板只在语言变化时重建（会话标题变化不得重建面板，否则弹层被销毁）
+internal/app               Gio 窗口、标签页状态机、输入路由、菜单、设置面板、键位；Session 可注入假会话
+internal/app/gio_*.go      Gio 绘制 / 输入 / 菜单 / 设置 / 终端渲染 / 主题 / 预览测试
+internal/app/settings.go   设置元数据：分类、行、控件描述（models 在 internal/settingsui）
+internal/app/options.go    设置到 terminal 的映射（主题、光标、滚轮）
+internal/app/fonts*.go     系统字体枚举、等宽分组与选择器选项
 internal/app/remote.go     外部控制器的会话与设置操作；MCP 协议层只做参数转换
+internal/terminal          终端引擎：govt wrap、ConPTY、snapshot、主题、选区；Gio 无 UI 依赖
+internal/terminal/internal/vt    govt 到终端 API 的适配
+internal/terminal/internal/pty   Windows 伪终端（STARTUPINFOEX / CreatePseudoConsole）
+internal/settingsui        设置元数据模型（分类、组、行、控件描述）
 internal/mcp               回环 MCP 服务、每次运行随机令牌、端点文件、stdio 桥接
 internal/config            JSON 设置；未知值自愈（Normalize）
 internal/messages          界面文案 en / zh
@@ -75,29 +75,24 @@ docs/                      architecture / gitbash / performance
 | 层 | 命令 | 说明 |
 | --- | --- | --- |
 | 单元 | `go test ./...` | 配置自愈、发现顺序、映射、标签命名、消息解析 |
-| 菜单端到端 | `go test ./internal/app -run TestContextMenuOpensAndActs` | nsgotest 无窗口引擎：右键 → 10 项 → 标题刷新仍在 → Escape → 再次打开 → 新建标签页 → `tab-1` 且菜单关闭 |
-| 圆形菜单 | `go test ./internal/app -run 'TestRadial|TestContextMenuOpensAndActs'` | 几何、四边四角、极端窗口、固定圆心可见弧形（边中半圆、角落四分之一圆）、键盘/鼠标、真实终端生命周期，全部无窗口 |
-| 菜单设置与外部控制 | `go test ./internal/app -run 'TestMenuSettings|TestApplyConfigPatch'` | 大小、隐藏、排序、恢复默认、patch 回读与持久化 |
-| MCP 全链路 | `go test ./internal/mcp -v` | 假会话 + 真实回环连接：12 个工具、设置持久化、坏令牌拒绝、stdio 桥接 |
+| Gio 窗口 | `go test ./internal/app -run TestGio` | input router 驱动窗口状态：快捷键、标签、菜单、设置、主题、滚轮 |
+| Gio 外观预览 | `GERM_UI_PREVIEW=1 go test -tags uipreview ./internal/app -run TestUIPreview` | D3D11 headless，渲染 PNG |
+| MCP 全链路 | `go test ./internal/mcp -v` | 假会话 + 真实回环连接：工具、设置持久化、坏令牌拒绝、stdio 桥接 |
 | 进程链路 | `./germ.exe -selfcheck` | ConPTY + VT + 键盘 |
 
 - UI 断言用 testid：`id:terminal`、`germ-menu-copy`、`tab-0`、`new-tab`。
 - 窗口状态机用 `Options.Open` 注入 `fakeSession`，不启进程、不需要引擎。
-- 需要真实终端视图的 UI 测试会起一个 `cmd.exe`（headless，无窗口）；仿真器不可用时自动 `t.Skip`。
 - 像素外观只能人眼验：`go run ./tools/winshot -title Germ -out shot.png`，**只在用户要求时跑**。
 
 ## 六、约定
 
 - **注释与标识符英文**；`README.md` 是英文主文档，`README.zh-CN.md` 是它的中文版（两份要互相同步），`docs/` 中文。新概念要先能一句话说清。
-- 错误一律 `germ: ` 前缀、写 stderr、一次说清"怎么办"（例：仿真器加载失败的三种修法）。
+- 错误一律 `germ: ` 前缀、写 stderr、一次说清"怎么办"。
 - 配置**未知值自愈**：枚举值回默认、数字夹回范围、坏 JSON 只报错不覆盖默认。
   不要因为一个字段写错就拒绝启动。
-- 新增一个设置要同时改五处，漏一处就算没做完：`config` 结构 → `Normalize` → `app/options.go` 映射
-  → 测试 → README 字段表。菜单相关新字段还必须覆盖 README 完整 JSON 示例、
-  `menu_settings_test.go` 和 `remote_test.go`；菜单 ID 必须同时存在于 `config` 默认表和 `menuAction` 注册表。
+- 新增一个设置要同时改：`config` 结构 → `Normalize` → `settings.go` 元数据 → Gio 控件/映射 → 测试 → README 字段表。
 - 依赖政策：stdlib → `golang.org/x` → 第三方。新依赖要写清维护度、体积、是否需要 cgo、许可证。
-  能不加就不加。MCP 使用直接依赖 `github.com/modelcontextprotocol/go-sdk v1.9.1`：MCP 官方项目维护，
-  源码模块约 3 MB，纯 Go、不需要 cgo；许可证处于 MIT → Apache-2.0 过渡，以其模块内 `LICENSE` 为准。
+  能不加就不加。MCP 使用直接依赖 `github.com/modelcontextprotocol/go-sdk v1.9.1`：纯 Go、不需要 cgo。
 - 性能：**先测量再改**（[go-performance-skills](https://github.com/mengzhuo/go-performance-skills) 的三条铁律）。
   没有数字的"更快"不要提；基线、证据、改动、复测写进 `docs/performance.md`，未测项要标注"未测"。
 
@@ -105,15 +100,13 @@ docs/                      architecture / gitbash / performance
 
 - **PowerShell 执行策略**：客户端 Windows 默认 Restricted，`powershell -File build.ps1` 会在读取脚本前被拒绝。
   用 `.\build.cmd`，或 `-ExecutionPolicy Bypass`。
-- **裸 `go build` 没有应用标识**：日志里会出现 `mkdir ...\Local\default: Access is denied`，窗口标题变成 `NSGo`。
 - **受限令牌下 MSYS2 的 bash 起不来**：`NtCreateDirectoryObject(...msys-2.0S5...): 0xC0000022` 或
   `couldn't create signal pipe, Win32 error 5`。**先直接用同一个 bash.exe 跑一遍**：
   如果同样失败，就是环境问题，不要去改 ConPTY 代码。
 - **PowerShell 5.1 中文版**：一条本地化错误会以 OEM 代码页字节混进 UTF-8 流，屏幕上行首出现 `ưm` 之类乱码。
   不是解析器的问题；给会话设 `[Console]::OutputEncoding` 或改用 pwsh。
-- **模块缓存不可写**：把 `GOMODCACHE` / `GOCACHE` 指到仓库内（`.gomodcache` / `.gocache`，已 gitignore），
-  命令形如 `export GOMODCACHE="<abs>/.gomodcache" GOCACHE="<abs>/.gocache" GOSUMDB=off`。
-  注意必须是绝对路径（Windows 风格），相对路径 Go 会拒绝。
+- **模块缓存不可写**：把 `GOCACHE` 指到仓库内（`.gocache`，已 gitignore），例如 `$env:GOCACHE = (Join-Path (Get-Location) '.gocache')`。
+  不要随意设 `GOMODCACHE`（会破坏 Go toolchain 解析）。
 
 ## 八、提交前检查
 
@@ -122,7 +115,7 @@ go vet ./...
 go test ./...
 ./germ.exe -lib            # 打印 govt v… 与 loads
 ./germ.exe -selfcheck      # exit 0
-go tool nsgo build         # 打包通过
+.\build.cmd                # 打包通过
 ```
 
 外加：README 与实际行为一致；性能数字有出处；提交里没有 `dist/`、`*.exe`、`.gomodcache`。

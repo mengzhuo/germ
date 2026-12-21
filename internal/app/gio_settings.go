@@ -18,7 +18,7 @@ import (
 	"gioui.org/unit"
 	"gioui.org/widget"
 
-	"github.com/nsgo-dev/nsgo/ui"
+	ui "github.com/mengzhuo/germ/internal/settingsui"
 )
 
 type gioSettings struct {
@@ -190,7 +190,7 @@ func (st *gioState) gioSettingsGeometry(gtx layout.Context, mainL, mainR int) gi
 }
 
 // drawGioSettings paints the settings dialog and, on top of it, the open
-// select picker. It is the Gio equivalent of the old nsgo dialog.
+// select picker.
 func (st *gioState) drawGioSettings(gtx layout.Context) {
 	s := st.settings
 	if s == nil || len(s.cats) == 0 {

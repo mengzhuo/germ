@@ -16,8 +16,9 @@ Germ draws its window and controls with [Gio](https://gioui.org), interprets VT 
 core of [govt](https://github.com/mengzhuo/govt) v0.8.0, and runs your bash through Windows' ConPTY. There is no C
 anywhere in the chain: built with `CGO_ENABLED=0`, it ships as a single exe and needs no Ghostty DLL.
 
-The window layer is the Gio port (`app.RunGio`, `gioui.org/app.Window`). The NSGo module is still vendored
-for its terminal-state wrapper around govt and for the shared settings metadata, not for the window.
+The window, controls and renderer are Gio (`app.RunGio`, `gioui.org/app.Window`). The terminal engine
+lives in `internal/terminal`, a local package derived from the Apache-2.0 NSGo terminal package (see
+`internal/terminal/NOTICE.md`). Nothing outside this repository is needed to build or run Germ.
 
 ![The Germ window](docs/screenshot.png)
 
@@ -47,7 +48,7 @@ It is still **real bash**: it launches the `bash.exe` beside `git.exe`, with `/e
 | Pseudo-console | `kernel32!CreatePseudoConsole` and five more APIs | Hand-written STARTUPINFOEX and attribute lists, pure `syscall` |
 | Tabs, themes, menus, config, MCP | This project; MCP uses the official `modelcontextprotocol/go-sdk` | Pure Go |
 
-Direct dependencies are Gio, nsgo, govt, `golang.org/x/sys`, `golang.org/x/image` and the MCP Go SDK. The dependency graph holds **no `runtime/cgo`**:
+Direct dependencies are Gio, govt, `golang.org/x/sys`, `golang.org/x/image` and the MCP Go SDK. The dependency graph holds **no `runtime/cgo`**:
 
 ```console
 $ go list -deps . | grep cgo          # empty
@@ -56,7 +57,7 @@ $ CGO_ENABLED=0 go build ./...        # passes
 
 > The govt backend is experimental: no Kitty graphics, and state mirroring is not Ghostty's full one. Ghostty is
 > still the source of the theme set and its file format. The vendored govt is v0.8.0 plus `CursorVisibility`
-> callback plumbing, and nsgo carries the pure-Go terminal backend plus local patches for the configured
+> callback plumbing, and `internal/terminal` carries the pure-Go terminal engine plus local patches for the configured
 > frame-rate cap, burst coalescing, and keeping the last settled cursor when a synchronized frame ends just after
 > showing it until ConPTY delivers the rest of its tail (at most 60 ms), and recovering Control or Alt shortcuts
 > that a Windows input method marks `VK_PROCESSKEY`. A link pressed with Control still opens when a TUI repaints
@@ -65,8 +66,7 @@ $ CGO_ENABLED=0 go build ./...        # passes
 
 ## Installation
 
-Germ is built from source: its vendored nsgo carries the pure-Go terminal backend, so `go install` is not the
-supported path (it would fetch the unpatched module). Clone and build:
+Germ is built from source with the vendored dependencies. Clone and build:
 
 ```powershell
 git clone https://github.com/mengzhuo/germ.git; cd germ
@@ -95,7 +95,7 @@ bash build.sh              # the same script for Git Bash / MSYS
 .\germ.exe -themes         # 617 Ghostty theme names to pick from
 .\germ.exe                 # open the window
 
-go tool nsgo build         # package into dist/Germ-0.1.0-windows_x64/
+The build script writes dist/Germ-0.3.0-windows_<arch>/Germ.exe and copies it to germ.exe.
 ```
 
 > **Why `.cmd` and not `.ps1`**: a fresh Windows defaults to the Restricted execution policy, so
@@ -220,7 +220,9 @@ is never probed or silently replaced.
 ```
 main.go                       command line, settings, window and the MCP server
 internal/shell                shell discovery and the environment
-internal/app                  the window: tabs, terminal view, context menu, settings, keys
+internal/app                  the Gio window: tabs, terminal view, context menu, settings, keys
+internal/terminal            the terminal engine: govt wrapper, ConPTY, snapshots, themes
+internal/settingsui           the settings metadata model (categories, rows, control descriptors)
 internal/mcp                  loopback MCP server, token, endpoint file, stdio bridge
 internal/config               JSON settings that heal themselves
 internal/selfcheck            headless end-to-end probe (-selfcheck)
@@ -233,35 +235,28 @@ tools/winshot                 screenshot tool for manual acceptance runs
 | --- | --- |
 | Everything | `go test -count=1 -p 1 ./...` |
 | Gio window: shortcuts, tabs, menu, settings, theme, wheel | `go test ./internal/app -run TestGio` |
-| Context menu opens, survives a refresh, closes and acts | `go test ./internal/app -run TestContextMenuOpensAndActs` |
-| Selection, middle click, OSC 52 and menu focus | `go test github.com/nsgo-dev/nsgo/base/terminal -run '^TestGerm'` |
-| Settings panel and every control | `go test ./internal/app -run 'TestSettings|TestEverySettingsControl'` |
 | MCP tools and the stdio bridge | `go test ./internal/mcp -v` |
-| Maximizing a real hidden window resizes the grid | `go test -tags nsgotest github.com/nsgo-dev/nsgo/internal/platform/windows -run TestGermMaximize` |
 | Emulator + ConPTY + keyboard | `.\germ.exe -selfcheck` |
 
-Run the full suite with `-p 1`: `internal/app`, `internal/selfcheck` and `internal/mcp` all start real
-processes, and package-level parallelism starves those sessions into timeouts (`TestContextMenuOpensAndActs`
-fails at 15 s in a full run and passes in 0.3 s alone).
+The Gio tests drive the real window state with an input router and no window: tab clicks, focus
+and shortcuts, the context menu, the select picker, theme contrast, wheel direction and more.
+`GERM_UI_PREVIEW=1 go test -tags uipreview ./internal/app -run TestUIPreview -v` renders every
+screen to PNG through Gio's D3D11 headless backend (see [docs/ui-design.md](docs/ui-design.md)).
 
-The context-menu test runs in the windowless engine with a real session and both menu styles, so CI runs it.
-`-selfcheck` starts a real shell in the background, types, waits for the echo and exits, creating no view; exit
-code 0 means the whole chain works.
-
+`-selfcheck` starts a real shell in the background, types, waits for the echo and exits, creating
+no view; exit code 0 means the whole chain works. Run the full suite with `-p 1`: several tests
+start real processes and package-level parallelism starves them into timeouts.
 ## Known issues
 
 - **`>|govt 0.8.0` on a shell's command line**: the terminal's answer to an XTVERSION query is a DCS sequence, and
   line editors such as zsh's ZLE do not parse DCS, so the tail is left as typed text if the asker exits first.
   No program recognises the name, so Germ does not answer by default; `GERM_XTVERSION=on` restores it.
-- **`the app's directory could not be made: ...\Local\default`**: a bare `go build` has no app identity, so the
-  engine falls back to `default`. `build.cmd` and `go tool nsgo build` inject `dev.germ.terminal`; a machine that
-  refuses `%LocalAppData%` still opens the window with only this warning.
 - **In a restricted sandbox** Git for Windows and MSYS2 bash may not start (`0xC0000022`). That is not Germ: the
   same `bash.exe` fails on its own, while `cmd.exe`, PowerShell and other bash builds work.
 - **PowerShell 5.1 on a zh-CN console** can leak one localised message as OEM bytes into the UTF-8 stream, which
   makes the selfcheck judge that shell failed; PowerShell 7 and `cmd.exe` are unaffected.
-- Packaging builds arm64 and x64; set `build.targets` in `nsgo.yaml` to `[windows_x64]` for x64 only.
-- Not done yet: window-size memory, split panes, dragging tabs, SSH sessions (nsgo's `Options.Conn` supports them).
+- The build scripts build the host architecture. The embedded icon resource is present for amd64.
+- Not done yet: window-size memory, split panes, dragging tabs, SSH sessions.
 
 ## Credits and licence
 
@@ -269,10 +264,12 @@ code 0 means the whole chain works.
 | --- | --- | --- | --- |
 | [Gio](https://gioui.org) | v0.10.3 | Unlicense OR MIT | https://gioui.org |
 | [govt](https://github.com/mengzhuo/govt) | v0.8.0 | MIT | https://github.com/mengzhuo/govt |
-| [nsgo](https://github.com/nsgo-dev/nsgo) | v0.7.0 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.9.1 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
 | [Ghostty](https://ghostty.org) (theme set and format) | bundled | MIT | https://ghostty.org |
 | [Lucide](https://lucide.dev) (icons) | bundled | ISC | https://lucide.dev |
+
+The terminal engine in `internal/terminal` is derived from NSGo's terminal package (Apache-2.0); its notice is
+kept in `internal/terminal/NOTICE.md` and the licence text in `internal/app/licenses/apache-2.0.txt`.
 
 The performance method comes from [mengzhuo/go-performance-skills](https://github.com/mengzhuo/go-performance-skills).
 

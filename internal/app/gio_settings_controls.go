@@ -15,8 +15,7 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 
-	"github.com/nsgo-dev/nsgo/core"
-	"github.com/nsgo-dev/nsgo/ui"
+	ui "github.com/mengzhuo/germ/internal/settingsui"
 
 	"github.com/mengzhuo/germ/internal/config"
 )
@@ -91,7 +90,7 @@ func gioSettingControlHeight(gtx layout.Context, it ui.SettingsItem) int {
 		return dp(32)
 	case ui.Switch:
 		return dp(24)
-	case core.Text, ui.Link:
+	case ui.Text, ui.Link:
 		return dp(20)
 	}
 	if it.Stacked {
@@ -101,18 +100,13 @@ func gioSettingControlHeight(gtx layout.Context, it ui.SettingsItem) int {
 }
 
 // gioLicenseText returns the text of a collapsible license item, if this
-// item is one. The old nsgo Collapsible read a.licenseOpen; the Gio view keeps
-// its own expanded map instead.
+// item is one. The Gio view keeps the expanded state in its own map.
 func gioLicenseText(it ui.SettingsItem) (string, bool) {
 	c, ok := it.Content.(ui.Collapsible)
-	if !ok {
+	if !ok || c.Body == "" {
 		return "", false
 	}
-	in, ok := c.Content.(core.Input)
-	if !ok {
-		return "", false
-	}
-	return in.DefaultValue, true
+	return c.Body, true
 }
 
 func (st *gioState) gioSettingRowHeight(gtx layout.Context, s *gioSettings, geom gioSettingsGeom, key string, it ui.SettingsItem) int {
@@ -599,7 +593,7 @@ func (st *gioState) drawGioSettingControl(gtx layout.Context, s *gioSettings, t 
 			c.OnPress()
 		}
 
-	case core.Text:
+	case ui.Text:
 		text := c.Content
 		if c.ContentFunc != nil {
 			text = c.ContentFunc()

@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/nsgo-dev/nsgo/base/terminal"
-
 	"github.com/mengzhuo/germ/internal/config"
 )
 
@@ -80,26 +78,24 @@ func (a *App) SessionText(index int) (string, error) {
 	return tb.term.Text(), nil
 }
 
-// ZoomSession changes the session's text size: "in", "out" or "reset".
-// It reports whether a live view took the change; a session whose tab has
-// never been shown has none.
+// ZoomSession changes the terminal text size: "in", "out" or "reset".
+// Germ applies the font size to its window renderer, so the result is shared
+// by every session. It reports whether a live session exists to change.
 func (a *App) ZoomSession(index int, action string) (bool, error) {
-	tb, err := a.tabAt(index)
-	if err != nil {
+	if _, err := a.tabAt(index); err != nil {
 		return false, err
 	}
-	var act terminal.Action
 	switch action {
 	case "in":
-		act = terminal.IncreaseFontSize
+		a.zoomActive(1)
 	case "out":
-		act = terminal.DecreaseFontSize
+		a.zoomActive(-1)
 	case "reset":
-		act = terminal.ResetFontSize
+		a.zoomActive(0)
 	default:
 		return false, fmt.Errorf("zoom action must be in, out or reset, not %q", action)
 	}
-	return tb.ref.Perform(act, 1), nil
+	return true, nil
 }
 
 // ConfigJSON is the settings in effect, as JSON.

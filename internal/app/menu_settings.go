@@ -1,12 +1,9 @@
 package app
 
 import (
-	"github.com/nsgo-dev/nsgo/core"
-	"github.com/nsgo-dev/nsgo/icons/lucide"
-	"github.com/nsgo-dev/nsgo/ui"
-
 	"github.com/mengzhuo/germ/internal/config"
 	"github.com/mengzhuo/germ/internal/messages"
+	ui "github.com/mengzhuo/germ/internal/settingsui"
 )
 
 func menuIDVisible(items []string, id string) bool {
@@ -101,7 +98,7 @@ func (a *App) menuSettingsItems(m messages.SettingsText) []ui.SettingsItem {
 		},
 		{
 			ID: "menu-content", Title: m.MenuContent, Description: m.MenuContentNote,
-			Keywords: keywords, Stacked: true, Control: a.menuSettingsEditor(m),
+			Keywords: keywords, Stacked: true,
 		},
 		{
 			ID: "menu-reset", Title: m.MenuRestoreDefaults, Keywords: keywords,
@@ -110,53 +107,4 @@ func (a *App) menuSettingsItems(m messages.SettingsText) []ui.SettingsItem {
 			}},
 		},
 	}
-}
-
-func (a *App) menuSettingsEditor(m messages.SettingsText) core.Node {
-	return core.Dynamic(func(cx *core.Scope) core.Node {
-		cfg := a.configLive()
-		actions := a.menuActions(nil)
-		byID := make(map[string]menuAction, len(actions))
-		for _, action := range actions {
-			byID[action.id] = action
-		}
-		rows := make([]core.Node, 0, len(config.AllMenuItems()))
-		visibleIndex := 0
-		for _, id := range menuEditorOrder(cfg) {
-			action := byID[id]
-			visible := menuIDVisible(cfg.MenuItems, id)
-			index := visibleIndex
-			if visible {
-				visibleIndex++
-			}
-			rows = append(rows, core.View{
-				Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6},
-				Children: []core.Node{
-					ui.Checkbox{
-						Checked: func() bool { return menuIDVisible(a.configLive().MenuItems, id) },
-						Disabled: func() bool {
-							current := a.configLive().MenuItems
-							return menuIDVisible(current, id) && len(current) == 1
-						},
-						OnChange: func(checked bool) {
-							a.updateConfig(func(c *config.Config) { toggleMenuItem(c, id, checked) })
-						},
-						Text: action.text, Label: action.text, TestID: "menu-item-" + id,
-						Style: core.Style{FlexGrow: 1},
-					},
-					ui.Button{
-						Icon: lucide.ChevronUp, Label: m.MoveUp + " " + action.text, TestID: "menu-up-" + id,
-						Disabled: func() bool { return !visible || index == 0 },
-						OnPress:  func() { a.updateConfig(func(c *config.Config) { moveMenuItem(c, id, -1) }) },
-					},
-					ui.Button{
-						Icon: lucide.ChevronDown, Label: m.MoveDown + " " + action.text, TestID: "menu-down-" + id,
-						Disabled: func() bool { return !visible || index == len(cfg.MenuItems)-1 },
-						OnPress:  func() { a.updateConfig(func(c *config.Config) { moveMenuItem(c, id, 1) }) },
-					},
-				},
-			})
-		}
-		return core.View{Style: core.Style{Direction: core.Column, Gap: 4}, Children: rows}
-	})
 }

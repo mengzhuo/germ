@@ -28,8 +28,8 @@ import (
 	"gioui.org/widget/material"
 
 	"github.com/mengzhuo/germ/internal/config"
-	"github.com/nsgo-dev/nsgo/base/terminal"
-	"github.com/nsgo-dev/nsgo/ui"
+	ui "github.com/mengzhuo/germ/internal/settingsui"
+	"github.com/mengzhuo/germ/internal/terminal"
 )
 
 func previewTerminal(t *testing.T, data string) *terminal.Terminal {

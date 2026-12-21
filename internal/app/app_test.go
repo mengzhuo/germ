@@ -4,7 +4,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/nsgo-dev/nsgo/base/terminal"
+	"github.com/mengzhuo/germ/internal/terminal"
 
 	"github.com/mengzhuo/germ/internal/shell"
 )

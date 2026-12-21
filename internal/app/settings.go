@@ -1,5 +1,5 @@
-// Germ's settings panel: every setting the JSON file holds, edited with
-// the engine's own controls. Changes are remembered at once; most of them
+// Germ's settings metadata: every setting the JSON file holds, described
+// once for the Gio dialog. Changes are remembered at once; most of them
 // show at once too, and the rest take effect in new sessions, which the
 // row says.
 package app
@@ -12,25 +12,11 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/nsgo-dev/nsgo/base"
-	"github.com/nsgo-dev/nsgo/base/terminal"
-	"github.com/nsgo-dev/nsgo/core"
-	"github.com/nsgo-dev/nsgo/ui"
-
 	"github.com/mengzhuo/germ/internal/config"
 	"github.com/mengzhuo/germ/internal/messages"
+	ui "github.com/mengzhuo/germ/internal/settingsui"
+	"github.com/mengzhuo/germ/internal/terminal"
 )
-
-// OpenSettings shows the settings panel. It is safe before the window
-// builds: without one there is nothing to show.
-func (a *App) OpenSettings() {
-	a.mu.Lock()
-	open := a.settingsOpen
-	a.mu.Unlock()
-	if open != nil {
-		open.Set(true)
-	}
-}
 
 // config is the settings in effect: the ones the panel edits and new
 // sessions read.
@@ -40,18 +26,9 @@ func (a *App) config() config.Config {
 	return a.cfg
 }
 
-// configLive is the settings in effect as a control's binding: reading
-// it subscribes the control to changes, so a control shows the new value
-// without the dialog around it being rebuilt.
-func (a *App) configLive() config.Config {
-	a.mu.Lock()
-	rev := a.cfgRev
-	a.mu.Unlock()
-	if rev != nil {
-		rev.Get()
-	}
-	return a.config()
-}
+// configLive is the settings in effect as a control's binding. Gio lays
+// the dialog out every frame, so it simply reads the current config.
+func (a *App) configLive() config.Config { return a.config() }
 
 // messages is the window's current words.
 func (a *App) messages() messages.Messages {
@@ -61,9 +38,8 @@ func (a *App) messages() messages.Messages {
 }
 
 // updateConfig applies a change to the settings: it keeps them valid,
-// remembers them, and asks for a frame so what the change touches shows.
-// The panel's controls call it; a change they make is one the user just
-// made, so saving at once is right.
+// remembers them, and saves them. The Gio dialog redraws from the config
+// on its next frame.
 func (a *App) updateConfig(change func(*config.Config)) {
 	a.mu.Lock()
 	before := a.cfg
@@ -76,7 +52,6 @@ func (a *App) updateConfig(change func(*config.Config)) {
 		!slices.Equal(a.cfg.Theme.Palette, before.Theme.Palette) {
 		a.lightTheme, a.darkTheme, a.themeErr = themes(a.cfg)
 	}
-	langChanged := a.cfg.Lang != before.Lang
 	a.msgs = messages.For(a.cfg.Lang)
 	cfg := a.cfg
 	a.mu.Unlock()
@@ -86,81 +61,11 @@ func (a *App) updateConfig(change func(*config.Config)) {
 			fmt.Fprintf(os.Stderr, "germ: %v\n", err)
 		}
 	}
-
-	// Everything reactive happens on the window's goroutine: the views
-	// rebuild, the panel's controls re-read their value, and only a new
-	// language rebuilds the panel itself.
-	a.mu.Lock()
-	cx, cfgRev, langRev, rev, bodyRev := a.cx, a.cfgRev, a.langRev, a.rev, a.bodyRev
-	a.mu.Unlock()
-	if cx == nil || rev == nil {
-		return // no window yet: the change stands for when it builds
-	}
-	cx.Post(func() {
-		// "auto" leaves the system's appearance, as at startup.
-		if ap, ok := appearance(cfg.Appearance); ok {
-			cx.SetAppearance(ap)
-		}
-		if cfgRev != nil {
-			cfgRev.Update(func(n int) int { return n + 1 })
-		}
-		if langChanged && langRev != nil {
-			langRev.Update(func(n int) int { return n + 1 })
-		}
-		rev.Update(func(n int) int { return n + 1 })
-		if bodyRev != nil {
-			bodyRev.Update(func(n int) int { return n + 1 })
-		}
-	})
-}
-
-// settingsOverlay is the settings dialog, mounted beside the sessions so
-// it opens over them. The signals belong to Root's scope, which builds
-// them; here they are only read.
-//
-// The dialog rebuilds only for a new language: its controls read their
-// values through configLive, so a settings change, and still less a
-// session's title change, never remounts it. Rebuilding it under an open
-// theme picker would close the popup and race the engine's overlays.
-func (a *App) settingsOverlay(cx *core.Scope) core.Node {
-	a.langRev.Get()
-	a.mu.Lock()
-	open, category, query := a.settingsOpen, a.settingsCategory, a.settingsQuery
-	a.mu.Unlock()
-	if open == nil {
-		return core.Group(nil)
-	}
-	m := a.messages().Settings
-	return ui.SettingsDialog{
-		Open:         open.Get,
-		OnOpenChange: func(v bool, _ base.Reason) { open.Set(v) },
-		OnClose:      func() { open.Set(false) },
-		Label:        m.Title,
-		TestID:       "germ-settings",
-		Content: func(narrow func() bool) core.Node {
-			return ui.Settings{
-				Categories:        a.settingsCategories(m),
-				Category:          category,
-				Query:             query,
-				Narrow:            narrow,
-				Title:             m.Title,
-				SearchLabel:       m.SearchLabel,
-				SearchPlaceholder: m.SearchPlaceholder,
-				ResultsTitle:      m.ResultsTitle,
-				EmptyText:         m.Empty,
-				OnClose:           func() { open.Set(false) },
-				CloseLabel:        m.Close,
-				TestID:            "germ-settings-panel",
-			}
-		},
-	}
 }
 
 // settingsCategories describes the panel: five categories holding a row
 // per setting, the control editing it bound to the live settings.
 func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory {
-	field := core.Style{Width: core.Pt(200)}
-
 	option := func(value, label string) ui.Option[string] {
 		return ui.Option[string]{Value: value, Label: label}
 	}
@@ -209,7 +114,6 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 			Min: 0, Max: 100, Step: 5,
 			Label:  label,
 			TestID: "set-" + id,
-			Style:  core.Style{Width: core.Pt(260)},
 		}
 	}
 	text := func(id, label, placeholder string, get func() string, set func(*config.Config, string)) ui.Input {
@@ -221,12 +125,11 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 			Placeholder: placeholder,
 			Label:       label,
 			TestID:      "set-" + id,
-			Style:       field,
 		}
 	}
 	// font searches installed families when available, but never removes the
 	// ability to enter a family directly if enumeration failed.
-	font := func(id, label string, get func() string, set func(*config.Config, string)) core.Node {
+	font := func(id, label string, get func() string, set func(*config.Config, string)) any {
 		if len(a.fonts()) == 0 {
 			return text(id, label, "Cascadia Mono", get, set)
 		}
@@ -241,7 +144,6 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 		pick.OnClear = func() {
 			a.updateConfig(func(c *config.Config) { set(c, "") })
 		}
-		pick.Style = core.Style{Width: core.Pt(280)}
 		return pick
 	}
 	// theme picks one appearance's Ghostty theme, or with the first,
@@ -384,8 +286,6 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 							ID: "cursor-image", Title: m.CursorImage, Description: m.CursorImageNote,
 							Keywords: []string{"cursor", "image", "picture", "光标", "图片"},
 							Stacked:  true,
-							Control: core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8},
-								Children: a.cursorImageControls(m, a.configLive().CursorImage)},
 						},
 					},
 				},
@@ -573,12 +473,12 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 						{
 							ID: "version", Title: m.AboutVersion,
 							Keywords: []string{"version", "about", "版本", "关于"},
-							Control:  core.Text{Content: a.version(), TestID: "about-version"},
+							Control:  ui.Text{Content: a.version(), TestID: "about-version"},
 						},
 						{
 							ID: "go-runtime", Title: m.AboutGo,
 							Keywords: []string{"go", "runtime", "version", "运行时"},
-							Control:  core.Text{Content: runtime.Version() + " · " + runtime.GOOS + "/" + runtime.GOARCH, TestID: "about-go"},
+							Control:  ui.Text{Content: runtime.Version() + " · " + runtime.GOOS + "/" + runtime.GOARCH, TestID: "about-go"},
 						},
 						{
 							ID: "homepage", Title: m.AboutHomepage,

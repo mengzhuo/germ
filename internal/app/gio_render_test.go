@@ -10,7 +10,7 @@ import (
 	"gioui.org/text"
 	"gioui.org/unit"
 	"gioui.org/widget/material"
-	"github.com/nsgo-dev/nsgo/base/terminal"
+	"github.com/mengzhuo/germ/internal/terminal"
 )
 
 type gioTestConn struct {

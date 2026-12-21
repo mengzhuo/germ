@@ -1,8 +1,7 @@
 package app
 
-// A native Gio palette editor for the ANSI 16 colors. The old nsgo dialog
-// used ColorWell popovers; this is the Gio equivalent: 16 swatches, restore
-// and follow actions, and a hex editor for one swatch.
+// A native Gio palette editor for the ANSI 16 colors: 16 swatches, restore and
+// follow actions, and a hex editor for one swatch.
 
 import (
 	"fmt"
@@ -19,7 +18,7 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 
-	"github.com/nsgo-dev/nsgo/core"
+	core "github.com/mengzhuo/germ/internal/settingsui"
 )
 
 type gioColorEdit struct {
@@ -32,7 +31,7 @@ type gioColorEdit struct {
 	apply   widget.Clickable
 }
 
-func gioCoreColor(c core.Color) color.NRGBA {
+func gioCoreColor[T ~uint32](c T) color.NRGBA {
 	u := uint32(c)
 	return color.NRGBA{R: uint8(u >> 16), G: uint8(u >> 8), B: uint8(u), A: uint8(u >> 24)}
 }

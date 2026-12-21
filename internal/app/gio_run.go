@@ -1,8 +1,7 @@
 package app
 
-// Gio window shell for the terminal. This file is the beginning of the
-// replacement for the nsgo window path: it reuses App session state and
-// terminal.Terminal, but draws and routes input through gioui.org.
+// Gio window shell for the terminal: it reuses App session state and the local
+// terminal engine, and draws and routes input through gioui.org.
 
 import (
 	"fmt"
@@ -30,7 +29,7 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 
-	"github.com/nsgo-dev/nsgo/base/terminal"
+	"github.com/mengzhuo/germ/internal/terminal"
 )
 
 // gioFontFaces is the bundled Go fonts plus a Windows CJK face. Go Mono has no
@@ -141,6 +140,9 @@ func (st *gioState) frame(e gio.FrameEvent) {
 	event.Op(gtx.Ops, &st.clipboardTag)
 	st.handleKeys(gtx)
 	st.handlePointers(gtx)
+	if st.settings == nil && st.a.wantSettings.Swap(false) {
+		st.openGioSettings()
+	}
 	st.tipText = ""
 
 	// Paint the whole window background first, in the theme's base color.
@@ -180,7 +182,7 @@ func (st *gioState) frame(e gio.FrameEvent) {
 }
 
 // handlePointers turns a secondary-button press in the terminal area into the
-// first Gio context-menu slice. The old radial presentation is still nsgo-only.
+// Gio context menu.
 func (st *gioState) handlePointers(gtx layout.Context) {
 	// The pass-through scroll catcher exists only while a modal surface is
 	// open. It wins the wheel before the modal's clickables can block it.

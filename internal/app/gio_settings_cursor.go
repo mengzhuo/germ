@@ -1,7 +1,7 @@
 package app
 
-// A Gio-native cursor-image row. The old nsgo row opened a file dialog; the
-// Gio shell has no portal yet, so the path is editable directly.
+// A cursor-image row. The Gio shell has no portal yet, so the path is editable
+// directly.
 
 import (
 	"image"

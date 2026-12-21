@@ -6,7 +6,6 @@ require (
 	gioui.org v0.10.3
 	github.com/mengzhuo/govt v0.8.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
-	github.com/nsgo-dev/nsgo v0.7.0
 	golang.org/x/image v0.49.0
 	golang.org/x/sys v0.51.0
 )
@@ -45,5 +44,3 @@ require (
 	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da // indirect
 	rsc.io/qr v0.2.0 // indirect
 )
-
-tool github.com/nsgo-dev/nsgo/cmd/nsgo

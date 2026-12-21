@@ -15,8 +15,8 @@
 Germ 用 [Gio](https://gioui.org) 画窗口和控件、用 [govt](https://github.com/mengzhuo/govt) v0.8.0 的纯 Go 核心解释 VT 序列、用 Windows 的 ConPTY 跑你的 bash。
 整条链路上没有一行 C：`go build` 时 `CGO_ENABLED=0`，产物是单个 exe，不需要 Ghostty DLL。
 
-窗口层是 Gio 移植（`app.RunGio`、`gioui.org/app.Window`）。NSGo 模块仍然 vendor 在仓库里，
-用于它包着 govt 的终端状态层和共享的设置元数据，不再用于窗口。
+窗口、控件和渲染是 Gio（`app.RunGio`、`gioui.org/app.Window`）。终端引擎在 `internal/terminal`，
+是从 NSGo 的 Apache-2.0 终端包派生出来的本地包（见 `internal/terminal/NOTICE.md`）；构建和运行不再需要仓库外的任何东西。
 
 ![Germ 主窗口](docs/screenshot.png)
 
@@ -45,7 +45,7 @@ Git Bash 的实际形态是 **MinTTY + MSYS2 bash**，它的痛点是结构性�
 | 伪终端 | `kernel32!CreatePseudoConsole` 等 6 个 API | 手写 STARTUPINFOEX 与进程属性列表，纯 `syscall` |
 | 标签页 / 主题 / 菜单 / 配置 / MCP | 本项目；MCP 使用官方 `modelcontextprotocol/go-sdk` | 全部是纯 Go，链接期不碰 C |
 
-直接运行时依赖是 Gio、nsgo、govt、`golang.org/x/sys`、`golang.org/x/image` 与 MCP Go SDK，其余传递依赖见 `go.mod`；依赖图里**没有 `runtime/cgo`**：
+直接运行时依赖是 Gio、govt、`golang.org/x/sys`、`golang.org/x/image` 与 MCP Go SDK，其余传递依赖见 `go.mod`；依赖图里**没有 `runtime/cgo`**：
 
 ```console
 $ go list -deps . | grep cgo          # 空
@@ -53,11 +53,11 @@ $ CGO_ENABLED=0 go build ./...        # 通过
 ```
 
 > govt 后端目前为实验性：不支持 Kitty 图形协议，终端状态镜像也不等同于完整的 Ghostty VT 状态镜像。Ghostty 仍用于主题集与主题文件格式。
-> vendor 里的 govt 是 v0.8.0 加上 `CursorVisibility` 回调接线；nsgo 带着纯 Go 终端后端，并有 `frameRate` 上限、输出突发合并，同步帧在显示光标后结束时先保留上一个稳定光标、等 ConPTY 把帧尾剩下的移动送来（最多等 60 ms），Windows 输入法把 Ctrl/Alt 组合键标成 `VK_PROCESSKEY` 时取回原键再匹配快捷键，以及 TUI 在按下与松开之间重绘时仍打开按下的链接的本地补丁。数据见 [docs/performance.md](docs/performance.md)。
+> vendor 里的 govt 是 v0.8.0 加上 `CursorVisibility` 回调接线；`internal/terminal` 带着纯 Go 终端引擎，并有 `frameRate` 上限、输出突发合并，同步帧在显示光标后结束时先保留上一个稳定光标、等 ConPTY 把帧尾剩下的移动送来（最多等 60 ms），Windows 输入法把 Ctrl/Alt 组合键标成 `VK_PROCESSKEY` 时取回原键再匹配快捷键，以及 TUI 在按下与松开之间重绘时仍打开按下的链接的本地补丁。数据见 [docs/performance.md](docs/performance.md)。
 
 ## 安装
 
-从源码构建：vendor 里的 nsgo 带着纯 Go 终端后端这层补丁，所以 `go install` 不是受支持的路径（它会拉到未打补丁的模块）。
+从源码构建，依赖已经 vendor 在仓库里。
 
 ```powershell
 git clone https://github.com/mengzhuo/germ.git; cd germ
@@ -87,7 +87,7 @@ bash build.sh
 .germ.exe -themes         # 617 个 Ghostty 主题名，挑一个写进配置
 .germ.exe                 # 打开窗口
 
-go tool nsgo build         # 打包到 dist/Germ-0.1.0-windows_x64/
+构建脚本会写出 dist/Germ-0.3.0-windows_<arch>/Germ.exe，并复制为 germ.exe。
 ```
 
 > **为什么是 %BT%.cmd%BT% 而不是 %BT%.ps1%BT%**：全新的 Windows 默认执行策略是 Restricted，
@@ -364,14 +364,12 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
 ## 目录结构
 
 ```
-main.go                      命令行、配置、启动窗口与 MCP 服务
+main.go                      命令行、配置、窗口与 MCP 服务
 internal/shell               发现 shell、构造环境（MSYSTEM 等）
 internal/shell/probe.go      启动前试运行 bash，不能跑则退回 cmd
-internal/app                 窗口：标签栏、终端视图、右键菜单、键位
-internal/app/options.go      设置 → nsgo 的字体/主题/光标/右键动作
-internal/app/fonts*.go       系统字体枚举、等宽分组与选择器选项；失败退回文本输入
-internal/app/settings.go     设置面板：分类、控件绑定、改动即存即用
-internal/app/remote.go       提供给外部控制器的会话与设置操作
+internal/app                 Gio 窗口：标签栏、终端视图、右键菜单、设置、键位
+internal/terminal            终端引擎：govt 包装、ConPTY、snapshot、主题
+internal/settingsui          设置元数据模型（分类、行、控件描述）
 internal/mcp                 回环 MCP 服务、随机令牌、端点文件与 stdio 桥接
 internal/config              JSON 设置，未知值自愈
 internal/messages            界面文案（en / zh）
@@ -382,42 +380,25 @@ tools/winshot                截图工具（纯 syscall + GDI），按需手动�
 
 ## 测试：全部 headless，不开窗口
 
-| 层 | 命令 | 需要桌面吗 |
-| --- | --- | --- |
-| 纯函数与配置 | `go test ./internal/config ./internal/shell ./internal/locale` | 否 |
-| 窗口状态机（注入假会话） | `go test ./internal/app` | 否 |
-| 设置映射与菜单结构 | `go test ./internal/app -run "TestFont|TestMenu|TestTheme"` | 否 |
-| **右键菜单打开、刷新、关闭与动作** | `go test ./internal/app -run TestContextMenuOpensAndActs` | 否 |
-| **NSGo 选区复制、中键与菜单焦点** | `go test -count=1 github.com/nsgo-dev/nsgo/base/terminal -run '^TestGerm'` | 否 |
-| **菜单与键盘复制粘贴、焦点恢复** | `go test ./internal/app -run 'Test.*(Clipboard|CopyPaste)'` | 否 |
-| **ANSI 16 色与远程配置** | `go test ./internal/app -run 'Test.*(Palette|ConfigPatch)'` | 否 |
-| **标题栏标签、配色与按索引关闭** | `go test ./internal/app -run 'Test.*(Tab|TitleBar|CloseSession|CloseActive)'` | 否 |
-| **设置面板真的能开** | `go test ./internal/app -run TestSettings` | 否 |
-| **每个设置控件都真的能用** | `go test ./internal/app -run TestEverySettingsControl` | 否 |
-| **字体搜索、预览、清除与降级** | `go test ./internal/app -run "TestFont|TestNormalizeFonts|TestPlatformFonts"` | 否 |
-| **真实终端下换主题不崩** | `go test ./internal/app -run "TestThemeSwitch|TestTitleChangeKeeps"` | 否 |
-| **MCP 工具与 stdio 桥接全链路** | `go test ./internal/mcp -v` | 否 |
-| 仿真器 + ConPTY + 键盘 | `./germ.exe -selfcheck` | 否 |
-| Germ 全部包 | `go test -count=1 -p 1 ./...` | 否 |
-| Gio 窗口：快捷键、标签、菜单、设置、主题、滚轮 | `go test ./internal/app -run TestGio` | 否 |
+| 层 | 命令 |
+| --- | --- |
+| 全部 | `go test -count=1 -p 1 ./...` |
+| Gio 窗口：快捷键、标签、菜单、设置、主题、滚轮 | `go test ./internal/app -run TestGio` |
+| MCP 工具与 stdio 桥接 | `go test ./internal/mcp -v` |
+| 仿真器 + ConPTY + 键盘 | `.\germ.exe -selfcheck` |
 
-右键那一条用 nsgotest 在**无窗口**的引擎里跑：起一个真实会话，`RightClick("id:terminal")`，
-逐个断言 10 个 `germ-menu-*` 项都在；模拟标题刷新后菜单仍在，Escape 能关闭并能再次右键打开；
-最后按「新建标签页」，断言 `tab-1` 出现且菜单关闭。列表和圆盘两种样式都会跑，不弹窗、不抢焦点，CI 里可以跑。
+Gio 测试用 input router 驱动真实窗口状态而不开窗口：标签点击、焦点与快捷键、右键菜单、选择器、
+主题对比度、滚轮方向等。`GERM_UI_PREVIEW=1 go test -tags uipreview ./internal/app -run TestUIPreview -v`
+会通过 Gio 的 D3D11 headless 后端把每个界面渲染成 PNG（见 [docs/ui-design.md](docs/ui-design.md)）。
 
-`-selfcheck` 在后台起真实 shell、打字、等回显、退出，**不创建任何视图**；退出码 0 就代表整条链路是通的。
-
-跑全量时用 `-p 1`：`internal/app`、`internal/selfcheck`、`internal/mcp` 都会起真实进程，包之间并行会让
-会话启动抢不到资源而超时（症状是 `TestContextMenuOpensAndActs` 在整包跑时 15 秒超时、单跑 0.3 秒通过）。
+`-selfcheck` 在后台起真实 shell、打字、等回显、退出，不创建视图；退出码 0 就是整条链路通。
+全量请用 `-p 1`：几个测试会起真实进程，包之间并行会让它们超时。
 
 ## 已知问题
 
 - **命令行里冒出 `>|govt 0.4.1`**：这是终端对 XTVERSION 查询的应答。应答是 DCS 序列（`ESC P … ESC \\`），
   zsh 的 ZLE 这类行编辑器不解析 DCS，发问的程序一旦先退出，剩下的 `>|govt 0.4.1` 就被当成键入的字面量留在命令行上。
   应答里没有程序认得的终端名，所以 Germ 默认不应答；`GERM_XTVERSION=on` 恢复协议行为（应答照常发给程序）。
-- 启动时看到 %BT%the app's directory could not be made: ...\Local\default%BT%：这是用裸 %BT%go build%BT% 编的、没注入应用标识，
-  引擎只好按 "default" 建目录。%BT%build.sh%BT% 与 %BT%go tool nsgo build%BT% 都会注入 %BT%dev.germ.terminal%BT%；
-  这台机器若仍然拒绝写 %BT%%LocalAppData%%BT%，这条只是警告，窗口照常打开。
 - **本仓库的验证环境**（受限令牌的沙箱）里，Git for Windows 与 MSYS2 的 bash 起不来：
   `NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0S5-...): 0xC0000022`。
   这不是 Germ 的问题：**不经过 Germ 直接运行同一个 bash.exe 也报一模一样的错**。
@@ -425,8 +406,8 @@ tools/winshot                截图工具（纯 syscall + GDI），按需手动�
   Germ 的 ConPTY + 渲染 + 键盘 + 右键菜单链路由此得到验证。
 - **PowerShell 5.1（zh-CN 控制台）**：一条本地化错误信息会以 OEM 代码页字节混进 UTF-8 流，
   行首多出 `ưm` 之类的乱码，于是自检判它不通过。PowerShell 7 与 cmd.exe 不受影响。
-- 打包默认同时产出 arm64 与 x64；不需要 arm64 时把 `nsgo.yaml` 的 `build.targets` 改成 `[windows_x64]`。
-- 尚未做：窗口尺寸记忆、分屏、拖拽标签、SSH 远程会话（nsgo 的 `Options.Conn` 已支持，接上即可）。
+- 构建脚本按宿主架构构建；内嵌的图标资源只覆盖 amd64。
+- 尚未做：窗口尺寸记忆、分屏、拖拽标签、SSH 远程会话。
 
 ## 致谢与许可
 
@@ -434,10 +415,11 @@ tools/winshot                截图工具（纯 syscall + GDI），按需手动�
 | --- | --- | --- | --- |
 | [Gio](https://gioui.org) | v0.10.3 | Unlicense OR MIT | https://gioui.org |
 | [govt](https://github.com/mengzhuo/govt) | v0.8.0 | MIT | https://github.com/mengzhuo/govt |
-| [nsgo](https://github.com/nsgo-dev/nsgo) | v0.7.0 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.9.1 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
 | [Ghostty](https://ghostty.org)（主题集与格式） | 内置 | MIT | https://ghostty.org |
 | [Lucide](https://lucide.dev)（图标） | 内置 | ISC | https://lucide.dev |
+
+`internal/terminal` 的终端引擎派生自 NSGo 的终端包（Apache-2.0），来源与许可全文见 `internal/terminal/NOTICE.md` 和 `internal/app/licenses/apache-2.0.txt`。
 
 性能方法论来自 [mengzhuo/go-performance-skills](https://github.com/mengzhuo/go-performance-skills)：先测量、后改动，见 `docs/performance.md`。
 

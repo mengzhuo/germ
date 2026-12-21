@@ -7,16 +7,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nsgo-dev/nsgo/core"
-	"github.com/nsgo-dev/nsgo/ui"
-
 	"github.com/mengzhuo/germ/internal/config"
+	ui "github.com/mengzhuo/germ/internal/settingsui"
 )
 
 // textOf returns a read-only row's text, or "" for another control.
-func textOf(n core.Node) string {
+func textOf(n any) string {
 	switch t := n.(type) {
-	case core.Text:
+	case ui.Text:
 		return t.Content
 	case ui.Link:
 		return t.Text
@@ -137,12 +135,11 @@ func TestAboutLicenseTextsFold(t *testing.T) {
 			t.Errorf("%s is %T, want a Collapsible", want.id, item.Content)
 			continue
 		}
-		field, ok := box.Content.(core.Input)
-		if !ok || !field.Multiline || !field.Readonly {
-			t.Errorf("%s holds %T, want a read-only multiline field", want.id, box.Content)
+		if box.Body == "" {
+			t.Errorf("%s has no licence text", want.id)
 			continue
 		}
-		if !strings.Contains(field.DefaultValue, want.text) {
+		if !strings.Contains(box.Body, want.text) {
 			t.Errorf("%s does not show its licence text", want.id)
 		}
 	}

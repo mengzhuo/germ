@@ -21,7 +21,7 @@ import (
 	"gioui.org/widget/material"
 	"golang.org/x/image/math/fixed"
 
-	"github.com/nsgo-dev/nsgo/base/terminal"
+	"github.com/mengzhuo/germ/internal/terminal"
 
 	"github.com/mengzhuo/germ/internal/config"
 )
