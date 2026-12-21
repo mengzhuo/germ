@@ -132,6 +132,12 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
 - 滚动条/选区坐标都已计入 padding / termLeft。
 - 滚轮按 Windows 约定：向下滚看较新的输出，向上滚看历史；`wheelDirection=inverted` 反转方向，`wheelSpeed` 缩放步长，触控板的小数增量会累积。
 - 所有标签关掉后显示居中的 Germ 标记、`No sessions` 和 `New session` 按钮。
+- **文本输入只走 `key.EditEvent`。** Gio 会把 Shift+2 同时报成 `key.Event{Name: "@"}` 和
+  `key.EditEvent{Text: "@"}`；可打印的 `key.Event` 现在不再交给 `SendKey`，否则每个字符都会输入两次。
+  命名键（回车、Tab、方向键、Backspace）和带 Ctrl/Alt 的组合仍走 `key.Event`。
+- **IME 组合输入。** preedit 只留在影子文本里，不进终端；`CompositionEvent` 结束且这轮有
+  提交的 `EditEvent` 时，提交文本只发一次。每帧用 `SelectionCmd`（跟随终端光标的像素 Caret）与
+  `SnippetCmd` 同步影子文本，否则 Gio 的 Windows IME 会因选择区不一致而取消组合。
 
 ![空状态](ui/empty-state.png)
 
@@ -153,7 +159,8 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
 | `internal/app/gio_scroll.go` | 模态滚轮捕获（`PassOp`） |
 | `internal/app/gio_empty.go` | 无会话空状态 |
 | `internal/app/gio_run.go` | 窗口循环、事件路由、焦点、绑定 |
-| `vendor/.../terminal/gio_input.go` | 新增 `Terminal.ScrollInfo()`（滚动条只用得到这一个只读量） |
+| `internal/app/gio_ime.go` | 文本与 IME 输入：EditEvent、preedit 影子、SelectionCmd/SnippetCmd |
+| `internal/terminal/gio_input.go` | 新增 `Terminal.ScrollInfo()`（滚动条只用得到这一个只读量） |
 | `vendor/gioui.org/gpu/headless` | 离线、无窗口的预览用 Gio 头less 后端 |
 
 ## 验证
@@ -184,11 +191,13 @@ go test -tags uipreview ./internal/app -run TestUIPreview -v -count=1
 - `TestGioSettingsSelectOpensPickerAndChooses`：点 select 打开选择器，点选项后写回配置。
 - 既有 Gio 测试保留：快捷键焦点、标签点击/关闭/新建、菜单动作、每个设置分类可绘、
   终端 snapshot/宽字符/字体。
+- `TestGioAtIsTypedOnce` / `TestGioShiftedLetterIsTypedOnce`：Shift+2 的 `@` 只进终端一次；
+  `TestGioIME*` 覆盖 preedit 不进终端、候选只提交一次、取消不提交、提交后同一帧开始下一轮组合。
 
 ## 这次没做的
 
 - 径向菜单的 Gio 绘制（`MenuStyle=radial` 仍是选择器里的一个值，画面还是列表菜单）。
-- IME 组合输入、系统字体枚举与 `Font.Family` 实际生效（仍是 Go Mono +
+- 系统字体枚举与 `Font.Family` 实际生效（仍是 Go Mono +
   Microsoft YaHei 回退）。
 - `Glow`、`MinimumContrast`、光标图片实际绘制等终端高级外观项。
 - 片状/滚动条拖动、搜索高亮；无障碍语义树。

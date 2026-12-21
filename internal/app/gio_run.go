@@ -10,7 +10,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode"
 
 	gio "gioui.org/app"
 	gfont "gioui.org/font"
@@ -67,6 +66,9 @@ type gioState struct {
 	scrollTag    struct{}
 	clipboardTag struct{}
 	filters      []event.Filter
+	// ime is the Gio text-input/IME state, kept beside the terminal.
+	// See gio_ime.go.
+	ime gioIMEState
 
 	menuOpen     bool
 	menuSel      int
@@ -138,6 +140,7 @@ func (st *gioState) frame(e gio.FrameEvent) {
 	gtx := gio.NewContext(&st.ops, e)
 	event.Op(gtx.Ops, &st.keyTag)
 	event.Op(gtx.Ops, &st.clipboardTag)
+	key.InputHintOp{Tag: &st.keyTag, Hint: key.HintText}.Add(gtx.Ops)
 	st.handleKeys(gtx)
 	st.handlePointers(gtx)
 	if st.settings == nil && st.a.wantSettings.Swap(false) {
@@ -387,10 +390,42 @@ func (st *gioState) activeTerminal() *terminal.Terminal {
 
 func (st *gioState) handleKeys(gtx layout.Context) {
 	term := st.activeTerminal()
+	if !st.imeTextActive() {
+		// A settings editor or menu owns the text input while it is open.
+		// Drop the terminal's IME shadow so it cannot leak into the dialog,
+		// then start fresh when the terminal gets focus back.
+		st.ime = gioIMEState{}
+	}
+	filters := make([]event.Filter, 0, len(st.filters)+1)
+	filters = append(filters, key.FocusFilter{Target: &st.keyTag})
+	filters = append(filters, st.filters...)
 	for {
-		ev, ok := gtx.Event(st.filters...)
+		ev, ok := gtx.Event(filters...)
 		if !ok {
 			break
+		}
+		switch e := ev.(type) {
+		case key.FocusEvent:
+			// Gio clears the router's editor state whenever focus moves.
+			// Mirror that reset; the next syncGioIME advertises the same.
+			st.flushIMEText(term)
+			st.ime = gioIMEState{}
+			continue
+		case key.SelectionEvent:
+			st.ime.sel = key.Range(e)
+			continue
+		case key.SnippetEvent:
+			continue
+		case key.CompositionEvent:
+			if st.imeTextActive() {
+				st.imeComposition(term, e)
+			}
+			continue
+		case key.EditEvent:
+			if st.imeTextActive() {
+				st.imeEdit(term, e)
+			}
+			continue
 		}
 		ke, ok := ev.(key.Event)
 		if !ok || ke.State != key.Press {
@@ -435,18 +470,20 @@ func (st *gioState) handleKeys(gtx layout.Context) {
 		if term == nil {
 			continue
 		}
+		// Printable keys already produced a key.EditEvent carrying the
+		// character (including shifted '@'). Sending the matching key.Event
+		// too would type every such character twice; keep key.Events for
+		// named keys and for modifier shortcuts only.
+		if gioKeyTypesText(ke) {
+			continue
+		}
 		if name := gioKeyName(ke); name != "" {
 			term.SendKey(name)
 		}
 	}
-	for {
-		ev, ok := gtx.Event(key.FocusFilter{Target: &st.keyTag})
-		if !ok {
-			break
-		}
-		if ed, ok := ev.(key.EditEvent); ok && term != nil {
-			term.Send([]byte(ed.Text))
-		}
+	st.flushIMEText(term)
+	if st.imeTextActive() {
+		st.syncGioIME(gtx)
 	}
 
 	for {
@@ -559,9 +596,6 @@ func gioKeyName(e key.Event) string {
 	}
 	return base
 }
-
-// keep unicode imported for future text input; a dynamic shift mapping uses it.
-var _ = unicode.IsLetter
 
 func gioKeyFilters(tag event.Tag) []event.Filter {
 	// key.Filter treats Optional as the complete set of allowed modifiers; a

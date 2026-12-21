@@ -52,6 +52,9 @@
 - App 的标签状态由 `App.mu` 保护。`OnTitle` / `OnExit` 在终端 goroutine 上只改 App 状态，
   下一帧即可读到，不需要信号或视图重建。
 - 设置修改走 `updateConfig`：规范化、必要时重新加载终端主题、保存 JSON；下一帧 Gio 读新值。
+- 文本输入只取 `key.EditEvent`（可打印的 `key.Event` 不再 `SendKey`，避免 Shift+2 的 `@` 双发）。
+  IME preedit 存在 `gio_ime.go` 的影子文本里，不进终端；组合提交时才 `Send` 一次，并用
+  `SelectionCmd` / `SnippetCmd` 把终端光标和影子文本同步给 Gio 的 Windows IME。
 - 关标签先摘除状态，再 `Close()` 会话；`closed` 标志兜底迟到的回调。
 - MCP 的 `settings_open` 通过原子标志交给窗口 goroutine 打开对话框。
 
