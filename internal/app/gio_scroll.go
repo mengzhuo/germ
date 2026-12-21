@@ -12,7 +12,6 @@ import (
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op/clip"
-	"gioui.org/unit"
 )
 
 // gioScrollCatcher registers a pass-through wheel handler over r.
@@ -27,24 +26,25 @@ func (st *gioState) gioScrollCatcher(gtx layout.Context, r image.Rectangle) {
 	pass.Pop()
 }
 
-// applyGioWheel moves the settings page or the picker list by one wheel step.
+// applyGioWheel moves the settings page or the picker list. Gio reports
+// Scroll.Y in pixels, positive for a wheel-down notch; scrolling down must
+// move the view's offset forward. Fractional touchpad deltas accumulate.
 func (st *gioState) applyGioWheel(gtx layout.Context, dy float32) {
 	s := st.settings
 	if s == nil {
 		return
 	}
-	n := int(dy)
-	if n == 0 && dy != 0 {
-		n = 1
-		if dy < 0 {
-			n = -1
-		}
+	st.modalWheelAcc += float64(dy)
+	n := int(st.modalWheelAcc)
+	st.modalWheelAcc -= float64(n)
+	if n == 0 {
+		return
 	}
 	if p := s.picker; p != nil {
 		if p.searchable {
-			p.scroll -= n * gtx.Dp(unit.Dp(34))
+			p.scroll += n
 		}
 		return
 	}
-	s.scroll -= n * gtx.Dp(unit.Dp(48))
+	s.scroll += n
 }

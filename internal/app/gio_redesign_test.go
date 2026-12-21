@@ -11,6 +11,8 @@ import (
 	"gioui.org/layout"
 	"gioui.org/op/clip"
 	"gioui.org/unit"
+
+	"github.com/mengzhuo/germ/internal/config"
 )
 
 func TestGioThemeTextContrast(t *testing.T) {
@@ -77,7 +79,28 @@ func TestGioSettingsWheelScrollsBehindScrim(t *testing.T) {
 	r.Queue(pointer.Event{Kind: pointer.Scroll, Position: f32.Pt(600, 400), Scroll: f32.Pt(0, 1)})
 	gtx := layout.Context{Ops: &st.ops, Source: r.Source(), Constraints: layout.Exact(image.Pt(w, h)), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Now: now}
 	st.handlePointers(gtx)
-	if st.settings.scroll == before {
-		t.Fatalf("wheel did not scroll settings behind the scrim: %d -> %d", before, st.settings.scroll)
+	if st.settings.scroll <= before {
+		t.Fatalf("wheel down did not advance the settings view: %d -> %d", before, st.settings.scroll)
+	}
+}
+func TestGioTerminalWheelDirection(t *testing.T) {
+	st, _ := newGioInputHarness(t)
+	gtx := layout.Context{Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}}
+	if n := st.gioWheelLines(gtx, 120); n >= 0 {
+		t.Fatalf("wheel down rows = %d, want negative (toward newer output)", n)
+	}
+	st.wheelAcc = 0
+	if n := st.gioWheelLines(gtx, -120); n <= 0 {
+		t.Fatalf("wheel up rows = %d, want positive (toward older output)", n)
+	}
+	st.a.updateConfig(func(c *config.Config) { c.WheelDirection = config.WheelDirectionInverted })
+	st.wheelAcc = 0
+	if n := st.gioWheelLines(gtx, 120); n <= 0 {
+		t.Fatalf("inverted wheel down rows = %d, want positive", n)
+	}
+	st.a.updateConfig(func(c *config.Config) { c.WheelDirection = config.WheelDirectionNormal; c.WheelSpeed = 2 })
+	st.wheelAcc = 0
+	if n := st.gioWheelLines(gtx, 120); n >= 0 || n > -5 {
+		t.Fatalf("double-speed wheel down rows = %d, want faster than normal", n)
 	}
 }

@@ -76,8 +76,10 @@ type gioState struct {
 	menuActions  []menuAction
 	menuClicks   []widget.Clickable
 
-	tipText string
-	tipX    int
+	tipText       string
+	tipX          int
+	wheelAcc      float64
+	modalWheelAcc float64
 
 	selection *terminal.SelectionGesture
 	selecting bool
@@ -222,14 +224,9 @@ func (st *gioState) handlePointers(gtx layout.Context) {
 				continue
 			}
 			if term := st.activeTerminal(); term != nil {
-				n := int(pe.Scroll.Y)
-				if n == 0 && pe.Scroll.Y != 0 {
-					n = 1
-					if pe.Scroll.Y < 0 {
-						n = -1
-					}
+				if n := st.gioWheelLines(gtx, float64(pe.Scroll.Y)); n != 0 {
+					term.ScrollByLines(n)
 				}
-				term.ScrollByLines(n)
 			}
 		case pointer.Press:
 			if pe.Buttons.Contain(pointer.ButtonSecondary) {
@@ -597,4 +594,25 @@ func (st *gioState) drawTooltip(gtx layout.Context, top int) {
 		x = gtx.Constraints.Max.X - 6 - w
 	}
 	gioTooltip(gtx, st.th, t, st.tipText, image.Pt(x, top+6))
+}
+
+// gioWheelLines turns Gio's pixel scroll delta into whole terminal rows.
+// Positive rows go toward older output, which is how Terminal.ScrollByLines
+// is defined. Gio reports a positive Scroll.Y for a wheel-down notch, so the
+// sign is flipped here; WheelDirection=inverted flips it back and WheelSpeed
+// scales the amount. Fractional deltas accumulate across events.
+func (st *gioState) gioWheelLines(gtx layout.Context, scrollY float64) int {
+	cfg := st.a.config()
+	unit := float64(gtx.Dp(unit.Dp(33)))
+	if unit <= 0 {
+		unit = 33
+	}
+	lines := -scrollY * wheelSpeed(cfg.WheelSpeed) / unit
+	if wheelInvert(cfg.WheelDirection) {
+		lines = -lines
+	}
+	st.wheelAcc += lines
+	n := int(st.wheelAcc)
+	st.wheelAcc -= float64(n)
+	return n
 }

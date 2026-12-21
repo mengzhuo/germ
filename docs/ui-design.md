@@ -119,6 +119,7 @@
   和宽字符；块光标会用背景色重画格内字形。
 - 有滚动历史时右侧画 4 dp 的滚动条；离开底部变 `accent`，回到底部变 muted。
 - 滚动条/选区坐标都已计入 padding / termLeft。
+- 滚轮按 Windows 约定：向下滚看较新的输出，向上滚看历史；`wheelDirection=inverted` 反转方向，`wheelSpeed` 缩放步长，触控板的小数增量会累积。
 - 所有标签关掉后显示居中的 Germ 标记、`No sessions` 和 `New session` 按钮。
 
 ![空状态](ui/empty-state.png)
@@ -167,7 +168,8 @@ go test -tags uipreview ./internal/app -run TestUIPreview -v -count=1
 
 - `TestGioThemeTextContrast`：文本/弱化/accent/accentSoft 对比度下限。
 - `TestGioThemeFollowsTerminalColors`：深色向白、浅色向黑，亮暗标志正确。
-- `TestGioSettingsWheelScrollsBehindScrim`：模态遮罩上的滚轮仍能滚动设置。
+- `TestGioSettingsWheelScrollsBehindScrim`：模态遮罩上的滚轮仍能滚动设置；向下滚增加偏移。
+- `TestGioTerminalWheelDirection`：终端滚轮向下走向新输出、向上走向历史；inverted 与 speed 生效。
 - `TestGioSettingsSelectOpensPickerAndChooses`：点 select 打开选择器，点选项后写回配置。
 - 既有 Gio 测试保留：快捷键焦点、标签点击/关闭/新建、菜单动作、每个设置分类可绘、
   终端 snapshot/宽字符/字体。
