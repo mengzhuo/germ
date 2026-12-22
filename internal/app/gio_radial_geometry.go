@@ -185,6 +185,31 @@ func newRadialLayoutInWindowWithMetrics(origin radialPoint, count int, diameter,
 	return layout
 }
 
+// radialTextFits checks the measured label box at the same baseline and
+// center the renderer uses. The chord in radialSector.TextWidth is measured
+// at textRadius, but the label is anchored at Content; near a clipped window
+// edge the wedge can be narrower there, so the box must stay in the polygon.
+// Padding is the same horizontal margin the text-width estimate reserves.
+func radialTextFits(sector radialSector, layout radialLayout, sz image.Point) bool {
+	if sz.X <= 0 || sz.Y <= 0 {
+		return false
+	}
+	x := math.Round(sector.Content.X - float64(sz.X)/2)
+	y := math.Round(sector.Content.Y + layout.TextBaseline - float64(sz.Y)*0.80)
+	x0, x1 := x-layout.Padding, x+float64(sz.X)+layout.Padding
+	y0, y1 := y, y+float64(sz.Y)
+	midX, midY := (x0+x1)/2, (y0+y1)/2
+	for _, pt := range []radialPoint{
+		{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1},
+		{midX, y0}, {midX, y1}, {x0, midY}, {x1, midY}, {midX, midY},
+	} {
+		if !radialPointInPolygon(pt, sector.Polygon) {
+			return false
+		}
+	}
+	return true
+}
+
 // fitRadialText shows a complete label or hides it when the sector is too narrow.
 func fitRadialText(text string, width float64, measure func(string) float64) string {
 	if measure(text) <= width {

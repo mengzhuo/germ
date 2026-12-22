@@ -218,3 +218,31 @@ func TestGioRadialMenuOpenHoverClickAndKeys(t *testing.T) {
 		t.Fatal("pressing an enabled radial sector left the menu open")
 	}
 }
+
+// TestGioRadialTextFitsClippedSector is the regression for labels crossing a
+// wedge border after an edge-clipped menu redistributes its actions. The
+// old chord estimate used textRadius; the label anchor sits at Content.
+func TestGioRadialTextFitsClippedSector(t *testing.T) {
+	layout := newRadialLayoutInWindowWithMetrics(radialPoint{X: 1159, Y: 106}, 4, 140, 14, 0, 1180, 760)
+	if layout.FullCircle {
+		t.Fatal("expected an edge-clipped layout")
+	}
+	// The 2-character CJK labels measure 28 by 19 with this configuration.
+	sz := image.Pt(28, 19)
+	fits := 0
+	for i := range layout.Sectors {
+		if radialTextFits(layout.Sectors[i], layout, sz) {
+			fits++
+		}
+	}
+	if fits != 1 {
+		t.Fatalf("labels fitting the clipped 140px menu = %d, want only the bottom sector", fits)
+	}
+	// The ordinary 230px menu still shows every label.
+	full := newRadialLayoutWithMetrics(radialPoint{X: 300, Y: 300}, 4, 230, 13, config.RadialPaddingDefault)
+	for i := range full.Sectors {
+		if !radialTextFits(full.Sectors[i], full, image.Pt(26, 18)) {
+			t.Errorf("default-menu sector %d rejected a normal label", i)
+		}
+	}
+}

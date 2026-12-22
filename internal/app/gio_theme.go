@@ -367,7 +367,7 @@ func gioIconSliders(ops *op.Ops, r image.Rectangle, c color.NRGBA, w float32) {
 	for i, y := range ys {
 		gioLine(ops, float32(x0), float32(y), float32(x1), float32(y), w, c)
 		kx := float32(x0) + (float32(x1-x0))*knob[i]
-		d := float32(3.2)
+		d := float32(2.2) // knobs stay subordinate to the 1.3 px slider tracks
 		gioFillCircle(ops, image.Rect(int(kx-d), y-int(d), int(kx+d)+1, y+int(d)+1), c)
 	}
 }

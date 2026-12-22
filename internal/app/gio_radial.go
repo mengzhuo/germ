@@ -209,8 +209,14 @@ func (st *gioState) drawGioRadialMenu(gtx layout.Context) {
 		})
 		if label != "" {
 			sz := gioMeasureText(gtx, st.th, fontSp, gfont.Normal, label, 1<<20, 1)
-			at := image.Pt(int(math.Round(content.X-float64(sz.X)/2)), int(math.Round(content.Y+layout.TextBaseline-float64(sz.Y)*0.80)))
-			gioTextAt(gtx, st.th, label, at, 1<<20, fontSp, gfont.Normal, ink, 1)
+			// The chord estimate can be wider than the actual wedge at the
+			// label anchor (especially after the arc is clipped at an edge).
+			// A label that cannot be shown whole leaves the icon only, as the
+			// radial-menu contract says; never draw text across a sector line.
+			if radialTextFits(sector, layout, sz) {
+				at := image.Pt(int(math.Round(content.X-float64(sz.X)/2)), int(math.Round(content.Y+layout.TextBaseline-float64(sz.Y)*0.80)))
+				gioTextAt(gtx, st.th, label, at, 1<<20, fontSp, gfont.Normal, ink, 1)
+			}
 		}
 	}
 
