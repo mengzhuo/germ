@@ -30,7 +30,7 @@
 | `internal/settingsui` | 设置元数据模型（分类、组、行、控件描述），不含任何 UI 框架 |
 | `internal/messages` | 界面文案 schema + `locales/*.po`；`lang=auto` 由 `internal/locale` 解析系统语言 |
 | `internal/i18n` | gettext PO 解析、msgctxt→Go 字段路径应用、缺文案时回退英文 |
-| `internal/config` | 带版本号的 gob 设置（Version=2），读坏自愈；旧 config.json 自动迁移 |
+| `internal/config` | JSON 设置，读坏自愈 |
 | `internal/selfcheck` | 不开窗口的端到端探针：加载仿真器 → 起 shell → 等提示符 → 打字 → 等标记 |
 | `tools/winshot` | 验收用截图工具（user32/gdi32 + DWM，全 syscall） |
 
@@ -52,7 +52,7 @@
   更新仿真器状态；`Snapshot` 把视口复制到 `ScreenSnapshot` 后，Gio 在窗口 goroutine 里绘制。
 - App 的标签状态由 `App.mu` 保护。`OnTitle` / `OnExit` 在终端 goroutine 上只改 App 状态，
   下一帧即可读到，不需要信号或视图重建。
-- 设置修改走 `updateConfig`：规范化、必要时重新加载终端主题、保存带版本号的 gob；下一帧 Gio 读新值。
+- 设置修改走 `updateConfig`：规范化、必要时重新加载终端主题、保存 JSON；下一帧 Gio 读新值。
 - 文本输入只取 `key.EditEvent`（可打印的 `key.Event` 不再 `SendKey`，避免 Shift+2 的 `@` 双发）。
   IME preedit 存在 `gio_ime.go` 的影子文本里，不进终端；组合提交时才 `Send` 一次，并用
   `SelectionCmd` / `SnippetCmd` 把终端光标和影子文本同步给 Gio 的 Windows IME。

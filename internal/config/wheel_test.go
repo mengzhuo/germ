@@ -44,7 +44,7 @@ func TestWheelSettingsNormalize(t *testing.T) {
 // TestWheelSettingsRoundTrip checks that a chosen wheel speed and direction
 // survive a save and load.
 func TestWheelSettingsRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.gob")
+	path := filepath.Join(t.TempDir(), "config.json")
 	cfg := Default()
 	cfg.WheelSpeed = 2.5
 	cfg.WheelDirection = WheelDirectionInverted

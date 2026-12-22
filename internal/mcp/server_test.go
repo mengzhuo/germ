@@ -63,7 +63,7 @@ func newWindow(t *testing.T) (*app.App, *fakeSession, Endpoint) {
 	first := &fakeSession{text: "screen text"}
 	a := app.New(app.Options{
 		Config:     config.Default(),
-		ConfigPath: filepath.Join(dir, "config.gob"),
+		ConfigPath: filepath.Join(dir, "config.json"),
 		Shell:      shell.Shell{Name: "Bash", Kind: shell.KindBash, Path: "/bin/bash"},
 		Open: func(o terminal.Options) (app.Session, error) {
 			if !first.closed {
@@ -229,7 +229,7 @@ func TestSettingsEndToEnd(t *testing.T) {
 		} `json:"settings"`
 	}
 	call(t, cs, "settings_get", nil, &got)
-	if got.Settings.Version != config.Version {
+	if got.Settings.Version != 1 {
 		t.Fatalf("settings = %+v", got.Settings)
 	}
 

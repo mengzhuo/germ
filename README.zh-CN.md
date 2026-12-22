@@ -31,8 +31,8 @@ Git Bash 的实际形态是 **MinTTY + MSYS2 bash**，它的痛点是结构性�
 | 复制粘贴是 Ctrl+Insert / Shift+Insert，和 Windows 习惯冲突 | Ctrl+Shift+C / Ctrl+Shift+V，右键菜单里有新建/关闭标签、复制、粘贴、全选、清屏、字号、设置 |
 | 没有标签页 | 原生标签栏，Ctrl+Shift+T / Ctrl+Shift+W / Ctrl+Tab / Ctrl+1..9 |
 | 中文字体回退和宽字符常常错位 | 字体回退，按格宽处理宽字符与 grapheme |
-| 主题只能靠 `.minttyrc`，字体要改配置文件 | Ghostty 的 **617 个主题**任选，图形化设置面板（Ctrl+,）即改即存，字体/字号/光标/内边距都在一个带版本号的 gob 文件里 |
-| 配置语义晦涩 | 一个带版本号的 gob，字段就是行为；越界值自愈 |
+| 主题只能靠 `.minttyrc`，字体要改配置文件 | Ghostty 的 **617 个主题**任选，图形化设置面板（Ctrl+,）即改即存，字体/字号/光标/内边距都在一个 JSON 里 |
+| 配置语义晦涩 | 一个 JSON，字段就是行为；越界值自愈 |
 
 它仍然是**真的 bash**：启动的是 `git.exe` 旁边那个 `bash.exe`，`/etc/profile`、`MSYSTEM`、`CHERE_INVOKING` 全部按 Git for Windows 的规矩来，你的 `~/.bashrc` 照旧生效。
 
@@ -111,7 +111,7 @@ germ -dump-config        打印当前生效的设置
 germ -selfcheck          不开窗口的自检，退出码即结论
 germ -mcp                把 MCP 客户端的 stdio 桥接到运行中的窗口
 germ -write-config       把当前默认值写进配置文件
-germ -config path.gob   用别的配置文件
+germ -config path.json   用别的配置文件
 ```
 
 ## 外观：主题、ANSI 16 色、字体、光标
@@ -187,7 +187,7 @@ germ -config path.gob   用别的配置文件
 
 改动**立即保存**到配置文件；主题、ANSI 色板、字体、边距、对比度、鼠标与右键行为、界面语言**立即生效**，
 光标、回滚缓冲、Shell 路径这类会话创建时才读取的项标注了「对新会话生效」。
-面板保存同样会跑自愈规则，未知值与越界数字会被夹回合法范围；`settings_set`/`-dump-config` 仍用 JSON 表示设置，但磁盘文件是 gob。
+面板里改和手改 JSON 等价，未知值与越界数字同样会被自愈规则夹回合法范围。
 
 「终端 → 颜色」放浅/深 Ghostty 主题、文字辉光和 ANSI 16 色（原「外观」分类已并到这里；通用里的「外观」只决定整体亮暗）。「终端」分类还设置滚轮速度与方向、选中后自动复制和中键行为；「右键」后可选择菜单样式、调整圆盘大小和内边距、显示或隐藏十个内置操作（默认只开启复制、粘贴、全选、清屏）、上移/下移可见项并恢复默认操作。
 隐藏项仍留在编辑器中；显示后可排序。恢复默认还原操作及顺序（复制、粘贴、全选、清屏），不改变菜单样式、圆盘大小、内边距或右键行为。
@@ -258,11 +258,55 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
 
 ## 配置
 
-默认位置 `%APPDATA%/germ/config.gob`（可用 `GERM_CONFIG` 覆盖，`germ -write-config` 生成一份当前默认值，
-`germ -dump-config` 输出一份 JSON 视图便于查看）。磁盘文件是**带版本号的 gob**：外层记录格式版本
-（当前是 2）和设置内容；遇到不认识的更新版本会直接报错说明。启动时若缺少 `config.gob` 但旁边有旧的
-`config.json`，会自动导入并写出 gob，旧文件保留不删。gob 是二进制格式，不面向手工编辑；改设置请用设置面板、
-`settings_set` 的 JSON patch 或同等的公开接口。下面仍是各字段及其取值（字段名与 `-dump-config` 的 JSON 对应）：
+默认位置 `%APPDATA%/germ/config.json`（可用 `GERM_CONFIG` 覆盖，`germ -write-config` 生成一份当前默认值，
+`germ -dump-config` 看实际生效的）。全部字段：
+
+```json
+{
+  "version": 1,
+  "shell": "C:/Program Files/Git/bin/bash.exe",
+  "args": ["--login", "-i"],
+  "dir": "C:/src",
+  "env": ["MSYSTEM=MINGW64"],
+
+  "lang": "zh",
+  "appearance": "auto",
+  "theme": {
+    "light": "GitHub Light Default",
+    "dark": "Catppuccin Mocha",
+    "palette": [
+      "#0c0c0c", "#c50f1f", "#13a10e", "#c19c00",
+      "#0037da", "#881798", "#3a96dd", "#cccccc",
+      "#767676", "#e74856", "#16c60c", "#f9f1a5",
+      "#3b78ff", "#b4009e", "#61d6d6", "#ffffff"
+    ]
+  },
+  "font": { "family": "Cascadia Mono", "size": 13, "italic": false, "letterSpacing": 0, "lineSpacing": 0 },
+  "cursor": "block",
+  "cursorBlink": true,
+  "cursorImage": "",
+  "rightClick": "menu",
+  "copyOnSelect": true,
+  "middleClick": "paste",
+  "menuStyle": "radial",
+  "menuItems": ["copy", "paste", "select-all", "clear"],
+  "radialSize": 230,
+  "radialPadding": 8,
+  "padding": { "x": 6, "y": 4 },
+  "hideScrollbar": false,
+  "minimumContrast": 4.5,
+  "glow": 0,
+  "scrollback": 10000,
+  "frameRate": 60,
+  "redrawRate": 60,
+  "wheelSpeed": 1,
+  "wheelDirection": "normal",
+  "mcpEnabled": true,
+  "mcpAddress": "127.0.0.1:0",
+  "mcpToken": "",
+  "window": { "width": 1180, "height": 760 }
+}
+```
 
 | 字段 | 取值 | 说明 |
 | --- | --- | --- |
@@ -298,7 +342,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
 | `mcpToken` | 字符串 | 客户端令牌；空则首次启动生成并保存，可在设置里一键重新生成 |
 | `window.width` / `height` | 点 | 初始窗口内容尺寸 |
 
-坏文件也不会让窗口打不开：未知的枚举值回到默认（`lang: "fr"` → `auto`），越界数字被夹回合法范围，坏 gob 或旧 JSON 只报错并回退默认值。
+手改坏了也不会打不开：未知的枚举值回到默认（`lang: "fr"` → `auto`），越界数字被夹回合法范围，坏 JSON 只报错不覆盖默认值。
 
 ## shell 发现顺序
 
@@ -328,7 +372,7 @@ internal/app                 Gio 窗口：标签栏、终端视图、右键菜�
 internal/terminal            终端引擎：govt 包装、ConPTY、snapshot、主题
 internal/settingsui          设置元数据模型（分类、行、控件描述）
 internal/mcp                 回环 MCP 服务、随机令牌、端点文件与 stdio 桥接
-internal/config              带版本号的 gob 设置，未知值自愈
+internal/config              JSON 设置，未知值自愈
 internal/messages            界面文案 schema + locales/*.po（en / zh）
 internal/i18n                PO 解析、字段路径应用、语言回退
 internal/locale              locale.System()：auto 语言跟随系统

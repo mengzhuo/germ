@@ -33,8 +33,8 @@ Git Bash is, in practice, **MinTTY plus MSYS2 bash**, and its pain is structural
 | Ctrl+Insert / Shift+Insert, at odds with Windows | Ctrl+Shift+C / Ctrl+Shift+V (the Insert pair also works), with a right-click menu |
 | No tabs | A native tab strip: Ctrl+Shift+T / Ctrl+Shift+W / Ctrl+Tab / Ctrl+1..9 |
 | CJK fallback and wide characters drift | Font fallback and cell-aware wide-character / grapheme handling |
-| Themes only through `.minttyrc`, fonts by hand-editing | Any of Ghostty's **617 themes**, a settings panel (Ctrl+,), everything in one versioned gob file |
-| Opaque configuration | One versioned gob file where every field is behaviour; out-of-range values heal themselves |
+| Themes only through `.minttyrc`, fonts by hand-editing | Any of Ghostty's **617 themes**, a settings panel (Ctrl+,), everything in one JSON |
+| Opaque configuration | One JSON where every field is behaviour; out-of-range values heal themselves |
 
 It is still **real bash**: it launches the `bash.exe` beside `git.exe`, with `/etc/profile`, `MSYSTEM` and
 `CHERE_INVOKING` set the way Git for Windows sets them, so your `~/.bashrc` works unchanged.
@@ -117,7 +117,7 @@ germ -dump-config         print the settings in effect
 germ -selfcheck           headless end-to-end check; the exit code is the verdict
 germ -mcp                 bridge an MCP client's stdio to the running window
 germ -write-config        write the current defaults to the settings file
-germ -config path.gob    use another settings file
+germ -config path.json    use another settings file
 ```
 
 ## Appearance, mouse and menus
@@ -165,7 +165,7 @@ or a tab switch close it and return focus to the terminal.
 
 The gear at the tab strip's right edge, the menu's Settings or `Ctrl+,` opens it: General / Font /
 Terminal / Shell / MCP / About, with a name search on top. The Terminal page holds **Colors** (light/dark Ghostty theme, text glow, ANSI 16 colours) as well as cursor, scrolling and wheel controls. Every setting in the file has a control, changes save at
-once, and the same self-healing rules run for every saved change. **About** lists the
+once, and editing here is the same as editing the JSON — including the self-healing rules. **About** lists the
 Germ version, the Go runtime version and the open-source components as a table — name, version, licence and site — and
 folds each licence's own text open; the same texts ship as `THIRD_PARTY_NOTICES.txt` beside `germ.exe`.
 
@@ -199,16 +199,13 @@ the radial menu (`{"patch": {"menuStyle": "radial", "radialSize": 440}}`).
 
 ## Configuration
 
-The default file is `%APPDATA%/germ/config.gob` (override with `GERM_CONFIG`; `-write-config` writes the
-defaults, `-dump-config` prints a JSON view of what is in effect). It is a **versioned gob file**: the envelope
-carries the format version (currently 2) and the settings; a newer version is refused with a clear error. An old
-`config.json` next to a missing `config.gob` is imported on startup and written out as gob; the legacy file is kept.
-The fields are `lang`, `appearance`, `theme.{name,light,dark,
+The default file is `%APPDATA%/germ/config.json` (override with `GERM_CONFIG`; `-write-config` writes the
+defaults, `-dump-config` prints what is in effect). The fields are `lang`, `appearance`, `theme.{name,light,dark,
 palette}`, `font.{family,size,italic,letterSpacing,lineSpacing}`, `cursor`, `cursorBlink`, `cursorImage`, `rightClick`, `copyOnSelect`, `clipboardWrite`,
 `middleClick`, `menuStyle`, `menuItems`, `radialSize`, `radialPadding`, `padding.{x,y}`, `hideScrollbar`,
 `minimumContrast`, `glow`, `scrollback`, `frameRate`, `redrawRate`, `wheelSpeed`, `wheelDirection`, `mcpEnabled`, `mcpAddress`, `mcpToken` and `window.{width,height}`; the table with values and ranges is in the
 [Chinese edition](README.zh-CN.md#配置). A broken file does not stop the window: unknown enums fall back to their
-defaults, numbers clamp into range, and a broken file or unknown version only reports.
+defaults, numbers clamp into range, and invalid JSON only reports.
 
 ## Shell discovery order
 
@@ -229,7 +226,7 @@ internal/app                  the Gio window: tabs, terminal view, context menu,
 internal/terminal            the terminal engine: govt wrapper, ConPTY, snapshots, themes
 internal/settingsui           the settings metadata model (categories, rows, control descriptors)
 internal/mcp                  loopback MCP server, token, endpoint file, stdio bridge
-internal/config               versioned gob settings that heal themselves
+internal/config               JSON settings that heal themselves
 internal/selfcheck            headless end-to-end probe (-selfcheck)
 tools/winshot                 screenshot tool for manual acceptance runs
 ```
