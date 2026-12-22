@@ -12,9 +12,12 @@ import (
 	"gioui.org/unit"
 	"gioui.org/widget/material"
 	"image"
+	"image/color"
 	"testing"
+	"time"
 
 	"github.com/mengzhuo/germ/internal/shell"
+	"github.com/mengzhuo/germ/internal/terminal"
 )
 
 func TestGioTabStripHasHeight(t *testing.T) {
@@ -103,5 +106,68 @@ func TestGioTabStripAddFollowsTabs(t *testing.T) {
 	gioTabFrame(t, st, r)
 	if len(st.a.tabs) != before+1 {
 		t.Fatalf("click on followed new-tab button opened %d tabs, want %d", len(st.a.tabs), before+1)
+	}
+}
+
+// TestGioActiveTabTracksTerminalBackground checks that the active chip follows
+// the page color the terminal really paints, including a program's OSC 11
+// override, instead of the UI theme's raised color.
+func TestGioActiveTabTracksTerminalBackground(t *testing.T) {
+	st, r, _ := newGioTextHarness(t)
+	if got, want := st.gioActiveTabBackground(st.gioColorsFor()), gioThemeColor(st.a.gioTerminalTheme(st.gioLight()).Background); got != want {
+		t.Fatalf("first-frame tab background = %v, want theme fallback %v", got, want)
+	}
+	for range 4 {
+		gioMouseFrame(st, r, time.Unix(40, 0))
+	}
+	if st.snap.Cols < 1 || st.snap.Rows < 1 {
+		t.Fatalf("no terminal snapshot: %dx%d", st.snap.Cols, st.snap.Rows)
+	}
+	colors := st.gioColorsFor()
+	if got, want := st.gioActiveTabBackground(colors), gioScreenColor(st.snap.Background); got != want {
+		t.Fatalf("active tab background = %v, want terminal page background %v", got, want)
+	}
+	before := st.gioActiveTabBackground(colors)
+	st.activeTerminal().Feed([]byte("\x1b]11;#123456\x07"))
+	for range 2 {
+		gioMouseFrame(st, r, time.Unix(41, 0))
+	}
+	if got := st.snap.Background; got != (terminal.ScreenColor{R: 0x12, G: 0x34, B: 0x56}) {
+		t.Fatalf("snapshot background = %+v, want OSC 11 color", got)
+	}
+	after := st.gioActiveTabBackground(st.gioColorsFor())
+	if after.R != 0x12 || after.G != 0x34 || after.B != 0x56 {
+		t.Fatalf("active tab did not resample the page: got %v, before %v", after, before)
+	}
+}
+
+// TestGioActiveTabInkContrastsWithPage checks the adaptively chosen active
+// label/control/accent colors against light, dark and mid-gray page samples.
+func TestGioActiveTabInkContrastsWithPage(t *testing.T) {
+	bgs := []color.NRGBA{
+		{R: 0, G: 0, B: 0, A: 0xff},
+		{R: 0x1e, G: 0x1e, B: 0x1e, A: 0xff},
+		{R: 0x12, G: 0x34, B: 0x56, A: 0xff},
+		{R: 0x80, G: 0x80, B: 0x80, A: 0xff},
+		{R: 0xff, G: 0xff, B: 0xff, A: 0xff},
+	}
+	for _, ui := range []gioColors{gioDefaultTheme(false), gioDefaultTheme(true)} {
+		for _, bg := range bgs {
+			c := gioActiveTabColors(ui, bg)
+			wantText := 7.0
+			white, black := color.NRGBA{A: 0xff, R: 0xff, G: 0xff, B: 0xff}, color.NRGBA{A: 0xff}
+			if max := max(gioContrast(white, bg), gioContrast(black, bg)); wantText > max {
+				wantText = max
+			}
+			if got := gioContrast(c.text, bg); got+1e-9 < wantText {
+				t.Errorf("text on %v contrast = %.2f, want >= %.2f (best possible %.2f)", bg, got, wantText, max(gioContrast(white, bg), gioContrast(black, bg)))
+			}
+			if got := gioContrast(c.muted, bg); got < 4.5 {
+				t.Errorf("muted ink on %v contrast = %.2f, want >= 4.5", bg, got)
+			}
+			if got := gioContrast(c.accent, bg); got < 4.5 {
+				t.Errorf("accent on %v contrast = %.2f, want >= 4.5", bg, got)
+			}
+		}
 	}
 }

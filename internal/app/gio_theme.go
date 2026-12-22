@@ -21,15 +21,16 @@ import (
 	"github.com/mengzhuo/germ/internal/terminal"
 )
 
-// gioColors is the chrome palette. base is the terminal background and the
-// whole window is built by mixing a few steps toward the foreground.
+// gioColors is the chrome palette. base is the UI theme's background and the
+// whole chrome is built by mixing a few steps toward the foreground. The
+// active tab is the one sampled-terminal exception (see gioActiveTabColors).
 type gioColors struct {
 	dark bool
 
-	base    color.NRGBA // terminal background; the active tab also uses it
+	base    color.NRGBA // UI chrome base (not the terminal background)
 	bar     color.NRGBA // tab strip, just off the terminal surface
 	surface color.NRGBA // settings sidebar, cards
-	raised  color.NRGBA // settings dialog
+	raised  color.NRGBA // settings dialog and raised UI surfaces
 	overlay color.NRGBA // menus, pickers, popovers
 
 	text  color.NRGBA
@@ -204,19 +205,25 @@ func (st *gioState) gioLight() bool {
 }
 
 // gioTerminalTheme is the theme the terminal should use for the current
-// appearance. An unset configured theme falls back to the default light or
-// dark palette.
+// appearance. An unset configured theme uses these stable fallback pointers:
+// returning a fresh theme every frame would make drawTerminal re-apply it on
+// every frame, resetting program overrides such as OSC 11 backgrounds.
+var (
+	gioFallbackLightTheme = terminal.LightTheme()
+	gioFallbackDarkTheme  = terminal.DarkTheme()
+)
+
 func (a *App) gioTerminalTheme(light bool) *terminal.Theme {
 	if light {
 		if a.lightTheme != nil {
 			return a.lightTheme
 		}
-		return terminal.LightTheme()
+		return gioFallbackLightTheme
 	}
 	if a.darkTheme != nil {
 		return a.darkTheme
 	}
-	return terminal.DarkTheme()
+	return gioFallbackDarkTheme
 }
 
 // gioColorsFor is the UI chrome palette for this frame. It depends only on

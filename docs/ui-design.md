@@ -14,7 +14,7 @@
 | 以前 | 现在 |
 | --- | --- |
 | 深蓝灰硬编码；把 UI 颜色从终端快照推算，两套主题混在一起 | UI chrome 有自己固定的 light/dark UI 主题；终端字符只取 Ghostty 主题，两者互不推导 |
-| 标签栏 40 dp，`Settings` 是文字链接，`+` 和 `×` 是字体 glyph | 44 dp 标签栏，量过宽度的标签、激活标签为 raised 圆角胶囊 + accent 下划线、悬停才出现的关闭键、矢量图标、快捷键提示 |
+| 标签栏 40 dp，`Settings` 是文字链接，`+` 和 `×` 是字体 glyph | 44 dp 标签栏，量过宽度的标签、激活标签采样终端页面底色 + accent 下划线、悬停才出现的关闭键、矢量图标、快捷键提示 |
 | 设置是单块面板：横排分类、固定行高、Page Up/Down | 1040×720 对话框：左栏导航、页标题与说明、全局搜索、内容自适应行高、卡片分组、真实滚动条 |
 | 下拉靠点击循环，617 个主题就点 617 次 | 可搜索的选择器（同一条元数据），选中打勾，`Esc` 先关选择器 |
 | 开关/数字是 `On ⇄`、`− 13 +` 文本 | 绘制出来的开关、带 ± 的分段步进器、可拖动的滑块、带焦点边的输入框 |
@@ -34,9 +34,10 @@
 | UI theme | `gio_theme.go` 固定的两套 UI seed。dark：`#14171C` / `#D8DEE9` / `#4D8DFF`；light：`#F4F5F7` / `#1F2328` / `#1A5FD0` | 标签栏、设置对话框、选择器、右键菜单、tooltip、滚动条、空状态 |
 | terminal theme | `config.Theme` 的 Ghostty 主题（Name / Light / Dark）；未配置时 `terminal.DarkTheme()` / `LightTheme()` | 终端网格的 bg/fg、ANSI 16/256 色、光标色、Selection / SelectionText / CursorText |
 
-- `appearance`（auto / light / dark）只负责选亮暗：UI 选 light/dark UI 主题，终端默认色也选亮暗版；
-  两边的色值不会互相采样，也不做互相的对比度修正。
-- 换 Ghostty 主题只改终端字符颜色；chrome 仍是固定的 UI 主题。换 UI 亮暗也不会改终端主题。
+- `appearance`（auto / light / dark）只负责选亮暗：UI 选 light/dark UI 主题，终端默认色也选亮暗版。
+  除激活标签外，两边的色值不会互相采样：激活标签的底色采样终端页面的 `snapshot.Background`（含 OSC 11 等程序覆盖），
+  并按该底色重算标签文字、关闭键与 accent 的对比度；其他 chrome 不做终端色的对比度修正。
+- 换 Ghostty 主题改终端字符颜色，也会通过页面底色采样反映到激活标签；其余 chrome 仍是固定的 UI 主题。换 UI 亮暗也不会改终端主题。
   回归测试：`TestGioUIThemeIndependentOfTerminalSnapshot`。
 - `appearance=auto` 读 Windows 的 `AppsUseLightTheme`（缓存 2 秒，只读）。每个终端实例
   分别应用终端主题；切 tab 不会掉回默认配色。
@@ -49,12 +50,12 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
 | token | 用途 | 规则 |
 | --- | --- | --- |
 | `base` | UI 窗口底、输入区底 | UI seed 的 bg |
-| `bar` / `surface` / `raised` / `overlay` | 标签栏 / 侧栏与卡片 / 激活标签与对话框 / 菜单与选择器 | `base` 逐步向对比色混合 3.5%–10% |
-| `text` / `muted` / `faint` | 主文字 / 说明 / 占位 | 对 `base` 至少 7:1 / 4.5:1 / 3:1 |
+| `bar` / `surface` / `raised` / `overlay` | 标签栏 / 侧栏与卡片 / 对话框等 raised 表面 / 菜单与选择器 | `base` 逐步向对比色混合 3.5%–10% |
+| `text` / `muted` / `faint` | 主文字 / 说明 / 占位 | 对 `base` 至少 7:1 / 4.5:1 / 3:1；激活标签会按页面底色重算 |
 | `accent` | 强调文字、焦点、开关、滑块 | UI accent seed，保证对 `base` ≥ 4.5:1 |
 | `accentSoft` | 选中行、侧栏激活项 | 最浅但仍让 `accent` 文字达到 4.5:1 的那一档 |
 | `border` / `borderStrong` | 发丝线 / 可交互边界 | 混合 16% / 30% |
-| `hover` / `pressed` | 悬停 / 按下 | 透明叠色，所以叠在任何表面上都对 |
+| `hover` / `pressed` | 悬停 / 按下 | 透明叠色；激活标签的悬停色按页面底色单独选深浅 |
 
 > 终端单元格完全不用这些 token：普通格直接使用终端 theme 解析出来的 snapshot `FG` / `BG`。
 
@@ -67,12 +68,13 @@ UI token 由 UI seed 用 `gioMix` 向白（dark）或黑（light）走几步得�
 
 ### 标签栏
 
-- 高 40 dp；标签顶对齐、高 36 dp，四角圆角 8 dp。激活标签是 `raised` 的 UI 胶囊，不从终端背景取色；
-  底部内缩处有一条 2 dp 的 `accent` 指示线。
+- 高 40 dp；标签顶对齐、高 36 dp。激活标签只有上面两个角圆角 8 dp，底部两角是直角，直接贴合页内背景；激活标签的底色用终端快照 `Background`（即页内实际画的背景色，
+  含程序通过 OSC 11 覆盖后的颜色；首帧用终端主题背景回退），不是 UI `raised` 色；底部内缩处有一条 2 dp、
+  按页面底色保证对比度的 `accent` 指示线。没有终端时仍回退 UI `raised`。
 - 标签宽度由 `gioMeasureText` 实测（不是 `rune 数 × 8`）：最小 96、最大 232、间隔 2。
   放不下时整体压到 72 dp，再放不下就按激活标签对齐做水平窗口化，不把激活标签留在屏幕外。
 - 关闭键只在激活 / 悬停时出现，22 dp 圆角热区；`+`、设置图标各 26 dp，悬停有背景与快捷键 tooltip。`+` 紧跟最后一个标签（间隔 2 dp），不再挤在右侧设置按钮旁。
-- 激活标签文字 medium 字重，非激活 muted；悬停提亮。
+- 激活标签文字 medium 字重，颜色按页面底色取到至少 7:1（无法达到时取黑白中可达到的最高对比），关闭键至少 4.5:1；非激活 muted；悬停提亮。
 - **窗口无原生标题栏**：`gio.Decorated(false)`，标签栏就是标题栏（Chrome 式 title-less）。最右侧是 36 dp 宽的自绘 `−` / `□`（最大化后变还原）/ `×` 按钮，走 Gio `Perform(ActionMinimize/Maximize/Unmaximize/Close)`；最大化状态由 `ConfigEvent.Mode` 更新。
   标签条空白区（`+` 之后到设置按钮之间）是 `ActionInputOp(ActionMove)` 拖动区，双击最大化/还原；标签、关闭、新建、设置和三个窗口按钮都在拖动区之外；标签溢出时 `+` 停在设置按钮左侧预留的位置，点击不会被 `HTCAPTION` 吃掉。设置/菜单打开时不注册拖动区。Gio 的 custom-decoration hit test 仍保留边缘缩放；任务栏/Alt+Tab 的窗口标题仍随活动标签更新。
 

@@ -50,6 +50,11 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 	// hairline where the terminal begins. The active tab covers the hairline.
 	gioFillRect(gtx.Ops, image.Rect(0, 0, maxW, barH), t.bar)
 	gioHairline(gtx.Ops, 0, maxW, barH-1, 1, t.border)
+	// Sample the page color the terminal actually paints (the snapshot's
+	// resolved background, including OSC 11 overrides). The active tab sits
+	// flush against the page, so its chip uses that same color; the theme
+	// fallback covers the first frame before a snapshot exists.
+	activeBG := st.gioActiveTabBackground(t)
 
 	// The native title bar is off (gio.Decorated(false)); this strip is the
 	// titlebar. Chrome-style window buttons sit at the far right, then the
@@ -144,7 +149,7 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 		w := widths[i]
 		if x+w > left && x < avail+left {
 			blocked = append(blocked, image.Rect(max(x, left), 0, min(x+w, avail+left), barH))
-			st.tabButton(gtx, views[i], i, i == active, x, gtx.Dp(unit.Dp(4)), w, barH-gtx.Dp(unit.Dp(4)), &clickedTab, &clickedClose, t)
+			st.tabButton(gtx, views[i], i, i == active, x, gtx.Dp(unit.Dp(4)), w, barH-gtx.Dp(unit.Dp(4)), &clickedTab, &clickedClose, t, activeBG)
 		}
 		x += w + gap
 	}
@@ -291,7 +296,7 @@ func gioTitlebarDrag(gtx layout.Context, r image.Rectangle) {
 // button. It is not a UI theme token: close is conventionally red everywhere.
 var gioWindowCloseHover = color.NRGBA{R: 0xc4, G: 0x2b, B: 0x1c, A: 0xff}
 
-func (st *gioState) tabButton(gtx layout.Context, tv tabView, index int, active bool, x, y, w, h int, clickedTab, clickedClose *int, t gioColors) {
+func (st *gioState) tabButton(gtx layout.Context, tv tabView, index int, active bool, x, y, w, h int, clickedTab, clickedClose *int, t gioColors, activeBG color.NRGBA) {
 	click := &st.tabClicks[index]
 	closeClick := &st.closeClicks[index]
 	cgtx := gtx
@@ -308,11 +313,15 @@ func (st *gioState) tabButton(gtx layout.Context, tv tabView, index int, active 
 	off := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
 	defer off.Pop()
 	radius := gtx.Dp(unit.Dp(8))
-	// The active tab is a raised UI chip, not a colour sampled from the
-	// terminal: the UI theme and the terminal theme are separate.
+	// The active tab is a chip in the terminal page's color, not the UI
+	// theme's raised color. Re-derive its ink from that background so text,
+	// close affordance and accent stay readable on both light and dark pages.
 	if active {
-		defer clip.UniformRRect(image.Rect(0, 0, w, h), radius).Push(gtx.Ops).Pop()
-		paint.Fill(gtx.Ops, t.raised)
+		t = gioActiveTabColors(t, activeBG)
+		// Top corners only: the bottom edge joins the sampled page color
+		// without rounded cut-outs at the junction.
+		defer clip.RRect{Rect: image.Rect(0, 0, w, h), NW: radius, NE: radius}.Push(gtx.Ops).Pop()
+		paint.Fill(gtx.Ops, activeBG)
 	} else if hovered {
 		defer clip.UniformRRect(image.Rect(0, 0, w, h), radius).Push(gtx.Ops).Pop()
 		paint.Fill(gtx.Ops, t.hover)
@@ -362,4 +371,37 @@ func (st *gioState) tabButton(gtx layout.Context, tv tabView, index int, active 
 		closeClick.Layout(cctx, func(layout.Context) layout.Dimensions { return layout.Dimensions{Size: image.Pt(cs, cs)} })
 		return layout.Dimensions{Size: image.Pt(w, h)}
 	})
+}
+
+// gioActiveTabBackground returns the active page's actual background color.
+// A terminal snapshot is the source of truth: it includes the configured
+// theme and program overrides such as OSC 11. Without a live terminal (or
+// before the first snapshot) the UI theme remains the fallback.
+func (st *gioState) gioActiveTabBackground(t gioColors) color.NRGBA {
+	if st.activeTerminal() == nil {
+		return t.raised
+	}
+	if st.snap.Cols > 0 && st.snap.Rows > 0 {
+		return gioScreenColor(st.snap.Background)
+	}
+	if th := st.a.gioTerminalTheme(st.gioLight()); th != nil && th.Background != 0 {
+		return gioThemeColor(th.Background)
+	}
+	return t.raised
+}
+
+// gioActiveTabColors adjusts the chrome ink for the sampled page color.
+// Text keeps the UI theme's 7:1 target, secondary ink 4.5:1, the accent line
+// 4.5:1, and hover lightens dark pages and darkens light ones.
+func gioActiveTabColors(t gioColors, bg color.NRGBA) gioColors {
+	t.text = gioEnsureContrast(t.text, bg, 7)
+	t.muted = gioEnsureContrast(t.muted, bg, 4.5)
+	t.faint = gioEnsureContrast(t.faint, bg, 3)
+	t.accent = gioEnsureContrast(t.accent, bg, 4.5)
+	if gioluminance(bg) < 0.45 {
+		t.hover = color.NRGBA{R: 255, G: 255, B: 255, A: 0x1c}
+	} else {
+		t.hover = color.NRGBA{R: 0, G: 0, B: 0, A: 0x12}
+	}
+	return t
 }
