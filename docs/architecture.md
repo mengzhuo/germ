@@ -38,7 +38,7 @@
 
 1. **窗口与绘制**。Gio 的 Windows 后端用纯 Go 的 D3D11 / DXGI syscall 绑定；文本由
    go-text/typesetting shaping。没有 C 头文件、没有 `#cgo`。
-2. **终端仿真**。govt v0.8.2 直接以纯 Go 解释 VT 序列并维护屏幕状态。
+2. **终端仿真**。govt v0.8.3 直接以纯 Go 解释 VT 序列并维护屏幕状态。
 3. **伪终端**。`internal/terminal/internal/pty` 手写 `STARTUPINFOEX`：
    `CreatePseudoConsole(size, inR, outW, 0, &hpc)`、`InitializeProcThreadAttributeList`、
    `UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE)`、`CreateProcess`。

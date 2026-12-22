@@ -140,5 +140,5 @@ gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8
 gopkg.in/check.v1 v1.0.0-20190902080502-41f04d3bba15/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
 rsc.io/qr v0.2.0 h1:6vBLea5/NRMVTz8V66gipeLycZMl/+UlFmk8DvqQ6WY=
 rsc.io/qr v0.2.0/go.mod h1:IF+uZjkb9fqyeF/4tlBoynqmQxUoPfWEKh921coOuXs=
-github.com/mengzhuo/govt v0.8.2 h1:79scCSEhKwyN2bY8xWB2m1bZ9AD3dOj2NcvEvWC2VOQ=
-github.com/mengzhuo/govt v0.8.2/go.mod h1:mhcMy8wjbANuFMrnT7pV2jC1eqjIp0YDm6JXBTZt+ck=
+github.com/mengzhuo/govt v0.8.3 h1:oLU17wntkJ3A3L4wcTPAWr5B0E/VQmTs+qP+7GeCSBE=
+github.com/mengzhuo/govt v0.8.3/go.mod h1:mhcMy8wjbANuFMrnT7pV2jC1eqjIp0YDm6JXBTZt+ck=

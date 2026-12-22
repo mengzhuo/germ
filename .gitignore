@@ -4,6 +4,7 @@
 /winshot.exe
 /dist/
 *.exe
+*.exe~
 !scripts/*.exe
 
 # Local tool caches kept inside the workspace on sandboxes that deny %GOPATH%
