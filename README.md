@@ -265,13 +265,14 @@ start real processes and package-level parallelism starves them into timeouts.
 | Component | Version | Licence | Site |
 | --- | --- | --- | --- |
 | [Gio](https://gioui.org) | v0.10.3 | Unlicense OR MIT | https://gioui.org |
+| [NSGo](https://github.com/nsgo-dev/nsgo) terminal engine | v0.7.0 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
 | [govt](https://github.com/mengzhuo/govt) | v0.8.0 | MIT | https://github.com/mengzhuo/govt |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.9.1 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
 | [Ghostty](https://ghostty.org) (theme set and format) | bundled | MIT | https://ghostty.org |
 | [Lucide](https://lucide.dev) (icons) | bundled | ISC | https://lucide.dev |
 
 The terminal engine in `internal/terminal` is derived from NSGo's terminal package (Apache-2.0); its notice is
-kept in `internal/terminal/NOTICE.md` and the licence text in `internal/app/licenses/apache-2.0.txt`.
+kept in `internal/terminal/NOTICE.md` and the licence text in `internal/app/licenses/nsgo-terminal.txt`.
 
 The performance method comes from [mengzhuo/go-performance-skills](https://github.com/mengzhuo/go-performance-skills).
 

@@ -245,7 +245,7 @@ func TestUIPreview(t *testing.T) {
 	for i := range st.settings.cats {
 		if st.settings.cats[i].ID == "about" {
 			st.settings.category = i
-			st.settings.expanded[st.settings.cats[i].ID+"\x00text-mit"] = true
+			st.settings.expanded[st.settings.cats[i].ID+"\x00text-govt"] = true
 			st.settings.scroll = 760
 			previewFrames(t, st, r, hw, w, h, 2, time.Unix(1000, 4))
 			previewPNG(t, hw, "license-expanded.png")

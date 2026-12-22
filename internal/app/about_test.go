@@ -119,8 +119,10 @@ func TestAboutLicenseTextsFold(t *testing.T) {
 		}
 	}
 	for _, want := range []struct{ id, text string }{
-		{"text-apache", "Apache License, Version 2.0"},
-		{"text-mit", "MIT License"},
+		{"text-germ", "MIT License"},
+		{"text-gio", "Unlicense OR MIT"},
+		{"text-govt", "MIT License"},
+		{"text-nsgo", "Apache License, Version 2.0"},
 		{"text-mcp", "licensing transition"},
 		{"text-ghostty", "MIT License"},
 		{"text-lucide", "ISC License"},

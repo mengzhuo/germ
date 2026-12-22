@@ -415,12 +415,13 @@ Gio 测试用 input router 驱动真实窗口状态而不开窗口：标签点�
 | 组件 | 版本 | 许可 | 官网 |
 | --- | --- | --- | --- |
 | [Gio](https://gioui.org) | v0.10.3 | Unlicense OR MIT | https://gioui.org |
+| [NSGo](https://github.com/nsgo-dev/nsgo) terminal engine | v0.7.0 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
 | [govt](https://github.com/mengzhuo/govt) | v0.8.0 | MIT | https://github.com/mengzhuo/govt |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.9.1 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
 | [Ghostty](https://ghostty.org)（主题集与格式） | 内置 | MIT | https://ghostty.org |
 | [Lucide](https://lucide.dev)（图标） | 内置 | ISC | https://lucide.dev |
 
-`internal/terminal` 的终端引擎派生自 NSGo 的终端包（Apache-2.0），来源与许可全文见 `internal/terminal/NOTICE.md` 和 `internal/app/licenses/apache-2.0.txt`。
+`internal/terminal` 的终端引擎派生自 NSGo 的终端包（Apache-2.0），来源与许可全文见 `internal/terminal/NOTICE.md` 和 `internal/app/licenses/nsgo-terminal.txt`。
 
 性能方法论来自 [mengzhuo/go-performance-skills](https://github.com/mengzhuo/go-performance-skills)：先测量、后改动，见 `docs/performance.md`。
 

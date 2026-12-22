@@ -23,6 +23,7 @@ type aboutComponent struct {
 // aboutComponents is the table, in the order the page shows it.
 var aboutComponents = []aboutComponent{
 	{"gio", "Gio", "gioui.org", gioVersion, "Unlicense OR MIT", "https://gioui.org"},
+	{"nsgo", "NSGo terminal engine", "", "v0.7.0", "Apache-2.0", "https://github.com/nsgo-dev/nsgo"},
 	{"govt", "govt", "github.com/mengzhuo/govt", govtVersion, "MIT", "https://github.com/mengzhuo/govt"},
 	{"mcp", "modelcontextprotocol/go-sdk", "github.com/modelcontextprotocol/go-sdk", mcpVersion, "MIT / Apache-2.0", "https://github.com/modelcontextprotocol/go-sdk"},
 	{"ghostty", "Ghostty themes", "", "bundled", "MIT", "https://ghostty.org"},

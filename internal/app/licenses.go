@@ -21,14 +21,15 @@ func licenseText(name string) string {
 	return string(data)
 }
 
-// licenseTexts are the About page's folding boxes: the component, its heading
-// and the file holding its licence.
+// licenseTexts are the About page's folding boxes, one per project (never per
+// licence type): the project, its heading and the file holding its licence.
 var licenseTexts = []struct {
 	ID, Title, File string
 }{
+	{"germ", "Germ", "germ.txt"},
 	{"gio", "Gio", "gio.txt"},
-	{"apache", "Apache-2.0", "apache-2.0.txt"},
-	{"mit", "MIT", "mit.txt"},
+	{"govt", "govt", "govt.txt"},
+	{"nsgo", "NSGo terminal engine", "nsgo-terminal.txt"},
 	{"mcp", "modelcontextprotocol/go-sdk", "mcp.txt"},
 	{"ghostty", "Ghostty themes", "ghostty-themes.txt"},
 	{"lucide", "Lucide icons", "lucide.txt"},
