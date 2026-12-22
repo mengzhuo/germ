@@ -12,7 +12,7 @@ if not defined ARCH (
   echo unsupported Windows architecture: %GOARCH%
   exit /b 1
 )
-set "PKG=dist\Germ-0.3.0-windows_%ARCH%"
+set "PKG=dist\Germ-0.4.0-windows_%ARCH%"
 if not exist "%PKG%" mkdir "%PKG%"
 go build -trimpath -ldflags "-s -w -H=windowsgui" -o "%PKG%\Germ.exe" .
 if errorlevel 1 exit /b 1

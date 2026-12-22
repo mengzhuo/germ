@@ -16,7 +16,7 @@ $arch = switch ($goArch) {
   "arm64" { "arm64" }
   default { throw "unsupported Windows architecture: $goArch" }
 }
-$pkg = "dist/Germ-0.3.0-windows_$arch"
+$pkg = "dist/Germ-0.4.0-windows_$arch"
 New-Item -ItemType Directory -Force -Path $pkg | Out-Null
 go build -trimpath -ldflags "-s -w -H=windowsgui" -o "$pkg/Germ.exe" .
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

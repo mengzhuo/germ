@@ -95,7 +95,7 @@ bash build.sh              # the same script for Git Bash / MSYS
 .\germ.exe -themes         # 617 Ghostty theme names to pick from
 .\germ.exe                 # open the window
 
-The build script writes dist/Germ-0.3.0-windows_<arch>/Germ.exe and copies it to germ.exe.
+The build script writes dist/Germ-0.4.0-windows_<arch>/Germ.exe and copies it to germ.exe.
 ```
 
 > **Why `.cmd` and not `.ps1`**: a fresh Windows defaults to the Restricted execution policy, so

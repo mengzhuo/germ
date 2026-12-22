@@ -12,7 +12,7 @@ case "$goarch" in
   arm64) arch=arm64 ;;
   *) echo "unsupported Windows architecture: $goarch" >&2; exit 1 ;;
 esac
-pkg="dist/Germ-0.3.0-windows_$arch"
+pkg="dist/Germ-0.4.0-windows_$arch"
 mkdir -p "$pkg"
 go build -trimpath -ldflags "-s -w -H=windowsgui" -o "$pkg/Germ.exe" .
 cp "$pkg/Germ.exe" germ.exe

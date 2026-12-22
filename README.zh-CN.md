@@ -87,7 +87,7 @@ bash build.sh
 .germ.exe -themes         # 617 个 Ghostty 主题名，挑一个写进配置
 .germ.exe                 # 打开窗口
 
-构建脚本会写出 dist/Germ-0.3.0-windows_<arch>/Germ.exe，并复制为 germ.exe。
+构建脚本会写出 dist/Germ-0.4.0-windows_<arch>/Germ.exe，并复制为 germ.exe。
 ```
 
 > **为什么是 %BT%.cmd%BT% 而不是 %BT%.ps1%BT%**：全新的 Windows 默认执行策略是 Restricted，

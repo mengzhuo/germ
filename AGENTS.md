@@ -26,7 +26,7 @@ ConPTY），用来替代 Git Bash（MinTTY + MSYS2 bash）。
 三个构建脚本做同样的事，改动时请同步：
 
 1. 设 `CGO_ENABLED=0`；
-2. `go build -trimpath -ldflags "-s -w -H=windowsgui"`，产物写到 `dist/Germ-0.3.0-windows_<arch>/Germ.exe`，再复制成 `germ.exe`。
+2. `go build -trimpath -ldflags "-s -w -H=windowsgui"`，产物写到 `dist/Germ-0.4.0-windows_<arch>/Germ.exe`，再复制成 `germ.exe`。
 
 `germ_windows_amd64.syso` 是链接进 exe 的图标/版本资源/manifest（amd64）。它不含任何 NSGo 代码。
 
