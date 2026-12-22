@@ -11,7 +11,6 @@
 package opentype
 
 import (
-	"bytes"
 	"fmt"
 	_ "image/png"
 
@@ -30,7 +29,7 @@ type Face struct {
 
 // Parse constructs a Face from source bytes.
 func Parse(src []byte) (Face, error) {
-	ld, err := opentype.NewLoader(bytes.NewReader(src))
+	ld, err := opentype.NewLoader(opentype.NewSlicedResource(src))
 	if err != nil {
 		return Face{}, err
 	}
@@ -51,7 +50,7 @@ func Parse(src []byte) (Face, error) {
 // BUG(whereswaldon): the only Variant that can be detected automatically is
 // "Mono".
 func ParseCollection(src []byte) ([]giofont.FontFace, error) {
-	lds, err := opentype.NewLoaders(bytes.NewReader(src))
+	lds, err := opentype.NewLoaders(opentype.NewSlicedResource(src))
 	if err != nil {
 		return nil, err
 	}

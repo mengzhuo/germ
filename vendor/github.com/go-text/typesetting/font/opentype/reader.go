@@ -3,6 +3,7 @@
 package opentype
 
 import (
+	"bytes"
 	"compress/zlib"
 	"encoding/binary"
 	"errors"
@@ -45,6 +46,43 @@ type Resource interface {
 	Read([]byte) (int, error)
 	ReadAt([]byte, int64) (int, error)
 	Seek(int64, int) (int64, error)
+}
+
+// ResourceSlicer is a [Resource] which can return a part of its content
+// without a copy.
+//
+// When the [Resource] given to [NewLoader] or [NewLoaders] is a ResourceSlicer,
+// [Loader.RawTable] and [Loader.RawTableTo] return each uncompressed table
+// as the slice returned by Slice, and do not copy it (compressed WOFF tables are
+// still decoded into a new buffer).
+//
+// This is backported from go-text/typesetting PR #299 (merged upstream after
+// v0.3.5). The loaders, fonts and tables then refer to the resource directly:
+// the content stays reachable and must not be modified or unmapped while used.
+type ResourceSlicer interface {
+	Resource
+
+	// Slice returns the content in [start, end), without a copy. The returned
+	// slice has length exactly end-start and capacity limited to its length.
+	Slice(start, end int64) ([]byte, error)
+}
+
+// NewSlicedResource wraps data for zero-copy table loading. data can be a
+// read-only memory mapping of a font file.
+func NewSlicedResource(data []byte) ResourceSlicer {
+	return slicedResource{Reader: bytes.NewReader(data), data: data}
+}
+
+type slicedResource struct {
+	*bytes.Reader
+	data []byte
+}
+
+func (sr slicedResource) Slice(start, end int64) ([]byte, error) {
+	if start < 0 || end < start || end > int64(len(sr.data)) || start >= int64(len(sr.data)) {
+		return nil, fmt.Errorf("invalid range [%d, %d) for content of size %d", start, end, len(sr.data))
+	}
+	return sr.data[start:end:end], nil
 }
 
 // tableSection represents a table within the font file.
@@ -126,7 +164,18 @@ func NewLoaders(file Resource) ([]*Loader, error) {
 
 // dst is an optional storage which may be provided to reduce allocations.
 func (pr *Loader) findTableBuffer(s tableSection, dst []byte) ([]byte, error) {
-	if s.length != 0 && s.length < s.zLength {
+	compressed := s.length != 0 && s.length < s.zLength
+	if sl, ok := pr.file.(ResourceSlicer); ok {
+		// [dst] may be a table returned by a previous call (now read-only).
+		dst = nil
+		if !compressed {
+			start := int64(s.offset)
+			end := start + int64(s.length)
+			return sl.Slice(start, end)
+		}
+	}
+
+	if compressed {
 		zbuf := io.NewSectionReader(pr.file, int64(s.offset), int64(s.length))
 		r, err := zlib.NewReader(zbuf)
 		if err != nil {

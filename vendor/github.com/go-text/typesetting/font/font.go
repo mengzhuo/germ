@@ -152,11 +152,12 @@ type Font struct {
 	post post         // optional
 	svg  svg          // optional
 
-	glyf   tables.Glyf
-	hmtx   tables.Hmtx
-	vmtx   tables.Vmtx
-	bitmap bitmap
-	sbix   sbix
+	glyf     tables.Glyf
+	glyfLazy *lazyGlyf // non-variable fonts only; parsed glyphs on demand
+	hmtx     tables.Hmtx
+	vmtx     tables.Vmtx
+	bitmap   bitmap
+	sbix     sbix
 
 	STAT *STAT // optional
 
@@ -256,8 +257,14 @@ func NewFont(ld *ot.Loader) (*Font, error) {
 	raw, _ = ld.RawTable(ot.MustNewTag("glyf"))
 	locaRaw, _ := ld.RawTable(ot.MustNewTag("loca"))
 	loca, err := tables.ParseLoca(locaRaw, out.nGlyphs, out.head.IndexToLocFormat == 1)
-	if err == nil { // ParseGlyf panics if len(loca) == 0
-		out.glyf, _ = tables.ParseGlyf(raw, loca)
+	if err == nil && len(loca) > 1 { // ParseGlyf panics if len(loca) == 0
+		if len(out.fvar) == 0 {
+			// Static fonts: retain the table and decode glyphs on demand.
+			out.glyfLazy = &lazyGlyf{data: raw, loca: loca}
+		} else {
+			// Variations need the full point table up front.
+			out.glyf, _ = tables.ParseGlyf(raw, loca)
+		}
 	}
 
 	out.bitmap = selectBitmapTable(ld)

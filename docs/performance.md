@@ -155,6 +155,50 @@ WorkingSet 310→233 MB、GC 10→40 次；没有切字体、没有回退 mmap�
 **未完成**：真实窗口需要重启后复测；headless WorkingSet 232.9 MB 与用户实际 219 MB PrivateWS
 不是一个口径。另：剩余 84 MB live（go-text 解析字体表）+ Windows GPU/运行时常驻仍在，这是下一个下限。
 
+### 后续：字形按需解析（lazy glyf）——把最大头砍半
+
+**改动**：go-text 的 `font.NewFont` 对静态字体不再 `tables.ParseGlyf` 整张表，改为 `lazyGlyf` 保存
+`glyf` bytes + `loca`，按 gid 只解析用到的 Glyph；度量路径 (`getExtentsFromGlyf`) 只读 10-byte 头部来算 extents，
+轮廓路径才 `tables.ParseGlyph`。解码结果放进每字体 **2048 项有界环形缓存**（`lazyGlyf.cache`），避免浏览大量 CJK 后缓存重新长回全量；
+有 `fvar` 的变量字体仍走 eager 路径（gvar 需要完整点集）。vendored 文件：`vendor/github.com/go-text/typesetting/font/{font,glyphs,metrics,renderer,lazy_glyf}.go`。
+
+**同一 headless 口径复测**（1180×760、AdwaitaMono 15sp、minimumContrast 4.5、256 色内容、1500 帧 15fps）：
+
+| 阶段 | heap_alloc（warmup GC 后） | heap_alloc（1500 帧峰值） | heap_sys | working_set | numgc |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| lazy 前，GOMEMLIMIT=108MiB | 84.2 MB | 85.1 MB | 104.4 MB | 232.9 MB | 40 |
+| lazy 后，GOMEMLIMIT=108MiB | **40.7 MB** | 62.6 MB | 91.8 MB | 219.9 MB | 14 |
+| lazy 后，GOMEMLIMIT=64MiB（当前） | **40.7 MB** | 43.3–47.9 MB | 62–67 MB | **190–196 MB** | 33–34 |
+
+因此 `SimpleGlyph.parsePoints`（旧 28.5 MB inuse）和 `Glyph.parseData`（旧 11.5 MB）从 live heap 中消失；
+剩余大头是 `findTableBuffer` 里仍保留的原始 glyf bytes（28.9 MB）和 go-text 的其它字体表。
+文本效果预览图的 PNG 哈希在 lazy 前后一致（85309d3…），中文/日文/韩文/组合/框线/方块字形渲染未变。
+
+`main()` 的默认 GOMEMLIMIT 随之从 108 MiB 调整为 **64 MiB**（测得的 56 MiB 会 GC 77 次但只再省 8 MB；当前量级下 64 更稳）。
+
+#### 再后续：backport 上游 PR #299 `ResourceSlicer`（表格零拷贝）
+
+
+查上游发现：v0.3.5 之后，go-text 在 PR #299（2026-10-25 合入 main）为 `Loader.RawTable` 加了可选接口
+`ResourceSlicer`——如果 `Resource` 实现 `Slice(start,end)`，未压缩的字体表直接返回输入 bytes 的切片，不再复制。
+这正是上一行还剩下的 28.9 MB `findTableBuffer` 的来源；上游 issue/PR 说以 Apple Color Emoji 为例可以 193 MB→11 MB。
+
+**本地 backport**：`vendor/github.com/go-text/typesetting/font/opentype/reader.go` 加 `ResourceSlicer` / `NewSlicedResource`
+并在 `findTableBuffer` 走 Slice；`vendor/gioui.org/font/opentype/opentype.go` 的 Parse / ParseCollection 从
+`bytes.NewReader(src)` 改成 `NewSlicedResource(src)`。`gioReadFontFile` 已返回 mmap 视图，所以表直接指向只读映射。
+（上游同样提醒：视图不能 unmapped，见 `gioFontViews` 进程内缓存。）
+
+**同口径复测（lazy + ResourceSlicer，GOMEMLIMIT=64MiB）**：warmup GC 后 heap_alloc **10.6 MB** / heap_sys 28.9 MB /
+working_set **119.6 MB**；1500 帧后 heap_alloc 19.5 MB / heap_sys 33.1 MB / next_gc 21.9 MB / working_set **129.9 MB** /
+numgc 38 / total_alloc 357.6 MB。相比最初 lazy 前 84 MB live / 233 MB WorkingSet：live −87%，WorkingSet −44%。
+此时 64MiB limit 已不约束（next_gc 21.9 MB < 64 MiB），留作字形缓存增长时的保险。
+
+**参考**：go-text PR #58「Lower memory usage」（关闭，未合入；作者说 14MB 的 GoNoto 70→24MB）、
+#60（GPOS 部分已合入）、#299（ResourceSlicer，已合入 main，v0.3.5 尚无）；`golang.org/x/image/font/sfnt` 的 TrueType
+读取也是 `GlyphData` 时才 `loadGlyf` 按 gid 解码，佐证按需解析而不是全表展开的做法。
+
+
+
 ## 2026-12-07：发布产物的体积
 
 `dist/Germ.exe` 已经是符号剥离后的产物：nsgo 的 build 命令固定带 `-trimpath -buildvcs=false` 与

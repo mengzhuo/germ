@@ -246,13 +246,13 @@ func main() {
 			defer srv.Close(endpoint)
 		}
 	}
-	// GOGC alone lets the Gio render loop grow from 84 MB live to a 169 MB
-	// next-GC target. Headless 1500-frame (15 fps) measurement: default
-	// working_set 310 MB; a 108 MiB soft limit gives 233 MB with 40 GCs, while
-	// 96 MiB thrashes (4097 GCs / 32 s) and 104 MiB is barely lower. Keep the
-	// measured safe point unless the user already set GOMEMLIMIT.
+	// GOGC alone lets the Gio render loop grow far above its live heap. After
+	// lazy glyf parsing the live heap is 41 MB; headless 1500-frame (15 fps)
+	// measurement: GOMEMLIMIT=108 gave a 62 MB heap / 220 MB working set,
+	// GOMEMLIMIT=64 gives 42 MB / 190 MB with 34 GCs, while 56 reaches 182 MB
+	// with 77 GCs. Keep the measured 64 MiB point unless GOMEMLIMIT is set.
 	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
-		debug.SetMemoryLimit(108 << 20)
+		debug.SetMemoryLimit(64 << 20)
 	}
 	if *profileFlag != "" {
 		f, err := os.Create(*profileFlag)
