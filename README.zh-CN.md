@@ -146,8 +146,8 @@ germ -config path.json   用别的配置文件
 **光标**`block` / `bar` / `underline`，`cursorBlink` 让它闪；程序仍可以用 DECSCUSR 覆盖。`cursorImage` 可以指定一张 PNG/JPEG 图片，聚焦时替代任何形状的光标，按单元格等比缩放显示；设置里用系统文件选择器挑图。
 **内边距** `padding.x` / `padding.y`（点），**对比度** `minimumContrast`（1–21，0 保持原色），`glow`（0–100）在文字后面画一层同色的模糊光晕，`hideScrollbar` 收起滚动条但保留滚动。
 
-**语言** `lang` 取 `en` 或 `zh`；首次运行（还没有配置文件时）跟随 Windows 的界面语言，
-所以中文系统装好就是中文菜单。
+**语言** `lang` 默认 `auto`，跟随 Windows 的界面语言；也可以固定成 `en` 或 `zh`。
+新增界面文案用 gettext PO 文件（见 [docs/i18n.md](docs/i18n.md)），不再维护两套 Go 字面量。
 
 **窗口无原生标题栏（类似 Chrome）**，标签栏就是标题栏。标签、关闭、新建、设置和最右侧自绘的最小化 / 最大化（还原）/ 关闭按钮保持可点击；标签条空白处（最后一个标签后恒留 20 dp）拖动窗口，双击最大化/还原。窗口边缘仍可缩放，任务栏/Alt+Tab 标题仍随活动标签更新；标签颜色跟随 `appearance` 及系统外观。
 
@@ -310,7 +310,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
 
 | 字段 | 取值 | 说明 |
 | --- | --- | --- |
-| `lang` | `en` `zh` | 界面语言；首次运行跟随系统 |
+| `lang` | `auto` `en` `zh` | 界面语言；默认 `auto` 跟随系统 |
 | `appearance` | `auto` `light` `dark` | `auto` 跟随系统 |
 | `theme.name` | Ghostty 主题名 | 两边同色 |
 | `theme.light` / `theme.dark` | Ghostty 主题名 | 分开指定，优先于 `name` |
@@ -342,7 +342,7 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
 | `mcpToken` | 字符串 | 客户端令牌；空则首次启动生成并保存，可在设置里一键重新生成 |
 | `window.width` / `height` | 点 | 初始窗口内容尺寸 |
 
-手改坏了也不会打不开：未知的枚举值回到默认（`lang: "fr"` → `en`），越界数字被夹回合法范围，坏 JSON 只报错不覆盖默认值。
+手改坏了也不会打不开：未知的枚举值回到默认（`lang: "fr"` → `auto`），越界数字被夹回合法范围，坏 JSON 只报错不覆盖默认值。
 
 ## shell 发现顺序
 
@@ -373,8 +373,9 @@ internal/terminal            终端引擎：govt 包装、ConPTY、snapshot、�
 internal/settingsui          设置元数据模型（分类、行、控件描述）
 internal/mcp                 回环 MCP 服务、随机令牌、端点文件与 stdio 桥接
 internal/config              JSON 设置，未知值自愈
-internal/messages            界面文案（en / zh）
-internal/locale              首次运行跟随系统语言
+internal/messages            界面文案 schema + locales/*.po（en / zh）
+internal/i18n                PO 解析、字段路径应用、语言回退
+internal/locale              locale.System()：auto 语言跟随系统
 internal/selfcheck           不开窗口的端到端自检（-selfcheck）
 tools/winshot                截图工具（纯 syscall + GDI），按需手动验收
 ```

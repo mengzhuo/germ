@@ -185,7 +185,7 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 						Control: choose("language", m.Language,
 							func() string { return a.configLive().Lang },
 							func(c *config.Config, v string) { c.Lang = v },
-							option("en", "English"), option("zh", "中文")),
+							option("auto", m.LanguageAuto), option("en", "English"), option("zh", "中文")),
 					},
 					{
 						ID: "appearance", Title: m.Appearance,

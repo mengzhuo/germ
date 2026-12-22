@@ -28,7 +28,8 @@
 | `internal/terminal` | 终端引擎：govt 包装、ConPTY、snapshot、主题、选区、滚动 |
 | `internal/terminal/internal/vt` | 把 govt 的 RenderState 接到 Germ 的终端 API |
 | `internal/settingsui` | 设置元数据模型（分类、组、行、控件描述），不含任何 UI 框架 |
-| `internal/messages` | 界面文案（en / zh），首次运行由 `internal/locale` 决定语言 |
+| `internal/messages` | 界面文案 schema + `locales/*.po`；`lang=auto` 由 `internal/locale` 解析系统语言 |
+| `internal/i18n` | gettext PO 解析、msgctxt→Go 字段路径应用、缺文案时回退英文 |
 | `internal/config` | JSON 设置，读坏自愈 |
 | `internal/selfcheck` | 不开窗口的端到端探针：加载仿真器 → 起 shell → 等提示符 → 打字 → 等标记 |
 | `tools/winshot` | 验收用截图工具（user32/gdi32 + DWM，全 syscall） |

@@ -1,0 +1,510 @@
+msgid ""
+msgstr ""
+"Language: zh\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgctxt "Settings.RightClickIgnore"
+msgid "Nothing"
+msgstr "无操作"
+
+msgctxt "SelectAll"
+msgid "Select all"
+msgstr "全选"
+
+msgctxt "Settings.RightClick"
+msgid "Right click"
+msgstr "右键"
+
+msgctxt "Settings.MiddleClickPaste"
+msgid "Paste"
+msgstr "粘贴"
+
+msgctxt "Settings.AboutNote"
+msgid "Germ is built with these projects; the full license texts ship as THIRD_PARTY_NOTICES.txt beside germ.exe."
+msgstr "Germ 由这些开源项目构建；完整协议文本随 germ.exe 一同发布，见 THIRD_PARTY_NOTICES.txt。"
+
+msgctxt "ZoomIn"
+msgid "Larger text"
+msgstr "放大字号"
+
+msgctxt "Settings.AppearanceAuto"
+msgid "System"
+msgstr "跟随系统"
+
+msgctxt "Settings.WheelDirection"
+msgid "Wheel direction"
+msgstr "滚轮方向"
+
+msgctxt "CloseMenu"
+msgid "Close menu"
+msgstr "关闭菜单"
+
+msgctxt "Settings.PaletteStandard"
+msgid "Restore standard 16 colors"
+msgstr "恢复标准 16 色"
+
+msgctxt "Settings.PaddingY"
+msgid "Vertical padding"
+msgstr "垂直边距"
+
+msgctxt "Settings.CatFont"
+msgid "Font"
+msgstr "字体"
+
+msgctxt "Settings.CatShell"
+msgid "Shell"
+msgstr "Shell"
+
+msgctxt "Settings.ClipboardWrite"
+msgid "Programs may set the clipboard"
+msgstr "程序可写剪贴板"
+
+msgctxt "Settings.McpAddress"
+msgid "Listen address"
+msgstr "监听地址"
+
+msgctxt "Settings.RightClickPaste"
+msgid "Paste"
+msgstr "粘贴"
+
+msgctxt "Settings.ShellDirNote"
+msgid "The directory a new session starts in; empty uses your home directory."
+msgstr "新会话的起始目录；留空使用用户主目录。"
+
+msgctxt "Settings.CursorBar"
+msgid "Bar"
+msgstr "竖线"
+
+msgctxt "Settings.Clear"
+msgid "Clear"
+msgstr "清除"
+
+msgctxt "Settings.MenuStyleRadial"
+msgid "Radial"
+msgstr "圆形"
+
+msgctxt "Settings.InvalidColor"
+msgid "Enter a color such as #2472C8."
+msgstr "请输入类似 #2472C8 的颜色。"
+
+msgctxt "Settings.FontCurrentGroup"
+msgid "Current font"
+msgstr "当前字体"
+
+msgctxt "Settings.MenuContentNote"
+msgid "Hidden items keep their default positions; show an item to reorder it."
+msgstr "隐藏项保留默认位置；显示该项后可调整顺序。"
+
+msgctxt "Settings.RedrawRate"
+msgid "Terminal refresh rate"
+msgstr "终端刷新率"
+
+msgctxt "Settings.GlowNote"
+msgid "Draws a blurred copy of the text behind it, in its own colour; 0 turns it off."
+msgstr "在文字后面画一层同色的模糊光晕；0 关闭。"
+
+msgctxt "Settings.Language"
+msgid "Language"
+msgstr "语言"
+
+msgctxt "Settings.PaletteFollow"
+msgid "Follow theme"
+msgstr "跟随主题"
+
+msgctxt "Copy"
+msgid "Copy"
+msgstr "复制"
+
+msgctxt "Settings.PaletteNote"
+msgid "Override the terminal theme's 16 standard colors. Choosing a theme clears the override."
+msgstr "覆盖终端主题的标准 16 色。选主题会恢复跟随主题。"
+
+msgctxt "Settings.RightClickMenu"
+msgid "Menu"
+msgstr "菜单"
+
+msgctxt "Settings.RadialPaddingNote"
+msgid "Minimum room between sector content and its edges, 0–64 points; zero is allowed and larger disks may have more room."
+msgstr "扇区内容到边界的最小留白，0–64 点；0 表示无额外留白，更大的圆盘实际留白可更大。"
+
+msgctxt "Settings.Title"
+msgid "Settings"
+msgstr "设置"
+
+msgctxt "Settings.CatAbout"
+msgid "About"
+msgstr "关于"
+
+msgctxt "Settings.CopyOnSelect"
+msgid "Copy selected text automatically"
+msgstr "选中后自动复制"
+
+msgctxt "Settings.RadialSize"
+msgid "Radial diameter"
+msgstr "圆盘大小"
+
+msgctxt "Settings.ShellPathNote"
+msgid "The program a new session runs, by absolute path; empty uses the best one found."
+msgstr "新会话运行的程序，填绝对路径；留空使用发现到的最佳 Shell。"
+
+msgctxt "Settings.McpEnabled"
+msgid "External control"
+msgstr "外部控制"
+
+msgctxt "Settings.WheelNormal"
+msgid "Normal"
+msgstr "正常"
+
+msgctxt "Settings.MinContrast"
+msgid "Minimum contrast"
+msgstr "最低对比度"
+
+msgctxt "Settings.MinContrastNote"
+msgid "WCAG ratio from 1 to 21; 0 keeps the program's colors."
+msgstr "WCAG 对比度，1 到 21；0 保持程序自身的颜色。"
+
+msgctxt "Settings.McpTokenNote"
+msgid "Clients must present it; the endpoint file carries it."
+msgstr "客户端必须带上；端点文件里也写着它。"
+
+msgctxt "Settings.AppearanceDark"
+msgid "Dark"
+msgstr "深色"
+
+msgctxt "Settings.ThemeDark"
+msgid "Dark theme"
+msgstr "深色主题"
+
+msgctxt "Settings.PaletteTitle"
+msgid "ANSI colors"
+msgstr "ANSI 16 色"
+
+msgctxt "Settings.FontMonospaceGroup"
+msgid "Monospace"
+msgstr "等宽字体"
+
+msgctxt "Settings.FontOtherGroup"
+msgid "Other fonts"
+msgstr "其他字体"
+
+msgctxt "Settings.MiddleClickIgnore"
+msgid "Nothing"
+msgstr "无操作"
+
+msgctxt "Settings.AboutLicenses"
+msgid "Open-source licenses"
+msgstr "开源软件协议"
+
+msgctxt "Settings.CatGeneral"
+msgid "General"
+msgstr "通用"
+
+msgctxt "Settings.CursorStyle"
+msgid "Cursor"
+msgstr "光标"
+
+msgctxt "Settings.PaddingX"
+msgid "Horizontal padding"
+msgstr "水平边距"
+
+msgctxt "NewSession"
+msgid "New session"
+msgstr "新建会话"
+
+msgctxt "Settings.FontSystemDefault"
+msgid "System monospace"
+msgstr "系统等宽字体"
+
+msgctxt "Settings.LetterSpacing"
+msgid "Letter spacing"
+msgstr "字间距"
+
+msgctxt "Settings.CursorImage"
+msgid "Cursor image"
+msgstr "光标图片"
+
+msgctxt "Settings.MenuRestoreDefaults"
+msgid "Restore default actions"
+msgstr "恢复默认操作"
+
+msgctxt "Settings.LineSpacing"
+msgid "Line spacing"
+msgstr "行间距"
+
+msgctxt "Settings.RadialPadding"
+msgid "Radial padding"
+msgstr "圆盘内边距"
+
+msgctxt "Settings.Scrollback"
+msgid "Scrollback"
+msgstr "回滚缓冲"
+
+msgctxt "Settings.WheelInverted"
+msgid "Inverted"
+msgstr "反转"
+
+msgctxt "Settings.ShellDir"
+msgid "Start directory"
+msgstr "起始目录"
+
+msgctxt "Settings.Empty"
+msgid "No settings match"
+msgstr "没有匹配的设置"
+
+msgctxt "Settings.Cancel"
+msgid "Cancel"
+msgstr "取消"
+
+msgctxt "Settings.CursorBlink"
+msgid "Cursor blink"
+msgstr "光标闪烁"
+
+msgctxt "Settings.MoveDown"
+msgid "Move down"
+msgstr "下移"
+
+msgctxt "Settings.McpNote"
+msgid "Let MCP clients list sessions, type, read the screen and change settings."
+msgstr "允许 MCP 客户端列出会话、打字、读屏和改设置。"
+
+msgctxt "Settings.ScrollbackNote"
+msgid "Output kept above the screen, in thousands of lines."
+msgstr "屏幕上方保留的输出行数，单位千行。"
+
+msgctxt "Settings.AboutLicenseTexts"
+msgid "License texts"
+msgstr "许可全文"
+
+msgctxt "ResetZoom"
+msgid "Reset text size"
+msgstr "还原字号"
+
+msgctxt "Settings.Appearance"
+msgid "Appearance"
+msgstr "外观"
+
+msgctxt "Settings.RestartNote"
+msgid "Takes effect on the next start."
+msgstr "下次启动生效。"
+
+msgctxt "Settings.NewSessionsNote"
+msgid "Takes effect in new sessions."
+msgstr "对新会话生效。"
+
+msgctxt "Settings.ThemeLight"
+msgid "Light theme"
+msgstr "浅色主题"
+
+msgctxt "Settings.MoveUp"
+msgid "Move up"
+msgstr "上移"
+
+msgctxt "Settings.RedrawRateNote"
+msgid "Most terminal redraws a second (2–240 Hz). Dense output is coalesced into the next slot."
+msgstr "终端输出每秒最多重绘几次（2–240 Hz）；更密集的输出会合并到下一帧。"
+
+msgctxt "CloseTab"
+msgid "Close tab"
+msgstr "关闭标签页"
+
+msgctxt "Settings.McpAddressNote"
+msgid "host:port; port 0 picks a free one."
+msgstr "host:port，端口 0 表示自动挑一个。"
+
+msgctxt "Settings.FontSearchPlaceholder"
+msgid "Search fonts"
+msgstr "搜索字体"
+
+msgctxt "Settings.ClipboardWriteNote"
+msgid "Lets OSC 52 copies from tmux, vim and remote sessions reach the system clipboard, so a paste afterwards has something."
+msgstr "允许 tmux、vim、远程会话通过 OSC 52 写入系统剪贴板；关掉后这些复制不会到达系统，粘贴只能拿到终端自己选中的内容。"
+
+msgctxt "Settings.RadialSizeNote"
+msgid "Minimum outer diameter in points, 1–560; the current terminal font and content expand it automatically. Typed values are not snapped."
+msgstr "最小外径，1–560 点；当前终端字号和内容会自动扩展，手工输入不吸附步长。"
+
+msgctxt "Settings.FrameRate"
+msgid "Frame rate"
+msgstr "渲染帧率"
+
+msgctxt "Paste"
+msgid "Paste"
+msgstr "粘贴"
+
+msgctxt "Settings.FontSize"
+msgid "Font size"
+msgstr "字号"
+
+msgctxt "Settings.CursorImageNote"
+msgid "A PNG or JPEG drawn in place of the cursor while focused; pick one here."
+msgstr "聚焦时用 PNG/JPEG 图片代替光标；在这里选择图片。"
+
+msgctxt "Settings.RightClickEither"
+msgid "Copy or paste"
+msgstr "复制或粘贴"
+
+msgctxt "Settings.SearchPlaceholder"
+msgid "Search settings"
+msgstr "搜索设置"
+
+msgctxt "Settings.CatAppearance"
+msgid "Appearance"
+msgstr "外观"
+
+msgctxt "Settings.CatMCP"
+msgid "MCP"
+msgstr "MCP"
+
+msgctxt "Settings.ThemeDefault"
+msgid "Terminal default"
+msgstr "终端默认"
+
+msgctxt "Settings.AboutVersion"
+msgid "Version"
+msgstr "版本"
+
+msgctxt "Settings.AboutHomepage"
+msgid "Homepage"
+msgstr "官网"
+
+msgctxt "NoSessions"
+msgid "No sessions"
+msgstr "没有会话"
+
+msgctxt "Settings.Close"
+msgid "Close"
+msgstr "关闭"
+
+msgctxt "Settings.FontFamilyNote"
+msgid "A font name, such as Cascadia Mono; empty uses the platform's monospace font."
+msgstr "字体名称，如 Cascadia Mono；留空使用系统的等宽字体。"
+
+msgctxt "Settings.MenuStyleList"
+msgid "List"
+msgstr "列表"
+
+msgctxt "Settings.ShellPath"
+msgid "Shell"
+msgstr "Shell"
+
+msgctxt "Settings.ResultsTitle"
+msgid "Results"
+msgstr "搜索结果"
+
+msgctxt "Settings.CatTerminal"
+msgid "Terminal"
+msgstr "终端"
+
+msgctxt "Settings.Glow"
+msgid "Text glow"
+msgstr "文字辉光"
+
+msgctxt "Settings.McpRegenerate"
+msgid "Regenerate token"
+msgstr "重新生成令牌"
+
+msgctxt "Settings.AppearanceNote"
+msgid "Ghostty themes; changes apply at once."
+msgstr "Ghostty 主题，改动立即生效。"
+
+msgctxt "Settings.RightClickCopy"
+msgid "Copy"
+msgstr "复制"
+
+msgctxt "Settings.AppearanceLight"
+msgid "Light"
+msgstr "浅色"
+
+msgctxt "Settings.FontFamily"
+msgid "Font family"
+msgstr "字体"
+
+msgctxt "Settings.MenuStyle"
+msgid "Menu style"
+msgstr "菜单样式"
+
+msgctxt "Settings.WheelSpeedNote"
+msgid "Scrolling multiplier for the mouse wheel and touchpad; 1 is the normal speed."
+msgstr "鼠标滚轮与触控板滚动的倍率；1 为正常速度。"
+
+msgctxt "ZoomOut"
+msgid "Smaller text"
+msgstr "缩小字号"
+
+msgctxt "Settings.SearchLabel"
+msgid "Search settings"
+msgstr "搜索设置"
+
+msgctxt "Settings.CursorBlock"
+msgid "Block"
+msgstr "方块"
+
+msgctxt "Settings.MenuContent"
+msgid "Menu content"
+msgstr "菜单内容"
+
+msgctxt "Settings.WheelSpeed"
+msgid "Wheel speed"
+msgstr "滚轮速度"
+
+msgctxt "Settings.ShellArgsNote"
+msgid "Arguments for the program, space separated."
+msgstr "程序的参数，以空格分隔。"
+
+msgctxt "Settings.CursorUnderline"
+msgid "Underline"
+msgstr "下划线"
+
+msgctxt "Settings.Choose"
+msgid "Choose…"
+msgstr "选择…"
+
+msgctxt "Settings.MiddleClick"
+msgid "Middle click"
+msgstr "鼠标中键"
+
+msgctxt "Settings.ShellArgs"
+msgid "Arguments"
+msgstr "启动参数"
+
+msgctxt "NewTab"
+msgid "New tab"
+msgstr "新建标签页"
+
+msgctxt "Settings.FontItalic"
+msgid "Italic"
+msgstr "斜体"
+
+msgctxt "Settings.FrameRateNote"
+msgid "Frames drawn a second: 30, 60 or 120. The display caps it."
+msgstr "每秒绘制的帧数：30 / 60 / 120，超过显示器刷新率不会有额外效果。"
+
+msgctxt "Settings.McpToken"
+msgid "Token"
+msgstr "令牌"
+
+msgctxt "ClearScreen"
+msgid "Clear screen"
+msgstr "清屏"
+
+msgctxt "Settings.TerminalColors"
+msgid "Colors"
+msgstr "颜色"
+
+msgctxt "Settings.Apply"
+msgid "Apply"
+msgstr "应用"
+
+msgctxt "Settings.HideScrollbar"
+msgid "Hide scroll bar"
+msgstr "隐藏滚动条"
+
+msgctxt "Settings.AboutGo"
+msgid "Go runtime"
+msgstr "Go 运行时"
+
+
+msgctxt "Settings.LanguageAuto"
+msgid "Follow system"
+msgstr "跟随系统"

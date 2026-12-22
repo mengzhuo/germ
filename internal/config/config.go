@@ -129,7 +129,8 @@ type Config struct {
 	// Env adds variables to every session, as "KEY=value".
 	Env []string `json:"env,omitempty"`
 
-	// Lang is the language of the window's own words: "en" or "zh".
+	// Lang is the language of the window's own words: "auto" follows the
+// system locale; "en" and "zh" pin it.
 	Lang string `json:"lang,omitempty"`
 	// Appearance is "auto" (the system's), "light" or "dark".
 	Appearance string `json:"appearance,omitempty"`
@@ -252,7 +253,8 @@ var (
 	Cursors      = []string{"block", "bar", "underline"}
 	RightClicks  = []string{"menu", "paste", "copy", "copy-or-paste", "ignore"}
 	MiddleClicks = []string{"paste", "ignore"}
-	Langs        = []string{"en", "zh"}
+	LangAuto     = "auto"
+	Langs        = []string{LangAuto, "en", "zh"}
 
 	WheelDirections = []string{WheelDirectionNormal, WheelDirectionInverted}
 )
@@ -261,7 +263,7 @@ var (
 func Default() Config {
 	return Config{
 		Version:         Version,
-		Lang:            "en",
+		Lang:            LangAuto,
 		Appearance:      "auto",
 		Cursor:          "block",
 		RightClick:      "menu",

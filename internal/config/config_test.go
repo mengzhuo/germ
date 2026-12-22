@@ -409,3 +409,20 @@ func TestScrollbackLegacyBytesBecomeLines(t *testing.T) {
 		t.Fatalf("a line count changed to %d", cfg.Scrollback)
 	}
 }
+
+// TestLanguageDefaultsToSystem checks a fresh configuration follows the OS
+// instead of freezing the first run's language.
+func TestLanguageDefaultsToSystem(t *testing.T) {
+	if got := Default().Lang; got != LangAuto {
+		t.Fatalf("default lang = %q, want %q", got, LangAuto)
+	}
+	if !reflect.DeepEqual(Langs, []string{LangAuto, "en", "zh"}) {
+		t.Fatalf("Langs = %v", Langs)
+	}
+	cfg := Default()
+	cfg.Lang = "fr"
+	cfg.Normalize()
+	if cfg.Lang != LangAuto {
+		t.Fatalf("invalid lang = %q, want the auto default", cfg.Lang)
+	}
+}

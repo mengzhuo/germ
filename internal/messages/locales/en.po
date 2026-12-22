@@ -1,0 +1,510 @@
+msgid ""
+msgstr ""
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgctxt "Settings.SearchPlaceholder"
+msgid "Search settings"
+msgstr ""
+
+msgctxt "Settings.CatAppearance"
+msgid "Appearance"
+msgstr ""
+
+msgctxt "Settings.CatMCP"
+msgid "MCP"
+msgstr ""
+
+msgctxt "Settings.ThemeDefault"
+msgid "Terminal default"
+msgstr ""
+
+msgctxt "Settings.AboutVersion"
+msgid "Version"
+msgstr ""
+
+msgctxt "Settings.AboutHomepage"
+msgid "Homepage"
+msgstr ""
+
+msgctxt "NoSessions"
+msgid "No sessions"
+msgstr ""
+
+msgctxt "Settings.Close"
+msgid "Close"
+msgstr ""
+
+msgctxt "Settings.FontFamilyNote"
+msgid "A font name, such as Cascadia Mono; empty uses the platform's monospace font."
+msgstr ""
+
+msgctxt "Settings.MenuStyleList"
+msgid "List"
+msgstr ""
+
+msgctxt "Settings.ShellPath"
+msgid "Shell"
+msgstr ""
+
+msgctxt "Settings.ResultsTitle"
+msgid "Results"
+msgstr ""
+
+msgctxt "Settings.CatTerminal"
+msgid "Terminal"
+msgstr ""
+
+msgctxt "Settings.Glow"
+msgid "Text glow"
+msgstr ""
+
+msgctxt "Settings.McpRegenerate"
+msgid "Regenerate token"
+msgstr ""
+
+msgctxt "Settings.AppearanceNote"
+msgid "Ghostty themes; changes apply at once."
+msgstr ""
+
+msgctxt "Settings.RightClickCopy"
+msgid "Copy"
+msgstr ""
+
+msgctxt "Settings.AppearanceLight"
+msgid "Light"
+msgstr ""
+
+msgctxt "Settings.FontFamily"
+msgid "Font family"
+msgstr ""
+
+msgctxt "Settings.MenuStyle"
+msgid "Menu style"
+msgstr ""
+
+msgctxt "Settings.WheelSpeedNote"
+msgid "Scrolling multiplier for the mouse wheel and touchpad; 1 is the normal speed."
+msgstr ""
+
+msgctxt "ZoomOut"
+msgid "Smaller text"
+msgstr ""
+
+msgctxt "Settings.SearchLabel"
+msgid "Search settings"
+msgstr ""
+
+msgctxt "Settings.CursorBlock"
+msgid "Block"
+msgstr ""
+
+msgctxt "Settings.MenuContent"
+msgid "Menu content"
+msgstr ""
+
+msgctxt "Settings.WheelSpeed"
+msgid "Wheel speed"
+msgstr ""
+
+msgctxt "Settings.ShellArgsNote"
+msgid "Arguments for the program, space separated."
+msgstr ""
+
+msgctxt "Settings.CursorUnderline"
+msgid "Underline"
+msgstr ""
+
+msgctxt "Settings.Choose"
+msgid "Choose…"
+msgstr ""
+
+msgctxt "Settings.MiddleClick"
+msgid "Middle click"
+msgstr ""
+
+msgctxt "Settings.ShellArgs"
+msgid "Arguments"
+msgstr ""
+
+msgctxt "NewTab"
+msgid "New tab"
+msgstr ""
+
+msgctxt "Settings.FontItalic"
+msgid "Italic"
+msgstr ""
+
+msgctxt "Settings.FrameRateNote"
+msgid "Frames drawn a second: 30, 60 or 120. The display caps it."
+msgstr ""
+
+msgctxt "Settings.McpToken"
+msgid "Token"
+msgstr ""
+
+msgctxt "ClearScreen"
+msgid "Clear screen"
+msgstr ""
+
+msgctxt "Settings.TerminalColors"
+msgid "Colors"
+msgstr ""
+
+msgctxt "Settings.Apply"
+msgid "Apply"
+msgstr ""
+
+msgctxt "Settings.HideScrollbar"
+msgid "Hide scroll bar"
+msgstr ""
+
+msgctxt "Settings.AboutGo"
+msgid "Go runtime"
+msgstr ""
+
+msgctxt "Settings.RightClickIgnore"
+msgid "Nothing"
+msgstr ""
+
+msgctxt "SelectAll"
+msgid "Select all"
+msgstr ""
+
+msgctxt "Settings.RightClick"
+msgid "Right click"
+msgstr ""
+
+msgctxt "Settings.MiddleClickPaste"
+msgid "Paste"
+msgstr ""
+
+msgctxt "Settings.AboutNote"
+msgid "Germ is built with these projects; the full license texts ship as THIRD_PARTY_NOTICES.txt beside germ.exe."
+msgstr ""
+
+msgctxt "ZoomIn"
+msgid "Larger text"
+msgstr ""
+
+msgctxt "Settings.AppearanceAuto"
+msgid "System"
+msgstr ""
+
+msgctxt "Settings.WheelDirection"
+msgid "Wheel direction"
+msgstr ""
+
+msgctxt "CloseMenu"
+msgid "Close menu"
+msgstr ""
+
+msgctxt "Settings.PaletteStandard"
+msgid "Restore standard 16 colors"
+msgstr ""
+
+msgctxt "Settings.PaddingY"
+msgid "Vertical padding"
+msgstr ""
+
+msgctxt "Settings.CatFont"
+msgid "Font"
+msgstr ""
+
+msgctxt "Settings.CatShell"
+msgid "Shell"
+msgstr ""
+
+msgctxt "Settings.ClipboardWrite"
+msgid "Programs may set the clipboard"
+msgstr ""
+
+msgctxt "Settings.McpAddress"
+msgid "Listen address"
+msgstr ""
+
+msgctxt "Settings.RightClickPaste"
+msgid "Paste"
+msgstr ""
+
+msgctxt "Settings.ShellDirNote"
+msgid "The directory a new session starts in; empty uses your home directory."
+msgstr ""
+
+msgctxt "Settings.CursorBar"
+msgid "Bar"
+msgstr ""
+
+msgctxt "Settings.Clear"
+msgid "Clear"
+msgstr ""
+
+msgctxt "Settings.MenuStyleRadial"
+msgid "Radial"
+msgstr ""
+
+msgctxt "Settings.InvalidColor"
+msgid "Enter a color such as #2472C8."
+msgstr ""
+
+msgctxt "Settings.FontCurrentGroup"
+msgid "Current font"
+msgstr ""
+
+msgctxt "Settings.MenuContentNote"
+msgid "Hidden items keep their default positions; show an item to reorder it."
+msgstr ""
+
+msgctxt "Settings.RedrawRate"
+msgid "Terminal refresh rate"
+msgstr ""
+
+msgctxt "Settings.GlowNote"
+msgid "Draws a blurred copy of the text behind it, in its own colour; 0 turns it off."
+msgstr ""
+
+msgctxt "Settings.Language"
+msgid "Language"
+msgstr ""
+
+msgctxt "Settings.PaletteFollow"
+msgid "Follow theme"
+msgstr ""
+
+msgctxt "Copy"
+msgid "Copy"
+msgstr ""
+
+msgctxt "Settings.PaletteNote"
+msgid "Override the terminal theme's 16 standard colors. Choosing a theme clears the override."
+msgstr ""
+
+msgctxt "Settings.RightClickMenu"
+msgid "Menu"
+msgstr ""
+
+msgctxt "Settings.RadialPaddingNote"
+msgid "Minimum room between sector content and its edges, 0–64 points; zero is allowed and larger disks may have more room."
+msgstr ""
+
+msgctxt "Settings.Title"
+msgid "Settings"
+msgstr ""
+
+msgctxt "Settings.CatAbout"
+msgid "About"
+msgstr ""
+
+msgctxt "Settings.CopyOnSelect"
+msgid "Copy selected text automatically"
+msgstr ""
+
+msgctxt "Settings.RadialSize"
+msgid "Radial diameter"
+msgstr ""
+
+msgctxt "Settings.ShellPathNote"
+msgid "The program a new session runs, by absolute path; empty uses the best one found."
+msgstr ""
+
+msgctxt "Settings.McpEnabled"
+msgid "External control"
+msgstr ""
+
+msgctxt "Settings.WheelNormal"
+msgid "Normal"
+msgstr ""
+
+msgctxt "Settings.MinContrast"
+msgid "Minimum contrast"
+msgstr ""
+
+msgctxt "Settings.MinContrastNote"
+msgid "WCAG ratio from 1 to 21; 0 keeps the program's colors."
+msgstr ""
+
+msgctxt "Settings.McpTokenNote"
+msgid "Clients must present it; the endpoint file carries it."
+msgstr ""
+
+msgctxt "Settings.AppearanceDark"
+msgid "Dark"
+msgstr ""
+
+msgctxt "Settings.ThemeDark"
+msgid "Dark theme"
+msgstr ""
+
+msgctxt "Settings.PaletteTitle"
+msgid "ANSI colors"
+msgstr ""
+
+msgctxt "Settings.FontMonospaceGroup"
+msgid "Monospace"
+msgstr ""
+
+msgctxt "Settings.FontOtherGroup"
+msgid "Other fonts"
+msgstr ""
+
+msgctxt "Settings.MiddleClickIgnore"
+msgid "Nothing"
+msgstr ""
+
+msgctxt "Settings.AboutLicenses"
+msgid "Open-source licenses"
+msgstr ""
+
+msgctxt "Settings.CatGeneral"
+msgid "General"
+msgstr ""
+
+msgctxt "Settings.CursorStyle"
+msgid "Cursor"
+msgstr ""
+
+msgctxt "Settings.PaddingX"
+msgid "Horizontal padding"
+msgstr ""
+
+msgctxt "NewSession"
+msgid "New session"
+msgstr ""
+
+msgctxt "Settings.FontSystemDefault"
+msgid "System monospace"
+msgstr ""
+
+msgctxt "Settings.LetterSpacing"
+msgid "Letter spacing"
+msgstr ""
+
+msgctxt "Settings.CursorImage"
+msgid "Cursor image"
+msgstr ""
+
+msgctxt "Settings.MenuRestoreDefaults"
+msgid "Restore default actions"
+msgstr ""
+
+msgctxt "Settings.LineSpacing"
+msgid "Line spacing"
+msgstr ""
+
+msgctxt "Settings.RadialPadding"
+msgid "Radial padding"
+msgstr ""
+
+msgctxt "Settings.Scrollback"
+msgid "Scrollback"
+msgstr ""
+
+msgctxt "Settings.WheelInverted"
+msgid "Inverted"
+msgstr ""
+
+msgctxt "Settings.ShellDir"
+msgid "Start directory"
+msgstr ""
+
+msgctxt "Settings.Empty"
+msgid "No settings match"
+msgstr ""
+
+msgctxt "Settings.Cancel"
+msgid "Cancel"
+msgstr ""
+
+msgctxt "Settings.CursorBlink"
+msgid "Cursor blink"
+msgstr ""
+
+msgctxt "Settings.MoveDown"
+msgid "Move down"
+msgstr ""
+
+msgctxt "Settings.McpNote"
+msgid "Let MCP clients list sessions, type, read the screen and change settings."
+msgstr ""
+
+msgctxt "Settings.ScrollbackNote"
+msgid "Output kept above the screen, in thousands of lines."
+msgstr ""
+
+msgctxt "Settings.AboutLicenseTexts"
+msgid "License texts"
+msgstr ""
+
+msgctxt "ResetZoom"
+msgid "Reset text size"
+msgstr ""
+
+msgctxt "Settings.Appearance"
+msgid "Appearance"
+msgstr ""
+
+msgctxt "Settings.RestartNote"
+msgid "Takes effect on the next start."
+msgstr ""
+
+msgctxt "Settings.NewSessionsNote"
+msgid "Takes effect in new sessions."
+msgstr ""
+
+msgctxt "Settings.ThemeLight"
+msgid "Light theme"
+msgstr ""
+
+msgctxt "Settings.MoveUp"
+msgid "Move up"
+msgstr ""
+
+msgctxt "Settings.RedrawRateNote"
+msgid "Most terminal redraws a second (2–240 Hz). Dense output is coalesced into the next slot."
+msgstr ""
+
+msgctxt "CloseTab"
+msgid "Close tab"
+msgstr ""
+
+msgctxt "Settings.McpAddressNote"
+msgid "host:port; port 0 picks a free one."
+msgstr ""
+
+msgctxt "Settings.FontSearchPlaceholder"
+msgid "Search fonts"
+msgstr ""
+
+msgctxt "Settings.ClipboardWriteNote"
+msgid "Lets OSC 52 copies from tmux, vim and remote sessions reach the system clipboard, so a paste afterwards has something."
+msgstr ""
+
+msgctxt "Settings.RadialSizeNote"
+msgid "Minimum outer diameter in points, 1–560; the current terminal font and content expand it automatically. Typed values are not snapped."
+msgstr ""
+
+msgctxt "Settings.FrameRate"
+msgid "Frame rate"
+msgstr ""
+
+msgctxt "Paste"
+msgid "Paste"
+msgstr ""
+
+msgctxt "Settings.FontSize"
+msgid "Font size"
+msgstr ""
+
+msgctxt "Settings.CursorImageNote"
+msgid "A PNG or JPEG drawn in place of the cursor while focused; pick one here."
+msgstr ""
+
+msgctxt "Settings.RightClickEither"
+msgid "Copy or paste"
+msgstr ""
+
+
+msgctxt "Settings.LanguageAuto"
+msgid "Follow system"
+msgstr ""

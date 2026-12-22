@@ -132,7 +132,7 @@ cleared as a whole (it never overrides the foreground, background, cursor or sel
 The cursor is a block, bar or underline, blinking or not, and `cursorImage` can draw a PNG or JPEG in its place while
 focused, scaled to the cell and chosen in Settings with the system's file picker. `padding.x` / `padding.y`, `minimumContrast` (WCAG, 0 keeps the program's colours), `glow` (0–100, a blurred copy of the text
 behind it in its own colour) and `hideScrollbar` round out
-the look. **Language** is `en` or `zh`; a first run follows the Windows UI language.
+the look. **Language** is `auto` (the default: follow the Windows UI language), `en`, or `zh`.
 
 **Window and tabs** use a title-less, Chrome-like frame: the tab strip is the titlebar. Blank strip space (always at least a 20 dp grab strip after the last tab) drags the window and double-click maximises or restores it; tabs, close, new-tab, settings and the custom minimize / maximize-restore / close buttons keep their clicks. Edge resizing and Windows snap remain; the taskbar / Alt-Tab title follows the active tab. Tab colours follow `appearance` and the system theme.
 

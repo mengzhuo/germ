@@ -30,7 +30,6 @@ import (
 
 	"github.com/mengzhuo/germ/internal/app"
 	"github.com/mengzhuo/germ/internal/config"
-	"github.com/mengzhuo/germ/internal/locale"
 	"github.com/mengzhuo/germ/internal/mcp"
 	"github.com/mengzhuo/germ/internal/selfcheck"
 	"github.com/mengzhuo/germ/internal/shell"
@@ -75,20 +74,12 @@ func main() {
 		path = p
 	}
 	cfg := config.Default()
-	firstRun := true
 	if path != "" {
-		if _, err := os.Stat(path); err == nil {
-			firstRun = false
-		}
 		loaded, err := config.LoadFile(path)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "germ: %v\n", err)
 		}
 		cfg = loaded
-	}
-	if firstRun {
-		// Nothing has chosen a language yet, so speak the system's.
-		cfg.Lang = locale.System()
 	}
 
 	// An MCP client reaches the running window through the bridge: no

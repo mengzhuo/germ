@@ -2,6 +2,14 @@
 // speaks. A missing translation falls back to English.
 package messages
 
+import (
+	"embed"
+	"slices"
+
+	"github.com/mengzhuo/germ/internal/i18n"
+	"github.com/mengzhuo/germ/internal/locale"
+)
+
 // Messages are the strings Germ itself shows: the tab bar, the empty
 // window, the terminal's context menu and the settings panel.
 type Messages struct {
@@ -46,6 +54,7 @@ type SettingsText struct {
 	CatAbout       string
 
 	Language              string
+	LanguageAuto          string
 	Appearance            string
 	AppearanceAuto        string
 	AppearanceLight       string
@@ -178,6 +187,7 @@ var english = Messages{
 		McpNote:               "Let MCP clients list sessions, type, read the screen and change settings.",
 		CatAbout:              "About",
 		Language:              "Language",
+		LanguageAuto:          "Follow system",
 		Appearance:            "Appearance",
 		AppearanceAuto:        "System",
 		AppearanceLight:       "Light",
@@ -273,142 +283,39 @@ var english = Messages{
 	},
 }
 
-var chinese = Messages{
-	NewTab:      "新建标签页",
-	CloseTab:    "关闭标签页",
-	Copy:        "复制",
-	Paste:       "粘贴",
-	SelectAll:   "全选",
-	ClearScreen: "清屏",
-	ZoomIn:      "放大字号",
-	ZoomOut:     "缩小字号",
-	ResetZoom:   "还原字号",
-	NoSessions:  "没有会话",
-	NewSession:  "新建会话",
-	CloseMenu:   "关闭菜单",
-	Settings: SettingsText{
-		Title:                 "设置",
-		Close:                 "关闭",
-		SearchLabel:           "搜索设置",
-		SearchPlaceholder:     "搜索设置",
-		ResultsTitle:          "搜索结果",
-		Empty:                 "没有匹配的设置",
-		CatGeneral:            "通用",
-		CatAppearance:         "外观",
-		CatFont:               "字体",
-		CatTerminal:           "终端",
-		CatShell:              "Shell",
-		CatMCP:                "MCP",
-		McpEnabled:            "外部控制",
-		McpAddress:            "监听地址",
-		McpAddressNote:        "host:port，端口 0 表示自动挑一个。",
-		McpToken:              "令牌",
-		McpTokenNote:          "客户端必须带上；端点文件里也写着它。",
-		McpRegenerate:         "重新生成令牌",
-		McpNote:               "允许 MCP 客户端列出会话、打字、读屏和改设置。",
-		CatAbout:              "关于",
-		Language:              "语言",
-		Appearance:            "外观",
-		AppearanceAuto:        "跟随系统",
-		AppearanceLight:       "浅色",
-		AppearanceDark:        "深色",
-		ThemeLight:            "浅色主题",
-		ThemeDark:             "深色主题",
-		ThemeDefault:          "终端默认",
-		AppearanceNote:        "Ghostty 主题，改动立即生效。",
-		TerminalColors:        "颜色",
-		PaletteTitle:          "ANSI 16 色",
-		PaletteNote:           "覆盖终端主题的标准 16 色。选主题会恢复跟随主题。",
-		PaletteStandard:       "恢复标准 16 色",
-		PaletteFollow:         "跟随主题",
-		Apply:                 "应用",
-		Cancel:                "取消",
-		InvalidColor:          "请输入类似 #2472C8 的颜色。",
-		FontFamily:            "字体",
-		FontFamilyNote:        "字体名称，如 Cascadia Mono；留空使用系统的等宽字体。",
-		FontSystemDefault:     "系统等宽字体",
-		FontSearchPlaceholder: "搜索字体",
-		FontMonospaceGroup:    "等宽字体",
-		FontOtherGroup:        "其他字体",
-		FontCurrentGroup:      "当前字体",
-		FontSize:              "字号",
-		FontItalic:            "斜体",
-		LetterSpacing:         "字间距",
-		LineSpacing:           "行间距",
-		CursorStyle:           "光标",
-		CursorBlock:           "方块",
-		CursorBar:             "竖线",
-		CursorUnderline:       "下划线",
-		CursorBlink:           "光标闪烁",
-		CursorImage:           "光标图片",
-		CursorImageNote:       "聚焦时用 PNG/JPEG 图片代替光标；在这里选择图片。",
-		Choose:                "选择…",
-		Clear:                 "清除",
-		RightClick:            "右键",
-		RightClickMenu:        "菜单",
-		RightClickPaste:       "粘贴",
-		RightClickCopy:        "复制",
-		RightClickEither:      "复制或粘贴",
-		RightClickIgnore:      "无操作",
-		CopyOnSelect:          "选中后自动复制",
-		ClipboardWrite:        "程序可写剪贴板",
-		ClipboardWriteNote:    "允许 tmux、vim、远程会话通过 OSC 52 写入系统剪贴板；关掉后这些复制不会到达系统，粘贴只能拿到终端自己选中的内容。",
-		MiddleClick:           "鼠标中键",
-		MiddleClickPaste:      "粘贴",
-		MiddleClickIgnore:     "无操作",
-		MenuStyle:             "菜单样式",
-		MenuStyleList:         "列表",
-		MenuStyleRadial:       "圆形",
-		RadialSize:            "圆盘大小",
-		RadialSizeNote:        "最小外径，1–560 点；当前终端字号和内容会自动扩展，手工输入不吸附步长。",
-		RadialPadding:         "圆盘内边距",
-		RadialPaddingNote:     "扇区内容到边界的最小留白，0–64 点；0 表示无额外留白，更大的圆盘实际留白可更大。",
-		MenuContent:           "菜单内容",
-		MenuContentNote:       "隐藏项保留默认位置；显示该项后可调整顺序。",
-		MenuRestoreDefaults:   "恢复默认操作",
-		MoveUp:                "上移",
-		MoveDown:              "下移",
-		FrameRate:             "渲染帧率",
-		FrameRateNote:         "每秒绘制的帧数：30 / 60 / 120，超过显示器刷新率不会有额外效果。",
-		RedrawRate:            "终端刷新率",
-		RedrawRateNote:        "终端输出每秒最多重绘几次（2–240 Hz）；更密集的输出会合并到下一帧。",
-		WheelSpeed:            "滚轮速度",
-		WheelSpeedNote:        "鼠标滚轮与触控板滚动的倍率；1 为正常速度。",
-		WheelDirection:        "滚轮方向",
-		WheelNormal:           "正常",
-		WheelInverted:         "反转",
-		RestartNote:           "下次启动生效。",
-		Scrollback:            "回滚缓冲",
-		ScrollbackNote:        "屏幕上方保留的输出行数，单位千行。",
-		HideScrollbar:         "隐藏滚动条",
-		MinContrast:           "最低对比度",
-		MinContrastNote:       "WCAG 对比度，1 到 21；0 保持程序自身的颜色。",
-		Glow:                  "文字辉光",
-		GlowNote:              "在文字后面画一层同色的模糊光晕；0 关闭。",
-		PaddingX:              "水平边距",
-		PaddingY:              "垂直边距",
-		ShellPath:             "Shell",
-		ShellPathNote:         "新会话运行的程序，填绝对路径；留空使用发现到的最佳 Shell。",
-		ShellArgs:             "启动参数",
-		ShellArgsNote:         "程序的参数，以空格分隔。",
-		ShellDir:              "起始目录",
-		ShellDirNote:          "新会话的起始目录；留空使用用户主目录。",
-		AboutVersion:          "版本",
-		AboutHomepage:         "官网",
-		AboutLicenseTexts:     "许可全文",
-		AboutGo:               "Go 运行时",
-		AboutLicenses:         "开源软件协议",
-		AboutNote:             "Germ 由这些开源项目构建；完整协议文本随 germ.exe 一同发布，见 THIRD_PARTY_NOTICES.txt。",
-		NewSessionsNote:       "对新会话生效。",
-	},
+//go:embed locales/*.po
+var localeFiles embed.FS
+
+// catalogs holds every embedded PO locale, with English as its source text.
+// A new language is just another locales/<lang>.po file; a new string is a
+// struct field plus one PO entry per language.
+var catalogs = func() map[string]Messages {
+	c, err := i18n.Load(localeFiles, "locales", english)
+	if err != nil {
+		panic(err)
+	}
+	return c
+}()
+
+// Languages returns the locale codes found in the embedded PO files.
+func Languages() []string {
+	langs := make([]string, 0, len(catalogs))
+	for lang := range catalogs {
+		langs = append(langs, lang)
+	}
+	slices.Sort(langs)
+	return langs
 }
 
-// For returns the messages of a language, English for one Germ does not
-// know.
+// For resolves "auto" from the operating system and returns the messages for
+// lang. Unknown languages fall back to English. Missing PO entries keep the
+// English source text already copied into every locale by i18n.Load.
 func For(lang string) Messages {
-	switch lang {
-	case "zh":
-		return chinese
+	if lang == "auto" {
+		lang = locale.System()
+	}
+	if m, ok := catalogs[lang]; ok {
+		return m
 	}
 	return english
 }
