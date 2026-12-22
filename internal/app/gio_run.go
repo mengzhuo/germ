@@ -8,7 +8,6 @@ import (
 	"image"
 	"io"
 	"os"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -300,10 +299,6 @@ func (st *gioState) syncGioFonts() {
 	}
 	st.fontFamily = effective
 	st.th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(faces))
-	// Parsing the fallback fonts leaves tens of megabytes of short-lived
-	// tables. With the font files mmap-backed, return that high-water now
-	// instead of keeping it in Task Manager for the rest of the session.
-	debug.FreeOSMemory()
 	st.measuredPx = 0
 	st.cellW, st.cellH = 0, 0
 }

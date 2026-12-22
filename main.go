@@ -17,12 +17,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"runtime/pprof"
 	"sort"
 	"strings"
@@ -245,14 +243,6 @@ func main() {
 			fmt.Fprintf(os.Stderr, "germ: mcp: external control on %s (endpoint %s; germ -mcp bridges stdio)\n", srv.Address(), endpoint)
 			defer srv.Close(endpoint)
 		}
-	}
-	// GOGC alone lets the Gio render loop grow far above its live heap. After
-	// lazy glyf parsing the live heap is 41 MB; headless 1500-frame (15 fps)
-	// measurement: GOMEMLIMIT=108 gave a 62 MB heap / 220 MB working set,
-	// GOMEMLIMIT=64 gives 42 MB / 190 MB with 34 GCs, while 56 reaches 182 MB
-	// with 77 GCs. Keep the measured 64 MiB point unless GOMEMLIMIT is set.
-	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
-		debug.SetMemoryLimit(64 << 20)
 	}
 	if *profileFlag != "" {
 		f, err := os.Create(*profileFlag)

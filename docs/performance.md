@@ -116,7 +116,7 @@ working_set 用与任务管理器相同的 `K32GetProcessMemoryInfo`。
   同一路径缓存一份 view，进程生命期内不 unmapped（解析结果会保留指向 view 的切片）；非 Windows 回退 `os.ReadFile`。
 - `gioFontFaceVariants` 为同一源字体的 8 个 style/weight 变体共享一个 `*fontapi.Face`（`gioSharedFace` + `sync.OnceValue`），
   避免 `NewFace` 给每个变体各开一份按 glyph 数分配的 extents 表。live heap 95.3 → 84.1 MB，`NewFace` 13.9 → 2.65 MB。
-- `syncGioFonts` 新建 shaper 后调用一次 `debug.FreeOSMemory()`，归还解析短命表的高水位；没有设置 GOMEMLIMIT。
+- （历史）`syncGioFonts` 曾调用一次 `debug.FreeOSMemory()`；2026-12-22 按用户要求连同 `debug.SetMemoryLimit` 一起移除。
 
 **复测**：warmup 后 heap_alloc 84.2 MB、heap_sys 133.7 MB、working_set 227.2 MB；再跑 200 帧 heap_alloc 仍 83.9 MB
 （`total_alloc` 只增 44.1 MB，没有逐帧泄漏）。这是单 shaper 的 RunGio-like 测量，不是打开窗口的回放。
@@ -174,7 +174,7 @@ WorkingSet 310→233 MB、GC 10→40 次；没有切字体、没有回退 mmap�
 剩余大头是 `findTableBuffer` 里仍保留的原始 glyf bytes（28.9 MB）和 go-text 的其它字体表。
 文本效果预览图的 PNG 哈希在 lazy 前后一致（85309d3…），中文/日文/韩文/组合/框线/方块字形渲染未变。
 
-`main()` 的默认 GOMEMLIMIT 随之从 108 MiB 调整为 **64 MiB**（测得的 56 MiB 会 GC 77 次但只再省 8 MB；当前量级下 64 更稳）。
+期间 `main()` 的 GOMEMLIMIT 一度从 108 MiB 调到 **64 MiB**；随后的 lazy＋ResourceSlicer 让 next_gc 只有 21.9 MB，该限制不再约束，最终按用户要求删除（见下）。
 
 #### 再后续：backport 上游 PR #299 `ResourceSlicer`（表格零拷贝）
 
@@ -191,7 +191,12 @@ WorkingSet 310→233 MB、GC 10→40 次；没有切字体、没有回退 mmap�
 **同口径复测（lazy + ResourceSlicer，GOMEMLIMIT=64MiB）**：warmup GC 后 heap_alloc **10.6 MB** / heap_sys 28.9 MB /
 working_set **119.6 MB**；1500 帧后 heap_alloc 19.5 MB / heap_sys 33.1 MB / next_gc 21.9 MB / working_set **129.9 MB** /
 numgc 38 / total_alloc 357.6 MB。相比最初 lazy 前 84 MB live / 233 MB WorkingSet：live −87%，WorkingSet −44%。
-此时 64MiB limit 已不约束（next_gc 21.9 MB < 64 MiB），留作字形缓存增长时的保险。
+此时 64MiB limit 已不约束（next_gc 21.9 MB < 64 MiB）。
+
+**最终：移除所有代码级内存限制**：按用户要求删掉 `main()` 的 `debug.SetMemoryLimit(64<<20)` 和 `syncGioFonts` 的 `debug.FreeOSMemory()`。
+同口径无任何 limit 复测：warmup GC 后 heap_alloc 10.6 MB / heap_sys 24.7 MB / working_set 80.7 MB；1500 帧后
+heap_alloc 20.7 MB / heap_sys 28.9 MB / next_gc 21.9 MB / working_set **129.9 MB** / numgc 37 / total_alloc 357.5 MB。
+去掉限制后与之前持平或更低——节省来自 lazy glyf 与 ResourceSlicer，不靠调 GC。
 
 **参考**：go-text PR #58「Lower memory usage」（关闭，未合入；作者说 14MB 的 GoNoto 70→24MB）、
 #60（GPOS 部分已合入）、#299（ResourceSlicer，已合入 main，v0.3.5 尚无）；`golang.org/x/image/font/sfnt` 的 TrueType
