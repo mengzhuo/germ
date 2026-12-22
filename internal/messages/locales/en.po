@@ -181,7 +181,7 @@ msgid "Paste"
 msgstr ""
 
 msgctxt "Settings.AboutNote"
-msgid "Germ is built with these projects; the full license texts ship as THIRD_PARTY_NOTICES.txt beside germ.exe."
+msgid "Germ is built with these open-source projects; each project's license text opens below."
 msgstr ""
 
 msgctxt "ZoomIn"

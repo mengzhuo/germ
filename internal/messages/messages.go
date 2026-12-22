@@ -278,7 +278,7 @@ var english = Messages{
 		AboutLicenseTexts:     "License texts",
 		AboutGo:               "Go runtime",
 		AboutLicenses:         "Open-source licenses",
-		AboutNote:             "Germ is built with these projects; the full license texts ship as THIRD_PARTY_NOTICES.txt beside germ.exe.",
+		AboutNote:             "Germ is built with these open-source projects; each project's license text opens below.",
 		NewSessionsNote:       "Takes effect in new sessions.",
 	},
 }

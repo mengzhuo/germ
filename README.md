@@ -167,7 +167,7 @@ The gear at the tab strip's right edge, the menu's Settings or `Ctrl+,` opens it
 Terminal / Shell / MCP / About, with a name search on top. The Terminal page holds **Colors** (light/dark Ghostty theme, text glow, ANSI 16 colours) as well as cursor, scrolling and wheel controls. Every setting in the file has a control, changes save at
 once, and editing here is the same as editing the JSON — including the self-healing rules. **About** lists the
 Germ version, the Go runtime version and the open-source components as a table — name, version, licence and site — and
-folds each licence's own text open; the same texts ship as `THIRD_PARTY_NOTICES.txt` beside `germ.exe`.
+folds each licence's own text open.
 
 ## MCP: external control
 
