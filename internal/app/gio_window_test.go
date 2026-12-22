@@ -57,7 +57,8 @@ func TestGioTitlebarDragAreaAndWindowButtons(t *testing.T) {
 			t.Errorf("%s at x=%d: action=%v ok=%v, want %v", tc.name, tc.x, got, ok, tc.want)
 		}
 	}
-	for _, x := range []int{60, 627, 659} { // tab, new-tab, settings
+	plusCenter := st.addButton.Min.X + st.addButton.Dx()/2
+	for _, x := range []int{60, plusCenter, 673} { // tab, new-tab, settings
 		if got, ok := actionAt(x); ok {
 			t.Errorf("clickable chrome at x=%d got window action %v; its click would be stolen", x, got)
 		}

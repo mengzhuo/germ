@@ -236,6 +236,7 @@ type gioState struct {
 	tabClicks   []widget.Clickable
 	closeClicks []widget.Clickable
 	addClick    widget.Clickable
+	addButton   image.Rectangle // last painted new-tab button, for hit geometry tests
 
 	snap          terminal.ScreenSnapshot
 	lastTerm      *terminal.Terminal

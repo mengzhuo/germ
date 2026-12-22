@@ -19,7 +19,7 @@ import (
 	"gioui.org/widget/material"
 )
 
-const gioTabBarHeight = 44
+const gioTabBarHeight = 40
 
 func gioTabNaturalWidth(gtx layout.Context, th *material.Theme, label string) int {
 	tw := gioMeasureText(gtx, th, 12.5, gfont.Medium, label, 1<<20, 1).X
@@ -54,24 +54,26 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 	// The native title bar is off (gio.Decorated(false)); this strip is the
 	// titlebar. Chrome-style window buttons sit at the far right, then the
 	// app controls (new tab, settings) to their left.
-	btn := gtx.Dp(unit.Dp(30))
-	winW := gtx.Dp(unit.Dp(40))
+	btn := gtx.Dp(unit.Dp(26))
+	winW := gtx.Dp(unit.Dp(36))
 	closeX := maxW - winW
 	maxX := closeX - winW
 	minX := maxX - winW
 	sbX := minX - gtx.Dp(unit.Dp(6)) - btn
 	sbY := (barH - btn) / 2
-	plusX := sbX - gtx.Dp(unit.Dp(2)) - btn
-	plusY := sbY
 
 	left := gtx.Dp(unit.Dp(8))
 	gutter := gtx.Dp(unit.Dp(4))
-	dragGutter := gtx.Dp(unit.Dp(20)) // always leave a grab strip after the last tab
-	avail := plusX - gutter - left - dragGutter
-	if avail < gtx.Dp(unit.Dp(48)) {
-		avail = plusX - gutter - left
-	}
 	gap := gtx.Dp(unit.Dp(2))
+	// Tabs are measured first; the new-tab button follows the last tab.
+	// Reserve its own slot so overflowing tabs stop before it instead of
+	// pushing it into the settings button.
+	avail := sbX - gutter - left
+	if avail > btn+gap {
+		avail -= btn + gap
+	} else if avail < 0 {
+		avail = 0
+	}
 
 	widths := make([]int, len(views))
 	total := 0
@@ -121,6 +123,19 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 		}
 	}
 
+	plusX := left + total + gap
+	plusY := sbY
+	if total > avail {
+		plusX = left + avail + gap
+	}
+	if plusX+btn > sbX-gutter {
+		plusX = sbX - gutter - btn
+	}
+	if plusX < left {
+		plusX = left
+	}
+	st.addButton = image.Rect(plusX, plusY, plusX+btn, plusY+btn)
+
 	var blocked []image.Rectangle // horizontal space reserved for real controls
 	clipArea := clip.Rect(image.Rect(left, 0, avail+left, barH)).Push(gtx.Ops)
 	clickedTab, clickedClose := -1, -1
@@ -129,7 +144,7 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 		w := widths[i]
 		if x+w > left && x < avail+left {
 			blocked = append(blocked, image.Rect(max(x, left), 0, min(x+w, avail+left), barH))
-			st.tabButton(gtx, views[i], i, i == active, x, gtx.Dp(unit.Dp(5)), w, barH-gtx.Dp(unit.Dp(5)), &clickedTab, &clickedClose, t)
+			st.tabButton(gtx, views[i], i, i == active, x, gtx.Dp(unit.Dp(4)), w, barH-gtx.Dp(unit.Dp(4)), &clickedTab, &clickedClose, t)
 		}
 		x += w + gap
 	}
@@ -155,7 +170,7 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 	if plusHover {
 		pc = t.text
 	}
-	gioIconPlus(gtx.Ops, image.Rect(0, 0, btn, btn), pc, 1.6)
+	gioIconPlus(gtx.Ops, image.Rect(2, 2, btn-2, btn-2), pc, 1.4)
 	st.addClick.Layout(plusGtx, func(layout.Context) layout.Dimensions { return layout.Dimensions{Size: image.Pt(btn, btn)} })
 	plusOff.Pop()
 
@@ -172,7 +187,7 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 	if sbHover {
 		sc = t.text
 	}
-	gioIconSliders(gtx.Ops, image.Rect(4, 4, btn-4, btn-4), sc, 1.5)
+	gioIconSliders(gtx.Ops, image.Rect(3, 3, btn-3, btn-3), sc, 1.3)
 	st.settingsButton.Layout(sbGtx, func(layout.Context) layout.Dimensions { return layout.Dimensions{Size: image.Pt(btn, btn)} })
 	sbOff.Pop()
 
@@ -197,7 +212,7 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 		}
 		c.Layout(ctx, func(layout.Context) layout.Dimensions {
 			system.ActionInputOp(action).Add(gtx.Ops)
-			sz := gtx.Dp(unit.Dp(28))
+			sz := gtx.Dp(unit.Dp(22))
 			icon(gtx.Ops, image.Rect((winW-sz)/2, (barH-sz)/2, (winW+sz)/2, (barH+sz)/2), iconColor)
 			return layout.Dimensions{Size: image.Pt(winW, barH)}
 		})
