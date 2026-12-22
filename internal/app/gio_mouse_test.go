@@ -183,3 +183,38 @@ func TestGioMouseWithoutCaptureStillScrollsSelectsAndOpensMenu(t *testing.T) {
 		t.Fatal("an uncaptured right click did not open Germ's menu")
 	}
 }
+// TestGioShiftDragSelectsInCapturingTUI is the regression for Shift-drag
+// text selection. With no existing selection ExtendSelection returns false;
+// the gesture still has to be seeded with a Press so the following Drag
+// produces actual text instead of only setting st.selecting.
+func TestGioShiftDragSelectsInCapturingTUI(t *testing.T) {
+	st, r, _ := newGioTextHarness(t)
+	term := st.activeTerminal()
+	term.Feed([]byte("hello world\r\nsecond line"))
+	term.Feed([]byte("\x1b[?1000h\x1b[?1006h"))
+	if !term.MouseCaptured() {
+		t.Fatal("test setup: terminal did not enter mouse button mode")
+	}
+	now := time.Unix(24, 0)
+	for range 3 {
+		gioMouseFrame(st, r, now)
+	}
+	p1 := f32.Pt(float32(st.termLeft)+1.5*st.cellW, float32(st.termTop)+1.5*st.cellH)
+	p2 := f32.Pt(float32(st.termLeft)+6.5*st.cellW, float32(st.termTop)+1.5*st.cellH)
+	queue := func(ev pointer.Event) {
+		r.Queue(ev)
+		gioMouseFrame(st, r, now)
+	}
+	queue(pointer.Event{Kind: pointer.Press, Buttons: pointer.ButtonPrimary, Position: p1, Modifiers: key.ModShift})
+	queue(pointer.Event{Kind: pointer.Move, Buttons: pointer.ButtonPrimary, Position: p2, Modifiers: key.ModShift})
+	if got := term.SelectedText(); got != "econd" {
+		t.Fatalf("Shift-drag selected %q, want %q", got, "econd")
+	}
+	queue(pointer.Event{Kind: pointer.Release, Position: p2, Modifiers: key.ModShift})
+	if st.selecting {
+		t.Fatal("Shift selection did not end on release")
+	}
+	if got := term.SelectedText(); got != "econd" {
+		t.Fatalf("selected text after release = %q, want %q", got, "econd")
+	}
+}

@@ -38,8 +38,12 @@ func (s *SelectionGesture) Press(t *Terminal, col, row int, x, y float64, shift 
 		t.mu.Unlock()
 		return
 	}
-	if shift {
-		s.extending = t.term.ExtendSelection(ref)
+	// Shift-click extends an existing selection. With no selection to
+	// extend -- the usual Shift-drag in a mouse-capturing TUI -- it has to
+	// seed a new drag at this cell; ExtendSelection alone would return false
+	// and the following Drag would never have a gesture Press to extend.
+	if shift && t.term.ExtendSelection(ref) {
+		s.extending = true
 	} else {
 		s.extending = false
 		if sel, ok := s.g.Press(t.term, ref, x, y, uint64(time.Now().UnixNano())); ok {
