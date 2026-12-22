@@ -10,7 +10,7 @@ import (
 // to go.mod, which vendoring leaves out of the binary's build info.
 const (
 	gioVersion  = "v0.10.3"
-	govtVersion = "v0.8.0"
+	govtVersion = "v0.8.2"
 	mcpVersion  = "v1.9.1"
 )
 

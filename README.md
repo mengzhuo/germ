@@ -13,7 +13,7 @@
 **A Git Bash replacement for Windows: a native terminal emulator in pure Go, with zero cgo.**
 
 Germ draws its window and controls with [Gio](https://gioui.org), interprets VT sequences with the pure-Go
-core of [govt](https://github.com/mengzhuo/govt) v0.8.0, and runs your bash through Windows' ConPTY. There is no C
+core of [govt](https://github.com/mengzhuo/govt) v0.8.2, and runs your bash through Windows' ConPTY. There is no C
 anywhere in the chain: built with `CGO_ENABLED=0`, it ships as a single exe and needs no Ghostty DLL.
 
 The window, controls and renderer are Gio (`app.RunGio`, `gioui.org/app.Window`). The terminal engine
@@ -44,7 +44,7 @@ It is still **real bash**: it launches the `bash.exe` beside `git.exe`, with `/e
 | Layer | What | Why it needs no cgo |
 | --- | --- | --- |
 | Window and controls | Gio (gioui.org), Direct3D 11 via pure-Go syscall bindings | no cgo; the D3D11 backend is reached through Go syscalls |
-| Terminal emulation | govt v0.8.0 | Pure Go; nothing is loaded and nothing crosses a C ABI |
+| Terminal emulation | govt v0.8.2 | Pure Go; nothing is loaded and nothing crosses a C ABI |
 | Pseudo-console | `kernel32!CreatePseudoConsole` and five more APIs | Hand-written STARTUPINFOEX and attribute lists, pure `syscall` |
 | Tabs, themes, menus, config, MCP | This project; MCP uses the official `modelcontextprotocol/go-sdk` | Pure Go |
 
@@ -56,8 +56,8 @@ $ CGO_ENABLED=0 go build ./...        # passes
 ```
 
 > The govt backend is experimental: no Kitty graphics, and state mirroring is not Ghostty's full one. Ghostty is
-> still the source of the theme set and its file format. The vendored govt is v0.8.0 plus `CursorVisibility`
-> callback plumbing, and `internal/terminal` carries the pure-Go terminal engine plus local patches for the configured
+> still the source of the theme set and its file format. The vendored govt is v0.8.2 plus a small `CursorVisibility` callback
+> patch, and `internal/terminal` carries the pure-Go terminal engine plus local patches for the configured
 > frame-rate cap, burst coalescing, and keeping the last settled cursor when a synchronized frame ends just after
 > showing it until ConPTY delivers the rest of its tail (at most 60 ms), and recovering Control or Alt shortcuts
 > that a Windows input method marks `VK_PROCESSKEY`. A link pressed with Control still opens when a TUI repaints
@@ -250,7 +250,7 @@ no view; exit code 0 means the whole chain works. Run the full suite with `-p 1`
 start real processes and package-level parallelism starves them into timeouts.
 ## Known issues
 
-- **`>|govt 0.8.0` on a shell's command line**: the terminal's answer to an XTVERSION query is a DCS sequence, and
+- **`>|govt 0.8.2` on a shell's command line**: the terminal's answer to an XTVERSION query is a DCS sequence, and
   line editors such as zsh's ZLE do not parse DCS, so the tail is left as typed text if the asker exits first.
   No program recognises the name, so Germ does not answer by default; `GERM_XTVERSION=on` restores it.
 - **In a restricted sandbox** Git for Windows and MSYS2 bash may not start (`0xC0000022`). That is not Germ: the
@@ -266,7 +266,7 @@ start real processes and package-level parallelism starves them into timeouts.
 | --- | --- | --- | --- |
 | [Gio](https://gioui.org) | v0.10.3 | Unlicense OR MIT | https://gioui.org |
 | [NSGo](https://github.com/nsgo-dev/nsgo) terminal engine | v0.7.0 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
-| [govt](https://github.com/mengzhuo/govt) | v0.8.0 | MIT | https://github.com/mengzhuo/govt |
+| [govt](https://github.com/mengzhuo/govt) | v0.8.2 | MIT | https://github.com/mengzhuo/govt |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.9.1 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
 | [Ghostty](https://ghostty.org) (theme set and format) | bundled | MIT | https://ghostty.org |
 | [Lucide](https://lucide.dev) (icons) | bundled | ISC | https://lucide.dev |

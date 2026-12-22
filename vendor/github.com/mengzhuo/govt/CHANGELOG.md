@@ -2,6 +2,76 @@
 
 All notable changes to this project are documented here.
 
+## [0.8.2] - 2026-12-22
+
+### Added
+
+- `render.BufferedTracker` captures frames into two alternating
+  FrameBuffers, so after warm-up `Capture` allocates no row, cell or dirty
+  storage (about 6.6 us, 0 allocs/op versus 62 us, 4 allocs/op for Tracker).
+  The frame from capture N is invalidated by capture N+2; plain `Tracker`
+  still returns retained-safe frames.
+- `render.DiffInto` is `Diff` with caller-provided dirty scratch, reusing
+  the slice when it has capacity.
+- `Row.AppendText` and `Frame.AppendText` append row/frame text to a caller
+  buffer, avoiding a per-row string allocation when assembling screen text.
+- `Terminal.WithHistoryRow` and `Screen.WithHistoryRow` expose a borrowed
+  `RowView` inside a callback whose scope bounds the alias; `HistoryRowText`
+  reads one row's text without copying cells.
+
+### Concurrency
+
+- Terminal and its Screen values are now safe for concurrent use. They share
+  one sync.RWMutex: mutating Terminal methods and Screen operations take the
+  write lock, read accessors take the read lock, and the parser's internal
+  handler uses unlocked implementations while Write holds the lock.
+- New Terminal.WithReadView and AcquireReadView/Release provide a consistent
+  read view under one read lock; render.Capture uses it, so a frame is read
+  from one lock lease. CopyCursorFrom locks two terminals in address order.
+- Callbacks, ResponseWriter, and WithHistoryRow callbacks run synchronously
+  under the lock and must not re-enter Terminal or Screen. HistoryRowRef and
+  Screen.Row still return borrowed storage and must be caller-serialized with
+  writers; use HistoryRow or WithHistoryRow instead.
+
+### Performance
+
+- Plain ASCII that wraps and scrolls now skips rewriting the freshly cleared
+  row template: `internal/cellfill.FillASCIIRunes` only stores each cell's
+  Rune field when the scroll-created blank already matches the print template,
+  and the invariant template is hoisted out of the loop. On the Xeon Gold
+  6240, `BenchmarkTerminalASCII` improves from 273.6 us/op (321.3 MiB/s) to
+  180.9 us/op (485.8 MiB/s): -33.9% time, +51.2% throughput, p=0.000
+  (n=10+20), still 0 allocs/op.
+- The AVX2 cell zero kernel clears the contiguous 40*n byte region with
+  32-byte stores (1.25 stores/cell instead of 2): `Zero/n=120` goes from
+  95.4 ns to 47.6 ns (-50.2%). A one-cell fast path avoids startup cost.
+
+## [0.8.1] - 2026-12-18
+
+### Fixed
+
+- Re-using an OSC 8 `id=` with a different URI no longer aliases the old
+  target: the reused id now resolves to the new URI while cells written
+  earlier keep resolving to the URI they were printed with. The link key is
+  now `id + uri`, matching xterm/VTE behavior.
+
+### Performance
+
+- `Terminal.Hyperlinks` is now a pure read of a copy-on-write immutable
+  snapshot published when links change, so `render.Capture` and
+  `Session.Snapshot` no longer rebuild a hyperlink map per frame
+  (`BenchmarkTrackerCaptureLinks`: 4 allocs/op with a 60-link table, the
+  same as a link-free frame); `sameTheme` short-circuits on pointer
+  equality. Callers must no longer modify the returned map.
+
+### Tooling
+
+- The coverage job uses `-coverpkg=./...` so the black-box parity suite in
+  `tests/` is attributed to the packages it exercises.
+- Documentation sync: the English and Chinese README coverage wording now
+  matches the measured figure and the new attribution, and a dead branch in
+  the CSI cursor-move handler was dropped.
+
 ## [0.8.0] - 2026-12-14
 
 ### Tooling

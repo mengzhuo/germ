@@ -31,7 +31,7 @@ func hasIntermediate(ii []byte, b byte) bool {
 	return false
 }
 
-func (t *Terminal) CSI(p *CSIParams, intermediates []byte, final byte) {
+func (t *Terminal) lockedCSI(p *CSIParams, intermediates []byte, final byte) {
 	s := t.screen
 	priv, hasDollar, hasSpace, hasBang := csiPrefixes(intermediates)
 	// Colon sub-parameters are only meaningful for SGR; like Ghostty,
@@ -148,9 +148,9 @@ func (t *Terminal) csiQuery(p *CSIParams, intermediates []byte, priv byte, hasSp
 	}
 	if hasIntermediate(intermediates, '"') {
 		if paramInt(p, 0, 0) == 1 {
-			t.SetProtectedMode(ProtectedISO)
+			t.lockedSetProtectedMode(ProtectedISO)
 		} else {
-			t.SetProtectedMode(ProtectedOff)
+			t.lockedSetProtectedMode(ProtectedOff)
 		}
 		return
 	}
@@ -243,11 +243,7 @@ func (t *Terminal) csiMoveVertical(s *Screen, p *CSIParams, final byte) {
 		if y > limit {
 			y = limit
 		}
-		x := s.cursor.X
-		if final == 'e' {
-			x = s.cursor.X
-		}
-		s.setCursor(x, y)
+		s.setCursor(s.cursor.X, y)
 	case 'E':
 		n := paramCount(p, 0)
 		y := s.cursor.Y + n

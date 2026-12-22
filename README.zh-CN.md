@@ -12,7 +12,7 @@
 
 **Windows 上的 Git Bash 替代品：一个纯 Go、零 cgo 的原生终端模拟器。**
 
-Germ 用 [Gio](https://gioui.org) 画窗口和控件、用 [govt](https://github.com/mengzhuo/govt) v0.8.0 的纯 Go 核心解释 VT 序列、用 Windows 的 ConPTY 跑你的 bash。
+Germ 用 [Gio](https://gioui.org) 画窗口和控件、用 [govt](https://github.com/mengzhuo/govt) v0.8.2 的纯 Go 核心解释 VT 序列、用 Windows 的 ConPTY 跑你的 bash。
 整条链路上没有一行 C：`go build` 时 `CGO_ENABLED=0`，产物是单个 exe，不需要 Ghostty DLL。
 
 窗口、控件和渲染是 Gio（`app.RunGio`、`gioui.org/app.Window`）。终端引擎在 `internal/terminal`，
@@ -41,7 +41,7 @@ Git Bash 的实际形态是 **MinTTY + MSYS2 bash**，它的痛点是结构性�
 | 层 | 用什么 | 为什么不需要 cgo |
 | --- | --- | --- |
 | 窗口与控件 | Gio (gioui.org)，Windows 后端是 Direct3D 11，经纯 Go syscall 绑定 | 没有 cgo；D3D11 后端通过 Go syscall 调用 |
-| 终端仿真 | govt v0.8.0 | 纯 Go 实现，不加载 DLL，链接期不碰 C |
+| 终端仿真 | govt v0.8.2 | 纯 Go 实现，不加载 DLL，链接期不碰 C |
 | 伪终端 | `kernel32!CreatePseudoConsole` 等 6 个 API | 手写 STARTUPINFOEX 与进程属性列表，纯 `syscall` |
 | 标签页 / 主题 / 菜单 / 配置 / MCP | 本项目；MCP 使用官方 `modelcontextprotocol/go-sdk` | 全部是纯 Go，链接期不碰 C |
 
@@ -53,7 +53,7 @@ $ CGO_ENABLED=0 go build ./...        # 通过
 ```
 
 > govt 后端目前为实验性：不支持 Kitty 图形协议，终端状态镜像也不等同于完整的 Ghostty VT 状态镜像。Ghostty 仍用于主题集与主题文件格式。
-> vendor 里的 govt 是 v0.8.0 加上 `CursorVisibility` 回调接线；`internal/terminal` 带着纯 Go 终端引擎，并有 `frameRate` 上限、输出突发合并，同步帧在显示光标后结束时先保留上一个稳定光标、等 ConPTY 把帧尾剩下的移动送来（最多等 60 ms），Windows 输入法把 Ctrl/Alt 组合键标成 `VK_PROCESSKEY` 时取回原键再匹配快捷键，以及 TUI 在按下与松开之间重绘时仍打开按下的链接的本地补丁。数据见 [docs/performance.md](docs/performance.md)。
+> vendor 里的 govt 是 v0.8.2 加上 `CursorVisibility` 回调补丁；`internal/terminal` 带着纯 Go 终端引擎，并有 `frameRate` 上限、输出突发合并，同步帧在显示光标后结束时先保留上一个稳定光标、等 ConPTY 把帧尾剩下的移动送来（最多等 60 ms），Windows 输入法把 Ctrl/Alt 组合键标成 `VK_PROCESSKEY` 时取回原键再匹配快捷键，以及 TUI 在按下与松开之间重绘时仍打开按下的链接的本地补丁。数据见 [docs/performance.md](docs/performance.md)。
 
 ## 安装
 
@@ -417,7 +417,7 @@ Gio 测试用 input router 驱动真实窗口状态而不开窗口：标签点�
 | --- | --- | --- | --- |
 | [Gio](https://gioui.org) | v0.10.3 | Unlicense OR MIT | https://gioui.org |
 | [NSGo](https://github.com/nsgo-dev/nsgo) terminal engine | v0.7.0 | Apache-2.0 | https://github.com/nsgo-dev/nsgo |
-| [govt](https://github.com/mengzhuo/govt) | v0.8.0 | MIT | https://github.com/mengzhuo/govt |
+| [govt](https://github.com/mengzhuo/govt) | v0.8.2 | MIT | https://github.com/mengzhuo/govt |
 | [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) | v1.9.1 | MIT / Apache-2.0 | https://github.com/modelcontextprotocol/go-sdk |
 | [Ghostty](https://ghostty.org)（主题集与格式） | 内置 | MIT | https://ghostty.org |
 | [Lucide](https://lucide.dev)（图标） | 内置 | ISC | https://lucide.dev |
