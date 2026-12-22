@@ -48,7 +48,7 @@ It is still **real bash**: it launches the `bash.exe` beside `git.exe`, with `/e
 | Pseudo-console | `kernel32!CreatePseudoConsole` and five more APIs | Hand-written STARTUPINFOEX and attribute lists, pure `syscall` |
 | Tabs, themes, menus, config, MCP | This project; MCP uses the official `modelcontextprotocol/go-sdk` | Pure Go |
 
-Direct dependencies are Gio, govt, `golang.org/x/sys`, `golang.org/x/image` and the MCP Go SDK. The dependency graph holds **no `runtime/cgo`**:
+Direct dependencies are Gio, govt, gotext, `golang.org/x/sys`, `golang.org/x/image` and the MCP Go SDK. The dependency graph holds **no `runtime/cgo`**:
 
 ```console
 $ go list -deps . | grep cgo          # empty

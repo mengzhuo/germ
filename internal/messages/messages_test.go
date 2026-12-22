@@ -4,7 +4,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/mengzhuo/germ/internal/i18n"
+	"github.com/leonelquinteros/gotext"
+
 	"github.com/mengzhuo/germ/internal/locale"
 )
 
@@ -26,8 +27,9 @@ func walkPaths(v reflect.Value, prefix string, out map[string]string) {
 }
 
 // TestPOCoversEveryMessage is the quick-add guard: every field in the
-// English source must have a PO entry in every language. zh must have a
-// non-empty msgstr; en may leave msgstr empty (the source is the translation).
+// English source must have a PO translation entry in every language. zh must
+// have a non-empty msgstr; en may leave msgstr empty (the source is the
+// translation). gotext does the actual PO parsing here.
 func TestPOCoversEveryMessage(t *testing.T) {
 	want := map[string]string{}
 	walkPaths(reflect.ValueOf(english), "", want)
@@ -39,26 +41,21 @@ func TestPOCoversEveryMessage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		entries, err := i18n.ParsePO(data)
-		if err != nil {
-			t.Fatal(err)
+		po := gotext.NewPo()
+		po.Parse(data)
+		contexts := po.GetDomain().GetCtxTranslations()
+		if len(contexts) != len(want) {
+			t.Errorf("%s has %d contexts, want %d", lang, len(contexts), len(want))
 		}
-		seen := map[string]bool{}
-		for _, e := range entries {
-			if e.ID == "" {
+		for path, src := range want {
+			translations := contexts[path]
+			tr := translations[src]
+			if tr == nil {
+				t.Errorf("%s is missing msgctxt %q msgid %q", lang, path, src)
 				continue
 			}
-			seen[e.Context] = true
-			if lang != "en" && e.Str == "" {
-				t.Errorf("%s: %s has an empty msgstr", lang, e.Context)
-			}
-			if got, ok := want[e.Context]; !ok || got != e.ID {
-				t.Errorf("%s: msgctxt %q msgid %q does not match English source %q", lang, e.Context, e.ID, got)
-			}
-		}
-		for path := range want {
-			if !seen[path] {
-				t.Errorf("%s is missing a PO entry for %s", lang, path)
+			if lang != "en" && tr.Trs[0] == "" {
+				t.Errorf("%s: %s has an empty msgstr", lang, path)
 			}
 		}
 	}

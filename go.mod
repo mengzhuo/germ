@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	gioui.org v0.10.3
+	github.com/leonelquinteros/gotext v1.8.0
 	github.com/mengzhuo/govt v0.8.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/image v0.49.0

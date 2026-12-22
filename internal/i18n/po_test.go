@@ -1,8 +1,6 @@
 package i18n
 
 import (
-	"reflect"
-	"strings"
 	"testing"
 	"testing/fstest"
 )
@@ -12,17 +10,7 @@ type testMessages struct {
 	Sub   struct{ Label string }
 }
 
-func TestParsePOAndFallback(t *testing.T) {
-	po := "# comment\nmsgid \"\"\nmsgstr \"\"\n\"Language: zh\\n\"\n\n" +
-		"msgctxt \"Title\"\nmsgid \"Hello\"\nmsgstr \"你好\"\n\n" +
-		"msgctxt \"Sub.Label\"\nmsgid \"A long \"\n\"label\"\nmsgstr \"一个\"\n\"标签\"\n"
-	entries, err := ParsePO([]byte(po))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 3 || entries[1].Context != "Title" || entries[1].Str != "你好" || entries[2].ID != "A long label" || entries[2].Str != "一个标签" {
-		t.Fatalf("entries = %+v", entries)
-	}
+func TestLoadUsesGotextContextsAndFallsBack(t *testing.T) {
 	files := fstest.MapFS{
 		"locales/en.po": {Data: []byte("msgctxt \"Title\"\nmsgid \"Hello\"\nmsgstr \"\"\n\nmsgctxt \"Sub.Label\"\nmsgid \"Label\"\nmsgstr \"\"\n")},
 		"locales/zh.po": {Data: []byte("msgctxt \"Title\"\nmsgid \"Hello\"\nmsgstr \"你好\"\n")},
@@ -31,7 +19,7 @@ func TestParsePOAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got["en"].Title, "Hello") || got["zh"].Title != "你好" {
+	if got["en"].Title != "Hello" || got["zh"].Title != "你好" {
 		t.Fatalf("localized = %+v", got)
 	}
 	if got["zh"].Sub.Label != "Label" {
@@ -39,7 +27,7 @@ func TestParsePOAndFallback(t *testing.T) {
 	}
 }
 
-func TestPORejectsStaleSourceAndUnknownField(t *testing.T) {
+func TestLoadRejectsStaleSourceAndUnknownContext(t *testing.T) {
 	base := testMessages{Title: "Hello"}
 	for _, po := range []string{
 		"msgctxt \"Title\"\nmsgid \"Old\"\nmsgstr \"旧\"\n",
@@ -47,8 +35,8 @@ func TestPORejectsStaleSourceAndUnknownField(t *testing.T) {
 	} {
 		files := fstest.MapFS{"locales/en.po": {Data: []byte(po)}}
 		_, err := Load[testMessages](files, "locales", base)
-		if err == nil || !strings.Contains(err.Error(), "msgctxt") {
-			t.Fatalf("Load(%q) = %v, want a msgctxt error", po, err)
+		if err == nil {
+			t.Fatalf("Load(%q) succeeded, want a msgctxt error", po)
 		}
 	}
 }

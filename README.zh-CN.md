@@ -45,7 +45,7 @@ Git Bash 的实际形态是 **MinTTY + MSYS2 bash**，它的痛点是结构性�
 | 伪终端 | `kernel32!CreatePseudoConsole` 等 6 个 API | 手写 STARTUPINFOEX 与进程属性列表，纯 `syscall` |
 | 标签页 / 主题 / 菜单 / 配置 / MCP | 本项目；MCP 使用官方 `modelcontextprotocol/go-sdk` | 全部是纯 Go，链接期不碰 C |
 
-直接运行时依赖是 Gio、govt、`golang.org/x/sys`、`golang.org/x/image` 与 MCP Go SDK，其余传递依赖见 `go.mod`；依赖图里**没有 `runtime/cgo`**：
+直接运行时依赖是 Gio、govt、gotext、`golang.org/x/sys`、`golang.org/x/image` 与 MCP Go SDK，其余传递依赖见 `go.mod`；依赖图里**没有 `runtime/cgo`**：
 
 ```console
 $ go list -deps . | grep cgo          # 空
