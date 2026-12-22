@@ -4,7 +4,6 @@
 
 [![CI](https://github.com/mengzhuo/germ/actions/workflows/ci.yml/badge.svg)](https://github.com/mengzhuo/germ/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/mengzhuo/germ.svg)](https://pkg.go.dev/github.com/mengzhuo/germ)
-[![Go Report Card](https://goreportcard.com/badge/github.com/mengzhuo/germ)](https://goreportcard.com/report/github.com/mengzhuo/germ)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-windows-lightgrey)
 
