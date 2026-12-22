@@ -60,7 +60,7 @@ internal/terminal/internal/vt    govt 到终端 API 的适配
 internal/terminal/internal/pty   Windows 伪终端（STARTUPINFOEX / CreatePseudoConsole）
 internal/settingsui        设置元数据模型（分类、组、行、控件描述）
 internal/mcp               回环 MCP 服务、每次运行随机令牌、端点文件、stdio 桥接
-internal/config            JSON 设置；未知值自愈（Normalize）
+internal/config            带版本号的 gob 设置；未知值自愈（Normalize）
 internal/messages          界面文案 en / zh
 internal/locale            首次运行跟随系统语言
 internal/selfcheck         端到端探针（-selfcheck）
@@ -88,7 +88,7 @@ docs/                      architecture / gitbash / performance
 
 - **注释与标识符英文**；`README.md` 是英文主文档，`README.zh-CN.md` 是它的中文版（两份要互相同步），`docs/` 中文。新概念要先能一句话说清。
 - 错误一律 `germ: ` 前缀、写 stderr、一次说清"怎么办"。
-- 配置**未知值自愈**：枚举值回默认、数字夹回范围、坏 JSON 只报错不覆盖默认。
+- 配置**未知值自愈**：枚举值回默认、数字夹回范围、坏 gob 或旧 JSON 只报错不覆盖默认。
   不要因为一个字段写错就拒绝启动。
 - 新增一个设置要同时改：`config` 结构 → `Normalize` → `settings.go` 元数据 → Gio 控件/映射 → 测试 → README 字段表。
 - 依赖政策：stdlib → `golang.org/x` → 第三方。新依赖要写清维护度、体积、是否需要 cgo、许可证。

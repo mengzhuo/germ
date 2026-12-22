@@ -75,7 +75,7 @@ func main() {
 	}
 	cfg := config.Default()
 	if path != "" {
-		loaded, err := config.LoadFile(path)
+		loaded, err := config.LoadOrMigrate(path)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "germ: %v\n", err)
 		}

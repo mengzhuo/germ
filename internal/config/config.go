@@ -1,9 +1,11 @@
-// Package config reads and writes Germ's settings: a JSON file beside the
-// user's other application data.
+// Package config reads and writes Germ's settings as a versioned gob file
+// beside the user's other application data.
 package config
 
 import (
+	"bytes"
 	"crypto/rand"
+	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,9 +18,11 @@ import (
 	"strings"
 )
 
-// Version is the format of the file, so a later Germ can migrate an older
-// one.
-const Version = 1
+// Version is the gob format of the config file, so a later Germ can migrate
+// an older one. Version 1 was the legacy JSON format.
+const Version = 2
+
+const configMagic = "germ.config.gob"
 
 const (
 	MenuStyleList   = "list"
@@ -130,7 +134,7 @@ type Config struct {
 	Env []string `json:"env,omitempty"`
 
 	// Lang is the language of the window's own words: "auto" follows the
-// system locale; "en" and "zh" pin it.
+	// system locale; "en" and "zh" pin it.
 	Lang string `json:"lang,omitempty"`
 	// Appearance is "auto" (the system's), "light" or "dark".
 	Appearance string `json:"appearance,omitempty"`
@@ -289,7 +293,7 @@ func Default() Config {
 }
 
 // Path returns the file Germ reads its settings from:
-// %AppData%/germ/config.json on Windows, $XDG_CONFIG_HOME/germ/config.json
+// %AppData%/germ/config.gob on Windows, $XDG_CONFIG_HOME/germ/config.gob
 // elsewhere. GERM_CONFIG names the file instead.
 func Path() (string, error) {
 	if custom := os.Getenv("GERM_CONFIG"); custom != "" {
@@ -299,7 +303,16 @@ func Path() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("config: no configuration directory: %w", err)
 	}
-	return filepath.Join(base, "germ", "config.json"), nil
+	return filepath.Join(base, "germ", "config.gob"), nil
+}
+
+// gobFile is the on-disk envelope. Version and Config.Version are both written
+// so old readers can inspect the header, while future readers can dispatch on
+// Version before decoding Config.
+type gobFile struct {
+	Magic   string
+	Version int
+	Config  Config
 }
 
 // Load reads the settings, returning the defaults when there is no file.
@@ -308,23 +321,85 @@ func Load() (Config, error) {
 	if err != nil {
 		return Default(), err
 	}
-	return LoadFile(path)
+	return LoadOrMigrate(path)
 }
 
 // LoadFile reads the settings at path, returning the defaults when it does
-// not exist.
+// not exist. Gob is the current format; a legacy JSON file (including
+// config.json beside a missing config.gob) is read and normalized too.
 func LoadFile(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
+		if legacy := legacyJSONPath(path); legacy != "" {
+			data, err = os.ReadFile(legacy)
+			if err == nil {
+				return decodeConfig(legacy, data)
+			}
+			if !errors.Is(err, fs.ErrNotExist) {
+				return Default(), fmt.Errorf("config: %w", err)
+			}
+		}
 		return Default(), nil
 	}
 	if err != nil {
 		return Default(), fmt.Errorf("config: %w", err)
 	}
-	cfg := Default()
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	return decodeConfig(path, data)
+}
+
+// LoadOrMigrate loads path, and when only the legacy sibling config.json
+// exists it writes the migrated settings to path in gob format.
+func LoadOrMigrate(path string) (Config, error) {
+	cfg, err := LoadFile(path)
+	if err != nil {
+		return cfg, err
+	}
+	if _, statErr := os.Stat(path); errors.Is(statErr, fs.ErrNotExist) {
+		if legacy := legacyJSONPath(path); legacy != "" {
+			if _, legacyErr := os.Stat(legacy); legacyErr == nil {
+				if err := Save(path, cfg); err != nil {
+					return cfg, err
+				}
+			}
+		}
+	}
+	return cfg, nil
+}
+
+func legacyJSONPath(path string) string {
+	if !strings.EqualFold(filepath.Ext(path), ".gob") {
+		return ""
+	}
+	return strings.TrimSuffix(path, filepath.Ext(path)) + ".json"
+}
+
+func decodeConfig(path string, data []byte) (Config, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		// Legacy config.json. JSON tags remain for the MCP JSON patch surface.
+		cfg := Default()
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return Default(), fmt.Errorf("config: %s: %w", path, err)
+		}
+		cfg.Version = Version
+		cfg.Normalize()
+		return cfg, nil
+	}
+	// Decode into the zero value: gob omits zero fields, so a false bool or an
+	// explicit zero must stay zero rather than inherit a non-zero default.
+	// Normalize then repairs only the fields whose zero means "use default".
+	var file gobFile
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&file); err != nil {
 		return Default(), fmt.Errorf("config: %s: %w", path, err)
 	}
+	if file.Magic != configMagic {
+		return Default(), fmt.Errorf("config: %s: not a Germ gob config (bad magic)", path)
+	}
+	if file.Version != Version {
+		return Default(), fmt.Errorf("config: %s: unsupported format version %d (this Germ reads %d)", path, file.Version, Version)
+	}
+	cfg := file.Config
+	cfg.Version = Version
 	cfg.Normalize()
 	return cfg, nil
 }
@@ -442,7 +517,6 @@ func oneOf(v string, allowed []string, fallback string) string {
 	return fallback
 }
 
-// Save writes the settings to path, creating its directory.
 // NewMCPToken makes a token for external control: 16 random bytes, hex.
 func NewMCPToken() (string, error) {
 	buf := make([]byte, 16)
@@ -452,16 +526,17 @@ func NewMCPToken() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
+// Save writes the settings to path as versioned gob, creating its directory.
 func Save(path string, cfg Config) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
+	cfg.Version = Version
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(gobFile{Magic: configMagic, Version: Version, Config: cfg}); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	data = append(data, byte(10))
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
 	return nil

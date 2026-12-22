@@ -2,16 +2,18 @@ package config
 
 import (
 	"bytes"
+	"encoding/gob"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
 // TestLoadFileMissingGivesDefaults checks a first run.
 func TestLoadFileMissingGivesDefaults(t *testing.T) {
-	cfg, err := LoadFile(filepath.Join(t.TempDir(), "config.json"))
+	cfg, err := LoadFile(filepath.Join(t.TempDir(), "config.gob"))
 	if err != nil {
 		t.Fatalf("LoadFile: %v", err)
 	}
@@ -21,13 +23,16 @@ func TestLoadFileMissingGivesDefaults(t *testing.T) {
 	}
 }
 
-// TestNormalizeRepairsAHandEditedFile checks that zero and out-of-range
-// values never reach the app.
-func TestNormalizeRepairsAHandEditedFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
-	body := "{\"version\":0,\"font\":{\"size\":900},\"window\":{\"width\":1,\"height\":1}," +
-		"\"scrollback\":0,\"minimumContrast\":99}"
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+// TestNormalizeRepairsAFile checks that zero and out-of-range values never
+// reach the app.
+func TestNormalizeRepairsAFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.gob")
+	bad := Default()
+	bad.Font.Size = 900
+	bad.Window = Window{Width: 1, Height: 1}
+	bad.Scrollback = 0
+	bad.MinimumContrast = 99
+	if err := Save(path, bad); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadFile(path)
@@ -55,7 +60,7 @@ func TestClipboardWriteDefaultsOnAndKeepsOff(t *testing.T) {
 	if !Default().ClipboardWrite {
 		t.Fatal("the default settings do not let programs write the clipboard")
 	}
-	path := filepath.Join(t.TempDir(), "config.json")
+	path := filepath.Join(t.TempDir(), "config.gob")
 	cfg := Default()
 	cfg.ClipboardWrite = false
 	if err := Save(path, cfg); err != nil {
@@ -72,7 +77,7 @@ func TestClipboardWriteDefaultsOnAndKeepsOff(t *testing.T) {
 
 // TestSaveLoadRoundTrip checks that what Germ writes it reads back.
 func TestSaveLoadRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "nested", "config.json")
+	path := filepath.Join(t.TempDir(), "nested", "config.gob")
 	want := Default()
 	want.Shell = "C:/Program Files/Git/bin/bash.exe"
 	want.Args = []string{"--login", "-i"}
@@ -94,19 +99,26 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	}
 }
 
-// TestMalformedFileKeepsDefaults checks that a broken file never stops Germ
-// from starting.
+// TestMalformedFileKeepsDefaults checks that a broken gob or legacy JSON
+// file never stops Germ from starting.
 func TestMalformedFileKeepsDefaults(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(path, []byte("{not json"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := LoadFile(path)
-	if err == nil {
-		t.Fatal("LoadFile accepted malformed JSON")
-	}
-	if !reflect.DeepEqual(cfg, Default()) {
-		t.Fatalf("got %+v, want the defaults", cfg)
+	for name, body := range map[string][]byte{
+		"gob":         []byte("not a germ gob config"),
+		"legacy JSON": []byte("{not json"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.gob")
+			if err := os.WriteFile(path, body, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadFile(path)
+			if err == nil {
+				t.Fatal("LoadFile accepted malformed config")
+			}
+			if !reflect.DeepEqual(cfg, Default()) {
+				t.Fatalf("got %+v, want the defaults", cfg)
+			}
+		})
 	}
 }
 
@@ -114,10 +126,12 @@ func TestMalformedFileKeepsDefaults(t *testing.T) {
 // existed, or with a value Germ does not know, gets the default: an empty
 // string is not a language, an appearance or a click.
 func TestNormalizeFillsTheChoices(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
-	body := "{\"lang\":\"fr\",\"appearance\":\"dim\",\"cursor\":\"x\",\"rightClick\":\"zap\"," +
-		"\"padding\":{\"x\":0,\"y\":0}}"
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+	path := filepath.Join(t.TempDir(), "config.gob")
+	bad := Default()
+	bad.Lang, bad.Appearance = "fr", "dim"
+	bad.Cursor, bad.RightClick = "x", "zap"
+	bad.Padding = Padding{}
+	if err := Save(path, bad); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadFile(path)
@@ -138,11 +152,14 @@ func TestNormalizeFillsTheChoices(t *testing.T) {
 
 // TestNormalizeKeepsKnownChoices checks that what Germ documents survives.
 func TestNormalizeKeepsKnownChoices(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
-	body := "{\"lang\":\"zh\",\"appearance\":\"dark\",\"cursor\":\"bar\",\"rightClick\":\"paste\"," +
-		"\"padding\":{\"x\":12,\"y\":2},\"theme\":{\"light\":\"Nord\",\"dark\":\"Dracula\"}," +
-		"\"font\":{\"family\":\"Cascadia Mono\",\"size\":16,\"italic\":true}}"
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+	path := filepath.Join(t.TempDir(), "config.gob")
+	want := Default()
+	want.Lang, want.Appearance = "zh", "dark"
+	want.Cursor, want.RightClick = "bar", "paste"
+	want.Padding = Padding{X: 12, Y: 2}
+	want.Theme.Light, want.Theme.Dark = "Nord", "Dracula"
+	want.Font.Family, want.Font.Size, want.Font.Italic = "Cascadia Mono", 16, true
+	if err := Save(path, want); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadFile(path)
@@ -165,7 +182,7 @@ func TestNormalizeKeepsKnownChoices(t *testing.T) {
 
 func TestRadialMenuDefaults(t *testing.T) {
 	cfg := Default()
-	if cfg.Version != 1 || cfg.MenuStyle != MenuStyleRadial || cfg.RadialSize != 230 || cfg.RadialPadding != 8 {
+	if cfg.Version != Version || cfg.MenuStyle != MenuStyleRadial || cfg.RadialSize != 230 || cfg.RadialPadding != 8 {
 		t.Fatalf("defaults = version %d, style %q, size %v, padding %v", cfg.Version, cfg.MenuStyle, cfg.RadialSize, cfg.RadialPadding)
 	}
 	want := []string{"copy", "paste", "select-all", "clear"}
@@ -264,18 +281,11 @@ func TestRadialPaddingNormalize(t *testing.T) {
 }
 
 func TestRadialPaddingZeroRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
+	path := filepath.Join(t.TempDir(), "config.gob")
 	want := Default()
 	want.RadialPadding = 0
 	if err := Save(path, want); err != nil {
 		t.Fatal(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(data, []byte(`"radialPadding": 0`)) {
-		t.Fatalf("zero padding was omitted: %s", data)
 	}
 	got, err := LoadFile(path)
 	if err != nil {
@@ -287,7 +297,7 @@ func TestRadialPaddingZeroRoundTrip(t *testing.T) {
 }
 
 func TestRadialMenuConfigRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
+	path := filepath.Join(t.TempDir(), "config.gob")
 	want := Default()
 	want.MenuStyle = MenuStyleRadial
 	want.MenuItems = []string{"copy", "paste", "new-tab", "settings"}
@@ -324,7 +334,7 @@ func TestTerminalMouseDefaultsAndRoundTrip(t *testing.T) {
 		t.Fatalf("old config defaults = copy %v, middle %q", old.CopyOnSelect, old.MiddleClick)
 	}
 
-	path := filepath.Join(t.TempDir(), "config.json")
+	path := filepath.Join(t.TempDir(), "config.gob")
 	want := Default()
 	want.CopyOnSelect = false
 	want.MiddleClick = "ignore"
@@ -424,5 +434,86 @@ func TestLanguageDefaultsToSystem(t *testing.T) {
 	cfg.Normalize()
 	if cfg.Lang != LangAuto {
 		t.Fatalf("invalid lang = %q, want the auto default", cfg.Lang)
+	}
+}
+func TestGobFileCarriesFormatVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.gob")
+	want := Default()
+	want.Font.Size = 16
+	if err := Save(path, want); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
+		t.Fatal("Save still wrote JSON")
+	}
+	var file gobFile
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&file); err != nil {
+		t.Fatalf("not a gob envelope: %v", err)
+	}
+	if file.Magic != configMagic || file.Version != Version || file.Config.Version != Version {
+		t.Fatalf("envelope = magic %q version %d config.version %d, want %q %d", file.Magic, file.Version, file.Config.Version, configMagic, Version)
+	}
+	if file.Config.Font.Size != 16 {
+		t.Fatalf("gob payload lost font size: %+v", file.Config.Font)
+	}
+}
+
+func TestGobRejectsUnsupportedVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.gob")
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(gobFile{Magic: configMagic, Version: Version + 1, Config: Default()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := LoadFile(path)
+	if err == nil || !strings.Contains(err.Error(), "unsupported format version") {
+		t.Fatalf("LoadFile = %v, want an unsupported version error", err)
+	}
+}
+
+func TestLegacyJSONMigratesToGob(t *testing.T) {
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "config.json")
+	path := filepath.Join(dir, "config.gob")
+	body := `{"version":1,"lang":"zh","font":{"size":16,"family":"Cascadia Mono"},"copyOnSelect":false}`
+	if err := os.WriteFile(legacy, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Lang != "zh" || loaded.Font.Size != 16 || loaded.Font.Family != "Cascadia Mono" || loaded.CopyOnSelect {
+		t.Fatalf("legacy values did not survive: %+v", loaded)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("reading must not write config.gob yet: %v", err)
+	}
+	migrated, err := LoadOrMigrate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(migrated, loaded) {
+		t.Fatalf("migrated = %+v, want %+v", migrated, loaded)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("LoadOrMigrate did not write config.gob: %v", err)
+	}
+	var file gobFile
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&file); err != nil {
+		t.Fatalf("migrated file is not gob: %v", err)
+	}
+	if file.Version != Version || file.Config.Version != Version {
+		t.Fatalf("migrated version = %d/%d, want %d", file.Version, file.Config.Version, Version)
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatalf("legacy config.json was removed: %v", err)
 	}
 }

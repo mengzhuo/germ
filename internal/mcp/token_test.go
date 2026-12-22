@@ -12,7 +12,7 @@ import (
 // one the endpoint file carries and clients must present.
 func TestServerUsesTheConfiguredToken(t *testing.T) {
 	dir := t.TempDir()
-	a := app.New(app.Options{Config: config.Default(), ConfigPath: filepath.Join(dir, "config.json")})
+	a := app.New(app.Options{Config: config.Default(), ConfigPath: filepath.Join(dir, "config.gob")})
 	t.Cleanup(a.Close)
 	srv := New(a, Options{Version: "test", Address: "127.0.0.1:0", Token: "0123456789abcdef0123456789abcdef"})
 	endpoint := filepath.Join(dir, "mcp.json")

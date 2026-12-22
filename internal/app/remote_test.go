@@ -10,7 +10,7 @@ import (
 )
 
 func TestApplyConfigPatchSupportsRadialMenu(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
+	path := filepath.Join(t.TempDir(), "config.gob")
 	a := New(Options{Config: config.Default(), ConfigPath: path})
 	data, err := a.ApplyConfigPatch([]byte(`{"menuStyle":"radial","menuItems":["settings","copy","copy","unknown"],"radialSize":437}`))
 	if err != nil {
@@ -30,13 +30,13 @@ func TestApplyConfigPatchSupportsRadialMenu(t *testing.T) {
 	if !reflect.DeepEqual(loaded, got) {
 		t.Fatalf("file = %+v, response = %+v", loaded, got)
 	}
-	if got.Version != 1 {
+	if got.Version != config.Version {
 		t.Fatalf("config version = %d", got.Version)
 	}
 }
 
 func TestApplyConfigPatchPalette(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
+	path := filepath.Join(t.TempDir(), "config.gob")
 	a := New(Options{Config: config.Default(), ConfigPath: path})
 	data, err := a.ApplyConfigPatch([]byte(`{"theme":{"palette":["#000000","#111111","#222222","#333333","#444444","#555555","#666666","#777777","#888888","#999999","#aaaaaa","#bbbbbb","#cccccc","#dddddd","#eeeeee","#ffffff"]}}`))
 	if err != nil {
