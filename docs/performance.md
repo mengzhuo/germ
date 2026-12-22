@@ -125,7 +125,37 @@ WorkingSet 333 MB → 349 MB（10 s）→ 366 MB（约 1 min），PrivateMemory 
 所以 headless 122 MB 的下降没有转化成真实窗口的同样降幅，WorkingSet 的大头还在动态帧/GPU/Windows 计数里，
 不能把这次提交当成 270 MB 问题的完结。
 
-已测：`go test -count=1 -p 1 ./...`、vendored 终端 / vt / windows / driver 测试、`go vet ./...`。## 2026-12-07：发布产物的体积
+已测：`go test -count=1 -p 1 ./...`、vendored 终端 / vt / windows / driver 测试、`go vet ./...`。## 2026-12-22：Gio 堆的 GOGC 高水位（108 MiB soft limit）
+
+**症状**：mmap/共享 face 后，`ParseCollection` 的 84 MB live heap 是地面；但真实 Germ 进程
+WorkingSet 仍 360 MB 且长时间不降（09:05 采样，360→360 MB；PrivateWS 219 MB）。
+
+**复现**：headless 1500 帧、15 fps、1180×760、AdwaitaMono 15sp、minimumContrast 4.5、256 色内容（临时 TestZZPlateau，已删）：
+
+| 设置 | heap_alloc | heap_sys | next_gc | numgc | working_set |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 默认 GOGC=100 | 109.8 MB | 179.9 MB | 169.0 MB | 10 | 310.4 MB |
+| 默认后强制 runtime.GC | 83.9 MB | 179.9 MB | — | 11 | 310.5 MB |
+| GOGC=50 | 115.8 MB | 133.7 MB | 126.6 MB | 20 | 280.2 MB |
+| GOMEMLIMIT=128MiB | 85.9 MB | 125.3 MB | 114.4 MB | 18 | 262.2 MB |
+| GOMEMLIMIT=112MiB | 93.3 MB | 108.6 MB | 99.2 MB | 30 | 239.5 MB |
+| GOMEMLIMIT=108MiB | 85.1 MB | 104.4 MB | 94.8 MB | 40 | 232.9 MB |
+| GOMEMLIMIT=104MiB | 87.6 MB | 100.1 MB | 91.3 MB | 59 | 232.7 MB |
+| GOMEMLIMIT=100MiB | 84.4 MB | 100.1 MB | 86.0 MB | 182 | 226.3 MB |
+| GOMEMLIMIT=96MiB | 84.5 MB | 99.4 MB | 84.5 MB | **4097** | 226.1 MB |
+
+默认 GOGC 的 310 MB WorkingSet 不是逐帧泄漏：强制 GC 后 heap_alloc 回 83.9 MB，
+1500 帧 total_alloc 470 MB（线性）。高一截来自 GOGC 把 next-GC 目标抬到 169 MB 的余量；
+96 MiB 以下会像以前 32 MiB 一样 GC 抖动（32s 测试墙钟、4097 次 GC）。
+
+**改动**：在 `main()` 中仅当 `debug.SetMemoryLimit(-1) == math.MaxInt64`（用户没设 GOMEMLIMIT）时
+`debug.SetMemoryLimit(108 << 20)`。选 108 是因为它是此负载下距 thrash 约 12 MB 的低点，
+WorkingSet 310→233 MB、GC 10→40 次；没有切字体、没有回退 mmap。
+
+**未完成**：真实窗口需要重启后复测；headless WorkingSet 232.9 MB 与用户实际 219 MB PrivateWS
+不是一个口径。另：剩余 84 MB live（go-text 解析字体表）+ Windows GPU/运行时常驻仍在，这是下一个下限。
+
+## 2026-12-07：发布产物的体积
 
 `dist/Germ.exe` 已经是符号剥离后的产物：nsgo 的 build 命令固定带 `-trimpath -buildvcs=false` 与
 `-s -w`（`cmd/nsgo/commands.go`），产物里 `.symtab` 为 0、没有 DWARF。实测再压缩的余地：

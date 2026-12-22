@@ -17,10 +17,12 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"sort"
 	"strings"
@@ -243,6 +245,14 @@ func main() {
 			fmt.Fprintf(os.Stderr, "germ: mcp: external control on %s (endpoint %s; germ -mcp bridges stdio)\n", srv.Address(), endpoint)
 			defer srv.Close(endpoint)
 		}
+	}
+	// GOGC alone lets the Gio render loop grow from 84 MB live to a 169 MB
+	// next-GC target. Headless 1500-frame (15 fps) measurement: default
+	// working_set 310 MB; a 108 MiB soft limit gives 233 MB with 40 GCs, while
+	// 96 MiB thrashes (4097 GCs / 32 s) and 104 MiB is barely lower. Keep the
+	// measured safe point unless the user already set GOMEMLIMIT.
+	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
+		debug.SetMemoryLimit(108 << 20)
 	}
 	if *profileFlag != "" {
 		f, err := os.Create(*profileFlag)
