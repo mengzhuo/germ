@@ -7,6 +7,9 @@ import (
 	"gioui.org/io/input"
 	"gioui.org/layout"
 	"gioui.org/unit"
+
+	"github.com/mengzhuo/germ/internal/config"
+	"github.com/mengzhuo/germ/internal/messages"
 )
 
 func gioSettingsFrame(st *gioState, r *input.Router) {
@@ -135,5 +138,58 @@ func TestGioPickerBoundsAnchorsBelowAndFlipsAbove(t *testing.T) {
 	right := gioPickerBounds(image.Rect(1100, 100, 1360, 132), 260, 100, max, gap, margin)
 	if right.Max.X > max.X-margin || right.Min.X < margin {
 		t.Fatalf("right-edge dropdown leaves the window: %v", right)
+	}
+}
+
+// TestGioSettingsLanguageSwitchRebuildsLabels is the regression for a language
+// change only translating labels that called messages() live: the cached
+// category/item metadata must also be rebuilt, while the selected category
+// stays put and an old-language search/picker is discarded.
+func TestGioSettingsLanguageSwitchRebuildsLabels(t *testing.T) {
+	st, r := newGioInputHarness(t)
+	st.a.updateConfig(func(c *config.Config) { c.Lang = "zh" })
+	st.openGioSettings()
+	aboutIndex := -1
+	for i, cat := range st.settings.cats {
+		if cat.ID == "about" {
+			aboutIndex = i
+		}
+	}
+	if aboutIndex < 0 {
+		t.Fatal("about category missing")
+	}
+	st.settings.category = aboutIndex
+	st.settings.query = "语言"
+	st.settings.search.SetText("语言")
+	gioSettingsFrame(st, r)
+	if got, want := st.settings.cats[aboutIndex].Title, messages.For("zh").Settings.CatAbout; got != want {
+		t.Fatalf("before switch: about title = %q, want %q", got, want)
+	}
+	st.a.updateConfig(func(c *config.Config) { c.Lang = "en" })
+	gioSettingsFrame(st, r)
+	if len(st.settings.cats) == 0 {
+		t.Fatal("language switch emptied settings categories")
+	}
+	if got, want := st.settings.cats[st.settings.category].ID, "about"; got != want {
+		t.Fatalf("selected category after switch = %q, want %q", got, want)
+	}
+	if got, want := st.settings.cats[st.settings.category].Title, messages.For("en").Settings.CatAbout; got != want {
+		t.Fatalf("about title after switch = %q, want %q", got, want)
+	}
+	foundLanguage := false
+	for _, cat := range st.settings.cats {
+		for _, g := range cat.Groups {
+			for _, it := range g.Items {
+				if it.ID == "language" {
+					foundLanguage = it.Title == messages.For("en").Settings.Language
+				}
+			}
+		}
+	}
+	if !foundLanguage {
+		t.Fatal("language item label was not rebuilt in English")
+	}
+	if st.settings.query != "" || st.settings.search.Text() != "" {
+		t.Fatalf("old-language query survived switch: %q / %q", st.settings.query, st.settings.search.Text())
 	}
 }

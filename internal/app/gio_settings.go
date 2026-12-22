@@ -23,6 +23,7 @@ import (
 
 type gioSettings struct {
 	cats       []ui.SettingsCategory
+	lang       string // language the cached category labels were built in
 	category   int
 	scroll     int
 	nav        []widget.Clickable
@@ -77,6 +78,7 @@ func (st *gioState) openGioSettings() {
 	}
 	s := &gioSettings{
 		cats:       st.a.settingsCategories(st.a.messages().Settings),
+		lang:       st.a.config().Lang,
 		clicks:     make(map[string]*widget.Clickable),
 		editors:    make(map[string]*widget.Editor),
 		editorText: make(map[string]string),
@@ -97,6 +99,36 @@ func (st *gioState) settingClick(key string) *widget.Clickable {
 	c = new(widget.Clickable)
 	st.settings.clicks[key] = c
 	return c
+}
+
+// refreshGioSettingsLanguage rebuilds the cached category/item metadata after
+// the Language select changes. Titles and descriptions are captured in cats
+// at open time, so without this only the labels that read messages() live
+// would switch language. The selected category and editor state survive; an
+// open picker/search from the old language is dismissed.
+func (st *gioState) refreshGioSettingsLanguage(s *gioSettings) {
+	lang := st.a.config().Lang
+	if s.lang == lang {
+		return
+	}
+	oldID := ""
+	if s.category >= 0 && s.category < len(s.cats) {
+		oldID = s.cats[s.category].ID
+	}
+	s.lang = lang
+	s.cats = st.a.settingsCategories(st.a.messages().Settings)
+	s.category = 0
+	for i := range s.cats {
+		if s.cats[i].ID == oldID {
+			s.category = i
+			break
+		}
+	}
+	s.picker = nil
+	if s.query != "" {
+		s.query = ""
+		s.search.SetText("")
+	}
 }
 
 func gioOptionLabel(o ui.Option[string]) string {
@@ -196,7 +228,11 @@ func (st *gioState) gioSettingsGeometry(gtx layout.Context, mainL, mainR int) gi
 // select picker.
 func (st *gioState) drawGioSettings(gtx layout.Context) {
 	s := st.settings
-	if s == nil || len(s.cats) == 0 {
+	if s == nil {
+		return
+	}
+	st.refreshGioSettingsLanguage(s)
+	if len(s.cats) == 0 {
 		return
 	}
 	t := st.gioColorsFor()
