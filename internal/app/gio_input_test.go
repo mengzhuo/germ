@@ -23,6 +23,7 @@ func newGioInputHarness(t *testing.T) (*gioState, *input.Router) {
 	th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
 	st := &gioState{a: c.App, th: th}
 	st.filters = gioKeyFilters(&st.keyTag)
+	t.Cleanup(st.releaseGioFontLeases)
 	return st, new(input.Router)
 }
 

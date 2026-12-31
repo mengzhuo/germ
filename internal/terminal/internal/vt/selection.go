@@ -14,6 +14,8 @@ type Gesture struct {
 	lastX, lastY float64
 	clicks       int
 	anchor       GridRef
+	anchorID     uint64
+	anchorOffset int
 	current      GridRef
 	kind         govtselection.Kind
 	active       bool
@@ -35,6 +37,13 @@ func (g *Gesture) Free(t *Terminal) { *g = Gesture{} }
 func (g *Gesture) makeSelection(t *Terminal, current GridRef) (Selection, bool) {
 	if t == nil || t.core == nil {
 		return Selection{}, false
+	}
+	// Output and reflow move physical rows. Re-resolve the anchor by its
+	// logical line ID instead of trusting the row captured at Press time.
+	if g.anchorID != 0 {
+		if row, ok := t.rowForIdentity(g.anchorID, g.anchorOffset); ok {
+			g.anchor.row = row
+		}
 	}
 	var sel *govtselection.Selection
 	switch g.kind {
@@ -66,9 +75,12 @@ func (g *Gesture) makeSelection(t *Terminal, current GridRef) (Selection, bool) 
 			}
 		} else if g.kind == govtselection.Line {
 			start := g.anchor
-			start.col = 0
 			end := current
-			_, cols := t.core.Size()
+			if current.row < g.anchor.row {
+				start, end = end, start
+			}
+			start.col = 0
+			cols, _ := t.core.Size()
 			end.col = cols - 1
 			sel = govtselection.NewAt(t.core, selectionPoint(start))
 			sel.ExtendAt(t.core, selectionPoint(end))
@@ -90,6 +102,7 @@ func (g *Gesture) Press(t *Terminal, ref GridRef, x, y float64, ns uint64) (Sele
 	}
 	g.lastTime, g.lastX, g.lastY = ns, x, y
 	g.anchor, g.current = ref, ref
+	g.anchorID, g.anchorOffset = t.rowIdentity(ref.row)
 	g.active, g.dragged, g.autoscroll = true, false, 0
 	switch g.clicks {
 	case 2:

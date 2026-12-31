@@ -218,18 +218,26 @@ func keyOfRune(r rune) (vt.Key, rune, bool) {
 		if k, ok := keys[string(lower)]; ok && k.r > ' ' {
 			return k.key, k.r, lower != r
 		}
-		if name, ok := shifted[r]; ok {
-			return keys[name].key, keys[name].r, true
+		for _, pair := range shifted {
+			if pair.shifted == r {
+				k := keys[pair.name]
+				return k.key, k.r, true
+			}
 		}
 	}
 	return vt.KeyUnidentified, 0, false
 }
 
-// shifted are the keys of the symbols Shift types on a US keyboard.
-var shifted = map[rune]string{
-	'!': "1", '@': "2", '#': "3", '$': "4", '%': "5", '^': "6", '&': "7", '*': "8",
-	'(': "9", ')': "0", '_': "-", '+': "=", '<': ",", '>': ".",
-	'?': "/", ':': ";", '"': "'", '{': "[", '}': "]", '|': "\\", '~': "`",
+type shiftedKey struct {
+	shifted rune
+	name    string
+}
+
+// shiftedKeyTable are the symbols Shift types on a US keyboard and their base key names.
+var shifted = []shiftedKey{
+	{'!', "1"}, {'@', "2"}, {'#', "3"}, {'$', "4"}, {'%', "5"}, {'^', "6"}, {'&', "7"}, {'*', "8"},
+	{'(', "9"}, {')', "0"}, {'_', "-"}, {'+', "="}, {'<', ","}, {'>', "."},
+	{'?', "/"}, {':', ";"}, {'"', "'"}, {'{', "["}, {'}', "]"}, {'|', "\\"}, {'~', "`"},
 }
 
 // shiftRune returns the character Shift types with unshifted on a US keyboard.
@@ -237,9 +245,9 @@ func shiftRune(r rune) (rune, bool) {
 	if 'a' <= r && r <= 'z' {
 		return r - 'a' + 'A', true
 	}
-	for s, name := range shifted {
-		if k, ok := keys[name]; ok && k.r == r {
-			return s, true
+	for _, pair := range shifted {
+		if k := keys[pair.name]; k.r == r {
+			return pair.shifted, true
 		}
 	}
 	return 0, false

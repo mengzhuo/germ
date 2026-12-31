@@ -96,10 +96,6 @@ msgctxt "Settings.MenuContentNote"
 msgid "Hidden items keep their default positions; show an item to reorder it."
 msgstr "隐藏项保留默认位置；显示该项后可调整顺序。"
 
-msgctxt "Settings.RedrawRate"
-msgid "Terminal refresh rate"
-msgstr "终端刷新率"
-
 msgctxt "Settings.GlowNote"
 msgid "Draws a blurred copy of the text behind it, in its own colour; 0 turns it off."
 msgstr "在文字后面画一层同色的模糊光晕；0 关闭。"
@@ -300,10 +296,6 @@ msgctxt "Settings.MoveUp"
 msgid "Move up"
 msgstr "上移"
 
-msgctxt "Settings.RedrawRateNote"
-msgid "Most terminal redraws a second (2–240 Hz). Dense output is coalesced into the next slot."
-msgstr "终端输出每秒最多重绘几次（2–240 Hz）；更密集的输出会合并到下一帧。"
-
 msgctxt "CloseTab"
 msgid "Close tab"
 msgstr "关闭标签页"
@@ -323,10 +315,6 @@ msgstr "允许 tmux、vim、远程会话通过 OSC 52 写入系统剪贴板；�
 msgctxt "Settings.RadialSizeNote"
 msgid "Minimum outer diameter in points, 1–560; the current terminal font and content expand it automatically. Typed values are not snapped."
 msgstr "最小外径，1–560 点；当前终端字号和内容会自动扩展，手工输入不吸附步长。"
-
-msgctxt "Settings.FrameRate"
-msgid "Frame rate"
-msgstr "渲染帧率"
 
 msgctxt "Paste"
 msgid "Paste"
@@ -475,10 +463,6 @@ msgstr "新建标签页"
 msgctxt "Settings.FontItalic"
 msgid "Italic"
 msgstr "斜体"
-
-msgctxt "Settings.FrameRateNote"
-msgid "Frames drawn a second: 30, 60 or 120. The display caps it."
-msgstr "每秒绘制的帧数：30 / 60 / 120，超过显示器刷新率不会有额外效果。"
 
 msgctxt "Settings.McpToken"
 msgid "Token"

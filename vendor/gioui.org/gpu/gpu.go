@@ -164,6 +164,24 @@ type opKey struct {
 	strokeWidth    float32
 	sx, hx, sy, hy float32
 	ops.Key
+	// pathContent selects a content-addressed key for clip paths. Identical
+	// geometry re-recorded in a fresh Op list must share a pathCache entry:
+	// the ops.Key of a re-recorded op changes every frame.
+	pathContent bool
+	pathHash    uint64
+}
+
+// equal compares opKeys using their selected identity: path content for clip
+// paths and op identity for the small set of synthesized paint clip paths.
+func (k opKey) equal(o opKey) bool {
+	if k.outline != o.outline || k.strokeWidth != o.strokeWidth ||
+		k.sx != o.sx || k.hx != o.hx || k.sy != o.sy || k.hy != o.hy {
+		return false
+	}
+	if k.pathContent || o.pathContent {
+		return k.pathContent == o.pathContent && k.pathHash == o.pathHash
+	}
+	return k.Key == o.Key
 }
 
 type material struct {
@@ -1019,12 +1037,16 @@ loop:
 			quads.key.strokeWidth = decodeStrokeOp(encOp.Data)
 
 		case ops.TypePath:
+			// clip.Op records the path's content hash before its CallOp. Use it
+			// as the pathCache key so re-recorded identical shapes hit even when
+			// the enclosing Op list has a new version.
+			pathHash := binary.LittleEndian.Uint64(encOp.Data[1:])
 			encOp, ok = r.Decode()
 			if !ok {
 				break loop
 			}
 			quads.aux = encOp.Data[ops.TypeAuxLen:]
-			quads.key.Key = encOp.Key
+			quads.key = opKey{pathContent: true, pathHash: pathHash}
 
 		case ops.TypeClip:
 			var op ops.ClipOp

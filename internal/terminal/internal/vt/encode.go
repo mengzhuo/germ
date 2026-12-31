@@ -3,6 +3,7 @@ package vt
 import (
 	"math"
 
+	"github.com/mengzhuo/govt"
 	govtinput "github.com/mengzhuo/govt/input"
 	govtmode "github.com/mengzhuo/govt/mode"
 )
@@ -148,7 +149,7 @@ func (e *KeyEncoder) SetOptions(o KeyEncoderOptions) {
 	e.modes.ApplicationKeypad = o.KeypadKeyApplication
 	e.modes.ModifyOtherKeys = 0
 	if o.ModifyOtherKeys {
-		e.modes.ModifyOtherKeys = 1
+		e.modes.ModifyOtherKeys = 2
 	}
 	e.modes.KittyKeyboard = o.KittyFlags
 	e.optionAlt = o.OptionAsAlt
@@ -180,13 +181,42 @@ func (e *KeyEncoder) Sync(t *Terminal, optionAsAlt bool) {
 	}
 }
 
-var specialKeys = map[Key]govtinput.Key{
-	KeyArrowUp: govtinput.KeyUp, KeyArrowDown: govtinput.KeyDown, KeyArrowRight: govtinput.KeyRight,
-	KeyArrowLeft: govtinput.KeyLeft, KeyHome: govtinput.KeyHome, KeyEnd: govtinput.KeyEnd,
-	KeyInsert: govtinput.KeyInsert, KeyDelete: govtinput.KeyDelete, KeyPageUp: govtinput.KeyPageUp,
-	KeyPageDown: govtinput.KeyPageDown, KeyBackspace: govtinput.KeyBackspace, KeyEnter: govtinput.KeyEnter,
-	KeyTab: govtinput.KeyTab, KeyEscape: govtinput.KeyEscape, KeyCapsLock: govtinput.KeyCapsLock,
-	KeyContextMenu: govtinput.KeyMenu,
+func specialKey(k Key) govtinput.Key {
+	switch k {
+	case KeyArrowUp:
+		return govtinput.KeyUp
+	case KeyArrowDown:
+		return govtinput.KeyDown
+	case KeyArrowRight:
+		return govtinput.KeyRight
+	case KeyArrowLeft:
+		return govtinput.KeyLeft
+	case KeyHome:
+		return govtinput.KeyHome
+	case KeyEnd:
+		return govtinput.KeyEnd
+	case KeyInsert:
+		return govtinput.KeyInsert
+	case KeyDelete:
+		return govtinput.KeyDelete
+	case KeyPageUp:
+		return govtinput.KeyPageUp
+	case KeyPageDown:
+		return govtinput.KeyPageDown
+	case KeyBackspace:
+		return govtinput.KeyBackspace
+	case KeyEnter:
+		return govtinput.KeyEnter
+	case KeyTab:
+		return govtinput.KeyTab
+	case KeyEscape:
+		return govtinput.KeyEscape
+	case KeyCapsLock:
+		return govtinput.KeyCapsLock
+	case KeyContextMenu:
+		return govtinput.KeyMenu
+	}
+	return govtinput.KeyNone
 }
 
 func inputAction(a KeyAction) govtinput.KeyAction {
@@ -213,8 +243,31 @@ func keyRune(k KeyEvent) rune {
 	if k.Key == KeySpace {
 		return ' '
 	}
-	return map[Key]rune{KeyBackquote: '`', KeyBackslash: '\\', KeyBracketLeft: '[', KeyBracketRight: ']',
-		KeyComma: ',', KeyEqual: '=', KeyMinus: '-', KeyPeriod: '.', KeyQuote: '\'', KeySemicolon: ';', KeySlash: '/'}[k.Key]
+	switch k.Key {
+	case KeyBackquote:
+		return '`'
+	case KeyBackslash:
+		return '\\'
+	case KeyBracketLeft:
+		return '['
+	case KeyBracketRight:
+		return ']'
+	case KeyComma:
+		return ','
+	case KeyEqual:
+		return '='
+	case KeyMinus:
+		return '-'
+	case KeyPeriod:
+		return '.'
+	case KeyQuote:
+		return '\''
+	case KeySemicolon:
+		return ';'
+	case KeySlash:
+		return '/'
+	}
+	return 0
 }
 
 func (e *KeyEncoder) Encode(k KeyEvent) []byte {
@@ -225,7 +278,7 @@ func (e *KeyEncoder) Encode(k KeyEvent) []byte {
 	if e.optionAlt {
 		// The API has one Alt bit; Option-as-Alt therefore needs no extra mapping.
 	}
-	key := specialKeys[k.Key]
+	key := specialKey(k.Key)
 	if k.Key >= KeyF1 && k.Key < KeyF1+24 {
 		key = govtinput.KeyF1 + govtinput.Key(k.Key-KeyF1)
 	}
@@ -264,8 +317,8 @@ type MouseEncoder struct {
 	width, height, cellW, cellH int
 	padLeft, padTop             int
 	pressed                     bool
-	lastX, lastY                int
-	haveLast                    bool
+	sgrPixels                   bool
+	last                        govtinput.MouseCell
 }
 
 func NewMouseEncoder() (*MouseEncoder, error) { return &MouseEncoder{}, nil }
@@ -277,6 +330,7 @@ func (m *MouseEncoder) Sync(t *Terminal, width, height, cellWidth, cellHeight, p
 	} else {
 		m.modes = govtinput.ModeState{}
 	}
+	m.sgrPixels = t != nil && t.Mode(Mode(1016))
 	m.width, m.height = max(width, 1), max(height, 1)
 	m.cellW, m.cellH = max(cellWidth, 1), max(cellHeight, 1)
 	m.padLeft, m.padTop = max(padLeft, 0), max(padTop, 0)
@@ -311,17 +365,28 @@ func (m *MouseEncoder) Encode(action MouseAction, button int, mods Mods, x, y fl
 	}
 	tracking := m.modes.MouseTracking
 	if action == MouseMotion {
-		if m.haveLast && col == m.lastX && row == m.lastY {
-			return nil
-		}
 		if tracking == govtmode.MouseTrackingOff || tracking == govtmode.MouseTrackingX10 ||
 			(tracking == govtmode.MouseTrackingButton && !m.pressed) ||
 			(tracking == govtmode.MouseTrackingDrag && !m.pressed) {
 			return nil
 		}
 	}
-	m.lastX, m.lastY, m.haveLast = col, row, true
-	return govtinput.MouseEncoder{}.Encode(govtinput.MouseEvent{X: col, Y: row, Button: mouseButton(button), Action: govtinput.MouseAction(action), Mods: inputMods(mods)}, m.modes)
+	format := govtinput.MouseFormatDefault
+	if m.sgrPixels {
+		format = govtinput.MouseFormatSGRPixels
+	}
+	ev := govtinput.MouseEvent{X: int(x), Y: int(y), Button: mouseButton(button), Action: govtinput.MouseAction(action), Mods: inputMods(mods)}
+	opts := govtinput.MouseOptions{
+		LastCell: &m.last,
+		Geometry: govtinput.MouseGeometry{
+			Width: m.width, Height: m.height,
+			CellWidth: m.cellW, CellHeight: m.cellH,
+			PaddingLeft: m.padLeft, PaddingTop: m.padTop,
+		},
+		Format:           format,
+		AnyButtonPressed: m.pressed,
+	}
+	return govtinput.MouseEncoder{}.EncodeWith(ev, m.modes, opts)
 }
 
 func EncodeFocus(gained bool) []byte { return govtinput.EncodeFocus(gained) }
@@ -339,4 +404,11 @@ func PasteIsSafe(text string) bool {
 		}
 	}
 	return true
+}
+
+// CellIsOSC133Input reports whether ref contains shell input between OSC 133;B
+// and OSC 133;C. govt retains that semantic state on each printed cell.
+func (t *Terminal) CellIsOSC133Input(ref GridRef) bool {
+	c, ok := t.cell(ref)
+	return ok && c.Semantic == govt.SemanticInput
 }

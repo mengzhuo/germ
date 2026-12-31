@@ -36,31 +36,57 @@ type SemanticPrompt struct {
 
 var oscSemanticPrefix = []byte("\x1b]133;")
 
-// writeSemantic feeds p to govt in pieces, calling the semantic prompt effect
-// after each OSC 133 boundary, so the handler sees the cursor and rows the
-// boundary left. A sequence split across writes is held until it completes.
+// oscPendingLimit bounds an unterminated OSC 133 sequence. When it is
+// exceeded, the sequence is aborted with CAN so govt discards it silently
+// instead of retaining an unbounded buffer.
+const oscPendingLimit = 64 << 10
+
+// writeSemantic feeds p to govt in bounded chunks, calling the semantic prompt
+// effect after each complete OSC 133 boundary. Split sequences are held only
+// up to oscPendingLimit, then aborted rather than growing without limit.
 func (t *Terminal) writeSemantic(p []byte) {
 	if t.effects.SemanticPrompt == nil {
 		_, _ = t.core.Write(p)
 		return
 	}
+	for len(p) > 0 {
+		n := min(len(p), oscPendingLimit)
+		t.writeSemanticChunk(p[:n])
+		p = p[n:]
+	}
+}
+
+func (t *Terminal) writeSemanticChunk(p []byte) {
 	if len(t.oscPending) > 0 {
-		buf := make([]byte, 0, len(t.oscPending)+len(p))
-		buf = append(buf, t.oscPending...)
-		buf = append(buf, p...)
+		t.oscPending = append(t.oscPending, p...)
+		p = t.oscPending
+		// p now owns the bytes; clear the logical pending length so completed
+		// sequences cannot be emitted again on the next chunk.
 		t.oscPending = t.oscPending[:0]
-		p = buf
 	}
 	for len(p) > 0 {
 		start := bytes.Index(p, oscSemanticPrefix)
 		if start < 0 {
 			_, _ = t.core.Write(p)
+			t.oscPending = t.oscPending[:0]
 			return
 		}
 		end := semanticEnd(p[start:])
 		if end < 0 {
-			_, _ = t.core.Write(p[:start])
-			t.oscPending = append(t.oscPending[:0], p[start:]...)
+			if start > 0 {
+				_, _ = t.core.Write(p[:start])
+			}
+			tail := p[start:]
+			if len(t.oscPending)+len(tail) > oscPendingLimit {
+				// CAN aborts the OSC without dispatching it, clearing both this
+				// pending buffer and govt's own bounded parser buffer.
+				_, _ = t.core.Write(t.oscPending)
+				_, _ = t.core.Write(tail)
+				_, _ = t.core.Write([]byte{0x18})
+				t.oscPending = t.oscPending[:0]
+				return
+			}
+			t.oscPending = append(t.oscPending[:0], tail...)
 			return
 		}
 		if start > 0 {
@@ -145,12 +171,11 @@ func (t *Terminal) ScreenRowInfo(y int) (RowPrompt, bool) {
 	if t == nil || t.core == nil || y < 0 || y >= t.core.HistoryLen() {
 		return NoPrompt, false
 	}
-	row := t.core.HistoryRowRef(y)
-	switch row.Prompt {
+	switch t.core.RowPrompt(y) {
 	case govt.SemanticPromptStartKind:
-		return PromptStart, row.Wrapped
+		return PromptStart, t.core.HistoryRowWrapped(y)
 	case govt.SemanticPromptContinuation:
-		return PromptContinuation, row.Wrapped
+		return PromptContinuation, t.core.HistoryRowWrapped(y)
 	}
-	return NoPrompt, row.Wrapped
+	return NoPrompt, t.core.HistoryRowWrapped(y)
 }

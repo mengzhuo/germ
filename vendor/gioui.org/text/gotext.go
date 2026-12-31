@@ -24,6 +24,7 @@ import (
 	giofont "gioui.org/font"
 	"gioui.org/font/opentype"
 	"gioui.org/internal/debug"
+	"gioui.org/internal/scene"
 	"gioui.org/io/system"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -203,7 +204,7 @@ type shaperImpl struct {
 	// Fields for tracking fonts/faces.
 	fontMap      *fontscan.FontMap
 	faces        []*font.Face
-	faceToIndex  map[*font.Font]int
+	faceToIndex  []faceIndexEntry
 	faceMeta     []giofont.Font
 	defaultFaces []string
 	logger       interface {
@@ -224,6 +225,8 @@ type shaperImpl struct {
 
 	// bitmapGlyphCache caches extracted bitmap glyph images.
 	bitmapGlyphCache bitmapCache
+	// glyphData caches decoded glyph contents by face/ppem/glyph id.
+	glyphData glyphDataCache
 }
 
 // debugLogger only logs messages if debug.Text is true.
@@ -244,8 +247,8 @@ func (d debugLogger) Printf(format string, args ...any) {
 func newShaperImpl(systemFonts bool, collection []FontFace) *shaperImpl {
 	var shaper shaperImpl
 	shaper.logger = newDebugLogger()
+	shaper.glyphData.init(4 << 20)
 	shaper.fontMap = fontscan.NewFontMap(shaper.logger)
-	shaper.faceToIndex = make(map[*font.Font]int)
 	if systemFonts {
 		str, err := os.UserCacheDir()
 		if err != nil {
@@ -274,13 +277,27 @@ func (s *shaperImpl) Load(f FontFace) {
 	s.addFace(face, f.Font)
 }
 
+type faceIndexEntry struct {
+	font  *font.Font
+	index int
+}
+
+func faceIndexFor(list []faceIndexEntry, f *font.Font) (int, bool) {
+	for _, entry := range list {
+		if entry.font == f {
+			return entry.index, true
+		}
+	}
+	return 0, false
+}
+
 func (s *shaperImpl) addFace(f *font.Face, md giofont.Font) {
-	if _, ok := s.faceToIndex[f.Font]; ok {
+	if _, ok := faceIndexFor(s.faceToIndex, f.Font); ok {
 		return
 	}
 	s.logger.Printf("loaded face %s(style:%s, weight:%d)", md.Typeface, md.Style, md.Weight)
 	idx := len(s.faces)
-	s.faceToIndex[f.Font] = idx
+	s.faceToIndex = append(s.faceToIndex, faceIndexEntry{font: f.Font, index: idx})
 	s.faces = append(s.faces, f)
 	s.faceMeta = append(s.faceMeta, md)
 }
@@ -535,6 +552,181 @@ func alignWidth(minWidth int, lines []line) int {
 	return minWidth
 }
 
+// estimateOutlineBytes returns a conservative upper bound for the path ops
+// that shapeAndBitmaps will append for gs. The glyph cache is warm for all
+// glyphs already seen on screen, so steady-state runs reserve their exact
+// backing buffer once instead of growing it command by command.
+func (s *shaperImpl) estimateOutlineBytes(gs []Glyph) int {
+	const commandBytes = scene.CommandSize + 4
+	n := 32 // TypeAux header and macro overhead
+	for _, g := range gs {
+		switch glyphData := s.glyphData.peek(g.ID).(type) {
+		case font.GlyphOutline:
+			n += (len(glyphData.Segments) + 2) * commandBytes
+		case font.GlyphSVG:
+			n += (len(glyphData.Outline.Segments) + 2) * commandBytes
+		default:
+			// Unknown or bitmap glyphs may still grow the path a little;
+			// reserve a small per-glyph block for them.
+			n += 64
+		}
+	}
+	return n
+}
+
+// appendGlyphOutline appends one glyph's vector segments at its shaped
+// position. It is the coordinate logic shared by Shape, Bitmaps and the
+// fused ShapeWithBitmaps path.
+func appendGlyphOutline(builder *clip.Path, g Glyph, scaleFactor float32, firstX fixed.Int26_6, outline font.GlyphOutline, lastPos *f32.Point) {
+	pos := f32.Point{
+		X: fixedToFloat((g.X - firstX) - g.Offset.X),
+		Y: -fixedToFloat(g.Offset.Y),
+	}
+	builder.Move(pos.Sub(*lastPos))
+	var lastArg f32.Point
+	for _, fseg := range outline.Segments {
+		nargs := 1
+		switch fseg.Op {
+		case gotextot.SegmentOpQuadTo:
+			nargs = 2
+		case gotextot.SegmentOpCubeTo:
+			nargs = 3
+		}
+		var args [3]f32.Point
+		for i := range nargs {
+			a := f32.Point{
+				X: fseg.Args[i].X * scaleFactor,
+				Y: -fseg.Args[i].Y * scaleFactor,
+			}
+			args[i] = a.Sub(lastArg)
+			if i == nargs-1 {
+				lastArg = a
+			}
+		}
+		switch fseg.Op {
+		case gotextot.SegmentOpMoveTo:
+			builder.Move(args[0])
+		case gotextot.SegmentOpLineTo:
+			builder.Line(args[0])
+		case gotextot.SegmentOpQuadTo:
+			builder.Quad(args[0], args[1])
+		case gotextot.SegmentOpCubeTo:
+			builder.Cube(args[0], args[1], args[2])
+		default:
+			panic("unsupported segment op")
+		}
+	}
+	*lastPos = pos.Add(lastArg)
+}
+
+// shapeAndBitmaps decodes every glyph once and emits vector outlines into
+// pathOps and bitmap glyphs into bitmapOps. A nil output skips that product.
+func (s *shaperImpl) shapeAndBitmaps(pathOps, bitmapOps *op.Ops, gs []Glyph) (clip.PathSpec, op.CallOp) {
+	wantShape := pathOps != nil
+	wantBitmaps := bitmapOps != nil
+	var lastPos f32.Point
+	var x fixed.Int26_6
+	var builder clip.Path
+	if wantShape {
+		builder.Begin(pathOps)
+	}
+	var bitmapMacro op.MacroOp
+	bitmapOpen := false
+	for i, g := range gs {
+		if i == 0 {
+			x = g.X
+		}
+		ppem, faceIdx, gid := splitGlyphID(g.ID)
+		if faceIdx >= len(s.faces) {
+			continue
+		}
+		face := s.faces[faceIdx]
+		if face == nil {
+			continue
+		}
+		glyphData, cached := s.glyphData.get(g.ID)
+		if !cached {
+			glyphData = face.GlyphData(gid)
+			s.glyphData.put(g.ID, glyphData)
+		}
+		switch glyphData := glyphData.(type) {
+		case font.GlyphOutline:
+			if !wantShape {
+				continue
+			}
+			scaleFactor := fixedToFloat(ppem) / float32(face.Upem())
+			appendGlyphOutline(&builder, g, scaleFactor, x, glyphData, &lastPos)
+		case font.GlyphSVG:
+			if !wantShape {
+				continue
+			}
+			scaleFactor := fixedToFloat(ppem) / float32(face.Upem())
+			appendGlyphOutline(&builder, g, scaleFactor, x, glyphData.Outline, &lastPos)
+		case font.GlyphBitmap:
+			if !wantBitmaps {
+				continue
+			}
+			if !bitmapOpen {
+				bitmapMacro = op.Record(bitmapOps)
+				bitmapOpen = true
+			}
+			var imgOp paint.ImageOp
+			var imgSize image.Point
+			bitmapData, ok := s.bitmapGlyphCache.Get(g.ID)
+			if !ok {
+				var img image.Image
+				switch glyphData.Format {
+				case font.PNG, font.JPG, font.TIFF:
+					img, _, _ = image.Decode(bytes.NewReader(glyphData.Data))
+				case font.BlackAndWhite:
+					fallthrough
+				default:
+					continue
+				}
+				imgOp = paint.NewImageOp(img)
+				imgSize = img.Bounds().Size()
+				s.bitmapGlyphCache.Put(g.ID, bitmap{img: imgOp, size: imgSize})
+			} else {
+				imgOp = bitmapData.img
+				imgSize = bitmapData.size
+			}
+			off := op.Affine(f32.AffineId().Offset(f32.Point{
+				X: fixedToFloat((g.X - x) + g.Offset.X),
+				Y: fixedToFloat(g.Offset.Y + g.Bounds.Min.Y),
+			})).Push(bitmapOps)
+			cl := clip.Rect{Max: imgSize}.Push(bitmapOps)
+			glyphSize := image.Rectangle{
+				Min: image.Point{
+					X: g.Bounds.Min.X.Round(),
+					Y: g.Bounds.Min.Y.Round(),
+				},
+				Max: image.Point{
+					X: g.Bounds.Max.X.Round(),
+					Y: g.Bounds.Max.Y.Round(),
+				},
+			}.Size()
+			aff := op.Affine(f32.AffineId().Scale(f32.Point{}, f32.Point{
+				X: float32(glyphSize.X) / float32(imgSize.X),
+				Y: float32(glyphSize.Y) / float32(imgSize.Y),
+			})).Push(bitmapOps)
+			imgOp.Add(bitmapOps)
+			paint.PaintOp{}.Add(bitmapOps)
+			aff.Pop()
+			cl.Pop()
+			off.Pop()
+		}
+	}
+	var shape clip.PathSpec
+	if wantShape {
+		shape = builder.End()
+	}
+	var call op.CallOp
+	if bitmapOpen {
+		call = bitmapMacro.Stop()
+	}
+	return shape, call
+}
+
 // Shape converts the provided glyphs into a path. The path will enclose the forms
 // of all vector glyphs.
 func (s *shaperImpl) Shape(pathOps *op.Ops, gs []Glyph) clip.PathSpec {
@@ -767,7 +959,7 @@ func toGioGlyphs(in []shaping.Glyph, ppem fixed.Int26_6, faceIdx int) []glyph {
 }
 
 // toLine converts the output into a Line with the provided dominant text direction.
-func toLine(faceToIndex map[*font.Font]int, o shaping.Line, dir system.TextDirection) line {
+func toLine(faceToIndex []faceIndexEntry, o shaping.Line, dir system.TextDirection) line {
 	if len(o) < 1 {
 		return line{}
 	}
@@ -786,8 +978,9 @@ func toLine(faceToIndex map[*font.Font]int, o shaping.Line, dir system.TextDirec
 		if run.Face != nil {
 			font = run.Face.Font
 		}
+		faceIndex, _ := faceIndexFor(faceToIndex, font)
 		line.runs[i] = runLayout{
-			Glyphs: toGioGlyphs(run.Glyphs, run.Size, faceToIndex[font]),
+			Glyphs: toGioGlyphs(run.Glyphs, run.Size, faceIndex),
 			Runes: Range{
 				Count:  run.Runes.Count,
 				Offset: line.runeCount,

@@ -186,6 +186,24 @@ func Reset(o *Ops) {
 	o.version++
 }
 
+// Capacity returns the capacity of the serialized-op backing array. Caches
+// that charge for a completed op block use it so append growth's spare space
+// is counted, not just the used prefix.
+func (o *Ops) Capacity() int {
+	return cap(o.data)
+}
+
+// Grow reserves room for n more serialized bytes. Builders that can estimate
+// their final size use it to avoid repeated append-growth allocations.
+func Grow(o *Ops, n int) {
+	if n <= 0 || cap(o.data)-len(o.data) >= n {
+		return
+	}
+	data := make([]byte, len(o.data), len(o.data)+n)
+	copy(data, o.data)
+	o.data = data
+}
+
 func Write(o *Ops, n int) []byte {
 	if o.multipOp {
 		panic("cannot mix multi ops with single ones")

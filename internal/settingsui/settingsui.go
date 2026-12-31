@@ -212,11 +212,63 @@ func ParseColor(s string) (Color, error) {
 			return RGB(uint32(v)), nil
 		}
 	}
-	if strings.HasPrefix(s, "#") && len(s) == 7 {
-		v, err := strconv.ParseUint(s[1:], 16, 32)
-		if err == nil {
-			return RGB(uint32(v)), nil
+	if strings.HasPrefix(s, "#") {
+		hex := s[1:]
+		if len(hex) == 3 {
+			v, err := strconv.ParseUint(hex, 16, 32)
+			if err == nil {
+				r, g, b := (v>>8)&0xf, (v>>4)&0xf, v&0xf
+				return RGB(uint32(r<<20 | r<<16 | g<<12 | g<<8 | b<<4 | b)), nil
+			}
+		}
+		if len(hex) == 6 {
+			v, err := strconv.ParseUint(hex, 16, 32)
+			if err == nil {
+				return RGB(uint32(v)), nil
+			}
 		}
 	}
+	if rgb, ok := parseRGBFunc(s); ok {
+		return rgb, nil
+	}
 	return 0, fmt.Errorf("invalid color %q", s)
+}
+
+// parseRGBFunc accepts CSS rgb(r,g,b) and rgba(r,g,b,a) with 0-255 channels
+// and an alpha either in 0-1 or 0-255.
+func parseRGBFunc(s string) (Color, bool) {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	var body string
+	switch {
+	case strings.HasPrefix(lower, "rgb("):
+		body = strings.TrimSuffix(strings.TrimPrefix(lower, "rgb("), ")")
+	case strings.HasPrefix(lower, "rgba("):
+		body = strings.TrimSuffix(strings.TrimPrefix(lower, "rgba("), ")")
+	default:
+		return 0, false
+	}
+	parts := strings.Split(body, ",")
+	if len(parts) != 3 && len(parts) != 4 {
+		return 0, false
+	}
+	channels := make([]uint32, 3)
+	for i := range 3 {
+		v, err := strconv.ParseUint(strings.TrimSpace(parts[i]), 10, 8)
+		if err != nil {
+			return 0, false
+		}
+		channels[i] = uint32(v)
+	}
+	alpha := uint32(255)
+	if len(parts) == 4 {
+		text := strings.TrimSpace(parts[3])
+		if f, err := strconv.ParseFloat(text, 64); err == nil && f >= 0 && f <= 1 {
+			alpha = uint32(f*255 + 0.5)
+		} else if v, err := strconv.ParseUint(text, 10, 8); err == nil {
+			alpha = uint32(v)
+		} else {
+			return 0, false
+		}
+	}
+	return Color(channels[0]<<24 | channels[1]<<16 | channels[2]<<8 | alpha), true
 }

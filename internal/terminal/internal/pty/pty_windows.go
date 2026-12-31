@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -78,8 +79,13 @@ func (p *PTY) start(o Options) error {
 }
 
 func (p *PTY) spawn(o Options) error {
-	var size uintptr
-	procInitializeProcThreadAttributeList.Call(0, 1, 0, uintptr(unsafe.Pointer(&size)))
+	size, err := procThreadAttributeListSize(func(size *uintptr) error {
+		_, _, err := procInitializeProcThreadAttributeList.Call(0, 1, 0, uintptr(unsafe.Pointer(size)))
+		return err
+	})
+	if err != nil {
+		return err
+	}
 	list := make([]byte, size)
 	if r, _, err := procInitializeProcThreadAttributeList.Call(uintptr(unsafe.Pointer(&list[0])), 1, 0, uintptr(unsafe.Pointer(&size))); r == 0 {
 		return fmt.Errorf("pty: InitializeProcThreadAttributeList: %w", err)
@@ -107,7 +113,10 @@ func (p *PTY) spawn(o Options) error {
 	}
 	var env *uint16
 	if o.Env != nil {
-		block := environmentBlock(o.Env)
+		block, err := environmentBlock(o.Env)
+		if err != nil {
+			return err
+		}
 		env = &block[0]
 	}
 	var pi syscall.ProcessInformation
@@ -121,13 +130,22 @@ func (p *PTY) spawn(o Options) error {
 }
 
 func (p *PTY) wait() (int, error) {
-	if _, err := syscall.WaitForSingleObject(p.process, syscall.INFINITE); err != nil {
-		return 0, err
+	p.mu.Lock()
+	process := p.process
+	p.mu.Unlock()
+	if process == 0 {
+		return 0, os.ErrProcessDone
 	}
 	var code uint32
-	err := syscall.GetExitCodeProcess(p.process, &code)
-	syscall.CloseHandle(p.process)
-	return int(code), err
+	_, waitErr := syscall.WaitForSingleObject(process, syscall.INFINITE)
+	if waitErr == nil {
+		waitErr = syscall.GetExitCodeProcess(process, &code)
+	}
+	p.mu.Lock()
+	closeErr := syscall.CloseHandle(process)
+	p.process = 0
+	p.mu.Unlock()
+	return int(code), errors.Join(waitErr, closeErr)
 }
 
 // Read reads the output of the process; it returns io.EOF after Close, once
@@ -229,7 +247,14 @@ func (p *PTY) Close() error {
 }
 
 // Kill kills the process.
-func (p *PTY) Kill() error { return syscall.TerminateProcess(p.process, 1) }
+func (p *PTY) Kill() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.process == 0 {
+		return os.ErrProcessDone
+	}
+	return syscall.TerminateProcess(p.process, 1)
+}
 
 // coord packs a COORD, which ConPTY takes by value.
 func coord(cols, rows int) uintptr {
@@ -248,16 +273,38 @@ func commandLine(path string, args []string) string {
 	return strings.Join(parts, " ")
 }
 
-// environmentBlock encodes env as CreateProcess takes it: NUL-terminated
-// UTF-16 strings, then another NUL.
-func environmentBlock(env []string) []uint16 {
+// procThreadAttributeListSize queries the required attribute list size. The
+// query normally reports ERROR_INSUFFICIENT_BUFFER; only its size matters.
+func procThreadAttributeListSize(query func(*uintptr) error) (uintptr, error) {
+	var size uintptr
+	_ = query(&size)
+	if size == 0 {
+		return 0, errors.New("pty: InitializeProcThreadAttributeList returned size zero")
+	}
+	return size, nil
+}
+
+// environmentBlock encodes env as CreateProcess takes it: case-insensitively
+// sorted by variable name, with NUL-terminated UTF-16 strings then another NUL.
+func environmentBlock(env []string) ([]uint16, error) {
+	entries := slices.Clone(env)
+	for i, entry := range entries {
+		if strings.ContainsRune(entry, 0) {
+			return nil, fmt.Errorf("pty: environment entry %d contains NUL", i)
+		}
+	}
+	slices.SortStableFunc(entries, func(a, b string) int {
+		aName, _, _ := strings.Cut(a, "=")
+		bName, _, _ := strings.Cut(b, "=")
+		return strings.Compare(strings.ToLower(aName), strings.ToLower(bName))
+	})
 	var b []uint16
-	for _, kv := range env {
+	for _, kv := range entries {
 		b = append(b, utf16.Encode([]rune(kv))...)
 		b = append(b, 0)
 	}
 	if len(b) == 0 {
 		b = append(b, 0)
 	}
-	return append(b, 0)
+	return append(b, 0), nil
 }

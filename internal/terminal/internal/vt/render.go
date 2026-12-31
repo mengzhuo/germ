@@ -17,8 +17,14 @@ type RenderState struct {
 	row      int
 	cells    []Cell
 	raw      []govt.Cell
-	styleIDs map[govt.Style]uint16
+	styleIDs []styleIDEntry // canonical IDs local to the current row
 	clean    bool
+
+	// Selection is captured under the terminal mutex in CaptureSelection, so
+	// painting never dereferences the live selection while output changes it.
+	selOK            bool
+	selStart, selEnd GridRef
+	rect             *Selection
 }
 
 func NewRenderState() (*RenderState, error) { return &RenderState{row: -1}, nil }
@@ -35,7 +41,7 @@ func (r *RenderState) BeginUpdate(t *Terminal) error {
 	r.frame = r.tracker.Capture(t.core)
 	r.term = t
 	r.row = -1
-	r.cells = nil
+	r.cells = r.cells[:0]
 	r.raw = nil
 	r.clean = false
 	return nil
@@ -141,7 +147,8 @@ type Cursor struct {
 
 func (r *RenderState) Cursor() Cursor {
 	c := r.frame.Cursor
-	y := c.Y - r.frame.Viewport.Offset
+	// The core cursor is screen-relative; scrolling up moves it down in the viewport.
+	y := c.Y + r.frame.Viewport.Offset
 	out := Cursor{InView: y >= 0 && y < r.frame.Height, X: c.X, Y: y, Visible: c.Visible, Blinking: c.Blink}
 	if out.InView && c.X >= 0 && c.X < r.frame.Cols && y >= 0 && y < len(r.frame.Rows) {
 		out.WideTail = r.frame.Rows[y].Cells[c.X].Cont
@@ -167,8 +174,8 @@ func (r *RenderState) NextRow() bool {
 		return false
 	}
 	r.row++
-	r.cells = nil
-	r.raw = nil
+	r.cells = r.cells[:0]
+	r.raw = r.frame.Rows[r.row].Cells
 	return true
 }
 
@@ -195,13 +202,48 @@ func (r *RenderState) RowID() RowID {
 	return RowID{bits: [2]uint64{r.frame.Rows[r.row].ID, r.frame.Rows[r.row].ID}}
 }
 
+// RowKey returns the row's stable line ID and the generation that changes
+// whenever its content changes. Renderers can key cached row operations on it
+// so scrolling reuses them instead of shaping every visible row again.
+func (r *RenderState) RowKey() (id, gen uint64) {
+	if r.row < 0 || r.row >= len(r.frame.Rows) {
+		return 0, 0
+	}
+	row := r.frame.Rows[r.row]
+	return row.ID, row.Gen
+}
+
+// CaptureSelection copies the live selection while the caller holds the
+// terminal mutex. Callers must invoke it before releasing that lock.
+func (r *RenderState) CaptureSelection() {
+	r.selOK, r.rect = false, nil
+	if r.term == nil || r.term.core == nil {
+		return
+	}
+	if r.term.rectSelect != nil {
+		c := *r.term.rectSelect
+		r.rect = &c
+		return
+	}
+	if r.term.selection == nil {
+		return
+	}
+	sel, found := r.term.selection.Resolve(r.term.core)
+	if !found {
+		return
+	}
+	r.selOK = true
+	r.selStart = GridRef{row: sel.Start.Row, col: sel.Start.Col}
+	r.selEnd = GridRef{row: sel.End.Row, col: sel.End.Col}
+}
+
 func (r *RenderState) RowSelection() (start, end int, ok bool) {
-	if r.term == nil || r.term.core == nil || r.term.selection == nil || r.row < 0 || r.row >= len(r.frame.Rows) {
+	if r.term == nil || r.term.core == nil || r.row < 0 || r.row >= len(r.frame.Rows) {
 		return 0, 0, false
 	}
 	historyRow := r.term.core.TopHistoryRow() + r.row
-	if r.term.rectSelect != nil {
-		s := *r.term.rectSelect
+	if r.rect != nil {
+		s := r.rect
 		top, bottom := s.start.row, s.end.row
 		left, right := s.start.col, s.end.col
 		if top > bottom {
@@ -215,16 +257,15 @@ func (r *RenderState) RowSelection() (start, end int, ok bool) {
 		}
 		return left, right, true
 	}
-	selection, found := r.term.selection.Resolve(r.term.core)
-	if !found || historyRow < selection.Start.Row || historyRow > selection.End.Row {
+	if !r.selOK || historyRow < r.selStart.row || historyRow > r.selEnd.row {
 		return 0, 0, false
 	}
 	start, end = 0, r.frame.Cols-1
-	if historyRow == selection.Start.Row {
-		start = selection.Start.Col
+	if historyRow == r.selStart.row {
+		start = r.selStart.col
 	}
-	if historyRow == selection.End.Row {
-		end = selection.End.Col
+	if historyRow == r.selEnd.row {
+		end = r.selEnd.col
 	}
 	return start, end, start <= end
 }
@@ -251,15 +292,24 @@ type Cell struct {
 	Palette       bool
 }
 
+type styleIDEntry struct {
+	style govt.Style
+	id    uint16
+}
+
+// RowCells returns a borrowed row scratch slice, overwritten by the next call.
+// Row or update iteration also invalidates it.
 func (r *RenderState) RowCells() []Cell {
 	if r.row < 0 || r.row >= len(r.frame.Rows) {
 		return nil
 	}
 	r.raw = r.frame.Rows[r.row].Cells
-	r.cells = make([]Cell, len(r.raw))
-	if r.styleIDs == nil {
-		r.styleIDs = make(map[govt.Style]uint16)
+	if cap(r.cells) < len(r.raw) {
+		r.cells = make([]Cell, len(r.raw))
+	} else {
+		r.cells = r.cells[:len(r.raw)]
 	}
+	r.styleIDs = r.styleIDs[:0]
 	for i, c := range r.raw {
 		out := Cell{Codepoint: c.Rune, Grapheme: c.CombiningLen() > 0, Hyperlink: c.Link != 0}
 		if c.Wide {
@@ -268,10 +318,16 @@ func (r *RenderState) RowCells() []Cell {
 			out.Wide = SpacerTail
 		}
 		if c.Style != (govt.Style{}) {
-			id := r.styleIDs[c.Style]
+			id := uint16(0)
+			for _, entry := range r.styleIDs {
+				if entry.style == c.Style {
+					id = entry.id
+					break
+				}
+			}
 			if id == 0 {
 				id = uint16(len(r.styleIDs) + 1)
-				r.styleIDs[c.Style] = id
+				r.styleIDs = append(r.styleIDs, styleIDEntry{style: c.Style, id: id})
 			}
 			out.Style = id
 		}
@@ -376,6 +432,21 @@ func (r *RenderState) CellStyle(x int) Style {
 		return Style{}
 	}
 	return styleOf(r.raw[x].Style)
+}
+
+// CellWide returns the width category of a cell in the current row.
+func (r *RenderState) CellWide(x int) Wide {
+	if x < 0 || x >= len(r.raw) {
+		return Narrow
+	}
+	switch c := r.raw[x]; {
+	case c.Wide:
+		return WideChar
+	case c.Cont:
+		return SpacerTail
+	default:
+		return Narrow
+	}
 }
 
 func (r *RenderState) CellGraphemes(x int, buf []rune) []rune {

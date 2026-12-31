@@ -71,6 +71,9 @@ type Options struct {
 	// requests a desktop notification (OSC 9 or OSC 777), outside the
 	// terminal's lock. OSC 9 has an empty title.
 	OnNotification func(title, body string)
+	// OnClipboardWrite, when set, lets a program set the clipboard with OSC 52.
+	// It runs on the terminal goroutine and must not block; return false to refuse.
+	OnClipboardWrite func(text string, primary bool) bool
 	// OnOutput runs on a goroutine of the terminal with a copy of each chunk
 	// of raw bytes read from the program or Conn (or passed to Feed), after
 	// the emulator processes it and outside the terminal's lock.
@@ -157,9 +160,14 @@ type Terminal struct {
 	// split a program's "show cursor" from the move that puts it in place,
 	// and drawing the gap shows the cursor at the old cell. It clears on the
 	// next output or after cursorShowSettle.
-	cursorHold      bool
-	cursorHoldTimer *time.Timer
-	cursorHoldGen   uint64
+	cursorHold         bool
+	cursorHoldTimer    *time.Timer
+	cursorHoldDeadline time.Time
+	// shownCursor is the last cursor drawn outside a held synchronized frame.
+	// While held, the renderer reuses this stable position (or hides the cursor
+	// if none was shown), never the frame-tail position of the split write.
+	shownCursor      vt.Cursor
+	shownCursorValid bool
 	// animEpoch is the first clock reading passed to AnimationTick so the
 	// terminal keeps one monotonic millisecond origin for its lifetime.
 	animEpoch  time.Time
@@ -496,7 +504,10 @@ func (t *Terminal) write(p []byte) {
 	t.syncEndedToggled = false
 	t.cursorChanged = false
 	if t.term != nil {
+		prevX, prevY := t.term.Cursor()
 		t.term.Write(p)
+		x, y := t.term.Cursor()
+		cursorMoved := x != prevX || y != prevY
 		t.contentGen++
 		ev, t.events = t.events, events{}
 		if ev.title {
@@ -509,8 +520,11 @@ func (t *Terminal) write(p []byte) {
 			}
 		}
 		if runtime.GOOS == "windows" {
+			if cursorMoved && t.term.Mode(vt.ModeSyncOutput) && t.term.CursorVisible() {
+				t.holdCursorLocked()
+			}
 			switch {
-			case t.syncEnded && (t.syncEndedToggled || t.cursorToggled) && t.term.CursorVisible():
+			case t.syncEnded && (t.syncEndedToggled || t.cursorToggled || cursorMoved || t.cursorHold) && t.term.CursorVisible():
 				t.holdCursorLocked()
 			case t.cursorHold && !t.cursorChanged && t.term.CursorVisible():
 				// The rest of a split frame has not arrived yet; keep the
@@ -935,6 +949,7 @@ func (t *Terminal) Close() error {
 		t.timer.Stop()
 	}
 	t.clearCursorHoldLocked()
+	t.cursorHoldTimer = nil
 	t.launch = nil
 	src := t.src
 	t.resizes.close()
@@ -1092,30 +1107,50 @@ func (t *Terminal) cursorVisibility(bool) {
 // clearCursorHoldLocked stops holding the cursor hidden; t.mu is held.
 func (t *Terminal) clearCursorHoldLocked() {
 	t.cursorHold = false
-	t.cursorHoldGen++
 	if t.cursorHoldTimer != nil {
 		t.cursorHoldTimer.Stop()
-		t.cursorHoldTimer = nil
 	}
 }
 
 // holdCursorLocked holds the last settled cursor until new output or
 // cursorShowSettle; t.mu is held.
 func (t *Terminal) holdCursorLocked() {
+	if t.closed {
+		return
+	}
 	t.clearCursorHoldLocked()
 	t.cursorHold = true
-	gen := t.cursorHoldGen
-	t.cursorHoldTimer = time.AfterFunc(cursorShowSettle, func() {
-		t.mu.Lock()
-		if t.cursorHoldGen != gen {
-			t.mu.Unlock()
-			return
-		}
-		t.cursorHold = false
-		t.cursorHoldTimer = nil
+	t.cursorHoldDeadline = time.Now().Add(cursorShowSettle)
+	if t.cursorHoldTimer == nil {
+		t.cursorHoldTimer = time.AfterFunc(cursorShowSettle, t.expireCursorHold)
+	} else {
+		t.cursorHoldTimer.Reset(cursorShowSettle)
+	}
+}
+
+// expireCursorHold releases a settled hold. An old callback can run after a
+// newer hold is armed, so the deadline, not the timer identity, decides.
+func (t *Terminal) expireCursorHold() {
+	t.mu.Lock()
+	if !t.cursorHold || time.Until(t.cursorHoldDeadline) > 0 {
 		t.mu.Unlock()
-		t.redraw()
-	})
+		return
+	}
+	t.cursorHold = false
+	t.mu.Unlock()
+	t.redraw()
+}
+
+// SetRedraw registers a callback that asks the view for a frame whenever the
+// terminal changes. It replaces the previous callback; nil clears it. The
+// callback may run on the terminal's reader goroutine, so it must be safe for
+// concurrent use (for example gio.Window.Invalidate).
+func (t *Terminal) SetRedraw(fn func()) {
+	if fn == nil {
+		t.draw.Store(nil)
+		return
+	}
+	t.draw.Store(&fn)
 }
 
 // redraw asks the view for a frame.

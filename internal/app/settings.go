@@ -18,12 +18,22 @@ import (
 	"github.com/mengzhuo/germ/internal/terminal"
 )
 
+// cloneConfig deep-copies every slice, so a snapshot can never alias the live
+// config's backing arrays across goroutines or a failed JSON patch.
+func cloneConfig(c config.Config) config.Config {
+	c.Args = slices.Clone(c.Args)
+	c.Env = slices.Clone(c.Env)
+	c.MenuItems = slices.Clone(c.MenuItems)
+	c.Theme.Palette = slices.Clone(c.Theme.Palette)
+	return c
+}
+
 // config is the settings in effect: the ones the panel edits and new
 // sessions read.
 func (a *App) config() config.Config {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.cfg
+	return cloneConfig(a.cfg)
 }
 
 // configLive is the settings in effect as a control's binding. Gio lays
@@ -40,11 +50,12 @@ func (a *App) messages() messages.Messages {
 // updateConfig applies a change to the settings: it keeps them valid,
 // remembers them, and saves them. The Gio dialog redraws from the config
 // on its next frame.
-func (a *App) updateConfig(change func(*config.Config)) {
+func (a *App) updateConfig(change func(*config.Config)) error {
 	a.mu.Lock()
-	before := a.cfg
-	before.Theme.Palette = slices.Clone(before.Theme.Palette)
-	change(&a.cfg)
+	before := cloneConfig(a.cfg)
+	next := cloneConfig(a.cfg)
+	change(&next)
+	a.cfg = next
 	a.cfg.Normalize()
 	themeChanged := a.cfg.Theme.NameFor(false) != before.Theme.NameFor(false) ||
 		a.cfg.Theme.NameFor(true) != before.Theme.NameFor(true)
@@ -60,13 +71,23 @@ func (a *App) updateConfig(change func(*config.Config)) {
 	}
 	a.msgs = messages.For(a.cfg.Lang)
 	cfg := a.cfg
+	a.configVersion++
+	version := a.configVersion
 	a.mu.Unlock()
 
 	if path := a.opts.ConfigPath; path != "" {
+		a.saveMu.Lock()
+		defer a.saveMu.Unlock()
+		if version <= a.savedVersion {
+			return nil
+		}
 		if err := config.Save(path, cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "germ: %v\n", err)
+			return err
 		}
+		a.savedVersion = version
 	}
+	return nil
 }
 
 // settingsCategories describes the panel: five categories holding a row
@@ -354,20 +375,6 @@ func (a *App) settingsCategories(m messages.SettingsText) []ui.SettingsCategory 
 							Control: toggle("hide-scrollbar", m.HideScrollbar,
 								func() bool { return a.configLive().HideScrollbar },
 								func(c *config.Config, v bool) { c.HideScrollbar = v }),
-						},
-						{
-							ID: "frame-rate", Title: m.FrameRate, Description: m.FrameRateNote + " " + m.RestartNote,
-							Keywords: []string{"frame", "rate", "hz", "渲染", "帧率"},
-							Control: number("frame-rate", m.FrameRate, 30, 120, 30,
-								func() float64 { return float64(a.configLive().FrameRate) },
-								func(c *config.Config, v float64) { c.FrameRate = int(v) }),
-						},
-						{
-							ID: "redraw-rate", Title: m.RedrawRate, Description: m.RedrawRateNote,
-							Keywords: []string{"redraw", "refresh", "rate", "hz", "终端", "刷新率"},
-							Control: number("redraw-rate", m.RedrawRate, config.RedrawRateMin, config.RedrawRateMax, 1,
-								func() float64 { return float64(a.configLive().RedrawRate) },
-								func(c *config.Config, v float64) { c.RedrawRate = int(v) }),
 						},
 						{
 							ID: "scrollback", Title: m.Scrollback, Description: m.ScrollbackNote + " " + m.NewSessionsNote,

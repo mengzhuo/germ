@@ -118,6 +118,17 @@ type PathSpec struct {
 	hash        uint64
 }
 
+// EncodedSize returns the serialized size of the outline data.
+func (p PathSpec) EncodedSize() int {
+	return p.spec.EncodedSize()
+}
+
+// EncodedCapacity returns the capacity of the backing outline buffer. It is
+// the byte cost a cache should charge for retaining this PathSpec.
+func (p PathSpec) EncodedCapacity() int {
+	return p.spec.EncodedCapacity()
+}
+
 // Path constructs a Op clip path described by lines and
 // Bézier curves, where drawing outside the Path is discarded.
 // The inside-ness of a pixel is determines by the non-zero winding rule,

@@ -116,10 +116,6 @@ type SettingsText struct {
 	MoveUp                string
 	MoveDown              string
 	Scrollback            string
-	FrameRate             string
-	FrameRateNote         string
-	RedrawRate            string
-	RedrawRateNote        string
 	WheelSpeed            string
 	WheelSpeedNote        string
 	WheelDirection        string
@@ -248,10 +244,6 @@ var english = Messages{
 		MenuRestoreDefaults:   "Restore default actions",
 		MoveUp:                "Move up",
 		MoveDown:              "Move down",
-		FrameRate:             "Frame rate",
-		FrameRateNote:         "Frames drawn a second: 30, 60 or 120. The display caps it.",
-		RedrawRate:            "Terminal refresh rate",
-		RedrawRateNote:        "Most terminal redraws a second (2–240 Hz). Dense output is coalesced into the next slot.",
 		WheelSpeed:            "Wheel speed",
 		WheelSpeedNote:        "Scrolling multiplier for the mouse wheel and touchpad; 1 is the normal speed.",
 		WheelDirection:        "Wheel direction",

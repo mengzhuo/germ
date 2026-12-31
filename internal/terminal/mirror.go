@@ -199,12 +199,18 @@ func (m *Mirror) scrolled(ids []vt.RowID, scrollback int) int {
 	if len(ids) == 0 || len(m.ids) == 0 {
 		return -1
 	}
-	k := -1
+	k, matches := -1, 0
 	for i, id := range m.ids {
 		if id == ids[0] {
 			k = i
-			break
+			matches++
 		}
+	}
+	if matches > 1 {
+		// govt gives every physical row of one soft-wrapped logical line the
+		// same ID. A first match would silently undercount the scroll, so
+		// force a restart instead of guessing which physical row it is.
+		return -1
 	}
 	grew := scrollback - m.scrollback
 	switch {
@@ -245,14 +251,18 @@ func scrolledPast(term *vt.Terminal, id vt.RowID, scrollback int) int {
 		}
 		rs.Update(term)
 		off := int(term.Scrollbar().Offset)
-		found := -1
+		found, matches := -1, 0
 		rs.Rows()
 		for i := 0; rs.NextRow(); i++ {
-			if r := off + i; r < scrollback && found < 0 && rs.RowID() == id {
+			if r := off + i; r < scrollback && rs.RowID() == id {
 				found = scrollback - r
+				matches++
 			}
 		}
 		rs.Free()
+		if matches > 1 {
+			return -1
+		}
 		if found >= 0 {
 			return found
 		}
@@ -275,6 +285,7 @@ func (m *Mirror) restart(out *bytes.Buffer, screen []line, alt bool, top int) {
 	m.deleteImages(out, &m.imgs[0])
 	out.WriteString("\x1b[0m\x1b[H\x1b[2J\x1b[3J")
 	m.modes, m.cursor = "", ""
+	m.colors, m.title = "", ""
 	m.imgs = [2]mirroredImages{}
 	m.sent = make([][]byte, len(screen))
 	m.main = nil
@@ -363,7 +374,7 @@ func (m *Mirror) redraw(out *bytes.Buffer, screen []line) {
 		m.sent = make([][]byte, rows)
 	}
 	for y := 0; y < rows; y++ {
-		if m.sent[y] != nil && bytes.Equal(screen[y].key(), m.sent[y]) {
+		if m.sent[y] != nil && mirrorLineEqual(screen[y], m.sent[y]) {
 			continue
 		}
 		// From the first row of its line, which a soft wrap continues.
@@ -384,6 +395,17 @@ func (m *Mirror) redraw(out *bytes.Buffer, screen []line) {
 		}
 		y = s
 	}
+}
+
+func mirrorLineEqual(l line, sent []byte) bool {
+	if len(sent) == 0 {
+		return false
+	}
+	wrap := byte(0)
+	if l.wrap {
+		wrap = 1
+	}
+	return sent[0] == wrap && bytes.Equal(l.vt, sent[1:])
 }
 
 // row draws a line from the cursor's column 0: in full, clearing what was
@@ -465,7 +487,11 @@ func readLine(term *vt.Terminal, rs *vt.RenderState, y int) line {
 	}
 	var b bytes.Buffer
 	sgr, link := "\x1b[0m", ""
-	styles := map[uint16]string{}
+	type styleSGR struct {
+		id  uint16
+		sgr string
+	}
+	styles := make([]styleSGR, 0, 8)
 	var buf []rune
 	for x := range l.end {
 		c := cells[x]
@@ -482,10 +508,16 @@ func readLine(term *vt.Terminal, rs *vt.RenderState, y int) line {
 			}
 			want = vt.Style{BG: bg}.SGR()
 		case c.Style != 0:
-			s, ok := styles[c.Style]
-			if !ok {
+			s := ""
+			for _, entry := range styles {
+				if entry.id == c.Style {
+					s = entry.sgr
+					break
+				}
+			}
+			if s == "" {
 				s = rs.CellStyle(x).SGR()
-				styles[c.Style] = s
+				styles = append(styles, styleSGR{id: c.Style, sgr: s})
 			}
 			want = s
 		}
@@ -728,8 +760,14 @@ func (m *Mirror) state(out *bytes.Buffer, c vt.Cursor) {
 	// 0), which takes its own options': a client's Cursor shows.
 	shape := 0
 	if c.Style != vtCursor(t.opts.Cursor) || c.Blinking {
-		shape = map[vt.CursorStyle]int{vt.CursorBlock: 2, vt.CursorUnderline: 4, vt.CursorBar: 6}[c.Style]
-		if shape == 0 {
+		switch c.Style {
+		case vt.CursorBlock:
+			shape = 2
+		case vt.CursorUnderline:
+			shape = 4
+		case vt.CursorBar:
+			shape = 6
+		default:
 			shape = 2
 		}
 		if c.Blinking {

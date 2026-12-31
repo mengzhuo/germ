@@ -19,10 +19,40 @@ type ScreenCell struct {
 	Cont                                                                      bool // continuation (second) cell of a wide character
 }
 
+var screenASCIIStrings = func() (out [128]string) {
+	for i := 32; i < len(out); i++ {
+		out[i] = string(rune(i))
+	}
+	return out
+}()
+
+func screenGraphemeText(buf []rune) string {
+	if len(buf) == 1 && buf[0] >= ' ' && buf[0] <= '~' {
+		return screenASCIIStrings[buf[0]]
+	}
+	return string(buf)
+}
+
+func screenRunesEqualString(text string, buf []rune) bool {
+	i := 0
+	for _, r := range text {
+		if i >= len(buf) || r != buf[i] {
+			return false
+		}
+		i++
+	}
+	return i == len(buf)
+}
+
+// ScreenRowKey identifies a rendered row across scrolling. Gen changes when
+// the row content changes.
+type ScreenRowKey struct{ ID, Gen uint64 }
+
 // ScreenSnapshot is a copy of the terminal viewport, reusable between frames.
 type ScreenSnapshot struct {
 	Cols, Rows                                    int
-	Cells                                         []ScreenCell // row-major, len = Cols*Rows
+	Cells                                         []ScreenCell   // row-major, len = Cols*Rows
+	RowKeys                                       []ScreenRowKey // len = Rows; stable identity of each row
 	Foreground, Background, CursorColor           ScreenColor
 	Palette                                       [256]ScreenColor
 	CursorX, CursorY                              int
@@ -61,6 +91,17 @@ func (t *Terminal) Snapshot(out *ScreenSnapshot) error {
 		t.rsMu.Unlock()
 		return err
 	}
+	t.rs.CaptureSelection()
+	cursor := t.rs.Cursor()
+	if t.cursorHold {
+		if t.shownCursorValid && t.shownCursor.Visible {
+			cursor = t.shownCursor
+		} else {
+			cursor.Visible = false
+		}
+	} else if cursor.Visible && cursor.InView {
+		t.shownCursor, t.shownCursorValid = cursor, true
+	}
 	t.mu.Unlock()
 	cols, rows := t.rs.Size()
 	colors := t.rs.Colors()
@@ -71,23 +112,39 @@ func (t *Terminal) Snapshot(out *ScreenSnapshot) error {
 	for i, c := range colors.Palette {
 		out.Palette[i] = screenRGB(c)
 	}
-	if cap(out.Cells) < cols*rows {
+	if cap(out.Cells) != cols*rows {
 		out.Cells = make([]ScreenCell, 0, cols*rows)
 	}
+	if cap(out.RowKeys) < rows {
+		out.RowKeys = make([]ScreenRowKey, rows)
+	} else {
+		out.RowKeys = out.RowKeys[:rows]
+	}
+	previous := out.Cells
 	out.Cells = out.Cells[:0]
 	runeBuf := make([]rune, 0, 8)
 	t.rs.Rows()
 	for y := 0; y < rows; y++ {
 		if !t.rs.NextRow() {
+			out.RowKeys = out.RowKeys[:y]
 			break
 		}
-		rowCells := t.rs.RowCells()
+		id, gen := t.rs.RowKey()
+		out.RowKeys[y] = ScreenRowKey{ID: id, Gen: gen}
 		selStart, selEnd, hasSel := t.rs.RowSelection()
 		for x := 0; x < cols; x++ {
+			i := len(out.Cells)
 			runeBuf = t.rs.CellGraphemes(x, runeBuf[:0])
 			text := " "
 			if len(runeBuf) > 0 {
-				text = string(runeBuf)
+				switch {
+				case len(runeBuf) == 1 && runeBuf[0] >= ' ' && runeBuf[0] <= '~':
+					text = screenASCIIStrings[runeBuf[0]]
+				case i < len(previous) && screenRunesEqualString(previous[i].Text, runeBuf):
+					text = previous[i].Text
+				default:
+					text = screenGraphemeText(runeBuf)
+				}
 			}
 			st := t.rs.CellStyle(x)
 			fg := screenColor(st.FG, out.Foreground, colors.Palette)
@@ -95,22 +152,19 @@ func (t *Terminal) Snapshot(out *ScreenSnapshot) error {
 			if st.Inverse {
 				fg, bg = bg, fg
 			}
-			wide, cont := false, false
-			if x < len(rowCells) {
-				wide = rowCells[x].Wide == vt.WideChar
-				cont = rowCells[x].Wide == vt.SpacerTail
-			}
+			wideKind := t.rs.CellWide(x)
+			wide := wideKind == vt.WideChar
+			cont := wideKind == vt.SpacerTail
 			out.Cells = append(out.Cells, ScreenCell{Text: text, FG: fg, BG: bg, Selected: hasSel && x >= selStart && x <= selEnd, Wide: wide, Cont: cont,
 				Bold: st.Bold, Italic: st.Italic, Underline: st.Underline != 0,
 				Strikethrough: st.Strikethrough, Blink: st.Blink, Faint: st.Faint,
 				Invisible: st.Invisible, Overline: st.Overline})
 		}
 	}
-	c := t.rs.Cursor()
-	out.CursorX, out.CursorY = c.X, c.Y
-	out.CursorVisible = c.Visible && c.InView
-	out.CursorBlinking = c.Blinking
-	out.CursorPassword = c.Password
+	out.CursorX, out.CursorY = cursor.X, cursor.Y
+	out.CursorVisible = cursor.Visible && cursor.InView
+	out.CursorBlinking = cursor.Blinking
+	out.CursorPassword = cursor.Password
 	t.rs.Clean()
 	t.rsMu.Unlock()
 	return nil

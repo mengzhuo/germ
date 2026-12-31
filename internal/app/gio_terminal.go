@@ -112,16 +112,41 @@ func gioCellRun(row []terminal.ScreenCell, start int) (end int, text string) {
 	end = start + step
 	text = c.Text
 	if !c.Wide {
+		size := len(text)
 		for end < len(row) {
 			n := row[end]
 			if n.Wide || n.Cont || !gioSameScreenStyle(n, c) {
 				break
 			}
-			text += n.Text
+			size += len(n.Text)
 			end++
+		}
+		if end > start+1 {
+			var b strings.Builder
+			b.Grow(size)
+			for i := start; i < end; i++ {
+				b.WriteString(row[i].Text)
+			}
+			text = b.String()
 		}
 	}
 	return end, text
+}
+
+// gioFullBlockRun reports whether text consists only of U+2588 FULL BLOCK.
+// That Unicode cell is geometric, not a proportional font glyph: terminals
+// paint it over the entire cell rectangle so foreground and background blocks
+// have exactly the same dimensions.
+func gioFullBlockRun(text string) bool {
+	if text == "" {
+		return false
+	}
+	for _, r := range text {
+		if r != '█' {
+			return false
+		}
+	}
+	return true
 }
 
 func gioSameScreenStyle(a, b terminal.ScreenCell) bool {
@@ -147,6 +172,13 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 	if term == nil {
 		return
 	}
+	if st.redrawTerm != term {
+		if st.redrawTerm != nil {
+			st.redrawTerm.SetRedraw(nil)
+		}
+		st.redrawTerm = term
+		term.SetRedraw(st.wake)
+	}
 	cfg := st.a.config()
 	// Use the configured theme or the default palette for this appearance.
 	th := st.a.gioTerminalTheme(st.gioLight())
@@ -155,6 +187,7 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 		term.ApplyTheme(th)
 		st.lastTheme = th
 		st.lastTerm = term
+		st.invalidateGioRows()
 	}
 	if err := term.Snapshot(&st.snap); err != nil {
 		return
@@ -241,57 +274,43 @@ func (st *gioState) drawTerminal(gtx layout.Context, top int) {
 	if lineW < 1 {
 		lineW = 1
 	}
+	st.cursorBlinkActive = st.snap.CursorVisible && (cfg.CursorBlink || st.snap.CursorBlinking)
+
+	paintCfg := gioRowPaint{
+		cellW: st.cellW, cellH: st.cellH, lineW: lineW,
+		fontSize: fontSize, face: face,
+		selection: selection, selText: selText, hasSelText: hasSelText,
+		minimumContrast: cfg.MinimumContrast, background: st.snap.Background,
+	}
+	st.gioPrepareRows(gioRowStyleKey{
+		cols: cols, rows: rows, measuredPx: st.measuredPx,
+		palette: st.snap.Palette, paint: paintCfg,
+	})
+	st.rowFrame++
+	if st.rowFrame == 0 {
+		st.rowFrame = 1
+	}
+	var prevKey gioRowKey
+	var part uint32
 	for y := 0; y < st.snap.Rows; y++ {
 		row := st.snap.Cells[y*st.snap.Cols : (y+1)*st.snap.Cols]
-		ypos := float32(grid.Min.Y) + float32(y)*st.cellH
-		for x := 0; x < len(row); {
-			c := row[x]
-			if c.Cont {
-				x++
-				continue
-			}
-			start := x
-			end, text := gioCellRun(row, x)
-			x = end
-			// Same-style cells are drawn as one run. The background and selection
-			// must cover the whole run, not just its first cell.
-			span := end - start
-			left := float32(grid.Min.X) + float32(start)*st.cellW
-			right := left + float32(span)*st.cellW
-			l, r := int(left+0.5), int(right+0.5)
-			ty, by := int(ypos+0.5), int(ypos+st.cellH+0.5)
-			bgRect := image.Rect(l, ty, r+1, by+1)
-			if c.BG != st.snap.Background {
-				paint.FillShape(gtx.Ops, gioScreenColor(c.BG), clip.Rect(bgRect).Op())
-			}
-			if c.Selected {
-				paint.FillShape(gtx.Ops, selection, clip.Rect(bgRect).Op())
-			}
-			fg := gioTerminalCellInk(c, selection, selText, hasSelText, cfg.MinimumContrast)
-			if !c.Invisible && strings.TrimSpace(text) != "" {
-				off := op.Offset(image.Pt(l, ty)).Push(gtx.Ops)
-				lbl := material.Label(st.th, unit.Sp(float32(fontSize)), text)
-				lbl.Font = st.gioTerminalFace(face, c)
-				lbl.Color = fg
-				lbl.MaxLines = 1
-				lbl.Layout(gtx)
-				off.Pop()
-			}
-			if !c.Invisible && (c.Underline || c.Strikethrough || c.Overline) {
-				if c.Overline {
-					yy := ty + lineW + 1
-					gioFillRect(gtx.Ops, image.Rect(l, yy, r, yy+lineW), fg)
-				}
-				if c.Strikethrough {
-					yy := ty + int(st.cellH*0.55)
-					gioFillRect(gtx.Ops, image.Rect(l, yy, r, yy+lineW), fg)
-				}
-				if c.Underline {
-					yy := by - lineW*2
-					gioFillRect(gtx.Ops, image.Rect(l, yy, r, yy+lineW), fg)
-				}
-			}
+		var key gioRowKey
+		key, part = gioRowKeyAt(&st.snap, y, prevKey, part)
+		prevKey = key
+		entry := st.gioLookupRow(key, row)
+		if entry == nil {
+			entry = st.gioAcquireRowSlot(key)
+			entry.key = key
+			st.gioRecordRow(gtx, entry, row, paintCfg)
+			st.rowBuilds++
+		} else {
+			st.rowReuses++
 		}
+		entry.used = st.rowFrame
+		rowY := grid.Min.Y + int(float32(y)*st.cellH+0.5)
+		off := op.Offset(image.Pt(grid.Min.X, rowY)).Push(gtx.Ops)
+		entry.call.Add(gtx.Ops)
+		off.Pop()
 	}
 
 	st.drawGioCursor(gtx, cfg, grid, face, fontSize, cursorText)

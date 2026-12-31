@@ -3,6 +3,7 @@
 package app
 
 import (
+	"errors"
 	"os"
 	"sync"
 	"unsafe"
@@ -10,31 +11,99 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Font files are read-only and stay mapped for the lifetime of the process.
-// Parsing a CJK font allocates tens of megabytes of tables either way, but
-// avoiding the os.ReadFile copy cuts the transient peak (and therefore the
-// Go heap high-water mark) by the size of the font files.
-var gioFontViews sync.Map // map[string][]byte
-var gioFontViewsMu sync.Mutex
+// Font files are read-only and mapped instead of copied, because a CJK font
+// parse already allocates tens of megabytes of tables and the extra file
+// copy raises the Go heap high-water mark. The mappings live in a bounded
+// ring: a shaper leases the views it uses, and only an unreferenced slot may
+// be unmapped for a new font.
+const gioFontViewSlots = 8
 
-// gioReadFontFile returns a read-only memory mapping of path. The mapping is
-// shared by every shaper that loads the same file; it is deliberately never
-// unmapped, because a parsed font keeps slices into the mapped bytes.
-func gioReadFontFile(path string) ([]byte, error) {
-	if v, ok := gioFontViews.Load(path); ok {
-		return v.([]byte), nil
+type gioFontView struct {
+	path string
+	data []byte
+	refs int
+}
+
+type gioFontViewCache struct {
+	mu    sync.Mutex
+	slots []*gioFontView
+	next  int
+}
+
+var gioFontViews gioFontViewCache
+
+// gioAcquireFontLease returns a read-only mapping of path and pins it until
+// Release. A cache miss reuses an unreferenced ring slot. If every slot is in
+// use by a live shaper, it falls back to a garbage-collectable heap copy.
+func gioAcquireFontLease(path string) (*gioFontLease, error) {
+	return gioFontViews.acquire(path)
+}
+
+func (c *gioFontViewCache) acquire(path string) (*gioFontLease, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.slots == nil {
+		c.slots = make([]*gioFontView, gioFontViewSlots)
 	}
-	gioFontViewsMu.Lock()
-	defer gioFontViewsMu.Unlock()
-	if v, ok := gioFontViews.Load(path); ok {
-		return v.([]byte), nil
+	for _, view := range c.slots {
+		if view != nil && view.path == path {
+			view.refs++
+			return c.lease(view), nil
+		}
 	}
-	view, err := gioMapReadOnly(path)
+	slot := -1
+	for i := range c.slots {
+		idx := (c.next + i) % len(c.slots)
+		if c.slots[idx] == nil || c.slots[idx].refs == 0 {
+			slot = idx
+			break
+		}
+	}
+	if slot < 0 {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		return &gioFontLease{data: data}, nil
+	}
+	if old := c.slots[slot]; old != nil {
+		if err := gioUnmapView(old.data); err != nil {
+			return nil, err
+		}
+		c.slots[slot] = nil
+	}
+	data, err := gioMapReadOnly(path)
 	if err != nil {
-		return os.ReadFile(path) // keep the old path if mapping is unavailable
+		data, err = os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		return &gioFontLease{data: data}, nil
 	}
-	gioFontViews.Store(path, view)
-	return view, nil
+	view := &gioFontView{path: path, data: data, refs: 1}
+	c.slots[slot] = view
+	c.next = (slot + 1) % len(c.slots)
+	return c.lease(view), nil
+}
+
+func (c *gioFontViewCache) lease(view *gioFontView) *gioFontLease {
+	return &gioFontLease{
+		data: view.data,
+		release: func() {
+			c.mu.Lock()
+			if view.refs > 0 {
+				view.refs--
+			}
+			c.mu.Unlock()
+		},
+	}
+}
+
+func gioUnmapView(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	return windows.UnmapViewOfFile(uintptr(unsafe.Pointer(&data[0])))
 }
 
 func gioMapReadOnly(path string) ([]byte, error) {
@@ -66,10 +135,12 @@ func gioMapReadOnly(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if addr == 0 {
+		return nil, errors.New("font mapping returned a null address")
+	}
 	// Closing the mapping and file handles is valid: the view remains alive
-	// until UnmapViewOfFile or process exit, and this cache never unmaps it.
-	// unsafe.Add avoids an invalid uintptr-to-pointer conversion that go vet
-	// would flag; addr is a live read-only MapViewOfFile address.
+	// until UnmapViewOfFile. unsafe.Add avoids an invalid uintptr-to-pointer
+	// conversion that go vet would flag; addr is a live read-only view.
 	base := unsafe.Add(unsafe.Pointer(nil), addr)
 	return unsafe.Slice((*byte)(base), int(size)), nil
 }

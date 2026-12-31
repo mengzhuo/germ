@@ -277,6 +277,14 @@ func (l *Shaper) init() {
 	l.initialized = true
 	l.reader = bufio.NewReader(nil)
 	l.shaper = *newShaperImpl(!l.config.disableSystemFonts, l.config.collection)
+	// One cache key can be a whole line of glyph outlines. With a terminal
+	// that changes its text every frame, 1024 such entries retain tens of
+	// megabytes, so cap the encoded outline bytes as well as the slot count.
+	const pathBudget = 8 << 20
+	l.pathCache.weight = clip.PathSpec.EncodedCapacity
+	l.pathCache.budget = pathBudget
+	l.bitmapShapeCache.weight = op.CallOp.EncodedCapacity
+	l.bitmapShapeCache.budget = pathBudget / 2
 }
 
 // Layout text from an io.Reader according to a set of options. Results can be retrieved by
@@ -661,4 +669,36 @@ func (l *Shaper) Bitmaps(gs []Glyph) op.CallOp {
 	call = l.shaper.Bitmaps(callOps, gs)
 	l.bitmapShapeCache.Put(key, gs, call)
 	return call
+}
+
+// ShapeWithBitmaps returns both the vector path and the bitmap glyph ops for
+// gs, decoding each glyph once. Calling Shape and Bitmaps separately decodes
+// every glyph twice: once for the path and again only to discover that an
+// outline font has no bitmap glyphs.
+func (l *Shaper) ShapeWithBitmaps(gs []Glyph) (clip.PathSpec, op.CallOp) {
+	l.init()
+	key := l.pathCache.hashGlyphs(gs)
+	shape, shapeOK := l.pathCache.Get(key, gs)
+	call, bitmapOK := l.bitmapShapeCache.Get(key, gs)
+	if shapeOK && bitmapOK {
+		return shape, call
+	}
+	var pathOps, bitmapOps *op.Ops
+	if !shapeOK {
+		pathOps = new(op.Ops)
+		pathOps.Grow(l.shaper.estimateOutlineBytes(gs))
+	}
+	if !bitmapOK {
+		bitmapOps = new(op.Ops)
+	}
+	newShape, newCall := l.shaper.shapeAndBitmaps(pathOps, bitmapOps, gs)
+	if !shapeOK {
+		shape = newShape
+		l.pathCache.Put(key, gs, shape)
+	}
+	if !bitmapOK {
+		call = newCall
+		l.bitmapShapeCache.Put(key, gs, call)
+	}
+	return shape, call
 }

@@ -183,6 +183,7 @@ func TestGioMouseWithoutCaptureStillScrollsSelectsAndOpensMenu(t *testing.T) {
 		t.Fatal("an uncaptured right click did not open Germ's menu")
 	}
 }
+
 // TestGioShiftDragSelectsInCapturingTUI is the regression for Shift-drag
 // text selection. With no existing selection ExtendSelection returns false;
 // the gesture still has to be seeded with a Press so the following Drag

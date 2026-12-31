@@ -169,7 +169,7 @@ func (t *Terminal) extractCommandInput(startRow, endRow int) string {
 			if col != lastCol {
 				lastCol = col
 				ref, ok := t.term.ScreenCellAt(col, y)
-				lastInput = ok && t.term.CellIsInput(ref)
+				lastInput = ok && t.term.CellIsOSC133Input(ref)
 			}
 			if lastInput {
 				line.WriteRune(r)
@@ -376,7 +376,7 @@ func (t *Terminal) promptDistance(col, row int) (int, bool) {
 			}
 			previous = cell
 			ref, ok := t.term.CellAt(cell, line)
-			if ok && t.term.CellIsInput(ref) {
+			if ok && t.term.CellIsOSC133Input(ref) {
 				input = append(input, gridCell{cell, line})
 			}
 		}

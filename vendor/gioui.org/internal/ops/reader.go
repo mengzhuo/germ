@@ -61,6 +61,11 @@ func (pc PC) Add(op OpType) PC {
 	}
 }
 
+// Diff returns the encoded byte distance from start to pc.
+func (pc PC) Diff(start PC) int {
+	return int(pc.data - start.data)
+}
+
 // Reset start reading from the beginning of ops.
 func (r *Reader) Reset(ops *Ops) {
 	r.ResetAt(ops, PC{})

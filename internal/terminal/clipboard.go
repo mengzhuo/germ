@@ -13,4 +13,14 @@ func (t *Terminal) requestClipboard(req vt.ClipboardRead) (vt.ClipboardReply, vt
 	return vt.ClipboardReply{}, vt.ClipboardRefused
 }
 
-func (t *Terminal) writeClipboard(text string, primary bool) bool { return false }
+func (t *Terminal) writeClipboard(text string, primary bool) bool {
+	if t.opts.OnClipboardWrite == nil || !t.opts.OnClipboardWrite(text, primary) {
+		return false
+	}
+	// Mirror terminals expect program clipboard writes on their own queue; the
+	// terminal mutex is already held while govt invokes this effect.
+	for _, m := range t.mirrors {
+		m.clipOut = queueClip(m.clipOut, text)
+	}
+	return true
+}

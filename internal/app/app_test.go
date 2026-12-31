@@ -15,6 +15,7 @@ type fakeSession struct {
 	mu      sync.Mutex
 	sent    [][]byte
 	closed  bool
+	refuse  bool
 	lastOpt terminal.Options
 }
 
@@ -22,7 +23,7 @@ func (f *fakeSession) Send(p []byte) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sent = append(f.sent, append([]byte(nil), p...))
-	return true
+	return !f.refuse
 }
 
 func (f *fakeSession) Text() string { return "" }

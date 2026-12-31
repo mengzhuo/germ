@@ -214,6 +214,8 @@ var (
 )
 
 func (a *App) gioTerminalTheme(light bool) *terminal.Theme {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if light {
 		if a.lightTheme != nil {
 			return a.lightTheme

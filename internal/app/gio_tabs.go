@@ -175,7 +175,7 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 	if plusHover {
 		pc = t.text
 	}
-	gioIconPlus(gtx.Ops, image.Rect(2, 2, btn-2, btn-2), pc, 1.4)
+	st.drawGioIcon(gtx, gioIconKindPlus, image.Rect(2, 2, btn-2, btn-2), pc, 1.4, false)
 	st.addClick.Layout(plusGtx, func(layout.Context) layout.Dimensions { return layout.Dimensions{Size: image.Pt(btn, btn)} })
 	plusOff.Pop()
 
@@ -192,13 +192,13 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 	if sbHover {
 		sc = t.text
 	}
-	gioIconSliders(gtx.Ops, image.Rect(3, 3, btn-3, btn-3), sc, 1.3)
+	st.drawGioIcon(gtx, gioIconKindSliders, image.Rect(3, 3, btn-3, btn-3), sc, 1.3, false)
 	st.settingsButton.Layout(sbGtx, func(layout.Context) layout.Dimensions { return layout.Dimensions{Size: image.Pt(btn, btn)} })
 	sbOff.Pop()
 
 	// Window buttons: real Gio clickables plus an ActionInputOp so the OS hit
 	// test recognises them as client areas (not as the draggable caption).
-	windowButton := func(c *widget.Clickable, x int, action system.Action, close bool, icon func(*op.Ops, image.Rectangle, color.NRGBA)) bool {
+	windowButton := func(c *widget.Clickable, x int, action system.Action, close bool, icon gioIconKind) bool {
 		ctx := gtx
 		ctx.Constraints = layout.Exact(image.Pt(winW, barH))
 		clicked := c.Clicked(ctx)
@@ -218,20 +218,20 @@ func (st *gioState) tabStrip(gtx layout.Context) int {
 		c.Layout(ctx, func(layout.Context) layout.Dimensions {
 			system.ActionInputOp(action).Add(gtx.Ops)
 			sz := gtx.Dp(unit.Dp(22))
-			icon(gtx.Ops, image.Rect((winW-sz)/2, (barH-sz)/2, (winW+sz)/2, (barH+sz)/2), iconColor)
+			st.drawGioIcon(gtx, icon, image.Rect((winW-sz)/2, (barH-sz)/2, (winW+sz)/2, (barH+sz)/2), iconColor, 0, false)
 			return layout.Dimensions{Size: image.Pt(winW, barH)}
 		})
 		off.Pop()
 		return clicked
 	}
-	minClicked := windowButton(&st.windowMinClick, minX, system.ActionMinimize, false, gioIconMinimize)
+	minClicked := windowButton(&st.windowMinClick, minX, system.ActionMinimize, false, gioIconKindMinimize)
 	maxAction := system.ActionMaximize
-	maxIcon := gioIconMaximize
+	maxIcon := gioIconKindMaximize
 	if st.maximized {
-		maxAction, maxIcon = system.ActionUnmaximize, gioIconRestore
+		maxAction, maxIcon = system.ActionUnmaximize, gioIconKindRestore
 	}
 	maxClicked := windowButton(&st.windowMaxClick, maxX, maxAction, false, maxIcon)
-	closeClicked := windowButton(&st.windowCloseClick, closeX, system.ActionClose, true, gioIconClose)
+	closeClicked := windowButton(&st.windowCloseClick, closeX, system.ActionClose, true, gioIconKindClose)
 	if minClicked && st.w != nil {
 		st.w.Perform(system.ActionMinimize)
 	}

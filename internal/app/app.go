@@ -63,6 +63,12 @@ type App struct {
 	closed bool
 	cfg    config.Config
 
+	// saveMu serializes disk writes; version numbers stop an older snapshot
+	// from overwriting a newer one when two edits save concurrently.
+	saveMu        sync.Mutex
+	configVersion uint64
+	savedVersion  uint64
+
 	// lightTheme and darkTheme are the terminal colours the settings name,
 	// loaded once per change: loading one parses a palette.
 	lightTheme, darkTheme *terminal.Theme
@@ -77,6 +83,10 @@ type App struct {
 	// wantSettings is set by remote control (MCP settings_open) and read
 	// on the Gio window's goroutine.
 	wantSettings atomic.Bool
+
+	// clipCh carries program OSC 52 writes to the Gio frame loop, which owns the
+	// system clipboard. It is bounded so a program cannot pile up writes.
+	clipCh chan string
 }
 
 // tab is one session.
@@ -89,7 +99,7 @@ type tab struct {
 
 // New makes an App running opts.Shell.
 func New(opts Options) *App {
-	a := &App{opts: opts, active: -1, cfg: opts.Config, msgs: messages.For(opts.Config.Lang)}
+	a := &App{opts: opts, active: -1, cfg: opts.Config, msgs: messages.For(opts.Config.Lang), clipCh: make(chan string, 16)}
 	a.lightTheme, a.darkTheme, a.themeErr = themes(opts.Config)
 	return a
 }
@@ -113,13 +123,23 @@ func (a *App) Open() {
 	}
 }
 
+// OpenSession starts a session and returns its index, or an error when it
+// could not be created. The index is chosen while holding the tab lock, so a
+// controller can never be handed another session's tab by mistake.
+func (a *App) OpenSession() (int, error) { return a.openIndexed() }
+
 // open starts a session and makes it the active one.
 func (a *App) open() error {
+	_, err := a.openIndexed()
+	return err
+}
+
+func (a *App) openIndexed() (int, error) {
 	a.mu.Lock()
 	closed := a.closed
 	a.mu.Unlock()
 	if closed {
-		return nil
+		return -1, nil
 	}
 
 	create := a.opts.Open
@@ -127,19 +147,33 @@ func (a *App) open() error {
 		create = func(o terminal.Options) (Session, error) { return terminal.New(o) }
 	}
 	cfg := a.config()
+	sh := a.opts.Shell
+	if cfg.Shell != "" {
+		if resolved, ok := shell.For(cfg.Shell); ok {
+			sh = resolved
+		}
+	}
+	if len(cfg.Args) > 0 {
+		sh.Args = append([]string(nil), cfg.Args...)
+	}
+	dir := a.opts.Dir
+	if cfg.Dir != "" {
+		dir = cfg.Dir
+	}
 	tb := &tab{}
 	term, err := create(terminal.Options{
-		Command:        append([]string{a.opts.Shell.Path}, a.opts.Shell.Args...),
-		Dir:            a.opts.Dir,
-		Env:            a.env(),
-		ScrollbackRows: cfg.Scrollback,
-		Cursor:         cursor(cfg.Cursor),
-		CursorBlink:    cfg.CursorBlink,
-		OnTitle:        func(title string) { a.setTitle(tb, title) },
-		OnExit:         func(int) { a.setExited(tb) },
+		Command:          append([]string{sh.Path}, sh.Args...),
+		Dir:              dir,
+		Env:              a.envFor(sh),
+		ScrollbackRows:   cfg.Scrollback,
+		Cursor:           cursor(cfg.Cursor),
+		CursorBlink:      cfg.CursorBlink,
+		OnTitle:          func(title string) { a.setTitle(tb, title) },
+		OnExit:           func(int) { a.setExited(tb) },
+		OnClipboardWrite: func(text string, primary bool) bool { return a.writeClipboard(text) },
 	})
 	if err != nil {
-		return err
+		return -1, err
 	}
 	tb.term = term
 
@@ -147,12 +181,13 @@ func (a *App) open() error {
 	if a.closed {
 		a.mu.Unlock()
 		term.Close()
-		return nil
+		return -1, nil
 	}
 	a.tabs = append(a.tabs, tb)
 	a.active = len(a.tabs) - 1
+	index := a.active
 	a.mu.Unlock()
-	return nil
+	return index, nil
 }
 
 // CloseActive ends the active session and shows its neighbour.
@@ -231,6 +266,16 @@ func (a *App) closeAt(index int) error {
 	}
 	a.mu.Unlock()
 	return tb.term.Close()
+}
+
+// envFor is the environment every session gets: the app's additions, then the
+// shell's own. It is used for both the startup shell and a configured one.
+func (a *App) envFor(sh shell.Shell) []string {
+	env := a.env()
+	if sh.Path != a.opts.Shell.Path {
+		env = append(env, sh.Env...)
+	}
+	return env
 }
 
 // env is the environment every session gets: the app's additions, then the

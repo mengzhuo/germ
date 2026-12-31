@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/mengzhuo/germ/internal/terminal"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -60,8 +61,9 @@ type Server struct {
 	address string
 	addr    string
 
-	mu    sync.Mutex
-	conns map[net.Conn]bool
+	mu     sync.Mutex
+	conns  map[net.Conn]bool
+	closed bool
 }
 
 // Options configure a Server: the app's version, the address it listens on
@@ -103,6 +105,12 @@ func (s *Server) Start(path string) error {
 	if err != nil {
 		return fmt.Errorf("mcp: listen: %w", err)
 	}
+	// The external control surface is loopback-only by contract; never let a
+	// config value expose it on a network interface.
+	if tcp, ok := ln.Addr().(*net.TCPAddr); !ok || !tcp.IP.IsLoopback() {
+		ln.Close()
+		return fmt.Errorf("mcp: listen address must be loopback, got %s", ln.Addr())
+	}
 	s.ln = ln
 	s.address = ln.Addr().String()
 
@@ -128,6 +136,11 @@ func (s *Server) Start(path string) error {
 				return // Close stops the loop.
 			}
 			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				conn.Close()
+				return
+			}
 			if s.conns == nil {
 				s.conns = map[net.Conn]bool{}
 			}
@@ -146,13 +159,18 @@ func (s *Server) Close(endpoint string) {
 		s.ln.Close()
 	}
 	s.mu.Lock()
+	s.closed = true
 	for conn := range s.conns {
 		conn.Close()
 	}
 	s.conns = nil
 	s.mu.Unlock()
 	if endpoint != "" {
-		os.Remove(endpoint)
+		// Another instance may have taken over the same endpoint path. Only
+		// remove the file if it still points at this server, never someone else's.
+		if ep, err := ReadEndpoint(endpoint); err == nil && ep.Address == s.address && ep.Token == s.token {
+			os.Remove(endpoint)
+		}
 	}
 }
 
@@ -165,8 +183,11 @@ func (s *Server) serve(conn net.Conn) {
 		s.mu.Unlock()
 		conn.Close()
 	}()
+	// Bound the unauthenticated read: an idle or garbage-speaking client must
+	// not pin a goroutine/FD or grow memory without limit.
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	br := bufio.NewReader(conn)
-	line, err := br.ReadBytes('\n')
+	line, err := br.ReadSlice('\n')
 	if err != nil {
 		return
 	}
@@ -176,6 +197,7 @@ func (s *Server) serve(conn net.Conn) {
 	if json.Unmarshal(line, &auth) != nil || auth.Token != s.token {
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 	rwc := connIO{Reader: br, conn: conn}
 	s.srv.Run(context.Background(), &sdk.IOTransport{Reader: rwc, Writer: rwc})
 }
@@ -206,14 +228,16 @@ func (s *Server) tools() {
 
 	sdk.AddTool(s.srv, &sdk.Tool{Name: "session_new", Description: "Open a new session in its own tab and answer its index."},
 		func(context.Context, *sdk.CallToolRequest, empty) (*sdk.CallToolResult, any, error) {
-			a.Open()
-			sessions := a.Sessions()
-			if len(sessions) == 0 {
+			index, err := a.OpenSession()
+			if err != nil {
+				return nil, nil, fmt.Errorf("the session could not start: %w", err)
+			}
+			if index < 0 {
 				return nil, nil, fmt.Errorf("the session could not start")
 			}
 			return nil, struct {
 				Index int `json:"index"`
-			}{len(sessions) - 1}, nil
+			}{index}, nil
 		})
 
 	type index struct {
@@ -225,7 +249,7 @@ func (s *Server) tools() {
 		})
 	sdk.AddTool(s.srv, &sdk.Tool{Name: "session_activate", Description: "Bring a session's tab to the front."},
 		func(_ context.Context, _ *sdk.CallToolRequest, in index) (*sdk.CallToolResult, any, error) {
-			if _, err := a.SessionText(in.Index); err != nil {
+			if err := a.ValidateSession(in.Index); err != nil {
 				return nil, nil, err
 			}
 			a.Activate(in.Index)

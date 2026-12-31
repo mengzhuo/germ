@@ -4,4 +4,10 @@ package app
 
 import "os"
 
-func gioReadFontFile(path string) ([]byte, error) { return os.ReadFile(path) }
+func gioAcquireFontLease(path string) (*gioFontLease, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return &gioFontLease{data: data}, nil
+}

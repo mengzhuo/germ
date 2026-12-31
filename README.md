@@ -55,9 +55,9 @@ $ CGO_ENABLED=0 go build ./...        # passes
 ```
 
 > The govt backend is experimental: no Kitty graphics, and state mirroring is not Ghostty's full one. Ghostty is
-> still the source of the theme set and its file format. The vendored govt is v0.8.3 (its upstream `CursorVisibility` callback is what
-> Germ uses), and `internal/terminal` carries the pure-Go terminal engine plus local patches for the configured
-> frame-rate cap, burst coalescing, and keeping the last settled cursor when a synchronized frame ends just after
+> still the source of the theme set and its file format. The vendored govt is v0.8.7 (its upstream `CursorVisibility` callback is what
+> Germ uses), and `internal/terminal` carries the pure-Go terminal engine plus local patches for burst coalescing
+> and keeping the last settled cursor when a synchronized frame ends just after
 > showing it until ConPTY delivers the rest of its tail (at most 60 ms), and recovering Control or Alt shortcuts
 > that a Windows input method marks `VK_PROCESSKEY`. A link pressed with Control still opens when a TUI repaints
 > its cell before the release.
@@ -202,7 +202,7 @@ The default file is `%APPDATA%/germ/config.json` (override with `GERM_CONFIG`; `
 defaults, `-dump-config` prints what is in effect). The fields are `lang`, `appearance`, `theme.{name,light,dark,
 palette}`, `font.{family,size,italic,letterSpacing,lineSpacing}`, `cursor`, `cursorBlink`, `cursorImage`, `rightClick`, `copyOnSelect`, `clipboardWrite`,
 `middleClick`, `menuStyle`, `menuItems`, `radialSize`, `radialPadding`, `padding.{x,y}`, `hideScrollbar`,
-`minimumContrast`, `glow`, `scrollback`, `frameRate`, `redrawRate`, `wheelSpeed`, `wheelDirection`, `mcpEnabled`, `mcpAddress`, `mcpToken` and `window.{width,height}`; the table with values and ranges is in the
+`minimumContrast`, `glow`, `scrollback`, `wheelSpeed`, `wheelDirection`, `mcpEnabled`, `mcpAddress`, `mcpToken` and `window.{width,height}`; the table with values and ranges is in the
 [Chinese edition](README.zh-CN.md#配置). A broken file does not stop the window: unknown enums fall back to their
 defaults, numbers clamp into range, and invalid JSON only reports.
 
@@ -249,7 +249,7 @@ no view; exit code 0 means the whole chain works. Run the full suite with `-p 1`
 start real processes and package-level parallelism starves them into timeouts.
 ## Known issues
 
-- **`>|govt 0.8.3` on a shell's command line**: the terminal's answer to an XTVERSION query is a DCS sequence, and
+- **`>|govt 0.8.7` on a shell's command line**: the terminal's answer to an XTVERSION query is a DCS sequence, and
   line editors such as zsh's ZLE do not parse DCS, so the tail is left as typed text if the asker exits first.
   No program recognises the name, so Germ does not answer by default; `GERM_XTVERSION=on` restores it.
 - **In a restricted sandbox** Git for Windows and MSYS2 bash may not start (`0xC0000022`). That is not Germ: the

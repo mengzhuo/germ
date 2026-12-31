@@ -34,18 +34,6 @@ const (
 	// MCPAddressDefault listens on loopback and lets the system pick the port.
 	MCPAddressDefault = "127.0.0.1:0"
 
-	// FrameRateDefault is the frames a second the window draws by default.
-	FrameRateDefault = 60
-	// FrameRateMin and FrameRateMax bound the setting.
-	FrameRateMin = 15
-	FrameRateMax = 240
-
-	// RedrawRateDefault is the most terminal redraws a second a session asks
-	// for; RedrawRateMin and RedrawRateMax bound the setting.
-	RedrawRateDefault = 60
-	RedrawRateMin     = 2
-	RedrawRateMax     = 240
-
 	// WheelSpeedDefault is the multiplier for wheel and touchpad scrolling;
 	// WheelSpeedMin and WheelSpeedMax bound it.
 	WheelSpeedDefault = 1.0
@@ -130,7 +118,7 @@ type Config struct {
 	Env []string `json:"env,omitempty"`
 
 	// Lang is the language of the window's own words: "auto" follows the
-// system locale; "en" and "zh" pin it.
+	// system locale; "en" and "zh" pin it.
 	Lang string `json:"lang,omitempty"`
 	// Appearance is "auto" (the system's), "light" or "dark".
 	Appearance string `json:"appearance,omitempty"`
@@ -170,10 +158,6 @@ type Config struct {
 	HideScrollbar bool `json:"hideScrollbar,omitempty"`
 	// Scrollback is how many lines of output to keep above the screen.
 	Scrollback int `json:"scrollback,omitempty"`
-	// FrameRate caps the frames drawn a second; the display caps it too.
-	FrameRate int `json:"frameRate,omitempty"`
-	// RedrawRate caps terminal redraw requests a second; zero restores the default.
-	RedrawRate int `json:"redrawRate,omitempty"`
 	// WheelSpeed scales wheel and touchpad scrolling; 1 is the normal rate.
 	WheelSpeed float64 `json:"wheelSpeed,omitempty"`
 	// WheelDirection is "normal" or "inverted".
@@ -276,8 +260,6 @@ func Default() Config {
 		RadialPadding:   RadialPaddingDefault,
 		Padding:         Padding{X: 6, Y: 4},
 		Scrollback:      ScrollbackLinesDefault,
-		FrameRate:       FrameRateDefault,
-		RedrawRate:      RedrawRateDefault,
 		WheelSpeed:      WheelSpeedDefault,
 		WheelDirection:  WheelDirectionNormal,
 		MCPEnabled:      true,
@@ -354,7 +336,7 @@ func (c *Config) Normalize() {
 		c.RadialPadding = def.RadialPadding
 	}
 	c.RadialPadding = min(max(c.RadialPadding, RadialPaddingMin), RadialPaddingMax)
-	if c.Font.Size <= 0 || c.Font.Size > 255 {
+	if c.Font.Size <= 0 || c.Font.Size > 255 || math.IsNaN(c.Font.Size) || math.IsInf(c.Font.Size, 0) {
 		c.Font.Size = def.Font.Size
 	}
 	if c.Window.Width < 320 {
@@ -381,14 +363,6 @@ func (c *Config) Normalize() {
 		c.Scrollback = def.Scrollback
 	}
 	c.Scrollback = min(max(c.Scrollback, 100), ScrollbackLinesMax)
-	if c.FrameRate <= 0 {
-		c.FrameRate = def.FrameRate
-	}
-	c.FrameRate = min(max(c.FrameRate, FrameRateMin), FrameRateMax)
-	if c.RedrawRate <= 0 {
-		c.RedrawRate = def.RedrawRate
-	}
-	c.RedrawRate = min(max(c.RedrawRate, RedrawRateMin), RedrawRateMax)
 	if c.WheelSpeed <= 0 || math.IsNaN(c.WheelSpeed) || math.IsInf(c.WheelSpeed, 0) {
 		c.WheelSpeed = def.WheelSpeed
 	}
@@ -397,6 +371,12 @@ func (c *Config) Normalize() {
 	c.CursorImage = strings.TrimSpace(c.CursorImage)
 	c.MCPAddress = strings.TrimSpace(c.MCPAddress)
 	c.MCPToken = strings.TrimSpace(c.MCPToken)
+	if math.IsNaN(c.Font.LetterSpacing) || math.IsInf(c.Font.LetterSpacing, 0) {
+		c.Font.LetterSpacing = def.Font.LetterSpacing
+	}
+	if math.IsNaN(c.Font.LineSpacing) || math.IsInf(c.Font.LineSpacing, 0) {
+		c.Font.LineSpacing = def.Font.LineSpacing
+	}
 	c.Font.LetterSpacing = min(max(c.Font.LetterSpacing, 0), 20)
 	c.Font.LineSpacing = min(max(c.Font.LineSpacing, 0), 20)
 	if c.Glow < 0 {
@@ -405,7 +385,7 @@ func (c *Config) Normalize() {
 	if c.Glow > 100 {
 		c.Glow = 100
 	}
-	if c.MinimumContrast < 0 || c.MinimumContrast > 21 {
+	if c.MinimumContrast < 0 || c.MinimumContrast > 21 || math.IsNaN(c.MinimumContrast) || math.IsInf(c.MinimumContrast, 0) {
 		c.MinimumContrast = def.MinimumContrast
 	}
 }
@@ -461,8 +441,22 @@ func Save(path string, cfg Config) error {
 		return fmt.Errorf("config: %w", err)
 	}
 	data = append(data, byte(10))
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	// Write-then-rename so a reader or a crash never sees a half-written file.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("config: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		// Windows cannot rename over an existing file. Remove the target only
+		// after the complete replacement is safely on disk, then retry.
+		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+			_ = os.Remove(tmp)
+			return fmt.Errorf("config: %w", err)
+		}
+		if retryErr := os.Rename(tmp, path); retryErr != nil {
+			_ = os.Remove(tmp)
+			return fmt.Errorf("config: %w", retryErr)
+		}
 	}
 	return nil
 }

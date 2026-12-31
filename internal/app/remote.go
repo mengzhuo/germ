@@ -7,7 +7,6 @@ package app
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 
 	"github.com/mengzhuo/germ/internal/config"
 )
@@ -65,8 +64,31 @@ func (a *App) SendText(index int, text string) error {
 	if exited {
 		return fmt.Errorf("session %d has exited", index)
 	}
-	tb.term.Send([]byte(text))
+	if !tb.term.Send([]byte(text)) {
+		return fmt.Errorf("session %d did not accept input", index)
+	}
 	return nil
+}
+
+// writeClipboard honors the clipboardWrite setting and hands the text to the
+// Gio frame loop. It never blocks the terminal goroutine.
+func (a *App) writeClipboard(text string) bool {
+	if !a.config().ClipboardWrite {
+		return false
+	}
+	select {
+	case a.clipCh <- text:
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateSession reports whether index names a session without reading its
+// contents. It is the cheap alternative to SessionText for existence checks.
+func (a *App) ValidateSession(index int) error {
+	_, err := a.tabAt(index)
+	return err
 }
 
 // SessionText is the session's screen and scrollback as text.
@@ -110,13 +132,14 @@ func (a *App) ApplyConfigPatch(patch []byte) ([]byte, error) {
 	if len(patch) == 0 {
 		return nil, fmt.Errorf("empty settings patch")
 	}
+	// config() already returns a deep copy, so a patch that fails to parse can
+	// never mutate the live settings or their backing arrays.
 	cfg := a.config()
-	// Unmarshal reuses a JSON array's backing storage; keep the live palette
-	// unchanged until updateConfig can compare and apply the complete patch.
-	cfg.Theme.Palette = slices.Clone(cfg.Theme.Palette)
 	if err := json.Unmarshal(patch, &cfg); err != nil {
 		return nil, fmt.Errorf("settings patch: %w", err)
 	}
-	a.updateConfig(func(c *config.Config) { *c = cfg })
+	if err := a.updateConfig(func(c *config.Config) { *c = cfg }); err != nil {
+		return nil, fmt.Errorf("save settings: %w", err)
+	}
 	return a.ConfigJSON()
 }

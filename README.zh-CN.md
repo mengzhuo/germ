@@ -52,7 +52,7 @@ $ CGO_ENABLED=0 go build ./...        # 通过
 ```
 
 > govt 后端目前为实验性：不支持 Kitty 图形协议，终端状态镜像也不等同于完整的 Ghostty VT 状态镜像。Ghostty 仍用于主题集与主题文件格式。
-> vendor 里的 govt 是 v0.8.3（上游已带 `CursorVisibility` 回调）；`internal/terminal` 带着纯 Go 终端引擎，并有 `frameRate` 上限、输出突发合并，同步帧在显示光标后结束时先保留上一个稳定光标、等 ConPTY 把帧尾剩下的移动送来（最多等 60 ms），Windows 输入法把 Ctrl/Alt 组合键标成 `VK_PROCESSKEY` 时取回原键再匹配快捷键，以及 TUI 在按下与松开之间重绘时仍打开按下的链接的本地补丁。数据见 [docs/performance.md](docs/performance.md)。
+> vendor 里的 govt 是 v0.8.7（上游已带 `CursorVisibility` 回调）；`internal/terminal` 带着纯 Go 终端引擎，并有输出突发合并，同步帧在显示光标后结束时先保留上一个稳定光标、等 ConPTY 把帧尾剩下的移动送来（最多等 60 ms），Windows 输入法把 Ctrl/Alt 组合键标成 `VK_PROCESSKEY` 时取回原键再匹配快捷键，以及 TUI 在按下与松开之间重绘时仍打开按下的链接的本地补丁。数据见 [docs/performance.md](docs/performance.md)。
 
 ## 安装
 
@@ -296,8 +296,6 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
   "minimumContrast": 4.5,
   "glow": 0,
   "scrollback": 10000,
-  "frameRate": 60,
-  "redrawRate": 60,
   "wheelSpeed": 1,
   "wheelDirection": "normal",
   "mcpEnabled": true,
@@ -332,8 +330,6 @@ Germ 窗口默认内嵌一个 MCP 服务，外部 AI 或自动化程序可以列
 | `minimumContrast` | 0–21 | WCAG 对比度下限，0 保持原色 |
 | `glow` | 0–100 | 文字辉光强度，0 关闭 |
 | `scrollback` | 行 | 默认 10000 行；任何宽度下都是这个行数。旧版按字节写的文件会在加载时按 120 列换算 |
-| `frameRate` | 30–240 Hz | 每秒最多画多少帧，默认 60；显示器刷新率仍是上限，改完下次启动生效 |
-| `redrawRate` | 2–240 Hz | 终端输出触发的重绘上限，默认 60；低于这个间隔的输出会合并，最低 2 Hz，立即生效 |
 | `wheelSpeed` | 0.1–10 | 滚轮与触控板滚动倍率，默认 1；滚轮、触控板、普通回滚和鼠标上报程序都生效，立即生效 |
 | `wheelDirection` | `normal` `inverted` | 滚轮方向，默认 `normal`；`inverted` 反向，立即生效 |
 | `mcpEnabled` | 布尔 | 外部控制开关，默认 `true`；改完下次启动生效 |
@@ -397,8 +393,8 @@ Gio 测试用 input router 驱动真实窗口状态而不开窗口：标签点�
 
 ## 已知问题
 
-- **命令行里冒出 `>|govt 0.4.1`**：这是终端对 XTVERSION 查询的应答。应答是 DCS 序列（`ESC P … ESC \\`），
-  zsh 的 ZLE 这类行编辑器不解析 DCS，发问的程序一旦先退出，剩下的 `>|govt 0.4.1` 就被当成键入的字面量留在命令行上。
+- **命令行里冒出 `>|govt 0.8.7`**：这是终端对 XTVERSION 查询的应答。应答是 DCS 序列（`ESC P … ESC \\`），
+  zsh 的 ZLE 这类行编辑器不解析 DCS，发问的程序一旦先退出，剩下的 `>|govt 0.8.7` 就被当成键入的字面量留在命令行上。
   应答里没有程序认得的终端名，所以 Germ 默认不应答；`GERM_XTVERSION=on` 恢复协议行为（应答照常发给程序）。
 - **本仓库的验证环境**（受限令牌的沙箱）里，Git for Windows 与 MSYS2 的 bash 起不来：
   `NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0S5-...): 0xC0000022`。

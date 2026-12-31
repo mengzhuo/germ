@@ -144,6 +144,12 @@ func (o *Ops) Reset() {
 	ops.Reset(&o.Internal)
 }
 
+// Grow reserves room for n more serialized bytes. Builders that can estimate
+// their final size use it to avoid repeated append-growth allocations.
+func (o *Ops) Grow(n int) {
+	ops.Grow(&o.Internal, n)
+}
+
 // Record a macro of operations.
 func Record(o *Ops) MacroOp {
 	m := MacroOp{
@@ -180,7 +186,24 @@ func (c CallOp) Add(o *Ops) {
 	ops.AddCall(&o.Internal, c.ops, c.start, c.end)
 }
 
+// EncodedSize returns the serialized size of the recorded operations.
+func (c CallOp) EncodedSize() int {
+	if c.ops == nil {
+		return 0
+	}
+	return c.end.Diff(c.start)
+}
+
 // Offset converts an offset to a TransformOp.
+// EncodedCapacity returns the capacity of the backing op buffer. It is the
+// byte cost a cache should charge for retaining this CallOp's operations.
+func (c CallOp) EncodedCapacity() int {
+	if c.ops == nil {
+		return 0
+	}
+	return c.ops.Capacity()
+}
+
 func Offset(off image.Point) TransformOp {
 	offf := f32.Pt(float32(off.X), float32(off.Y))
 	return Affine(f32.AffineId().Offset(offf))

@@ -31,6 +31,7 @@ import (
 
 	fontapi "github.com/go-text/typesetting/font"
 
+	"github.com/mengzhuo/germ/internal/config"
 	"github.com/mengzhuo/germ/internal/terminal"
 )
 
@@ -45,6 +46,21 @@ import (
 // separate 17 MB bold file would each parse into tens of megabytes of tables,
 // and the UI has the same Chinese glyphs as the regular YaHei face.
 func gioFontFaces() []gfont.FontFace {
+	return gioFontFacesWith(nil)
+}
+
+// gioSetGlyphCacheKey lets a face parsed from a shared mmap view use the
+// process-wide decoded-glyph ring, keyed by font file (and collection index).
+func gioSetGlyphCacheKey(face gfont.FontFace, key string) {
+	if setter, ok := face.Face.(interface{ SetGlyphCacheKey(string) }); ok {
+		setter.SetGlyphCacheKey(key)
+	}
+}
+
+// gioFontFacesWith loads the bundled and fallback faces. A nil loader reads
+// ordinary heap copies (tests/previews); the production loader shares bounded
+// mmap views and records their leases for the shaper.
+func gioFontFacesWith(loader *gioFontLoader) []gfont.FontFace {
 	out := append([]gfont.FontFace{}, gofont.Collection()...)
 	root := os.Getenv("WINDIR")
 	if root == "" {
@@ -56,13 +72,19 @@ func gioFontFaces() []gfont.FontFace {
 	root = strings.TrimRight(root, `\/`) + "/Fonts/"
 	first := func(names ...string) (gfont.FontFace, bool) {
 		for _, name := range names {
-			data, err := gioReadFontFile(root + name)
+			data, err := loader.read(root + name)
 			if err != nil {
 				continue
 			}
 			faces, err := giofontopentype.ParseCollection(data)
 			if err == nil && len(faces) > 0 {
+				if loader != nil {
+					gioSetGlyphCacheKey(faces[0], root+name+"#0")
+				}
 				return faces[0], true
+			}
+			if loader != nil {
+				loader.releaseLast()
 			}
 		}
 		return gfont.FontFace{}, false
@@ -92,38 +114,45 @@ func gioFontFaces() []gfont.FontFace {
 // family is not installed or its file cannot be parsed; callers then stay on
 // Go Mono instead of requesting an unknown family (which would fall back to
 // the proportional Go Regular face and break the terminal cell grid).
-func gioFontFacesFor(family string) ([]gfont.FontFace, bool) {
-	faces := gioFontFaces()
+func gioFontFacesFor(family string) ([]gfont.FontFace, []*gioFontLease, bool) {
+	loader := new(gioFontLoader)
+	faces := gioFontFacesWith(loader)
 	family = strings.TrimSpace(family)
 	if family == "" || strings.EqualFold(family, "Go Mono") {
-		return faces, true
+		return faces, loader.leases, true
 	}
 	for _, f := range faces {
 		if strings.EqualFold(string(f.Font.Typeface), family) {
-			return faces, true
+			return faces, loader.leases, true
 		}
 	}
 	path := fontFileForFamily(family)
 	if path == "" {
-		return faces, false
+		return faces, loader.leases, false
 	}
-	data, err := gioReadFontFile(path)
+	data, err := loader.read(path)
 	if err != nil {
-		return faces, false
+		return faces, loader.leases, false
 	}
 	parsed, err := giofontopentype.ParseCollection(data)
 	if err != nil || len(parsed) == 0 {
-		return faces, false
+		loader.releaseLast()
+		return faces, loader.leases, false
 	}
+	chosenIndex := 0
 	chosen := parsed[0]
-	for _, f := range parsed {
+	for i, f := range parsed {
 		if strings.EqualFold(string(f.Font.Typeface), family) {
 			chosen = f
+			chosenIndex = i
 			break
 		}
 	}
 	chosen.Font.Typeface = gfont.Typeface(family)
-	return append(faces, gioFontFaceVariants([]gfont.FontFace{chosen})...), true
+	if loader != nil {
+		gioSetGlyphCacheKey(chosen, fmt.Sprintf("%s#%d", path, chosenIndex))
+	}
+	return append(faces, gioFontFaceVariants([]gfont.FontFace{chosen})...), loader.leases, true
 }
 
 // gioSharedFace makes all style/weight entries cloned from one installed font
@@ -233,21 +262,45 @@ type gioState struct {
 	maximized                                        bool
 	emptyNewClick                                    widget.Clickable
 
+	// shutdown runs after the window is destroyed (MCP/profile cleanup + exit).
+	shutdown func()
+
 	tabClicks   []widget.Clickable
 	closeClicks []widget.Clickable
 	addClick    widget.Clickable
 	addButton   image.Rectangle // last painted new-tab button, for hit geometry tests
 
-	snap          terminal.ScreenSnapshot
-	lastTerm      *terminal.Terminal
-	cellW         float32
-	cellH         float32
-	measuredPx    int
-	fontFamily    string
-	fontRequested string
-	fontSynced    bool
-	title         string
-	lastTheme     *terminal.Theme
+	snap              terminal.ScreenSnapshot
+	lastTerm          *terminal.Terminal
+	cellW             float32
+	cellH             float32
+	measuredPx        int
+	fontFamily        string
+	fontRequested     string
+	fontConfig        config.Font
+	fontSynced        bool
+	fontLeases        []*gioFontLease
+	title             string
+	lastTheme         *terminal.Theme
+	cursorBlinkActive bool
+
+	// wake asks the window for a frame. Terminal output and input changes call
+	// it through SetRedraw instead of a permanent 60 Hz frame timer.
+	wake       func()
+	redrawTerm *terminal.Terminal
+
+	// rowRing is a fixed-size ring of replayable terminal-row Gio ops. Slots
+	// are reused by cursor instead of allocated/deleted in a map; an entry's
+	// op.Ops address must stay stable because its CallOp points at it.
+	iconCache     map[gioIconKey]*gioCachedIcon
+	rowRing       []*gioRowCacheEntry
+	rowIndex      map[gioRowKey]*gioRowCacheEntry
+	rowNext       int
+	rowStyle      gioRowStyleKey
+	rowStyleValid bool
+	rowFrame      uint64
+	rowBuilds     uint64
+	rowReuses     uint64
 }
 
 // gioWindowOptions creates the window without the native title bar: the tab
@@ -260,13 +313,19 @@ func gioWindowOptions() []gio.Option {
 	}
 }
 
-// RunGio opens the Gio-driven window and blocks until it closes.
-func (a *App) RunGio() error {
+// RunGio opens the Gio-driven window and blocks until it closes. An optional
+// shutdown callback runs on DestroyEvent after the app is closed, because
+// gio.Main does not return on Windows.
+func (a *App) RunGio(shutdown ...func()) error {
 	th := material.NewTheme()
 	st := &gioState{a: a, th: th}
+	if len(shutdown) > 0 {
+		st.shutdown = shutdown[0]
+	}
 	st.syncGioFonts()
 	st.filters = gioKeyFilters(&st.keyTag)
 	st.w = new(gio.Window)
+	st.wake = st.w.Invalidate
 	st.w.Option(gioWindowOptions()...)
 	if err := a.open(); err != nil {
 		fmt.Fprintf(os.Stderr, "germ: %v\n", err)
@@ -280,17 +339,21 @@ func (a *App) RunGio() error {
 	return nil
 }
 
-// syncGioFonts rebuilds the shaper when the configured terminal font family
-// changes. Rebuilding resets the measured cell so the next draw reflows the
-// terminal grid for the new glyph widths.
+// syncGioFonts rebuilds the shaper when any terminal font setting changes
+// (family, size, italic or spacing). A font-config change invalidates every
+// decoded glyph too: ClearGlyphCache starts the shared ring empty and the new
+// shaper refills it on demand.
 func (st *gioState) syncGioFonts() {
-	req := strings.TrimSpace(st.a.config().Font.Family)
-	if st.fontSynced && req == st.fontRequested {
+	fontCfg := st.a.config().Font
+	if st.fontSynced && fontCfg == st.fontConfig {
 		return
 	}
 	st.fontSynced = true
+	st.fontConfig = fontCfg
+	req := strings.TrimSpace(fontCfg.Family)
 	st.fontRequested = req
-	faces, ok := gioFontFacesFor(req)
+	fontapi.ClearGlyphCache()
+	faces, leases, ok := gioFontFacesFor(req)
 	effective := "Go Mono"
 	if ok && req != "" {
 		effective = req
@@ -299,9 +362,24 @@ func (st *gioState) syncGioFonts() {
 		}
 	}
 	st.fontFamily = effective
+	oldLeases := st.fontLeases
 	st.th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(faces))
+	st.fontLeases = leases
+	for _, lease := range oldLeases {
+		lease.Release()
+	}
 	st.measuredPx = 0
 	st.cellW, st.cellH = 0, 0
+	st.invalidateGioRows()
+}
+
+// releaseGioFontLeases drops the mappings held by the shaper being replaced.
+// The caller replaces st.th.Shaper before anything can render with it again.
+func (st *gioState) releaseGioFontLeases() {
+	for _, lease := range st.fontLeases {
+		lease.Release()
+	}
+	st.fontLeases = nil
 }
 
 func (st *gioState) loop() error {
@@ -311,6 +389,10 @@ func (st *gioState) loop() error {
 			st.maximized = e.Config.Mode == gio.Maximized
 		case gio.DestroyEvent:
 			st.a.Close()
+			st.releaseGioFontLeases()
+			if st.shutdown != nil {
+				st.shutdown()
+			}
 			return e.Err
 		case gio.FrameEvent:
 			st.frame(e)
@@ -330,6 +412,7 @@ func (st *gioState) frame(e gio.FrameEvent) {
 		st.openGioSettings()
 	}
 	st.tipText = ""
+	st.cursorBlinkActive = false
 
 	// Paint the whole window background first, in the theme's base color.
 	paint.Fill(gtx.Ops, st.gioColorsFor().base)
@@ -353,12 +436,23 @@ func (st *gioState) frame(e gio.FrameEvent) {
 		st.drawMenu(gtx)
 	}
 
-	cr := st.a.config()
-	rate := cr.RedrawRate
-	if rate < 1 {
-		rate = 10
+	for {
+		select {
+		case text := <-st.a.clipCh:
+			gtx.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(text))})
+			continue
+		default:
+		}
+		break
 	}
-	gtx.Execute(op.InvalidateCmd{At: e.Now.Add(time.Second / time.Duration(rate))})
+
+	if st.cursorBlinkActive {
+		// Cursor blink is the one terminal animation that changes without a
+		// terminal event. Wake only at the next 530 ms phase boundary.
+		const blinkPhase = 530 * time.Millisecond
+		next := e.Now.Truncate(blinkPhase).Add(blinkPhase)
+		gtx.Execute(op.InvalidateCmd{At: next})
+	}
 	title := st.windowTitle()
 	if st.w != nil && title != st.title {
 		st.title = title
@@ -744,7 +838,7 @@ func (st *gioState) activeTerminal() *terminal.Terminal {
 }
 
 func (st *gioState) handleKeys(gtx layout.Context) {
-	term := st.activeTerminal()
+	var term *terminal.Terminal
 	if !st.imeTextActive() {
 		// A settings editor or menu owns the text input while it is open.
 		// Drop the terminal's IME shadow so it cannot leak into the dialog,
@@ -759,6 +853,9 @@ func (st *gioState) handleKeys(gtx layout.Context) {
 		if !ok {
 			break
 		}
+		// A shortcut earlier in this same batch may have switched or closed the
+		// tab, so resolve the active terminal per event, never a stale one.
+		term = st.activeTerminal()
 		switch e := ev.(type) {
 		case key.FocusEvent:
 			// Gio clears the router's editor state whenever focus moves.
@@ -931,9 +1028,13 @@ func gioKeyName(e key.Event) string {
 	case key.NamePageDown:
 		base = "pagedown"
 	default:
-		if len(n) == 1 {
+		switch {
+		case len(n) == 1:
 			base = strings.ToLower(n)
-		} else {
+		case len(n) >= 2 && n[0] == 'F':
+			// Function keys arrive as F1..F12; terminal/keys.go understands them.
+			base = strings.ToLower(n)
+		default:
 			return ""
 		}
 	}

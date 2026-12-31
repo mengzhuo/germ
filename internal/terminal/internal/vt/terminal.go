@@ -23,8 +23,8 @@ type Terminal struct {
 	// budget; SetScrollback resets it to zero.
 	scrollbackRows int
 	modeVersion    uint64
-	modes          map[Mode]bool
-	defaultMode    map[Mode]bool
+	modes          []modeState
+	defaultMode    []modeState
 	selection      *govtselection.Selection
 	rectSelect     *Selection
 	held           bool
@@ -126,7 +126,6 @@ func NewTerminal(cols, rows int, effects Effects) (*Terminal, error) {
 	}
 	t := &Terminal{
 		effects: effects, cellW: 8, cellH: 16, scrollback: 10 << 20,
-		modes: make(map[Mode]bool), defaultMode: make(map[Mode]bool),
 	}
 	t.core = t.newCore(clamp16(cols), clamp16(rows), t.scrollback)
 	return t, nil
@@ -356,10 +355,7 @@ func (t *Terminal) Reset() {
 	}
 	t.core.Reset()
 	t.modeVersion++
-	t.modes = make(map[Mode]bool)
-	for m, v := range t.defaultMode {
-		t.modes[m] = v
-	}
+	t.modes = append(t.modes[:0], t.defaultMode...)
 	t.selection = nil
 	t.rectSelect = nil
 	t.held = false
@@ -496,11 +492,35 @@ const (
 	ModeInBandResize   Mode = 2048
 )
 
+type modeState struct {
+	mode Mode
+	on   bool
+}
+
+func modeLookup(list []modeState, m Mode) (bool, bool) {
+	for _, entry := range list {
+		if entry.mode == m {
+			return entry.on, true
+		}
+	}
+	return false, false
+}
+
+func modeSet(list *[]modeState, m Mode, v bool) {
+	for i := range *list {
+		if (*list)[i].mode == m {
+			(*list)[i].on = v
+			return
+		}
+	}
+	*list = append(*list, modeState{mode: m, on: v})
+}
+
 func (t *Terminal) Mode(m Mode) bool {
 	if t == nil || t.core == nil {
 		return false
 	}
-	if v, ok := t.modes[m]; ok {
+	if v, ok := modeLookup(t.modes, m); ok {
 		return v
 	}
 	if m < 0x8000 {
@@ -513,7 +533,7 @@ func (t *Terminal) SetMode(m Mode, v bool) {
 	if t == nil {
 		return
 	}
-	t.modes[m] = v
+	modeSet(&t.modes, m, v)
 	t.modeVersion++
 }
 
@@ -521,8 +541,8 @@ func (t *Terminal) SetModeDefault(m Mode, v bool) {
 	if t == nil {
 		return
 	}
-	t.defaultMode[m] = v
-	t.modes[m] = v
+	modeSet(&t.defaultMode, m, v)
+	modeSet(&t.modes, m, v)
 	t.modeVersion++
 }
 
@@ -633,17 +653,34 @@ func (t *Terminal) RowText(y int) (text []rune, cols []int) {
 	if t == nil || t.core == nil {
 		return nil, nil
 	}
-	return rowRunes(t.core.HistoryRowRef(t.core.TopHistoryRow() + y))
+	return rowRunes(t.core.HistoryRowRef(t.core.TopHistoryRow()+y), nil, nil)
 }
 
 func (t *Terminal) ScreenRowText(y int) (text []rune, cols []int) {
-	if t == nil || t.core == nil {
-		return nil, nil
-	}
-	return rowRunes(t.core.HistoryRowRef(y))
+	return t.ScreenRowTextInto(y, new(RowTextScratch), nil, nil)
 }
 
-func rowRunes(row govt.RowView) (text []rune, cols []int) {
+// RowTextScratch holds the cell buffer used to decode one history row at a time.
+type RowTextScratch struct {
+	cells []govt.Cell
+}
+
+// ScreenRowTextInto is ScreenRowText reusing text, cols and scratch.cells when
+// they have room. The returned slices are valid until the next call that reuses
+// the same buffers.
+func (t *Terminal) ScreenRowTextInto(y int, scratch *RowTextScratch, text []rune, cols []int) ([]rune, []int) {
+	if t == nil || t.core == nil {
+		return text[:0], cols[:0]
+	}
+	view := t.core.AcquireReadView()
+	row, cells := view.HistoryRowInto(y, scratch.cells)
+	scratch.cells = cells
+	text, cols = rowRunes(row, text[:0], cols[:0])
+	view.Release()
+	return text, cols
+}
+
+func rowRunes(row govt.RowView, text []rune, cols []int) ([]rune, []int) {
 	for x, c := range row.Cells {
 		if c.Cont {
 			continue
@@ -824,20 +861,30 @@ func (t *Terminal) Text() string {
 	if t == nil || t.core == nil {
 		return ""
 	}
-	var lines []string
+	var buf []byte
+	lineStart := 0
+	flushLine := func() {
+		for len(buf) > lineStart && buf[len(buf)-1] == ' ' {
+			buf = buf[:len(buf)-1]
+		}
+		buf = append(buf, '\n')
+		lineStart = len(buf)
+	}
 	for y := 0; y < t.core.HistoryLen(); y++ {
-		row := t.core.HistoryRowRef(y)
-		line := strings.TrimRight(row.Text(), " ")
-		if row.Wrapped && len(lines) > 0 {
-			lines[len(lines)-1] += line
-		} else {
-			lines = append(lines, line)
+		// HistoryRowText reads the compressed log directly, without decoding a
+		// dense []Cell for every row just to copy its text.
+		buf = append(buf, t.core.HistoryRowText(y)...)
+		if !t.core.HistoryRowWrapped(y) {
+			flushLine()
 		}
 	}
-	for len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
+	if len(buf) > lineStart {
+		flushLine()
 	}
-	return strings.Join(lines, "\n")
+	for len(buf) > 0 && buf[len(buf)-1] == '\n' {
+		buf = buf[:len(buf)-1]
+	}
+	return string(buf)
 }
 
 // VT is unavailable: govt does not serialize full emulator state.

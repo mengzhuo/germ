@@ -32,21 +32,21 @@ import (
 	"github.com/mengzhuo/germ/internal/terminal"
 )
 
-func previewTerminal(t *testing.T, data string) *terminal.Terminal {
-	t.Helper()
+func previewTerminal(tb testing.TB, data string) *terminal.Terminal {
+	tb.Helper()
 	r, w := io.Pipe()
 	term, err := terminal.New(terminal.Options{Conn: &gioTestConn{r, w}})
 	if err != nil {
-		t.Skip(err)
+		tb.Skip(err)
 	}
-	t.Cleanup(func() { term.Close() })
+	tb.Cleanup(func() { term.Close() })
 	term.Resize(120, 36)
 	term.Feed([]byte(data))
 	return term
 }
 
-func previewApp(t *testing.T, light bool) *App {
-	t.Helper()
+func previewApp(tb testing.TB, light bool) *App {
+	tb.Helper()
 	cfg := config.Default()
 	if light {
 		cfg.Appearance = "light"
@@ -56,9 +56,9 @@ func previewApp(t *testing.T, light bool) *App {
 	cfg.Theme.Name = ""
 	a := New(Options{Config: cfg})
 	a.tabs = []*tab{
-		{term: previewTerminal(t, previewTerminalText()), title: "~/projects/germ"},
-		{term: previewTerminal(t, ""), title: "构建日志"},
-		{term: previewTerminal(t, ""), title: "vim — README.md"},
+		{term: previewTerminal(tb, previewTerminalText()), title: "~/projects/germ"},
+		{term: previewTerminal(tb, ""), title: "构建日志"},
+		{term: previewTerminal(tb, ""), title: "vim — README.md"},
 	}
 	a.active = 0
 	return a
@@ -155,18 +155,19 @@ func previewTextEffectsText() string {
 	return string(b)
 }
 
-func previewState(t *testing.T, w, h int, light bool) (*gioState, *input.Router, *headless.Window) {
-	t.Helper()
-	a := previewApp(t, light)
+func previewState(tb testing.TB, w, h int, light bool) (*gioState, *input.Router, *headless.Window) {
+	tb.Helper()
+	a := previewApp(tb, light)
 	st := &gioState{a: a, th: material.NewTheme()}
 	st.th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(gioFontFaces()))
 	st.filters = gioKeyFilters(&st.keyTag)
 	r := new(input.Router)
 	hw, err := headless.NewWindow(w, h)
 	if err != nil {
-		t.Skip(err)
+		tb.Skip(err)
 	}
-	t.Cleanup(hw.Release)
+	tb.Cleanup(hw.Release)
+	tb.Cleanup(st.releaseGioFontLeases)
 	return st, r, hw
 }
 

@@ -24,6 +24,7 @@ import (
 	"runtime/pprof"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mengzhuo/germ/internal/terminal"
@@ -138,6 +139,23 @@ func main() {
 		order = append(order, resolveProgram(p))
 	}
 	found := shell.Lookup(order...)
+	if len(order) > 0 {
+		// An explicitly named shell is never silently replaced: if none of the
+		// requested programs survived classification, say so instead of falling
+		// back to whatever discovery happened to find.
+		matched := false
+		for _, want := range order {
+			for _, s := range found {
+				if strings.EqualFold(filepath.Clean(s.Path), filepath.Clean(want)) {
+					matched = true
+				}
+			}
+		}
+		if !matched {
+			fmt.Fprintf(os.Stderr, "germ: no such shell: %s (it is missing or not recognized; it will not be replaced silently)\n", strings.Join(order, ", "))
+			os.Exit(1)
+		}
+	}
 
 	if *shellsFlag {
 		listShells(os.Stdout, found, cfg)
@@ -173,6 +191,8 @@ func main() {
 	}
 	if *argsFlag != "" {
 		chosen.Args = strings.Fields(*argsFlag)
+	} else if len(cfg.Args) > 0 {
+		chosen.Args = append([]string(nil), cfg.Args...)
 	}
 	dir := startDir(*dirFlag, cfg.Dir, flag.Args())
 
@@ -212,6 +232,7 @@ func main() {
 	}
 
 	a := app.New(app.Options{Version: version, Homepage: homepage, Config: cfg, ConfigPath: path, Shell: chosen, Dir: dir, Env: cfg.Env})
+	var cleanups []func()
 	if err := a.ThemeError(); err != nil {
 		fmt.Fprintf(os.Stderr, "germ: %v (using the terminal's own colors, see -themes)\n", err)
 	}
@@ -232,7 +253,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "germ: %v (external control is unavailable; the window runs normally)\n", err)
 		} else {
 			fmt.Fprintf(os.Stderr, "germ: mcp: external control on %s (endpoint %s; germ -mcp bridges stdio)\n", srv.Address(), endpoint)
-			defer srv.Close(endpoint)
+			cleanups = append(cleanups, func() { srv.Close(endpoint) })
 		}
 	}
 	if *profileFlag != "" {
@@ -243,7 +264,7 @@ func main() {
 			if err := pprof.StartCPUProfile(f); err != nil {
 				fmt.Fprintf(os.Stderr, "germ: %v\n", err)
 			} else {
-				defer func() { pprof.StopCPUProfile(); f.Close() }()
+				cleanups = append(cleanups, func() { pprof.StopCPUProfile(); f.Close() })
 			}
 		}
 	}
@@ -264,17 +285,28 @@ func main() {
 				}
 			}
 		}()
-		defer func() {
+		cleanups = append(cleanups, func() {
 			close(stop)
 			<-done
 			if err := writeHeapSnapshot(*memprofileFlag); err != nil {
 				fmt.Fprintf(os.Stderr, "germ: %v\n", err)
 			}
-		}()
+		})
 	}
-	if err := a.RunGio(); err != nil {
+	var once sync.Once
+	runCleanups := func() {
+		once.Do(func() {
+			for i := len(cleanups) - 1; i >= 0; i-- {
+				cleanups[i]()
+			}
+		})
+	}
+	// gio.Main blocks forever on Windows, so cleanup must run from the window's
+	// DestroyEvent, not from a defer that only runs if main ever returns.
+	if err := a.RunGio(func() { runCleanups(); os.Exit(0) }); err != nil {
 		fmt.Fprintf(os.Stderr, "germ: %v\n", err)
 	}
+	runCleanups()
 }
 
 // writeHeapProfile writes a post-GC heap profile, including all allocations.

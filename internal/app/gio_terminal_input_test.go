@@ -310,4 +310,18 @@ func TestGioCellRunSpanCoversStyleRun(t *testing.T) {
 	if end != 2 || text != "中" {
 		t.Fatalf("wide run ended at %d with %q, want 2 \"中\"", end, text)
 	}
+	mixed := []terminal.ScreenCell{{Text: "a", BG: bg}, {Text: "b", BG: bg}, {Text: "中", Wide: true, BG: bg}, {Cont: true, BG: bg}, {Text: "e\u0301", BG: bg}}
+	end, text = gioCellRun(mixed, 0)
+	if end != 2 || text != "ab" {
+		t.Fatalf("run before wide ended at %d with %q, want 2 ab", end, text)
+	}
+	end, text = gioCellRun(mixed, 4)
+	if end != 5 || text != "e\u0301" {
+		t.Fatalf("grapheme run ended at %d with %q, want 5 combining e", end, text)
+	}
+	graphemes := []terminal.ScreenCell{{Text: "e\u0301", BG: bg}, {Text: "x", BG: bg}, {Cont: true, BG: bg}}
+	end, text = gioCellRun(graphemes, 0)
+	if end != 2 || text != "e\u0301x" {
+		t.Fatalf("run before continuation ended at %d with %q, want 2 combining e+x", end, text)
+	}
 }

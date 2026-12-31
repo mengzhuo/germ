@@ -331,7 +331,7 @@ func (f *search) scanCustom(term *vt.Terminal, contentGen uint64) {
 		prev = f.matches[f.selected]
 	}
 
-	text, cells := buildSearchBuffer(term)
+	text, index := buildSearchBuffer(term)
 	var ranges [][2]int
 	switch {
 	case f.opts.Regex:
@@ -346,16 +346,20 @@ func (f *search) scanCustom(term *vt.Terminal, contentGen uint64) {
 	matches := make([]searchMatch, 0, len(ranges))
 	for _, r := range ranges {
 		a, b := r[0], r[1]
-		for a < b && cells[a].y < 0 {
+		for a < b && text[a] == '\n' {
 			a++
 		}
-		for b > a && cells[b-1].y < 0 {
+		for b > a && text[b-1] == '\n' {
 			b--
 		}
 		if a >= b {
 			continue
 		}
-		start, end := cells[a], cells[b-1]
+		start, okStart := index.cellAt(text, a)
+		end, okEnd := index.cellAt(text, b-1)
+		if !okStart || !okEnd || start.y < 0 || end.y < 0 {
+			continue
+		}
 		if end.x+1 < cols {
 			if ref, ok := term.ScreenCellAt(end.x, end.y); ok && term.CellWide(ref) == vt.WideChar {
 				end.x++
@@ -445,45 +449,127 @@ func compileSearchRegexp(query string, opts SearchOptions) (*regexp.Regexp, erro
 	return regexp.Compile("(?i)" + regexp.QuoteMeta(query))
 }
 
+// searchRow maps one search-text row segment back to its screen row.
+type searchRow struct {
+	start, end int
+	y          int
+	dense      bool // ASCII with single-column runes: col = offset - start
+	runeStart  int
+	runeEnd    int
+}
+
+// searchRune maps a byte offset inside one non-dense row to its cell column.
+type searchRune struct {
+	offset uint32
+	col    int32
+}
+
+// searchIndex is a compressed byte-offset to grid-cell mapping. It stores one
+// record per row for ordinary ASCII, and per-rune columns only for rows with
+// wide or combining characters.
+type searchIndex struct {
+	rows  []searchRow
+	runes []searchRune
+}
+
+// cellAt maps a byte offset in text to its visible grid cell. Newlines between
+// hard-broken rows map to the (-1, -1) separator.
+func (idx *searchIndex) cellAt(text string, off int) (gridCell, bool) {
+	if off < 0 || off >= len(text) || idx == nil {
+		return gridCell{}, false
+	}
+	if text[off] == '\n' {
+		return gridCell{x: -1, y: -1}, true
+	}
+	lo, hi := 0, len(idx.rows)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if idx.rows[mid].start <= off {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	r := idx.rows[lo-1]
+	if off < r.start || off >= r.end {
+		return gridCell{}, false
+	}
+	if r.dense {
+		return gridCell{x: off - r.start, y: r.y}, true
+	}
+	rel := uint32(off - r.start)
+	lo, hi = r.runeStart, r.runeEnd
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if idx.runes[mid].offset <= rel {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == r.runeStart {
+		return gridCell{}, false
+	}
+	return gridCell{x: int(idx.runes[lo-1].col), y: r.y}, true
+}
+
 // buildSearchBuffer builds the searchable text of the active screen and its
-// scrollback along with a per-byte gridCell mapping. Soft-wrapped rows are
-// joined directly; hard-broken rows are separated by '\n' with a sentinel cell
-// (-1, -1). Trailing spaces on non-wrapped rows and trailing empty rows are
-// trimmed to match Terminal.Text.
-func buildSearchBuffer(term *vt.Terminal) (string, []gridCell) {
+// scrollback along with a compact byte-to-cell index. Soft-wrapped rows are
+// joined directly; hard-broken rows are separated by '\n'. Trailing spaces on
+// non-wrapped rows and trailing empty rows are trimmed to match Terminal.Text.
+func buildSearchBuffer(term *vt.Terminal) (string, *searchIndex) {
+	idx := &searchIndex{}
 	total := int(term.Scrollbar().Total)
 	if total <= 0 {
-		return "", nil
+		return "", idx
 	}
-	var b strings.Builder
-	var cells []gridCell
+	var b []byte
+	var runeBuf []rune
+	var colBuf []int
+	var textScratch vt.RowTextScratch
 	for y := range total {
 		_, wrap := term.ScreenRowInfo(y)
-		runes, rowCols := term.ScreenRowText(y)
+		var runes []rune
+		var rowCols []int
+		runes, rowCols = term.ScreenRowTextInto(y, &textScratch, runeBuf, colBuf)
+		runeBuf, colBuf = runes, rowCols
 		end := len(runes)
 		if !wrap {
 			for end > 0 && runes[end-1] == ' ' {
 				end--
 			}
 		}
+		dense := true
 		for i := range end {
-			n, _ := b.WriteRune(runes[i])
-			c := gridCell{x: rowCols[i], y: y}
-			for range n {
-				cells = append(cells, c)
+			if runes[i] >= utf8.RuneSelf || rowCols[i] != i {
+				dense = false
+				break
 			}
 		}
+		start := len(b)
+		runeStart := len(idx.runes)
+		if dense {
+			for i := range end {
+				b = append(b, byte(runes[i]))
+			}
+		} else {
+			for i := range end {
+				offset := len(b) - start
+				b = utf8.AppendRune(b, runes[i])
+				idx.runes = append(idx.runes, searchRune{offset: uint32(offset), col: int32(rowCols[i])})
+			}
+		}
+		if len(b) > start {
+			idx.rows = append(idx.rows, searchRow{start: start, end: len(b), y: y, dense: dense, runeStart: runeStart, runeEnd: len(idx.runes)})
+		}
 		if !wrap && y+1 < total {
-			b.WriteByte('\n')
-			cells = append(cells, gridCell{x: -1, y: -1})
+			b = append(b, '\n')
 		}
 	}
-	text := b.String()
-	trim := len(text)
-	for trim > 0 && text[trim-1] == '\n' {
-		trim--
+	for len(b) > 0 && b[len(b)-1] == '\n' {
+		b = b[:len(b)-1]
 	}
-	return text[:trim], cells[:trim]
+	return string(b), idx
 }
 
 func isWordRune(r rune) bool {

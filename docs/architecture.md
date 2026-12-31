@@ -38,7 +38,7 @@
 
 1. **窗口与绘制**。Gio 的 Windows 后端用纯 Go 的 D3D11 / DXGI syscall 绑定；文本由
    go-text/typesetting shaping。没有 C 头文件、没有 `#cgo`。
-2. **终端仿真**。govt v0.8.3 直接以纯 Go 解释 VT 序列并维护屏幕状态。
+2. **终端仿真**。govt v0.8.7 直接以纯 Go 解释 VT 序列并维护屏幕状态。
 3. **伪终端**。`internal/terminal/internal/pty` 手写 `STARTUPINFOEX`：
    `CreatePseudoConsole(size, inR, outW, 0, &hpc)`、`InitializeProcThreadAttributeList`、
    `UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE)`、`CreateProcess`。
@@ -46,8 +46,9 @@
 
 ## 线程模型
 
-- Gio 的窗口 goroutine 处理事件并调 `gioState.frame`；`frame` 构建整个场景的 op list，
-  末尾用 `InvalidateCmd` 按 `redrawRate`（默认 10 Hz）安排下一帧。
+- Gio 的窗口 goroutine 处理事件并调 `gioState.frame`；`frame` 构建整个场景的 op list。
+  终端通过 `Terminal.SetRedraw` → `Window.Invalidate` 在状态变化时唤醒窗口；空闲不排帧，只有可见闪烁光标在下一次相位边界排帧。
+  终端行按稳定 RowID 缓存 Gio ops，滚动复用、只有 cell 变化的行重建。
 - 每个会话有一个读协程：`proc.Read → Terminal.read → vt.Terminal.Write`，在 `t.mu` 保护下
   更新仿真器状态；`Snapshot` 把视口复制到 `ScreenSnapshot` 后，Gio 在窗口 goroutine 里绘制。
 - App 的标签状态由 `App.mu` 保护。`OnTitle` / `OnExit` 在终端 goroutine 上只改 App 状态，

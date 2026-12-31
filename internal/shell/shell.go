@@ -54,6 +54,12 @@ func (s Shell) String() string {
 	return strings.Join(append([]string{s.Path}, s.Args...), " ")
 }
 
+// For returns the shell at path as discovery would name it, reporting false
+// when it does not exist or is not a program Germ knows how to start.
+func For(path string) (Shell, bool) {
+	return classify(path)
+}
+
 // Lookup returns the shells installed on this machine, best first, one per
 // program.
 //
@@ -172,19 +178,25 @@ func classify(path string) (Shell, bool) {
 		return Shell{}, false
 	}
 	base := strings.ToLower(filepath.Base(path))
+	// POSIX shells usually have no .exe suffix; accept both forms.
+	bare := strings.TrimSuffix(base, ".exe")
 	switch {
-	case strings.HasPrefix(base, "bash") || base == "sh.exe" || base == "zsh.exe" || base == "fish.exe":
+	case strings.HasPrefix(bare, "bash") || bare == "sh" || bare == "zsh" || bare == "fish":
 		if wslStub(path) {
 			// Windows' WSL launcher, which runs nothing without a
 			// distribution: wsl.exe is offered instead.
 			return Shell{}, false
 		}
 		root := msysRootOf(path)
-		if base == "bash.exe" {
+		if bare == "bash" {
 			return newBash(path, root), true
 		}
-		return Shell{Name: strings.TrimSuffix(filepath.Base(path), ".exe"), Kind: KindBash, Path: path,
-			Args: []string{"--login", "-i"}, Env: msysEnv(root), Root: root}, true
+		args := []string{"--login", "-i"}
+		if bare == "sh" {
+			args = []string{"-i"}
+		}
+		return Shell{Name: bare, Kind: KindBash, Path: path,
+			Args: args, Env: msysEnv(root), Root: root}, true
 	case base == "wsl.exe":
 		return Shell{Name: "WSL", Kind: KindWSL, Path: path, Args: []string{"--cd", "~"}}, true
 	case strings.HasPrefix(base, "pwsh"), base == "powershell.exe":
@@ -286,10 +298,20 @@ func gitPrograms() []string {
 func gitRoot(git string) string {
 	dir := filepath.Dir(git)
 	switch strings.ToLower(filepath.Base(dir)) {
-	case "cmd", "bin":
+	case "cmd":
 		root := filepath.Dir(dir)
 		if exists(filepath.Join(root, "bin", "bash.exe")) || exists(filepath.Join(root, "usr", "bin", "bash.exe")) {
 			return root
+		}
+	case "bin":
+		// <root>/bin/git.exe has its bash beside it, but <root>/mingw64/bin/git.exe
+		// needs one more level up: the bash lives in the Git/MSYS2 installation root.
+		for range 2 {
+			root := filepath.Dir(dir)
+			if exists(filepath.Join(root, "bin", "bash.exe")) || exists(filepath.Join(root, "usr", "bin", "bash.exe")) {
+				return root
+			}
+			dir = root
 		}
 	case "mingw64", "mingw32", "ucrt64", "clang64":
 		root := filepath.Dir(dir)

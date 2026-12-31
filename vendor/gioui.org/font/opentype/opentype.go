@@ -108,6 +108,12 @@ func (f Face) Face() *fontapi.Face {
 	return fontapi.NewFace(f.face)
 }
 
+// SetGlyphCacheKey routes this face's decoded glyphs through the shared
+// cache namespace key. Call it before the face is handed to a shaper.
+func (f Face) SetGlyphCacheKey(key string) {
+	f.face.SetGlyphCacheKey(key)
+}
+
 // FontFace returns a text.Font with populated font metadata for the
 // font.
 // BUG(whereswaldon): the only Variant that can be detected automatically is

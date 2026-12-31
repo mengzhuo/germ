@@ -58,11 +58,43 @@ func (v ReadView) HistoryLen() int { return v.t.screen.lockedHistoryLen() }
 func (v ReadView) HistoryRow(row int) RowView { return v.t.screen.lockedHistoryRow(row) }
 
 // HistoryRowRef returns one history row as a borrowed view valid only while
-// the read-view lease is held.
+// the read-view lease is held. Scrollback rows are decoded into the bounded
+// decode cache; visible-screen cells alias the live grid.
 func (v ReadView) HistoryRowRef(row int) RowView { return v.t.screen.lockedHistoryRowRef(row) }
+
+// HistoryRowInto returns one history row, decoding a scrollback row into dst
+// (growing and returning a replacement when its capacity is too small). The
+// returned cells are valid only for the current read-view lease and until the
+// next call that reuses the same scratch: for a cold row they usually alias
+// dst; for a visible row they alias the live grid. Reuse the returned scratch
+// slice for the next call to avoid an allocation per row.
+func (v ReadView) HistoryRowInto(row int, dst []Cell) (RowView, []Cell) {
+	s := v.t.screen
+	if row < 0 || row >= s.lockedHistoryLen() {
+		return RowView{}, dst
+	}
+	if row < s.scrollback.Len() {
+		r := decodeHistoryRowInto(&s.scrollback.log, row, dst)
+		return RowView{
+			Cells: r.Cells, ID: r.ID, Gen: r.Gen, Wrapped: r.Wrapped,
+			Styled: r.Styled, Prompt: r.Prompt,
+		}, r.Cells
+	}
+	r := s.lines[row-s.scrollback.Len()]
+	return RowView{
+		Cells: r.Cells, ID: r.ID, Gen: r.Gen, Wrapped: r.Wrapped,
+		Styled: r.Styled, Prompt: r.Prompt,
+	}, dst
+}
 
 // RowID returns the logical line ID of a history row.
 func (v ReadView) RowID(row int) uint64 { return v.t.screen.lockedHistoryRowID(row) }
+
+// HistoryRowLen returns the column count of a history row without decoding it.
+func (v ReadView) HistoryRowLen(row int) int { return v.t.lockedHistoryRowLen(row) }
+
+// HistoryRowWrapped reports soft-wrap metadata without decoding the row.
+func (v ReadView) HistoryRowWrapped(row int) bool { return v.t.lockedHistoryRowWrapped(row) }
 
 // Size returns the terminal size in cells.
 func (v ReadView) Size() (cols, rows int) { return v.t.cols, v.t.rows }
@@ -96,3 +128,18 @@ func (v ReadView) CursorColor() Color { return v.t.cursorColor }
 
 // Hyperlinks returns the immutable hyperlink table.
 func (v ReadView) Hyperlinks() map[uint32]string { return v.t.lockedHyperlinks() }
+
+// HyperlinkURI returns the URI for one link id while the read lease is held.
+func (v ReadView) HyperlinkURI(id uint32) string { return v.t.lockedHyperlinkURI(id) }
+
+// CachedHyperlinks returns the current immutable id-to-URI snapshot if one is
+// already built, without triggering a build. It returns nil when no snapshot
+// is cached. Call Hyperlinks to build the full snapshot on demand.
+func (v ReadView) CachedHyperlinks() map[uint32]string {
+	v.t.linkSnapMu.Lock()
+	defer v.t.linkSnapMu.Unlock()
+	return v.t.hyperlinks
+}
+
+// HyperlinkCount returns the number of live hyperlink slots.
+func (v ReadView) HyperlinkCount() int { return v.t.linkCount }

@@ -5,6 +5,195 @@
 遵守 [go-performance-skills](https://github.com/mengzhuo/go-performance-skills) 的三条铁律：
 先问要不要做、不测量不优化、标准库优先。**下面每个数字都有出处；没测过的项明确标成「未测」。**
 
+## 2026-12-28：Gio 文字轮廓缓存的字节预算
+
+**症状**：用户正在运行的 `germ.exe`（12/25 19:25 构建，`govt v0.8.6`）跑了约 3 天后，`Get-Process` 报
+`WorkingSet64=335,638,528`、`PrivateMemorySize64=415,707,136`。该进程在取 profile 前已退出，所以下面的数字来自
+同一台机器上按当前源码重建的 headless 复现，不是那次进程的堆快照。
+
+**复现**：`internal/app` 的一次性测试（未提交），`uipreview` 构建标签，headless D3D11 1180×760；配置与用户相同：
+AdwaitaMono Nerd Font Mono 14、10,000 行回滚、单标签；终端 120×36，先灌满 10,000 行彩色历史，然后每帧整屏
+重写 36 行带 CJK 的彩色 TUI，连跑 3,000 帧（能跑多快跑多快，不是 60 Hz）。每次采样前 `runtime.GC()`；
+WorkingSet/峰值/PagefileUsage 用 `K32GetProcessMemoryInfo`（与 `Get-Process` 同口径）。
+
+| 3,000 帧后 | 基线 | 字节预算后 |
+| --- | ---: | ---: |
+| `heap_alloc` | 59.0 MB | 28.6 MB |
+| `heap_sys` | 143.6 MB | 107.6 MB |
+| `heap_idle` / `heap_released` | 77.3 / 15.0 MB | 74.4 / 42.5 MB |
+| Working Set（稳态） | 244.5 MB | 181.0 MB |
+| 峰值 Working Set | 255.0 MB | 207.6 MB |
+| PagefileUsage（提交量） | 337.1 MB | 281.6 MB |
+| `num_gc` | 578 | 1271 |
+| 3,000 帧墙钟 | 38.5 s | 43.0 s |
+
+基线在 5 帧时 WS 已 197.3 MB、100 帧 240.2 MB；预算后 5 帧 171.9 MB、100 帧 182.8 MB，之后基本持平。
+
+**证据**：基线收尾的 `inuse_space` 采样（pprof 合计 69.25 MB）里，`gioui.org/internal/ops.WriteMulti` 占
+**35.70 MB（51.56%）**；调用链是 `gioState.gioRecordRow → material.Label.Layout → text.Shaper.Shape →
+clip.Path.Quad/Line → ops.WriteMulti`。它属于 Gio 的 `text.pathCache`：1024 个槽的直接映射缓存，键是一整段
+已排版文字的 glyph 列表，值是 `clip.PathSpec` 指向的 `op.Ops`（整行字形的矢量轮廓）。槽数有上限，**每个槽的字节数没有上限**；
+一帧改一屏时缓存很快被 1024 段不同的长行填满，每段几十 KB。`gpu.drawOps.writeVertCache` 另有 10.07 MB，是当前帧
+顶点数据的高水位（复测随预算降到 10.31 MB，说明它不是这次改动的目标）。VT 回滚与字体解析在 profile 里都只有 MB 级：
+`historylog.appendRecord`/`pushLine` 合计约 2.5 MB，字体相关表约 6 MB。
+
+**改动**（vendored Gio）：`internal/ops` 的 `PC.Diff`、`op.CallOp.EncodedSize`、`clip.PathSpec.EncodedSize` 暴露
+已编码操作字节数；`text.glyphLRU` 增加 `weight`/`budget`/`used`，`Put` 在同一槽被替换时不重复计费，超过预算时清空
+整张直接映射表（它没有可用的新旧顺序，未命中只是重算派生值），单个值大于预算则不缓存。`text.Shaper.init` 给路径缓存
+设 8 MiB、位图 glyph 缓存设 4 MiB；layoutCache 仍保持 1024 槽（profile 中不到 1 MB）。已记录进其他 `op.Ops` 的
+`CallOp` 会通过自己的引用保住旧的 `pathOps`，清缓存不会让已录制的帧悬空。新增单元测试
+`vendor/gioui.org/text/lru_budget_test.go` 覆盖替换、增长、超限清空与超大单值。
+
+代价是活堆变小后 GOGC 按比例更早触发 GC：这份每帧整屏改写的合成负载里 GC 次数约 2.2 倍、墙钟 +12%；
+真实帧率下的 CPU 开销**未测**。
+
+**验证**：
+
+```sh
+go test gioui.org/text -run TestGlyphLRUByteBudget -v -count=1
+go test ./...
+go vet ./...
+go test -tags uipreview ./internal/app -count=1
+```
+
+全部通过；另以当前源码构建 `.tmp/germ-memfix.exe`，`-lib` 报 `govt v0.8.7 (pure Go)`，`-selfcheck` 退出码 0，
+`go list -deps .` 中没有 `runtime/cgo`。
+
+**真实窗口复测（同日 10:53 构建，修复已包含）**：用户重建并启动了 `germ.exe`（PID 36704，10:53:38，窗口标题
+`Germ — tmux`）。启动约 2 分钟后连续采样 40 秒（2 秒间隔，未用 `-memprofile`）：
+
+| 指标 | 40 秒采样范围 |
+| --- | ---: |
+| Working Set | 179.5–187.9 MiB |
+| PrivateMemorySize | 259.9–290.7 MiB |
+| GPU Dedicated Usage | 51.4–55.2 MiB |
+| GPU Shared Usage | 10.8–13.6 MiB |
+| GPU Local Usage | 66.3–66.4 MiB |
+| GPU Total Committed | 66.1–73.0 MiB |
+
+采样期间 tmux 持续活动（进程 CPU 累计时间每秒约增 0.2 秒），Working Set 在区间内起伏，没有继续上涨；
+与上表修复后的 headless 结果（稳态 Working Set 181 MB、活堆 28.6 MB、提交 281.6 MB）同量级。GPU 数字来自 `Get-Counter` 的
+`\GPU Process Memory(pid_36704_...)\*` 实例。
+
+**带 `-memprofile` 的真实窗口复测（同日 11:20 启动，PID 34812）**：用户在 11:20 以
+`.\germ.exe -memprofile .tmp\germ-heap.pprof` 重新启动（窗口标题仍为 `Germ — tmux`）；11:37–11:39 读取
+`.stats` 与 pprof：
+
+| 指标 | 值 |
+| --- | ---: |
+| `heap_alloc` | 45.5–46.9 MiB（45 秒内 45.6–45.9） |
+| `heap_sys` / `heap_idle` / `heap_released` | 95.4 / 36.3–38.1 / 12.7–14.0 MiB |
+| `next_gc` | 88.3–90.7 MiB |
+| `num_gc` / `gc_cpu_fraction` | 259→275 / 约 0.00011 |
+| Working Set / 峰值 | 161.8–163.1 / 174.1 MiB |
+| Working Set - Private（任务管理器「内存」） | 119.6 MiB |
+| Private Bytes（提交量） | 234.3–240.3 MiB |
+| 句柄 | 660，45 秒内不变 |
+
+45 秒内 `heap_alloc` 与 Working Set 持平，两次 pprof 的 `inuse_space` 差只有 0.17 MB。
+`inuse_space` 合计约 49 MB（采样）：`ops.WriteMulti`（`Shaper.Shape` 的文字轮廓）13.75 MB 最大，
+`gpu.drawOps.writeVertCache` 10.31 MB，字体解析各项合计约 9 MB，`govt` 行/快照约 4 MB。
+轮廓缓存的 8 MiB 预算按编码后的长度计，`op.Ops` 切片的容量余量使实际背衬可高于 8 MiB。
+同期 GPU 计数器：Dedicated 44.5 MiB、Shared 10.0 MiB、Local 44.5 MiB、Total Committed 55.5 MiB。
+**仍未完全确认**：旧的 12/25 二进制进程在分析期间退出，只留下 `WorkingSet64=335,638,528` B（约 320.1 MiB）、
+`PrivateMemorySize64=415,707,136` B（约 396.4 MiB），没有它的 profile。10:53 启动的 PID 36704 没有带
+`-memprofile`；11:20 启动的 PID 34812 的 Go 堆/GC 数据已在上表。D3D11/DXGI 内部构成和真实帧率下的 CPU 开销仍未
+拆开测量。可以确定的是：shader 与输出面固定，并不代表整进程内存固定；这次找到的是随内容增长、每次整屏刷新
+都会被填满的文字轮廓缓存，外层还有 Go 运行时的 GC 余量、文字/顶点缓存和 D3D11 的驱动/显存计数。
+当前 GC CPU 占比只有约 0.01%，若继续压低内存，可调的下一项是 GOGC/软上限（会换取更频繁的 GC）以及让轮廓
+预算覆盖切片容量；都需要单独复测。
+### 同日后续：文字解码、路径缓存与索引优化（15:xx）
+
+**起点（2 小时真实窗口 profile）**：11:20–13:13 的 PID 34812 累计分配 11.21 GB，其中每 5 秒写 heap profile 的
+`runtime/pprof.writeHeapInternal` 约 2.38 GB。剔除采样工具后约 8.83 GB：`text.Shaper.Shape` 3.40 GB（38.5%）、
+`text.Shaper.Bitmaps` 1.17 GB（13.3%）、`gpu` 的 `stroke.StrokePathCommands` 3.63 GB（41.2%），合计约 93%。
+同期活堆最终只有约 28–29 MB，所以这些是重复分配，不是常驻泄漏。注意：该进程同时每 5 秒强制 GC 写 profile，
+因此 alloc_space 不是纯生产 CPU 记录。
+
+**改动**：
+
+- `text.Shaper.ShapeWithBitmaps`：一次 `GlyphData` 解码同时生成轮廓路径和 bitmap ops；Label 改为调用它，
+  不再先 `Shape` 再 `Bitmaps` 把每个 glyph 解码两遍。轮廓字体的 bitmap 结果为空时不生成空 macro。
+- `text.glyphDataCache`：按 `GlyphID`（face/ppem/gid）缓存解码后的 `GlyphData`，直接映射 2048 槽，4 MiB 字节
+  预算；命中置 hot 位，超预算时用 CLOCK 淘汰冷项。它消除了每行每帧重复的 `getPointsForGlyphRec` 和
+  `buildSegments`。
+- 字节权重改为 `op.Ops` 的实际背衬容量（`CallOp.EncodedCapacity` / `PathSpec.EncodedCapacity`），不再只按
+  已用长度计；`glyphLRU` 的超预算处理从清空整张直接映射表改成按字节权重的 CLOCK（命中置位，第二圈才淘汰），
+  并保证插入超大值不会挤掉原槽。
+- `op.Ops.Grow` + `shaperImpl.estimateOutlineBytes`：路径 op 缓冲区按缓存字形 segment 数预估总字节，一次
+  预留到位，避免每个 `Quad/Line` 的 append 增长；权重同步按预留后的容量计。
+- GPU `pathCache` 改为内容寻址：`opKey` 增加 `pathContent/pathHash`，从编码后的 `TypePath` 取 clip 路径哈希，
+  与 strokeWidth、outline、transform 一起作为 key；`opCache` 改用 `opKey.equal`。主 `op.Ops` 每帧 Reset 会递增
+  version，旧的 op 身份键永远 miss；内容键让每帧重录但几何不变的顶栏描边路径复用已三角化的 `pathData`。
+- 顶栏图标 paint ops 缓存（`internal/app/gio_iconcache.go`）：按 kind/rect/color/width/up 记录稳定的 `op.CallOp`，
+  上限 128 项；clickable 和 `ActionInputOp` 仍每帧注册。row cache 改为 `rowIndex`（开放寻址语义的 map）按
+  `gioRowKey` 直接定位，`gioAcquireRowSlot` 只在复用槽时更新索引；新增 `TestGioRowCacheIndexStaysConsistent`。
+
+**基准**：新增 `BenchmarkGioTUIUpdate`（`internal/app/gio_tui_bench_test.go`，`uipreview` headless D3D11，1180×760，
+`previewState`；每帧把 36 行整屏改写成带 CJK 的彩色 TUI，300 次 ×3 轮，同机同负载）：
+
+| 阶段 | ns/op | B/op | allocs/op |
+| --- | ---: | ---: | ---: |
+| 基线 | 10.19–10.70 ms | 6.61–7.29 MB | 10,415–11,384 |
+| `ShapeWithBitmaps` 合并 | 10.29–10.57 ms | 5.01–5.24 MB | 7,059–7,204 |
+| `glyphDataCache` + CLOCK/容量权重 | 8.40–8.72 ms | 2.69–2.94 MB | 2,390–2,465 |
+| GPU pathCache 内容寻址 | 8.06–8.62 ms | 2.62–2.85 MB | 2,108–2,332 |
+| 顶栏图标 ops 缓存 + rowIndex | 8.12–8.42 ms | 2.77–3.06 MB | 2,200–2,328 |
+| `op.Ops.Grow` 预估预分配 | **7.54–7.65 ms** | **0.97–0.99 MB** | **1,673–1,733** |
+
+最终相对基线：耗时约 **−26%～−29%**，分配字节约 **−85%～−87%**，分配次数约 **−83%～−85%**。中间“图标缓存 + rowIndex”
+这一行的 B/op 比上一行高是运行噪声，不能单独归因于这两项；它们保留是因为结构上消除了每帧重录的图标路径和行查询的
+线性扫描，但该合成负载看不出稳定收益。分配数字不是 CPU 时间：尚未用 `-profile` 取这组改动后的真实窗口 CPU profile。
+
+**剩余**：收尾时 `BenchmarkGioTUIUpdate` 的 300 轮 alloc_space 约 492 MB，其中 `ops.Grow` 约 219 MB（44.6%）、
+`HarfbuzzShaper.shape` 累计约 85 MB、`toGioGlyphs` 约 51 MB。`Grow` 是每帧改写的每行文字仍需重新编码的轮廓路径；
+继续大幅减少需要把终端文字从“每行整段矢量路径”改为字形级缓存绘制或字形图集。后者需要自定义 Gio GPU op/shader
+与纯 Go 光栅器，本轮**未实现**；当前 Gio 的 material 纹理 shader 不支持纹理着色，直接按 glyph 建纹理又会变成每字一次
+绘制（`gpu.drawOps` 的每个 `imageOp` 发一次 DrawArrays），预计得不偿失。也试过把长文本段按空白/24 列切成小块再送
+同一路径缓存：PASS，基准 7.06–7.61 ms/op、0.93–1.01 MB/op、1786–1900 allocs/op，分配与分配次数没有稳定收益
+（次数反而高于切块前），并可能改变跨块的 shaping，已回退。
+
+**验证**：`go test gioui.org/text`、`go test gioui.org/gpu`、`go test ./...`、`go vet ./...`、
+`go test -tags uipreview ./internal/app -count=1` 通过。headless `TestUIPreview` 连续两次输出确定；
+`terminal-dark/light`、空状态、菜单等 14 张与 12/25 旧图的 SHA-256 相同。6 张设置页与旧图有 46–272 像素差，
+差异簇在版本号/滚动条/设置项所在的小区域（旧图生成于 12/25 15:05，早于 govt v0.8.7 与设置项更新）；
+未能在不改动前源码的前提下对每张图逐像素归因。真实窗口运行内存/CPU 未用本轮二进制复测；用户当前进程仍是旧构建。
+## 2026-12-25：事件驱动的行级绘制缓存
+
+**旧路径**：`gioState.frame` 每帧都 `Execute(op.InvalidateCmd{At: now+1/RedrawRate})`，空闲也按默认 60 Hz 跑帧；`drawTerminal` 每帧重写整屏 Snapshot，并对全部 120×40 个 cell 重新建 run、`material.Label` 和 Gio ops。底层 RenderState 的 dirty 信息从未被 Gio 消费。
+
+**新路径**：
+
+- `Terminal.SetRedraw` 把终端的 redraw 需求接到 `gio.Window.Invalidate`；终端的输出、滚动、选择、输入等状态改变才唤醒窗口。帧尾不再无条件排下一帧；只有可见闪烁光标会在下一个 530 ms 相位边界排一次帧。
+- `ScreenSnapshot.RowKeys` 带 govt 的稳定 RowID。Gio 按 RowID（wrap 段另加 part）缓存每行独立的 `op.Ops` 与 `CallOp`，缓存坐标相对行原点，帧内只用 `op.Offset` + `CallOp.Add` 重放。滚动时同一行的 ops 复用，只重建新露出的行。
+- 每行缓存保存行 cell 副本，`slices.Equal` 才算命中；光标移动会推高 govt 的 Row.Gen 但不改变 cell，所以缓存键不能用 Gen。字体、配色/palette、字号度量或窗口尺寸变化会清空全部行缓存；仅选择变化或单 cell 输出只重建受影响行。
+- 行缓存用固定长度的 `rowRing`（`max(8, 2×rows)` 个槽位）替代 map：按 RowID+Cell 内容命中，未命中时由环形游标找本帧未占用的槽位（跳过本帧已引用的 `op.Ops`），同 RowID 内容变化的旧槽优先复用。槽位地址稳定保证 `CallOp` 有效；不建 map、不每帧 delete，也不会随长会话增长。`TestGioRowRingStaysBounded` 连续 80 帧滚动后 ring 长度保持不变。
+
+**验证**（`go test -tags uipreview ./internal/app -run TestGioRowCacheIncremental -count=1 -v`，真实 D3D11 headless）：内容不变连跑 2 帧，重建 0 行、复用 2×Rows 行；只移动光标重建 0 行；改一个 cell 重建 1 行；滚动一行最多重建新露出的 1 行。`TestGioTerminalOutputWakesWindow` 验证 Feed 会调用 wake 且光标闪烁会排下一帧。全量 `go test ./...`、`go vet ./...`、`go test -tags uipreview ./internal/app`、`go test -tags uipreview ./internal/app -run TestUIPreview` 通过。
+
+**基准**（`BenchmarkGioSoak`，同一 headless 窗口、同一不变化画面，`-count=3`）：改造前 74.5 KB/op、375 allocs/op、约 1.26 ms/op；改造后 67.3 KB/op、318 allocs/op、约 1.02 ms/op。这个基准强制每轮都调用 frame（所以仍包含 Gio 窗口 chrome 的圆角描边分配），不能代表事件驱动后的空闲帧数；空闲时不再排帧是结构性变化，未用真实窗口 Working Set 测。
+
+**光标 hold 复活**：Gio 迁移后 `Terminal.cursorHold` 只 armed 了计时器，Snapshot 却从未消费它，导致 ConPTY 分段同步帧在帧尾位置闪一下。现在 Terminal 保存 `shownCursor`（上一次稳定的可见光标），Snapshot 在 `cursorHold` 时复用旧位置，没有稳定光标则隐藏；非 hold 才更新 shownCursor。`TestSnapshotCursorHoldKeepsShownPosition` 和 `TestSnapshotCursorHoldWithoutStableCursorIsHidden` 通过真实 2026 sync + ?25l/?25h toggle 顺序验证。另外，2026 同步输出里 btop 这类程序会移动光标但不切换光标显隐，旧条件不会 armed hold；现在 write 比较写前后的光标位置，sync mode 中的光标移动也进入 hold，sync 结束时续期。`TestSnapshotCursorHoldCoversSynchronizedCursorMove` / `TestSnapshotCursorHoldSynchronizedMoveAcrossWrites` 验证同步帧移动（单次或跨写入）期间仍显示上一个稳定输入位置，显隐切换后才释放。
+
+**清理**：`RedrawRate` 与旧 NSGo 窗口遗留的 `FrameRate` 都已没有消费者，已从 config 类型/default/Normalize、设置 UI、消息、翻译和现行 README 字段表删除。旧 JSON 中的未知字段由 `json.Unmarshal` 忽略，升级不受影响。
+
+**字体映射 ring**：原来的 `gioFontViews sync.Map` 按已访问字体路径永久保留 mmap。现在换成 `gioFontViewCache`：固定 8 槽 ring + 每槽 `refs`，`gioAcquireFontLease` 返回 lease，`gioFontFacesFor` 把本次 shaper 的 leases 交给 `gioState`；重建 shaper 时先 acquire 新 leases、换上新 Shaper，再 Release 旧 leases。槽满且全部仍被引用时退回 `os.ReadFile` 的堆拷贝（可 GC）；只有 `refs==0` 的槽位才 `UnmapViewOfFile` 供环形游标复用。`TestGioFontViewRingIsBounded` 验证 8 槽引用计数、pinned fallback、释放后复用和 unmap；`TestGioAcquireFontLeaseSharesView` 验证同一路径共享映射、lease 持有期间 GC 不失效。`go test ./...`、`go vet ./...`、headless uipreview 通过；没有用真实窗口 Working Set 复测。
+
+**按需字形缓存**：go-text 的 `lazyGlyf` 原来每个 Font 实例各自 2048 槽、shaper 重建即丢。现在 `Font.SetGlyphCacheKey` 在 app 的真实字体加载路径给字体注册 `path#faceIndex` 命名空间；`sharedGlyphFont.index` 是一张按 gid 直接索引的 `[]int32`（值=ring 槽位+1，0=miss），**glyph 命中路径没有 map 哈希，也不走前缀树**。共享槽是 16384 项 ring；miss 时才用 `loca` 从 mmap 的 glyf 字节解这一个 glyph 并放入槽位，淘汰时把旧 font.index[gid] 清零。`gioState.fontConfig` 比较完整的 `config.Font`（family/size/italic/letterSpacing/lineSpacing），任一项变化时调用 `fontapi.ClearGlyphCache()`（先清零所有旧索引，再丢 slots/fonts）、重建 shaper 与 leases，并清空行缓存——即整个缓存重建。`TestSharedGlyphCacheAcrossFonts` 验证同一 key 的第二个 Font（清空 loca 后）仍命中 shared glyph，`ClearGlyphCache` 后 miss；`TestSharedGlyphCacheRingIsBounded` 验证 16384 槽淘汰和旧索引清零。
+
+仍保留的限制：`ParseCollection` 仍会 eager 解析每个候选字体的 cmap/hmtx/GSUB 等表，所以这层只让 **decoded glyph outlines** 真正按需/跨 shaper 复用；要连表本身也只在缺字时读，需要继续把 `font.Font` 的表访问抽象成 virtual face（下一步）。
+
+**其余状态 map 清理**：`RenderState.styleIDs` 从 `map[govt.Style]uint16` 改为小 slice 线性查；`Terminal.modes/defaultMode` 从两个 `map[Mode]bool` 改为小 slice of `{mode,on}`，Reset 复用底层数组；`specialKeys` 变 switch；`keyRune` 每次按键构造的 `map[Key]rune` 字面量变 switch；US-shift 表从 map 变 21 项 slice；Mirror 的 styles 临时 map 与 cursor shape map 字面量也改为 slice/switch。设置面板按控件 ID 的 widget 字典、MCP conns、静态键名表等仍是 map——它们是真正按 string 键查表的字典，不属于用错结构。
+
+**vendor map 清理**：`gioui.org/gpu` 的 `opCache.index map[opKey]int` 改为开放寻址扁平表（`[]int32`，0 空/-1 tombstone/正值 cache+1），新增 `ops.Key.Hash()`；77% 负载 rehash，frame 清 key 同步删 index。`gioui.org/text` 的 `layoutCache/pathCache/bitmapShapeCache` 从 map+链表 LRU 改 1024 槽 direct-mapped hash cache（冲突只 miss 重算）。go-text `shaping.fontLRU`（≤32）改有序槽位数组、`fontscan.runeLRU`（4096）改 direct-mapped 槽位并复用 families slice、`gotext.faceToIndex` 改小 slice。对应测试：`gioui.org/gpu TestOpCacheFlatIndex`、`go-text/typesetting/shaping TestFontLRU`、`fontscan TestRuneLRUDirectMapped`；全量测试/vet 通过。`BenchmarkGioSoak` 改前 67.3 KB/op、318 allocs/op、约 1.02 ms；改后同量级（约 67.3 KB/op、318 allocs、1.02 ms），稳态 pathCache 命中的 soak 看不出这项收益，但不再每帧做 runtime map 查找。
+
+
+## 2026-12-25：govt v0.8.7
+
+govt 升级到 **v0.8.7**（上游提交 `a34e5d7` / release `e829e48`，紧跟 v0.8.6 的 `7fb65d3`）。该版把 `mode.Values` 的三个 map 改为按 mode 表的 bitset（未知 mode 走 lazy overflow map），`ModeFromInt`/`DefaultConfigurable` 改 direct index；OSC 8 link id 改用可复用 slot slice，新增链接不再复制整张 hyperlinks 快照 map，prune 复用 buffer；render 捕获只从可见行引用构建链接快照。
+
+Germ 同步更新 `go.mod`、vendor（411 个 .go 文件逐一哈希一致）、`vendor/modules.txt`、`internal/app/about.go`。验证：Germ 全量 `go test ./...` / `go vet ./...` / uipreview 通过；vt 仓库 `go test ./...` 全绿；`.tmp/germ-v087.exe -lib` 输出 `govt v0.8.7 (pure Go)`，`-selfcheck` 通过。
+
 ## 已测
 
 | 指标 | 值 | 怎么测的 |
@@ -34,6 +223,113 @@ $ ./germ.exe -selfcheck
 
 76 ms 这个数字包含：写管道、ConPTY 转发、bash 执行 `echo`、回显、VT 解析、下一次绘制。
 它不是终端「渲染延迟」的纯净度量（没有单独插桩 Direct2D 帧），只说明交互手感这个量级没有问题。
+
+## 2026-12-24：govt v0.8.4 连续历史日志
+
+govt 已升级到 **v0.8.4**（`go.mod`、`vendor/modules.txt`、`internal/app/about.go` 同步）。回滚区改为 64 KiB 分块 UTF-8 文本日志 + 行偏移元数据 + 样式/字素游程，并配有界解码缓存；活动视口仍使用 Cell。编码后立即回收当前行切片，清空/重填和稳态滚动分配为 0。
+
+同一台机器（Windows amd64、Intel Xeon Gold 6240、Go 1.27.5）以 120×40、MaxScrollback=N、`full-GC - released-GC` 口径复测：
+
+| 内容 | v0.8.3 / 10000 行 | v0.8.4 / 10000 行 |
+| --- | ---: | ---: |
+| 短 ASCII | 47.224 MiB | 2.554 MiB |
+| 满宽 ASCII | 47.224 MiB | 3.680 MiB |
+| 富样式 | 47.224 MiB | 8.407 MiB |
+| CJK | 47.224 MiB | 4.243 MiB |
+
+验证：`go test ./...`、`go vet ./...`、`go test -tags purego ./...`、`go test github.com/mengzhuo/govt{,/render,/search,/selection,/internal/historylog}`、`build.cmd`、`germ.exe -lib`（govt v0.8.4）、`germ.exe -selfcheck` 全部通过。govt 上游提交 `3c9e96a`、`15069f3`（release: v0.8.4），未推送远程。
+
+## 2026-12-24：govt v0.8.6 读取路径
+
+govt 升级到 **v0.8.6**（上游提交 `7fb65d3` / release `b274b0e`）。该版把历史元数据读取、文本/单 cell 读取、搜索、selection、render 和 reflow 的 dense 行解码改为直接读压缩日志或复用 scratch，并修复 decode cache 并发写。Germ 同步更新 `go.mod`、vendor（407 个源码文件逐一校验一致）、`vendor/modules.txt`、`internal/app/about.go`。
+
+Germ 适配层同时接上 v0.8.6 的新接口：`ScreenRowTextInto` 用 `ReadView.HistoryRowInto` 复用 `govt.Cell` scratch；`ScreenRowInfo` 用 `RowPrompt` / `HistoryRowWrapped` 读元数据，不再解码整行。
+
+| 基准 | v0.8.4 | v0.8.6 |
+| --- | ---: | ---: |
+| Terminal.Text / 2,000 行软换行 | 11.5 MB/op、约 12 ms | 1.69 MB/op、约 3 ms |
+| Terminal.Text / 2,000 行普通行 | 9.57 MB/op | 18.9 KB/op |
+| SearchBuffer / ASCII 2,000 行 | 11.5 MB/op、3,976 allocs | 1.70 MB/op、62 allocs |
+| SearchBuffer / CJK 1,000 行 | 8.63 MB/op、2,003 allocs | 3.78 MB/op、89 allocs |
+
+10,000 行 retained：短 ASCII 2.554→1.696 MiB、满宽 ASCII 3.680→2.822 MiB、CJK 4.243→3.783 MiB、富样式 8.407→7.948 MiB（`tools/gbench TestScrollbackRetained`，`-count=1 -v`，Windows amd64、Go 1.27.5）。
+
+`go test -count=1 -p=1 ./...`、`go vet ./...`、`git diff --check` 通过。真实窗口 Working Set 未测。
+
+## 2026-12-24：OSC 133 有界降级、Terminal.Text 与搜索索引
+
+三项均为 Germ 自有适配层修复，没有修改 govt。
+
+- **OSC 133 无界 pending**：未终止的 OSC 133 以前在 `oscPending` 中持续增长，且每次写入全量拼接。现在每 64 KiB 分块处理，pending 上限 64 KiB；超限后把 pending 写回 govt 并发 CAN 静默取消，既不触发语义事件，也不留下 govt 的 OSC 缓冲。实测 16 MiB 未终止输出以前让 pending 增长到 16,384,007 B、堆增 16.95 MiB、耗时 36.8 s；修复后每 4 KiB 约 8.7–8.9 µs、0 allocs/op，回归测试确认堆增长有界且后续有效 OSC 133 仍正常触发。
+- **Terminal.Text 平方复制**：改为 `[]byte` 线性累积，按 `row.Wrapped` 在逻辑行边界原位裁尾空格，最后一次性转字符串；不再每行 `+=` 或先构造行字符串数组。2,000 行软换行基线 257.5 MB/op、约 360 ms → 11.5 MB/op、约 12 ms。剩余 B/op 主要来自 govt v0.8.4 的 `HistoryRowText` 仍逐行解码 dense cells，属于 govt 侧限制，本轮不改。
+- **搜索索引按字节建对象**：`buildSearchBuffer` 以前每个 UTF-8 字节存一个 16 B `gridCell`，现在按行存偏移；普通 ASCII 行直接由字节偏移算列，只有宽字符/组合字素等不规则行才存 per-rune 列映射。另加 `ScreenRowTextInto` 复用逐行 `[]rune`/`[]int` scratch。ASCII 2,000 行：39.7 MB/op、33,991 allocs → 11.5 MB/op、3,976 allocs；CJK 1,000 行：21.5 MB/op、14,988 allocs → 8.6 MB/op、2,003 allocs。剩余仍是 govt 行解码成本。
+
+新增基准：`BenchmarkTerminalText`、`BenchmarkBuildSearchBuffer`、`BenchmarkWriteSemanticUnterminated`；新增映射/换行/OSC 回归测试。`go test -count=1 -p=1 ./...`、`go vet ./...`、`git diff --check` 通过；真实窗口 Working Set 未测。
+
+## 2026-12-23：Gio 快照分配与样式表生命周期
+
+**范围**：这轮降低的是每帧分配、RGB 样式表的保留和缩屏后的旧快照容量；没有减少回滚行数，也没有加
+`GOMEMLIMIT`。真实窗口的 Working Set / Private Bytes / GPU-driver 内存**未测**，不能把下面的分配降幅直接当成
+任务管理器降幅。
+
+**基线与复测**：Windows amd64、Intel Xeon Gold 6240、Go 1.27.5，headless `pipe Conn + Terminal.Feed`，
+120×40 个非空单元格。每项 `-count=10`；下列均为 10 次范围。基线 profile 的 `alloc_space` 中
+`RenderState.RowCells` 占 79.92%、`Terminal.Snapshot` 占 18.62%。
+
+| 基准 | 基线 | 改后 | 分配变化 |
+| --- | ---: | ---: | ---: |
+| Snapshot / SharedStyle | 640–711 µs；101,449–101,470 B/op；4,840 allocs/op | 374–425 µs；59–71 B/op；**0 allocs/op** | 行转换和 ASCII 字符串分配消除 |
+| Snapshot / UniqueStyles | 712–741 µs；101,446–101,458 B/op；4,840 allocs/op | 371–391 µs；59–70 B/op；**0 allocs/op** | 不再为 Gio 快照建立样式 ID 表 |
+| 120-cell 同样式 run | 7.42–7.93 µs；8,032 B/op；119 allocs/op | 1.81–1.92 µs；128 B/op；1 alloc/op | 二次拼接改为一次 `Grow` + 线性写入 |
+
+`0 allocs/op` 下仍有约 60–70 B/op 的读数属于测试进程记账噪声量级，不据此宣称还有快照堆分配。
+
+复现命令：
+
+```sh
+go test ./internal/terminal -run '^$' -bench '^BenchmarkTerminalSnapshot$' -benchmem -count=10
+go test ./internal/app -run '^$' -bench '^BenchmarkGioCellRun$' -benchmem -count=10
+```
+
+**改动**：
+
+- `RenderState.NextRow` 绑定当前 raw row，新增 `CellWide`；`Terminal.Snapshot` 直接读取文本、样式和宽度，
+  不再为每行构造 Mirror 专用的 `[]Cell`。Mirror 仍走 `RowCells`，SGR 去重语义不变。
+- 单 rune 的可打印 ASCII（32–126）使用进程内共享不可变字符串；非 ASCII、DEL 和组合字素仍按原路径转换。
+- `RowCells` 在转换一行前 `clear(styleIDs)`。样式 ID 只需在 `readLine` 的单行内稳定，不再跨行/跨帧积累；
+  Gio 快照路径则不创建这张表。
+- `ScreenSnapshot.Cells` 在尺寸不变时复用 backing array，尺寸变化时按新 `cols*rows` 重新分配；缩屏后旧数组及
+  其字符串可由 GC 回收。连续 resize 的额外分配未单独测。
+- `gioCellRun` 先计算整段字节数，再用 `strings.Builder.Grow` 一次分配并线性写入；单 cell 和 wide cell 仍直接返回。
+
+**验证**：新增 ASCII/DEL/Unicode/组合字素、真实 wide/cont、同尺寸复用、缩屏容量、行/帧样式生命周期和
+Mirror 多样式输出测试。`go test -count=1 -p=1 ./...`、`go vet ./...`、`build.cmd`、`germ.exe -lib`、
+`germ.exe -selfcheck` 通过；`runtime/cgo` 为 0。沙箱拒绝向用户模块缓存下载 benchstat，因此**未跑 benchstat / 未计算 p 值**，
+上表保留全部 10 次范围而不是宣称统计显著性。
+
+### 同日后续：旧字符串、行 scratch 与 cursor timer 复用
+
+这轮没有引入全局大对象池，而是复用已有所有者的对象：快照复用上一帧同一格的字符串，`RenderState` 复用单行
+scratch，Mirror 直接比较已有 VT bytes，cursor-hold 复用每个 Terminal 的单个 timer。输入队列原本就是有界 ring，未重写。
+
+| 基准（各 10 次） | 改前 | 改后 |
+| --- | ---: | ---: |
+| Snapshot / CJK | 19,243–19,245 B/op；2,400 allocs/op | **0 B/op；0 allocs/op** |
+| Snapshot / Emoji | 19,243–19,245 B/op；2,400 allocs/op | **0 B/op；0 allocs/op** |
+| Snapshot / Combining | 38,478–38,480 B/op；4,800 allocs/op | **0 B/op；0 allocs/op** |
+| RenderState.RowCells / 120×40、复用同一 rs | 82,082–82,084 B/op；40 allocs/op | **0 B/op；0 allocs/op** |
+| Mirror 行比较 | 32 B/op；1 alloc/op；36.9–38.6 ns/op | **0 B/op；0 allocs/op**；6.43–6.65 ns/op |
+| cursor-hold rearm | 136 B/op；2 allocs/op；280–305 ns/op | **0 B/op；0 allocs/op**；103–111 ns/op |
+
+`RowCells` 的 0 alloc 是复用同一 `RenderState` 的基准口径。生产 Mirror 每帧新建 rs，因此直接收益是 40 行从每行一次
+降为每个 rs/帧首个非空行一次，**不是生产 Mirror 跨帧 0**。真正重绘时 `line.key()` 仍返回独立拷贝供历史帧保存，只有比较路径免分配。
+
+快照的字符串复用只读取 `previous[i]`，然后才覆盖该格；变化内容仍创建新字符串，不增加 glyph cache 或常驻容量。
+timer 使用 deadline 过滤旧回调，不能共享回调后继续比较 generation；`Close` 停止并释放 timer，关闭后的 hold 不再 arm。
+
+验证：cursor-hold 测试 20 轮、`go test -count=1 -p=1 ./...`、`go vet ./...` 通过。另测 stale callback、未来/过去 deadline、
+真实到期、Close 后禁止 rearm、空 VT wrap 变化和跨行 VT 独立性。本轮 `build.cmd` / `germ.exe -selfcheck` **未复测**：
+用户正在运行的 `germ.exe` 占用目标文件；未结束用户进程，也未强行覆盖。benchstat 仍因模块缓存限制未安装，表中为原始范围。
 
 ## 2026-12-18：TUI 刷新时的堆分配
 
@@ -185,8 +481,8 @@ WorkingSet 310→233 MB、GC 10→40 次；没有切字体、没有回退 mmap�
 
 **本地 backport**：`vendor/github.com/go-text/typesetting/font/opentype/reader.go` 加 `ResourceSlicer` / `NewSlicedResource`
 并在 `findTableBuffer` 走 Slice；`vendor/gioui.org/font/opentype/opentype.go` 的 Parse / ParseCollection 从
-`bytes.NewReader(src)` 改成 `NewSlicedResource(src)`。`gioReadFontFile` 已返回 mmap 视图，所以表直接指向只读映射。
-（上游同样提醒：视图不能 unmapped，见 `gioFontViews` 进程内缓存。）
+`bytes.NewReader(src)` 改成 `NewSlicedResource(src)`。字体表直接指向只读映射。
+（上游同样提醒：视图在被 face 引用时不能 unmapped；2026-12-25 起由 `gioFontViewCache` 的 lease/refs 保证只在无人引用时释放。）
 
 **同口径复测（lazy + ResourceSlicer，GOMEMLIMIT=64MiB）**：warmup GC 后 heap_alloc **10.6 MB** / heap_sys 28.9 MB /
 working_set **119.6 MB**；1500 帧后 heap_alloc 19.5 MB / heap_sys 33.1 MB / next_gc 21.9 MB / working_set **129.9 MB** /

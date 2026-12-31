@@ -136,10 +136,6 @@ msgctxt "Settings.FontItalic"
 msgid "Italic"
 msgstr ""
 
-msgctxt "Settings.FrameRateNote"
-msgid "Frames drawn a second: 30, 60 or 120. The display caps it."
-msgstr ""
-
 msgctxt "Settings.McpToken"
 msgid "Token"
 msgstr ""
@@ -254,10 +250,6 @@ msgstr ""
 
 msgctxt "Settings.MenuContentNote"
 msgid "Hidden items keep their default positions; show an item to reorder it."
-msgstr ""
-
-msgctxt "Settings.RedrawRate"
-msgid "Terminal refresh rate"
 msgstr ""
 
 msgctxt "Settings.GlowNote"
@@ -460,10 +452,6 @@ msgctxt "Settings.MoveUp"
 msgid "Move up"
 msgstr ""
 
-msgctxt "Settings.RedrawRateNote"
-msgid "Most terminal redraws a second (2–240 Hz). Dense output is coalesced into the next slot."
-msgstr ""
-
 msgctxt "CloseTab"
 msgid "Close tab"
 msgstr ""
@@ -482,10 +470,6 @@ msgstr ""
 
 msgctxt "Settings.RadialSizeNote"
 msgid "Minimum outer diameter in points, 1–560; the current terminal font and content expand it automatically. Typed values are not snapped."
-msgstr ""
-
-msgctxt "Settings.FrameRate"
-msgid "Frame rate"
 msgstr ""
 
 msgctxt "Paste"

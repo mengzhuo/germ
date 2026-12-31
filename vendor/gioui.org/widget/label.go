@@ -211,12 +211,12 @@ func (it *textIterator) paintGlyph(gtx layout.Context, shaper *text.Shaper, glyp
 	}
 	if glyph.Flags&text.FlagLineBreak != 0 || cap(line)-len(line) == 0 || !visibleOrBefore {
 		t := op.Affine(f32.AffineId().Offset(it.lineOff)).Push(gtx.Ops)
-		path := shaper.Shape(line)
+		path, call := shaper.ShapeWithBitmaps(line)
 		outline := clip.Outline{Path: path}.Op().Push(gtx.Ops)
 		it.material.Add(gtx.Ops)
 		paint.PaintOp{}.Add(gtx.Ops)
 		outline.Pop()
-		if call := shaper.Bitmaps(line); call != (op.CallOp{}) {
+		if call != (op.CallOp{}) {
 			call.Add(gtx.Ops)
 		}
 		t.Pop()
